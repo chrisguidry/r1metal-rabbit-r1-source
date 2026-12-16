@@ -2,7 +2,7 @@
 
 use super::device::HAS_EXTRAS;
 use super::scene::{AUDIO_NOTE, BELL, CAMERA, CHAT, NEWS, POKEDEX, SIGNAL, TRANSLATOR, WEB};
-use crate::base::time::SECONDS_PER_MINUTE;
+use crate::base::time::{Moment, SECONDS_PER_MINUTE};
 use crate::openai::ledger::{KINDS, Kind, Ledger, Month, Paid};
 use crate::openai::money::dollars;
 use alloc::format;
@@ -23,7 +23,11 @@ struct App {
 }
 
 const APPS: [App; 9] = [
-    App { name: CHAT, is_permanent: true, kinds: &[(Kind::Chat, "TURNS"), (Kind::Search, "WEB SEARCHES")] },
+    App {
+        name: CHAT,
+        is_permanent: true,
+        kinds: &[(Kind::Chat, "TURNS"), (Kind::Search, "WEB SEARCHES"), (Kind::Drawing, "PICTURES")],
+    },
     App {
         name: SIGNAL,
         is_permanent: true,
@@ -40,7 +44,7 @@ const APPS: [App; 9] = [
         is_permanent: true,
         kinds: &[(Kind::Session, "SESSIONS"), (Kind::TalkSummary, SUMMARIES), (Kind::TalkReading, READ_ALOUD)],
     },
-    App { name: NEWS, is_permanent: true, kinds: &[(Kind::Rundown, "RUNDOWNS"), (Kind::NewsReading, READ_ALOUD)] },
+    App { name: NEWS, is_permanent: true, kinds: &[(Kind::Rundown, "SECTIONS"), (Kind::NewsReading, READ_ALOUD)] },
     App { name: WEB, is_permanent: true, kinds: &[(Kind::Web, "PAGES"), (Kind::WebReading, READ_ALOUD)] },
     App { name: BELL, is_permanent: true, kinds: &[(Kind::Bell, "REQUESTS")] },
     App { name: POKEDEX, is_permanent: HAS_EXTRAS, kinds: &[(Kind::Pokedex, "NAMES SAID")] },
@@ -57,7 +61,6 @@ pub struct Figure {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct Page {
     pub(crate) name: &'static str,
-    pub(crate) subject: String,
     pub(crate) lines: Vec<Figure>,
 }
 
@@ -103,18 +106,14 @@ fn kinds_of(app: &App, paid: &[Paid; KINDS], seconds: u64) -> Vec<Figure> {
     app.kinds.iter().map(to_figure).collect()
 }
 
-fn app_figure(app: &App, (paid, seconds): (&[Paid; KINDS], u64), subject: impl FnOnce(&str) -> String) -> Figure {
-    let cost = dollars(cost_of(app, paid));
-    let page = Page { name: app.name, subject: subject(&cost), lines: kinds_of(app, paid, seconds) };
-    Figure { page: Some(page), ..Figure::new(app.name, cost) }
+fn app_figure(app: &App, paid: &[Paid; KINDS], seconds: u64) -> Figure {
+    let page = Page { name: app.name, lines: kinds_of(app, paid, seconds) };
+    Figure { page: Some(page), ..Figure::new(app.name, dollars(cost_of(app, paid))) }
 }
 
 fn month_figure(month: &Month, apps: &[&App]) -> Figure {
-    let (name, cost) = (month.name(), dollars(month.micros));
-    let usage = (&month.paid, month.seconds);
-    let lines = apps.iter().map(|app| app_figure(app, usage, |cost| format!("{name}, {cost}"))).collect();
-    let page = Page { name: MONTH, subject: format!("{name}, {cost}"), lines };
-    Figure { page: Some(page), ..Figure::new(name, cost) }
+    let lines = apps.iter().map(|app| app_figure(app, &month.paid, month.seconds)).collect();
+    Figure { page: Some(Page { name: MONTH, lines }), ..Figure::new(month.name(), dollars(month.micros)) }
 }
 
 fn to_summary(ledger: &Ledger, year: u32, month: u8) -> String {
@@ -134,12 +133,13 @@ fn add_up(ledger: &Ledger) -> ([Paid; KINDS], u64) {
     (paid, seconds)
 }
 
-/// Every line of the cost out of a ledger.
-pub fn to_figures(ledger: &Ledger, year: u32, month: u8) -> Vec<Figure> {
-    let total = Figure::new(OPENAI, to_summary(ledger, year, month));
+/// Every line of the cost out of a ledger, as told at `local_s`, in seconds of the clock on screen.
+pub fn to_figures(ledger: &Ledger, local_s: u64) -> Vec<Figure> {
+    let now = Moment::from_seconds(local_s);
+    let total = Figure::new(OPENAI, to_summary(ledger, now.year, now.month));
     let (paid, seconds) = add_up(ledger);
     let apps: Vec<&App> = APPS.iter().filter(|app| is_listed(app, &paid)).collect();
-    let app_figures = apps.iter().map(|app| app_figure(app, (&paid, seconds), |cost| format!("{cost} IN ALL")));
+    let app_figures = apps.iter().map(|app| app_figure(app, &paid, seconds));
     let months = ledger.months.iter().map(|month| month_figure(month, &apps));
     iter::once(total).chain(app_figures).chain(months).collect()
 }
@@ -147,16 +147,20 @@ pub fn to_figures(ledger: &Ledger, year: u32, month: u8) -> Vec<Figure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::base::time::SECONDS_PER_DAY;
     use crate::openai::ledger::Entry;
     use alloc::vec;
+
+    // A day of October 2026.
+    const NOW: u64 = 1_792_159_320;
 
     fn figure<'a>(figures: &'a [Figure], name: &str) -> &'a Figure {
         figures.iter().find(|figure| figure.name == name).expect(name)
     }
 
-    fn page(figure: &Figure) -> (&'static str, &str, Vec<(&str, &str)>) {
+    fn page(figure: &Figure) -> (&'static str, Vec<(&str, &str)>) {
         let page = figure.page.as_ref().expect("a page");
-        (page.name, &page.subject, page.lines.iter().map(|line| (line.name.as_str(), line.value.as_str())).collect())
+        (page.name, page.lines.iter().map(|line| (line.name.as_str(), line.value.as_str())).collect())
     }
 
     // October: a note of 90 s for $0.009 and a rundown for $0.03; September: an auto reply; August: a name said to the Pokedex.
@@ -170,7 +174,7 @@ mod tests {
 
     #[test]
     fn lines_in_order() {
-        let figures = to_figures(&ledger(), 2026, 10);
+        let figures = to_figures(&ledger(), NOW);
         assert_eq!(
             figures.iter().map(|figure| figure.name.as_str()).collect::<Vec<_>>(),
             [
@@ -190,7 +194,11 @@ mod tests {
             ((UNKNOWN, ""), UNKNOWN),
             "a total that tells no amount is one part"
         );
-        assert_eq!(to_figures(&ledger(), 2026, 11)[0].value, "$0.00 THIS MONTH, $0.04 IN ALL");
+        assert_eq!(
+            to_figures(&ledger(), NOW + 30 * SECONDS_PER_DAY)[0].value,
+            "$0.00 THIS MONTH, $0.04 IN ALL",
+            "in November"
+        );
         // The Pokedex as firmware without the extras has it, which the tests' build never does.
         let extra = &APPS[APPS.len() - 1];
         let pokedex = App { name: extra.name, is_permanent: false, kinds: extra.kinds };
@@ -203,7 +211,7 @@ mod tests {
 
     #[test]
     fn app_and_month_pages() {
-        let figures = to_figures(&ledger(), 2026, 10);
+        let figures = to_figures(&ledger(), NOW);
         let notes = figure(&figures, AUDIO_NOTE);
         assert_eq!(
             (notes.value.as_str(), page(notes)),
@@ -211,16 +219,15 @@ mod tests {
                 "$0.01",
                 (
                     AUDIO_NOTE,
-                    "$0.01 IN ALL",
                     vec![("NOTES", "$0.01 FOR 1, 2 MIN"), ("SUMMARIES", "$0.00 FOR 0"), ("READ ALOUD", "$0.00 FOR 0")]
                 )
             ),
             "an app's page tells each kind's cost and count over all months, a note's minutes with it"
         );
-        assert_eq!(page(figure(&figures, SIGNAL)).2[0], ("AUTO REPLIES", "<$0.01 FOR 1"));
+        assert_eq!(page(figure(&figures, SIGNAL)).1[0], ("AUTO REPLIES", "<$0.01 FOR 1"));
         let october = figure(&figures, "2026-10");
-        let (name, subject, lines) = page(october);
-        assert_eq!((october.value.as_str(), name, subject), ("$0.04", MONTH, "2026-10, $0.04"));
+        let (name, lines) = page(october);
+        assert_eq!((october.value.as_str(), name), ("$0.04", MONTH));
         assert_eq!(
             lines[..7],
             [
@@ -236,12 +243,12 @@ mod tests {
         );
         let share = &october.page.as_ref().unwrap().lines[5];
         assert_eq!(
-            page(share),
-            (NEWS, "2026-10, $0.03", vec![("RUNDOWNS", "$0.03 FOR 1"), ("READ ALOUD", "$0.00 FOR 0")]),
+            (share.value.as_str(), page(share)),
+            ("$0.03", (NEWS, vec![("SECTIONS", "$0.03 FOR 1"), ("READ ALOUD", "$0.00 FOR 0")])),
             "and an app's share of it each kind's cost and count that month"
         );
         let september = figure(&figures, "2026-09").page.as_ref().unwrap();
-        assert_eq!(page(&september.lines[3]).2[0], ("NOTES", "$0.00 FOR 0, 0 MIN"), "a month's minutes are its own");
+        assert_eq!(page(&september.lines[3]).1[0], ("NOTES", "$0.00 FOR 0, 0 MIN"), "a month's minutes are its own");
         assert_eq!([29, 30, 89, 90].map(to_minutes), [0, 1, 1, 2], "minutes to the nearest, half a minute up");
     }
 }

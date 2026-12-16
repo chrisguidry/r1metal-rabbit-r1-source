@@ -170,7 +170,7 @@ impl TurnSocket {
                 End::Done(answer) => answer,
             };
             book_answer(account, is_first, &answer, (start_time, start, items.len()));
-            self.thread.note_answer(items, &answer);
+            self.thread.note_answer(request.0, items, &answer);
             return Ok(answer);
         }
     }
@@ -233,6 +233,14 @@ mod tests {
         request.contains(&format!("\"input\":[{}]", items.join(",")))
     }
 
+    // The items of a request that carries the thread whole, behind the instructions.
+    fn has_thread(request: &str, instructions: &str, items: &[&str]) -> bool {
+        let developer = format!(
+            "{{\"type\":\"message\",\"role\":\"developer\",\"content\":[{{\"type\":\"input_text\",\"text\":\"{instructions}\"}}]}}"
+        );
+        has_items(request, &[&[developer.as_str()], items].concat())
+    }
+
     fn previous(request: &str) -> Option<&str> {
         let (_, rest) = request.split_once("\"previous_response_id\":\"")?;
         rest.split_once('"').map(|(name, _)| name)
@@ -276,14 +284,14 @@ mod tests {
         assert_eq!(answer.text(), "Gut.");
         let (turn, next_turn) = server.join().unwrap();
         assert!(
-            previous(&turn).is_none() && has_items(&turn, &thread),
-            "a socket that keeps no answer is sent the thread whole: {turn}"
+            previous(&turn).is_none() && has_thread(&turn, "You are the robot.", &thread),
+            "a socket that keeps no answer is sent the thread whole behind the instructions: {turn}"
         );
         assert!(
             previous(&next_turn) == Some("resp_1") && has_items(&next_turn, &[&output]),
             "and the round after a call of a function carries what the function answered alone: {next_turn}"
         );
-        assert!(turn.contains("\"instructions\":\"You are the robot.\"") && turn.contains("\"ttl\":\"12h\""));
+        assert!(turn.contains("\"ttl\":\"12h\""));
         socket.session.close();
     }
 
@@ -321,7 +329,10 @@ mod tests {
         );
         let (continued, full) = server.join().unwrap();
         assert!(previous(&continued) == Some("resp_0") && has_items(&continued, &[thread[1]]), "{continued}");
-        assert!(previous(&full).is_none() && has_items(&full, &next), "asked again with the thread whole: {full}");
+        assert!(
+            previous(&full).is_none() && has_thread(&full, "x", &next),
+            "asked again with the thread whole: {full}"
+        );
     }
 
     #[test]

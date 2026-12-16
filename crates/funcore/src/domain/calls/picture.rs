@@ -1,13 +1,15 @@
 use crate::base::pixel::PixelFormat;
 use crate::base::planes::Cover;
 use crate::base::sampling::{Place, Turn, blend, pick, turn_words};
+use crate::base::time::{MICROS_PER_SECOND, MILLIS_PER_SECOND};
 use crate::base::ycbcr::{Chroma, Colours, WEIGHTS_601};
 use crate::codec::vp8::{self, Encoder, Laps, Request, Step, ac_step, quantizer_of};
 use crate::codec::{Flaw, picture, vp9};
 use crate::domain::camera::{CALL_SIZE, CallPicture};
+use crate::gfx::frame_stats::{Spans, Summary};
 use crate::gfx::{Picture, to_fill, turned_size};
 use crate::hw::camera::exposure::CALL_FRAMES_PER_SECOND;
-use crate::net::rtp::extension::{Orientation, Turn as Asked};
+use crate::net::rtp::extension::Orientation;
 use crate::net::rtp::frames::{self, Codec};
 use alloc::format;
 use alloc::string::String;
@@ -35,7 +37,6 @@ const FIRST_QUANTIZER: u8 = 64;
 const KEY_SPAN: Duration = Duration::from_millis(300);
 // The frames a second of a call's stream, which no rate told of a frame exceeds.
 const STREAM_RATE: u64 = CALL_FRAMES_PER_SECOND as u64;
-const MICROS: u64 = 1_000_000;
 
 // What the frames before showed of the picture: an inter frame's bits a second times its quantizer's step, and a key frame's bits times its.
 #[derive(Default)]
@@ -47,8 +48,11 @@ struct Rate {
 impl Rate {
     // The quantizer of the next frame at `rate` bits a second.
     fn quantizer(&self, is_key: bool, rate: u64) -> u8 {
-        let (factor, budget) =
-            if is_key { (self.key, rate * KEY_SPAN.as_micros() as u64 / MICROS) } else { (self.inter, rate) };
+        let (factor, budget) = if is_key {
+            (self.key, rate * KEY_SPAN.as_micros() as u64 / MICROS_PER_SECOND)
+        } else {
+            (self.inter, rate)
+        };
         let step = |factor: u64| u32::try_from(factor.div_ceil(budget.max(1))).unwrap_or(u32::MAX);
         factor.map_or(FIRST_QUANTIZER, |factor| quantizer_of(step(factor)))
     }
@@ -59,7 +63,7 @@ impl Rate {
         let (factor, shown) = if is_key {
             (&mut self.key, bits)
         } else {
-            (&mut self.inter, bits * MICROS / (span.as_micros() as u64).max(1))
+            (&mut self.inter, bits * MICROS_PER_SECOND / (span.as_micros() as u64).max(1))
         };
         let (share, whole) = CORRECTION;
         *factor = Some(factor.map_or(shown, |kept| (kept * (whole - share) + shown * share) / whole));
@@ -86,8 +90,7 @@ impl Sender {
         let is_key = wants_key || self.last.is_none();
         let quantizer = self.rate.quantizer(is_key, rate);
         self.encoder.begin(&planes, Request { is_key, quantizer }).ok()?;
-        let turn = [Asked::None, Asked::Quarter, Asked::Half, Asked::ThreeQuarters][usize::from(picture.quarters % 4)];
-        let orientation = Orientation { turn, is_flipped: false, is_back: picture.is_rear };
+        let orientation = Orientation { quarters: picture.quarters % 4, is_flipped: false, is_back: picture.is_rear };
         self.begun = Some((rate, quantizer, Duration::from_nanos(picture.at_ns), orientation));
         Some(&mut self.encoder)
     }
@@ -99,7 +102,7 @@ impl Sender {
         let span = self.last.map_or(Duration::ZERO, |last| sampled.saturating_sub(last));
         self.rate.take(coded.is_key, quantizer, coded.frame.len(), span);
         self.last = Some(sampled);
-        let frame_rate = (MICROS / (span.as_micros() as u64).max(1)).clamp(1, STREAM_RATE) as u8;
+        let frame_rate = (MICROS_PER_SECOND / (span.as_micros() as u64).max(1)).clamp(1, STREAM_RATE) as u8;
         let (width, height) = CALL_SIZE;
         Some(Frame {
             bytes: coded.frame,
@@ -120,8 +123,7 @@ const COLOURS: Colours = Colours::new(WEIGHTS_601, false);
 const CHROMA_SHARE: usize = 2;
 // A decoded picture's planes: its light and its two colours.
 const PLANES: usize = 3;
-// Milliseconds a second, as the log tells a time, and bits a kilobit, as it tells a rate.
-const MILLIS: f64 = 1000.0;
+// Bits a kilobit, as the log tells a rate.
 const KBIT: u64 = 1000;
 
 /// A frame of the far side's picture as it came, put together and, in a group's call, opened, for its decoder.
@@ -293,8 +295,8 @@ pub struct Decoded<'a> {
 impl Decoded<'_> {
     /// Makes into `picture` the picture shown, in `format`, turned by the quarter turns its sender asks (the flip is passed over, as libwebrtc passes it over) and as large as its shape has within `room`: what came of the frame.
     pub fn show(self, room: (usize, usize), format: PixelFormat, picture: &mut Picture) -> Shown {
-        let turn =
-            Turn { quarters: self.orientation.map_or(0, |orientation| orientation.turn as u8), is_mirrored: false };
+        let quarters = self.orientation.map_or(0, |orientation| orientation.quarters);
+        let turn = Turn { quarters, is_mirrored: false };
         match self.picture {
             Ok(Some(decoded)) if self.scratch.make(&decoded, turn, room, format, picture) => Shown::Picture,
             Ok(_) => Shown::Nothing,
@@ -314,29 +316,20 @@ pub enum Shown {
     Flaw((u32, u32)),
 }
 
-// How long work of one kind took: how often, in all, and at the longest.
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-struct Spans {
-    count: u64,
-    sum: Duration,
-    longest: Duration,
+// Nanoseconds in milliseconds, as the log tells a span.
+fn to_millis(ns: u64) -> f64 {
+    Duration::from_nanos(ns).as_secs_f64() * MILLIS_PER_SECOND as f64
 }
 
-impl Spans {
-    fn add(&mut self, span: Duration) {
-        (self.count, self.sum, self.longest) = (self.count + 1, self.sum + span, self.longest.max(span));
-    }
-
-    // Its mean and its longest, as the log tells them.
-    fn to_text(self) -> String {
-        let mean = to_millis(self.sum) / self.count.max(1) as f64;
-        format!("{mean:.1} ms on the mean and {:.1} ms at the longest", to_millis(self.longest))
-    }
+// A span in nanoseconds, as a tally of spans counts it.
+fn to_nanos(span: Duration) -> u64 {
+    span.as_nanos() as u64
 }
 
-// A span in milliseconds, as the log tells it.
-fn to_millis(span: Duration) -> f64 {
-    span.as_secs_f64() * MILLIS
+// A tally's mean and its longest, as the log tells them.
+fn to_text(spans: Summary) -> String {
+    let mean = to_millis(spans.sum_ns) / spans.count.max(1) as f64;
+    format!("{mean:.1} ms on the mean and {:.1} ms at the longest", to_millis(spans.max_ns))
 }
 
 /// What a call's pictures cost the device, for the log as they stop: each coding, a key frame's apart from the others', with the rate asked of it, its quantizer, its bytes and each of its steps; the camera's pictures a newer one took the place of before they were coded; each decoding, each picture made of a frame decoded, and the most frames that waited to be decoded at once.
@@ -360,7 +353,7 @@ impl Figures {
     // A frame coded: how long its coding took, and each of its steps.
     pub(super) fn note_coded(&mut self, frame: &Frame, span: Duration, steps: &[(Step, Duration)]) {
         let kind = if frame.is_key { &mut self.keys } else { &mut self.others };
-        kind.add(span);
+        kind.record(to_nanos(span));
         (self.rates, self.quantizers) = (self.rates + frame.rate, self.quantizers + u64::from(frame.quantizer));
         match &mut self.sampled {
             Some((_, last)) => (*last, self.bytes) = (frame.sampled, self.bytes + frame.bytes.len() as u64),
@@ -375,8 +368,8 @@ impl Figures {
 
     // A frame decoded, and the picture made of it where one was.
     pub(super) fn note_decoded(&mut self, decoding: Duration, making: Option<Duration>) {
-        self.decoded.add(decoding);
-        making.into_iter().for_each(|span| self.made.add(span));
+        self.decoded.record(to_nanos(decoding));
+        making.into_iter().for_each(|span| self.made.record(to_nanos(span)));
     }
 
     pub(super) fn note_waiting(&mut self, count: usize) {
@@ -385,7 +378,8 @@ impl Figures {
 
     /// The log's lines of them: the pictures coded and their steps, then the far frames decoded, each where there were any.
     pub fn to_lines(self) -> Vec<String> {
-        let (keys, others, decoded, made) = (self.keys, self.others, self.decoded, self.made);
+        let [keys, others, decoded, made] =
+            [self.keys, self.others, self.decoded, self.made].map(|spans| spans.summary().unwrap_or_default());
         let coded = keys.count + others.count;
         let span = self.sampled.map_or(Duration::ZERO, |(first, last)| last.saturating_sub(first));
         let bytes = if span.is_zero() { 0.0 } else { self.bytes as f64 / span.as_secs_f64() };
@@ -394,12 +388,12 @@ impl Figures {
                 coded,
                 format!(
                     "calls: {coded} pictures coded in {:.1} ms on the mean at {} kbit/s asked and quantizer {:.1} on the mean, {bytes:.0} bytes a second, {} key frames of them in {:.1} ms at the longest and the others in {:.1} ms at the longest, {} more made by the camera and replaced by a newer one before they were coded",
-                    to_millis(keys.sum + others.sum) / coded.max(1) as f64,
+                    to_millis(keys.sum_ns + others.sum_ns) / coded.max(1) as f64,
                     self.rates / coded.max(1) / KBIT,
                     self.quantizers as f64 / coded.max(1) as f64,
                     keys.count,
-                    to_millis(keys.longest),
-                    to_millis(others.longest),
+                    to_millis(keys.max_ns),
+                    to_millis(others.max_ns),
                     self.replaced
                 ),
             ),
@@ -409,9 +403,9 @@ impl Figures {
                 format!(
                     "calls: {} far frames decoded in {}, {} pictures made of them in {}, at most {} frames waiting to be decoded",
                     decoded.count,
-                    decoded.to_text(),
+                    to_text(decoded),
                     made.count,
-                    made.to_text(),
+                    to_text(made),
                     self.most_waiting
                 ),
             ),
@@ -473,7 +467,7 @@ mod tests {
     fn code(sender: &mut Sender, first: u64, count: u64, rate: u64, key: Option<u64>) -> Vec<(bool, usize)> {
         let frames = (first..first + count).map(|index| {
             let frame = coded(sender, index, rate, key == Some(index));
-            assert_eq!(frame.orientation.turn, Asked::ThreeQuarters, "turned as its picture tells");
+            assert_eq!(frame.orientation.quarters, 3, "turned as its picture tells");
             (frame.is_key, frame.bytes.len())
         });
         frames.collect()
@@ -529,8 +523,8 @@ mod tests {
             take(&mut far, Codec::Vp8, frames[0], None, (width, height)).unwrap().expect("a key frame shows a picture");
         assert_eq!((whole.width, whole.height()), (width, height), "in a room of its own size, as it is");
         assert!(width > 0 && height > 0 && whole.words.iter().any(|word| *word != whole.words[0]), "a picture");
-        let asked = |turn: Asked| Some(Orientation { turn, is_flipped: true, is_back: false });
-        let turned = take(&mut far, Codec::Vp8, frames[1], asked(Asked::Quarter), (height, width)).unwrap().unwrap();
+        let asked = Some(Orientation { quarters: 1, is_flipped: true, is_back: false });
+        let turned = take(&mut far, Codec::Vp8, frames[1], asked, (height, width)).unwrap().unwrap();
         assert_eq!(
             (turned.width, turned.height()),
             (height, width),
@@ -569,7 +563,7 @@ mod tests {
         assert!(whole.words.iter().any(|word| *word != whole.words[0]), "a picture");
         let between = take(&mut far, Codec::Vp8, calls[0], None, (1000, 1000)).unwrap();
         assert!(between.is_some(), "a VP8 frame between, by the decoder of its own");
-        let asked = Some(Orientation { turn: Asked::Quarter, is_flipped: false, is_back: false });
+        let asked = Some(Orientation { quarters: 1, is_flipped: false, is_back: false });
         let small = take(&mut far, Codec::Vp9, pictures[1], asked, (100, 160)).unwrap().unwrap();
         assert_eq!(
             (small.width, small.height()),
@@ -681,7 +675,7 @@ mod tests {
             size: (640, 480),
             frame_rate: 30,
             sampled: millis(at),
-            orientation: Orientation { turn: Asked::None, is_flipped: false, is_back: false },
+            orientation: Orientation { quarters: 0, is_flipped: false, is_back: false },
             rate,
             quantizer,
         };

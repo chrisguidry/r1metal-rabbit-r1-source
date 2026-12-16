@@ -5,11 +5,13 @@ pub mod state;
 use super::settings::Settings;
 use crate::base::json::{number_at, text_at, unescape, value_at};
 use crate::base::lines::{last_value, values};
-use crate::base::text::to_one_line;
+use crate::base::text::{to_matched, to_one_line};
 use crate::base::time::offset::{to_local, to_utc};
 use crate::base::time::stamp::parse_iso_day;
 use crate::base::time::{Moment, SECONDS_PER_MINUTE, next_of_day, parse_minute_of_day, to_duration_text};
 use crate::hw::sound::playback::{MemoryFile, Playback};
+use crate::openai::background;
+use crate::openai::models::Thinking;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -115,11 +117,11 @@ impl Entry {
     }
 
     fn is_named(&self, which: &str, offset: i16) -> bool {
-        let (local, which) = (Moment::from_seconds(self.when.local_s(offset)), which.to_lowercase());
+        let (local, which) = (Moment::from_seconds(self.when.local_s(offset)), to_matched(which));
         which == self.kind().to_word()
             || which == local.to_time_text()
             || which == local.to_iso_minute()
-            || !self.text.is_empty() && self.text.to_lowercase().contains(&which)
+            || !self.text.is_empty() && to_matched(&self.text).contains(&which)
     }
 
     fn to_line(&self, utc: u64, offset: i16) -> String {
@@ -188,9 +190,14 @@ pub(super) fn parse_call(name: &str, arguments: &str) -> Option<Change> {
     }
 }
 
-/// The task of the model that turns a request said or typed to the bell into calls of its functions, a line each.
-pub fn task() -> String {
+// The task of the model that turns a request said or typed to the bell into calls of its functions, a line each.
+fn task() -> String {
     TASK.replace(FUNCTIONS_MARK, &FUNCTIONS.join("\n"))
+}
+
+/// The request that has a request to the bell read, from the input `Bell::to_input` writes.
+pub fn to_request(thinking: Thinking, input: &str) -> String {
+    background::request(thinking, &task(), input)
 }
 
 // The changes a reply to that task asks, in its lines' order; a line that is no call of the bell's is passed over.
@@ -460,9 +467,14 @@ mod tests {
             Bell { entries: vec![span(7, "\u{E4}h"), Entry { when: When::Clock(9), text: String::new() }] },
             "a line that does not read is passed over"
         );
+    }
+
+    #[test]
+    fn bell_lines() {
+        let bell = Bell { entries: vec![span(FRIDAY + 300, ""), clock("2026-10-17", 450, "")] };
         assert_eq!(
             (bell.to_read_line(), bell.to_kept_line()),
-            ("bell: 4 set, as kept".into(), "bell: kept 4 set".into())
+            ("bell: 2 set, as kept".into(), "bell: kept 2 set".into())
         );
     }
 
@@ -565,6 +577,7 @@ mod tests {
             (told, is_changed, bell.len())
         };
         assert_eq!(cancel("dentist"), ("Cancelled:\n- reminder, 2026-11-20 09:00: Dentist at ten".into(), true, 3));
+        assert_eq!(cancel("DENTIST  at").2, 3, "its text, whatever the case and the blanks");
         assert_eq!(cancel(" 07:30 "), ("Cancelled:\n- alarm, 2026-10-17 07:30".into(), true, 3));
         assert_eq!(cancel("2026-11-21 09:00").2, 3, "by its day and time");
         assert_eq!(cancel("Timer"), ("Cancelled:\n- timer, 2026-10-16 22:20, 5:00 left: tea".into(), true, 3));
@@ -645,11 +658,25 @@ mod tests {
         bell.merge(Bell { entries: vec![alarm.clone(), tea.clone()] });
         assert_eq!(bell.entries, [tea.clone(), alarm.clone()], "what another bell holds too is taken once");
         assert_eq!(bell.sorted(0), [tea.clone(), alarm.clone()]);
-        assert!(bell.holds(&tea) && bell.remove(&tea) && !bell.remove(&tea) && bell.entries == [alarm.clone()]);
+        assert!(bell.holds(&tea) && bell.remove(&tea) && !bell.remove(&tea) && bell.entries == [alarm]);
+    }
+
+    #[test]
+    fn when_text() {
+        let (tea, alarm) = (span(FRIDAY + 300, "tea"), clock("2026-10-17", 450, ""));
         assert_eq!(alarm.to_when_text(120), "saturday 17 october 2026, 07:30", "by the clock, wherever it stands");
         assert_eq!(tea.to_when_text(120), "saturday 17 october 2026, 00:20", "a timer where the clock stands now");
+    }
+
+    #[test]
+    fn told_without_text() {
         assert_eq!(
-            format!("{:?} {:?} {:?}", tea, set(Due::Span(5), "tea"), Change::Cancel("tea".into())),
+            format!(
+                "{:?} {:?} {:?}",
+                span(FRIDAY + 300, "tea"),
+                set(Due::Span(5), "tea"),
+                Change::Cancel("tea".into())
+            ),
             "Entry { when: Span(1792189200), .. } Set(Span(5)) Cancel",
             "no text of a ring is told where one is formatted"
         );
@@ -658,6 +685,10 @@ mod tests {
     #[test]
     fn ring_decodes() {
         assert!(ring_sound().is_some());
+    }
+
+    #[test]
+    fn ring_line() {
         assert_eq!((to_ring_line(true), to_ring_line(false)), ("bell: rings", "bell: silent"));
     }
 }

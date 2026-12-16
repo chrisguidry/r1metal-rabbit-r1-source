@@ -2,8 +2,8 @@ use crate::crew::Crew;
 use crate::crypto::Sum;
 use crate::storage::Data;
 use crate::sync::Board;
-use crate::sys::klog;
 use crate::sys::{self, PAGE};
+use crate::sys::{devnodes, klog};
 use r1_funcore::base::code;
 use r1_funcore::base::handoff::Step;
 use r1_funcore::codec::vp8::Laps;
@@ -13,12 +13,13 @@ use r1_funcore::domain::console::shell::{self, EntryKind, NOT_A_VERB, NOT_BASE64
 use r1_funcore::domain::console::wire::Reply;
 use r1_funcore::hw::{CORES, LARGE_CORES};
 use r1_funcore::net::wireguard::config::Config;
+use r1_funcore::storage::PARTITION;
 use r1_funcore::storage::safe::Passphrase;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::mem;
 use std::os::fd::RawFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -60,6 +61,16 @@ impl Paths for Kernel {
     fn to_text(&self, path: &PathBuf) -> String {
         path.to_string_lossy().into_owned()
     }
+
+    fn block_link(&mut self, path: &PathBuf) -> Option<String> {
+        let device = fs::metadata(path).ok().filter(|node| node.file_type().is_block_device())?.rdev();
+        let entry = format!("{}/{}:{}", devnodes::BLOCK_INDEX, libc::major(device), libc::minor(device));
+        fs::read_link(entry).ok()?.into_os_string().into_string().ok()
+    }
+
+    fn data_node(&mut self) -> Option<PathBuf> {
+        devnodes::partition_node(PARTITION).ok()
+    }
 }
 
 fn is_path_denied(path: &Path, is_unlocked: bool) -> bool {
@@ -99,18 +110,17 @@ fn read_at_hand(file: File, most: u64, mut take: impl FnMut(&[u8])) -> io::Resul
     }
 }
 
-// A file as far as a verb that reads to its end takes it.
-fn read_whole(path: &str, take: impl FnMut(&[u8])) -> io::Result<()> {
+// A file as far as a verb that reads to its end takes it, `most` the bound it gives a regular file or anything else.
+fn read_whole(path: &str, most: impl FnOnce(bool) -> u64, take: impl FnMut(&[u8])) -> io::Result<()> {
     let file = open_nonblocking(path)?;
-    let most = shell::most_read(file.metadata()?.is_file());
+    let most = most(file.metadata()?.is_file());
     read_at_hand(file, most, take)
 }
 
 fn cat(path: &str, reply: &mut Reply) -> io::Result<()> {
     let mut bytes = Vec::new();
-    read_whole(path, |part| bytes.extend_from_slice(part))?;
-    reply.data_text(&bytes);
-    Ok(())
+    read_whole(path, shell::most_cat, |part| bytes.extend_from_slice(part))?;
+    shell::answer_cat(&bytes, reply).map_err(io::Error::other)
 }
 
 fn dmesg(reply: &mut Reply) -> io::Result<()> {
@@ -133,12 +143,13 @@ fn append(path: &str, data: &str) -> io::Result<()> {
 
 fn sum(path: &str, reply: &mut Reply) -> io::Result<()> {
     let mut sum = Sum::new();
-    read_whole(path, |part| sum.add(part))?;
+    read_whole(path, shell::most_read, |part| sum.add(part))?;
     reply.data(&sum.hex());
     Ok(())
 }
 
 const CREW_TAG: &str = "bench";
+const NO_CREW: &str = "the crew started no thread to take turns with";
 
 // Where the calling thread is: its core, and the clocks of the large cores' cluster and of the small ones'.
 fn place() -> Place {
@@ -160,9 +171,11 @@ fn code_on_crew(bench: &mut Bench, scene: Scene) -> (Timing, Laps) {
     (Timing { time: sys::monotonic() - start, place: place() }, laps)
 }
 
-// Times a parked thread woken, as a wave's row that waited is: the calling thread, kept on the first large core, and a thread of the large cores' crew take turns, each parking until the other has taken its turn and wakes it, `bench::WAKES` turns each.
-fn wake_on_crew() -> Timing {
-    let crew = Crew::on_cores(CREW_TAG, LARGE_CORES);
+// Times a parked thread woken, as a wave's row that waited is: the calling thread and a thread of `crew` take turns, each parking until the other has taken its turn and wakes it, `bench::WAKES` turns each; a crew without threads, whose caller would run both sides one after the other, is refused.
+fn wake_on_crew(crew: &Crew) -> io::Result<Timing> {
+    if !crew.has_threads() {
+        return Err(io::Error::other(NO_CREW));
+    }
     let (turn, threads) = (AtomicUsize::new(0), [OnceLock::new(), OnceLock::new()]);
     let take_turns = |side: usize| {
         let _ = threads[side].set(thread::current());
@@ -178,7 +191,7 @@ fn wake_on_crew() -> Timing {
     };
     let start = sys::monotonic();
     crew.for_each(&mut [0, 1], |_, side| take_turns(*side));
-    Timing { time: sys::monotonic() - start, place: place() }
+    Ok(Timing { time: sys::monotonic() - start, place: place() })
 }
 
 // Makes the bench's pictures of a conversion of raw frames as the camera makes them, in parts on a crew of every core beside a thread kept on the first.
@@ -219,10 +232,30 @@ fn bench(reply: &mut Reply) -> io::Result<()> {
         })
         .collect();
     let woken = thread::scope(|scope| {
-        scope.spawn(wake_on_crew).join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-    });
+        let woken = scope.spawn(|| wake_on_crew(&Crew::on_cores(CREW_TAG, LARGE_CORES))).join();
+        woken.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })?;
     bench.to_lines(&timings, &crewed, &parted, woken).iter().for_each(|line| reply.data(line));
     Ok(())
+}
+
+// The profile runtime `-Cprofile-generate` links in, which a build that records sets `--cfg profile` beside: a cargo feature would change the crate's symbol names, by which the profile is taken.
+#[cfg(profile)]
+unsafe extern "C" {
+    fn __llvm_profile_write_file() -> libc::c_int;
+    fn __llvm_profile_reset_counters();
+}
+
+// Writes the counts so far into the profile's file and sets them to zero: each write adds what the file holds to them.
+#[cfg(profile)]
+fn write_profile() -> io::Result<()> {
+    match unsafe { __llvm_profile_write_file() } {
+        0 => {
+            unsafe { __llvm_profile_reset_counters() };
+            Ok(())
+        }
+        code => Err(io::Error::other(format!("__llvm_profile_write_file returned {code}"))),
+    }
 }
 
 fn run(command: Command, data: &Data, is_unlocked: bool, verdict: Result<(), &'static str>) -> Reply {
@@ -243,6 +276,11 @@ fn run(command: Command, data: &Data, is_unlocked: bool, verdict: Result<(), &'s
         Command::Commit => data.commit(),
         Command::Dmesg => dmesg(reply),
         Command::Bench => bench(reply),
+        // The bench's work first, so that every profile counts what it runs whatever the R1 was used for.
+        #[cfg(profile)]
+        Command::Profile => bench(reply).and_then(|()| write_profile()),
+        #[cfg(not(profile))]
+        Command::Profile => Err(io::Error::other(r1_funcore::domain::console::command::Refusal::NoProfile.message())),
         _ => Err(io::Error::other(NOT_A_VERB)),
     });
     match result {
@@ -341,6 +379,7 @@ mod tests {
     use crate::sys::Epoll;
     use r1_funcore::domain::console::command::READ_MOST;
     use r1_funcore::domain::console::shell::{DENIAL, LOCKED};
+    use r1_funcore::hw::uevent::holds_partition;
     use r1_funcore::storage::{MOUNT_POINT, safe};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::sync::mpsc;
@@ -383,7 +422,24 @@ mod tests {
         let told = run_shut(Command::Cat("/dev/zero".into()));
         assert!(
             told.bytes().len() < 2 * READ_MOST as usize && told.bytes().ends_with(b"ok\r\n"),
-            "and told for as much, where it ended before only as memory did"
+            "and told for as much"
+        );
+    }
+
+    #[test]
+    fn cat_of_long_file_refused() {
+        let text = |reply: Reply| String::from_utf8_lossy(reply.bytes()).into_owned();
+        let directory = TempDirectory(std::env::temp_dir().join(format!("r1-shell-cat-{}", std::process::id())));
+        fs::create_dir_all(&directory.0).unwrap();
+        let (fits, long) = (directory.0.join("fits"), directory.0.join("long"));
+        fs::write(&fits, vec![b'a'; READ_MOST as usize]).unwrap();
+        fs::write(&long, vec![b'a'; READ_MOST as usize + 1]).unwrap();
+        let answer = text(run_shut(Command::Cat(fits.to_string_lossy().into())));
+        assert!(answer.starts_with("> aaa") && answer.ends_with("ok\r\n"), "a file one answer carries is told whole");
+        assert_eq!(
+            text(run_shut(Command::Cat(long.to_string_lossy().into()))),
+            format!("err {}\r\n", shell::TOO_LARGE),
+            "a longer one is refused, and none of it held"
         );
     }
 
@@ -434,6 +490,9 @@ mod tests {
             Command::Write { path: chain.to_string_lossy().into(), text: "x".into() },
             Command::Write { path: "/proc/self/mem".into(), text: "x".into() },
             Command::Write { path: format!("{MOUNT_POINT}/{}", safe::KEY_FILES[0]), text: "x".into() },
+            Command::Write { path: "/data/.r1metal/openai/key".into(), text: "sk-x".into() },
+            Command::Append { path: "/data/.r1metal/wifi/networks".into(), data: "eA==".into() },
+            Command::Remove("/data/.r1metal/cell/sim".into()),
             Command::Append { path: format!("{missing}/sessions/new"), data: "eA==".into() },
             Command::MakeDirectory(format!("{missing}/new")),
             Command::MakeDirectory(format!("{}/not-yet/../made", directory.0.display())),
@@ -453,8 +512,6 @@ mod tests {
     #[test]
     fn gate_keeps_staging() {
         let text = |reply: Reply| String::from_utf8_lossy(reply.bytes()).into_owned();
-        let directory = TempDirectory(std::env::temp_dir().join(format!("r1-shell-gate-{}", std::process::id())));
-        fs::create_dir_all(&directory.0).unwrap();
         let (board, data) = (Board::new(State::default()).unwrap(), Data::unusable());
         for kept in [Command::Stage, Command::Commit] {
             let answer = text(serve(&board, &data, kept.clone()));
@@ -479,14 +536,47 @@ mod tests {
         );
         assert_eq!(text(serve(&board, &data, Command::Lock)), "ok\r\n");
         assert!(text(serve(&board, &data, Command::Commit)).contains(LOCKED), "shut again at the host's word");
+    }
+
+    #[test]
+    fn file_sums() {
+        let text = |reply: Reply| String::from_utf8_lossy(reply.bytes()).into_owned();
+        let directory = TempDirectory(std::env::temp_dir().join(format!("r1-shell-sum-{}", std::process::id())));
+        fs::create_dir_all(&directory.0).unwrap();
         let note = directory.0.join("note");
         fs::write(&note, b"abc").unwrap();
         assert_eq!(
-            text(serve(&board, &data, Command::Sum(note.to_string_lossy().into()))),
+            text(run_shut(Command::Sum(note.to_string_lossy().into()))),
             "> ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\r\nok\r\n",
             "a file's SHA-256, FIPS 180's"
         );
-        assert!(text(serve(&board, &data, Command::Sum("/proc/self/mem".into()))).contains(DENIAL));
+        assert!(text(run_shut(Command::Sum("/proc/self/mem".into()))).contains(DENIAL));
+    }
+
+    #[test]
+    fn wake_turns() {
+        let error = wake_on_crew(&Crew::new("test", 0).unwrap()).unwrap_err();
+        assert_eq!(error.to_string(), NO_CREW, "a caller alone has no thread to take turns with");
+        assert!(wake_on_crew(&Crew::new("test", 1).unwrap()).is_ok(), "a thread beside it takes every other turn");
+    }
+
+    #[test]
+    fn links_of_block_devices() {
+        let link = |path: &Path| Kernel.block_link(&path.to_path_buf());
+        assert_eq!(link(Path::new("/dev/zero")), None, "a character device");
+        assert_eq!(link(Path::new("/proc/self/exe")), None, "a file");
+        let is_block = |entry: &fs::DirEntry| entry.file_type().is_ok_and(|kind| kind.is_block_device());
+        let nodes = fs::read_dir(devnodes::DEV).unwrap().flatten().filter(is_block).map(|entry| entry.path());
+        let links: Vec<(PathBuf, String)> = nodes.filter_map(|node| link(&node).map(|link| (node, link))).collect();
+        for (node, link) in &links {
+            let name = node.file_name().unwrap().to_string_lossy();
+            assert!(link.ends_with(&format!("/{name}")), "{name}: the kernel's entry of the node's device, {link}");
+        }
+        let is_partition = |link: &str| Path::new(devnodes::BLOCK_INDEX).join(link).join("partition").exists();
+        for (_, partition) in links.iter().filter(|(_, link)| is_partition(link)) {
+            let disks = links.iter().filter(|(_, disk)| disk != partition && holds_partition(disk, partition)).count();
+            assert_eq!(disks, 1, "{partition}: a partition's link lies in its disk's");
+        }
     }
 
     #[test]

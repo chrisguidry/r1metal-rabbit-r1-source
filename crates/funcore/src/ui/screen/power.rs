@@ -2,7 +2,7 @@ use super::View;
 use super::action::Action;
 use super::bar::BarWords;
 use super::tree::POWER_ICON;
-use crate::domain::battery::{self, Facts};
+use crate::domain::battery::{self, Facts, TimeLeft, to_span};
 use crate::domain::chat::tools::Destination;
 use crate::domain::scene::POWER;
 use crate::domain::uses::Use;
@@ -14,6 +14,7 @@ use crate::ui::item::Item;
 use crate::ui::robot::{Mood, News};
 use crate::ui::screen::Screen;
 use crate::ui::view::lines::{LineTag, List};
+use alloc::format;
 use alloc::string::String;
 
 pub(super) const WAYS_DOWN: &str = "WAYS DOWN";
@@ -69,6 +70,14 @@ const fn tag_of(line: Line) -> LineTag {
     }
 }
 
+// The time left as the battery's line tells it folded in, without the name its own line has.
+fn to_fold(time: &TimeLeft) -> String {
+    match time {
+        TimeLeft::ToEmpty(ms) => format!("ABOUT {} LEFT, AS USED", to_span(*ms)),
+        time => time.to_word(),
+    }
+}
+
 fn write_speech(ui: &Ui, text: &mut String) {
     text.push_str(match ui.charge.reading {
         None if ui.battery_facts().is_uncounted() => "I know my level after a full charge.",
@@ -96,11 +105,7 @@ impl Ui {
 
     pub(super) fn open_power(&mut self) {
         self.screen = Some(Screen::Power);
-        let count = self.power_lines().count();
-        self.power.grid.begin();
-        self.power.grid.set_items(count);
-        self.stand_dial(0);
-        self.deal_lines(List::Power, |_| true);
+        self.show_lines(List::Power, self.power_lines().count(), None);
     }
 
     pub(crate) fn power_item_at(&self, index: usize) -> Option<Item> {
@@ -108,10 +113,8 @@ impl Ui {
         let (name, word) = self.power_words(line);
         Some(match line {
             Line::Cell(battery::Line::Battery) => {
-                let fold = self
-                    .power
-                    .cell
-                    .map_or_else(String::new, |cell| self.battery_facts().to_time_left_word(&cell, true));
+                let fold =
+                    self.power.cell.map_or_else(String::new, |cell| to_fold(&self.battery_facts().time_left(&cell)));
                 self.folding_item(name, word, self.charge.reading.map(|reading| reading.0), fold, POWER_ICON)
             }
             Line::Standby => Item::action(name, word, STANDBY_ICON).with_caption(WAYS_DOWN),
@@ -140,12 +143,6 @@ impl Ui {
         }
     }
 
-    pub(super) fn wheel_power(&mut self, detents: i32) {
-        if self.turn_lines(List::Power, detents) {
-            self.deal_lines(List::Power, |_| true);
-        }
-    }
-
     /// Takes the battery thread's cell; true if the screen changed.
     #[must_use]
     pub fn set_cell(&mut self, cell: Cell) -> bool {
@@ -168,10 +165,10 @@ impl Ui {
         let is_mark_new = self.corner.show(level, supply) | change.is_tint_new;
         let is_plugged = self.charge.is_plugged;
         if change.was_known && change.is_replugged {
-            self.robot.news = Some(if is_plugged { News::Plugged } else { News::Unplugged });
+            self.tell_robot(if is_plugged { News::Plugged } else { News::Unplugged });
         }
         if change.has_filled {
-            self.robot.news = Some(News::Full);
+            self.tell_robot(News::Full);
         }
         self.note_replug(change.is_replugged, now_ns);
         self.robot.mood = if self.charge.is_low { Mood::Worried } else { Mood::Usual };

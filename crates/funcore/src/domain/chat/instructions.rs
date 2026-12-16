@@ -166,6 +166,16 @@ mod tests {
     }
 
     #[test]
+    fn lists_and_tables_told() {
+        assert!(
+            PERSONA.contains("which the voice reads item by item")
+                && PERSONA
+                    .contains("A table is shown and never read aloud: say what it comes to in a sentence before it"),
+            "the model is told what the voice makes of a list and of a table, which says nothing"
+        );
+    }
+
+    #[test]
     fn tools_told() {
         let text = to_tools_text(Tools::default());
         assert!(text.starts_with("Web search: search for anything current"), "{text}");
@@ -187,6 +197,12 @@ mod tests {
     fn voice_tone() {
         let mut memory = Memory::default();
         assert_eq!(to_voice_instructions(&memory), VOICE.trim());
+        assert!(
+            VOICE.contains("in the language it is written in, and never translate it")
+                && VOICE.contains("as a native speaker of that language")
+                && VOICE.contains("no trace of an accent"),
+            "a reply in any language is said in it, as its own speakers say it"
+        );
         memory.set_tones(&["calm".into()]);
         assert!(
             to_voice_instructions(&memory).ends_with(

@@ -99,11 +99,6 @@ mod tests {
         assert_eq!((Mode::HighSpeed.frame().line_bytes(), Mode::HighSpeed.frame().bytes()), (800, 384_000));
         assert_eq!(ALL.map(Mode::frame_lines), [2526, 2526, 631, 842]);
         assert_eq!(ALL.map(|mode| mode as u32), [0, 1, 3, 4]);
-        assert_eq!(
-            (foreign_id(0x08, 0x46), foreign_id(0x02, 0x46)),
-            (None, Some(0x0246)),
-            "the Hi846, and another sensor"
-        );
     }
 
     #[test]
@@ -129,6 +124,11 @@ mod tests {
     fn exposure_write_and_identity() {
         assert_eq!(to_exposure(false), ExposureWrite::Driver);
         assert_eq!(to_exposure(true), ExposureWrite::Register(0x0074), "by the register of its lines");
+        assert_eq!(
+            (foreign_id(0x08, 0x46), foreign_id(0x02, 0x46)),
+            (None, Some(0x0246)),
+            "the Hi846, and another sensor"
+        );
         assert_eq!(to_sensor_fault(0x08, 0x46), None);
         assert_eq!(to_sensor_fault(0x02, 0x46).as_deref(), Some("the sensor answers with id 0x0246"));
     }

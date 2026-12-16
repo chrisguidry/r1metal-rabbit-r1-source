@@ -47,8 +47,8 @@ impl Cause {
         }
     }
 
-    /// The cause a session ended for; none where it simply ended.
-    pub const fn from_ending(ending: &Ending) -> Option<Cause> {
+    // The cause a session ended for; none where it simply ended.
+    pub(super) const fn from_ending(ending: &Ending) -> Option<Cause> {
         match ending {
             Ending::Done => None,
             Ending::Failed(fault) => Some(Cause::from_fault(fault, Cause::SessionFailed)),

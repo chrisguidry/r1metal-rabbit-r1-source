@@ -1,6 +1,7 @@
 use super::{Address, Device, Event, File, Peer, ServiceId};
 use crate::base::proto::Message;
 use crate::base::proto::Writer;
+use crate::base::time::{MILLIS_PER_SECOND, SECONDS_PER_DAY};
 use crate::signal::Crypto;
 use crate::signal::account::derive_master_key;
 use crate::signal::content::{self, Content, DeleteForMe, Identifier};
@@ -10,8 +11,8 @@ use crate::signal::keys::QUEUE_TIME;
 use alloc::vec::Vec;
 
 // How long after its message a deletion for everyone is taken, and how much longer for its way (Signal-Desktop's `DEFAULT_DELETE_MAX_AGE_MS` and `MESSAGE_SEND_GRACE_PERIOD`).
-pub(super) const DELETE_WINDOW: u64 = 24 * 60 * 60 * 1000;
-pub(super) const DELETE_GRACE: u64 = 24 * 60 * 60 * 1000;
+pub(super) const DELETE_WINDOW: u64 = SECONDS_PER_DAY * MILLIS_PER_SECOND;
+pub(super) const DELETE_GRACE: u64 = SECONDS_PER_DAY * MILLIS_PER_SECOND;
 const EARLY_AGE: u64 = QUEUE_TIME;
 
 #[derive(Default)]
@@ -47,12 +48,14 @@ impl EarlyContent {
     }
 
     pub(super) fn read(message: &Message) -> Option<EarlyContent> {
+        let at = message.varint(6)?;
         Some(EarlyContent {
             content: message.bytes(1)?.to_vec(),
             sender: Address { service: ServiceId::from_binary(message.bytes(2)?)?, device: message.u32(3)? },
             timestamp: message.varint(4)?,
-            server: message.varint(5).unwrap_or(0),
-            at: message.varint(6)?,
+            // One kept without the service's time counts from when the R1 took it in, as one taken now does.
+            server: message.varint(5).filter(|server| *server > 0).unwrap_or(at),
+            at,
         })
     }
 }
@@ -67,7 +70,7 @@ impl Device {
                 .map(|content| self.apply_content(crypto, content, &early.sender, (early.server, now)));
             match result {
                 Some(Err(missing)) => {
-                    if let Some(rest) = missing.rest {
+                    if let Some(rest) = missing.rest.filter(|rest| *rest != early.content) {
                         early.content = rest;
                         self.dirty.insert(File::Seen);
                     }
@@ -89,8 +92,6 @@ impl Device {
     ) -> Result<Option<Event>, MissingTarget> {
         let service = sender.service;
         let own = self.account.aci();
-        // Where the service's time is not known, as for a message that waited for its group's state, it is when the R1 took it in.
-        let server = if server == 0 { now } else { server };
         // The conversation a contact's message is in, and who of it wrote the message.
         let peer_and_author = |device: &mut Device, group: Option<&Context>| match group {
             Some(context) => (device.note_group(crypto, context), Some(service)),
@@ -199,13 +200,11 @@ impl Device {
             }
             Content::AdminDelete { author, target, group: Some(context) } => {
                 let peer = self.note_group(crypto, &context);
-                let target_author = if author == own { (true, None) } else { (false, Some(author)) };
-                return self.erase(peer, (target, target_author), (service, Deleter::Admin), server);
+                return self.erase(peer, (target, self.author_key(&peer, author)), (service, Deleter::Admin), server);
             }
             Content::SentAdminDelete { author, target, group: Some(context) } => {
                 let peer = self.note_group(crypto, &context);
-                let target_author = if author == own { (true, None) } else { (false, Some(author)) };
-                return self.erase(peer, (target, target_author), (own, Deleter::Admin), server);
+                return self.erase(peer, (target, self.author_key(&peer, author)), (own, Deleter::Admin), server);
             }
             Content::AdminDelete { .. } | Content::SentAdminDelete { .. } => None,
             Content::Reaction(reaction) => {
@@ -244,13 +243,13 @@ impl Device {
                 self.archive_session(*sender);
                 None
             }
-            // The group's revision is noted as a change of the group's is (`handleDataMessage`).
+            // A group's call update notes the group's revision as a change of the group does (`handleDataMessage`).
             Content::GroupCall { group, era, timestamp } => {
                 let peer = self.note_group(crypto, &group);
                 let is_logged = era.is_some_and(|era| self.take_group_call(crypto, peer, (service, &era), timestamp));
                 Some(if is_logged { Event::Logged } else { Event::Changed(peer) })
             }
-            Content::Logged(logged) => self.take_logged(&logged).then_some(Event::Logged),
+            Content::CallEvent(event) => self.take_call_event(&event).then_some(Event::Logged),
             Content::LogChange(change) => self.take_log_change(&change, now).then_some(Event::Logged),
             // A call message is gated as its delivery is taken (`receive_content`).
             Content::Call { .. } | Content::Nothing => None,
@@ -299,15 +298,13 @@ impl Device {
         &mut self,
         peer: Peer,
         from: ServiceId,
-        reaction: &content::Reacted,
+        reaction: &content::Reaction,
     ) -> Result<Option<Event>, MissingTarget> {
         let own = self.account.aci();
-        let author = match peer {
-            _ if reaction.author == own => (true, None),
-            Peer::Group(_) => (false, Some(reaction.author)),
-            Peer::Contact(contact) if reaction.author == contact => (false, None),
-            Peer::Contact(_) => return Ok(None),
-        };
+        if matches!(peer, Peer::Contact(contact) if ![own, contact].contains(&reaction.author)) {
+            return Ok(None);
+        }
+        let author = self.author_key(&peer, reaction.author);
         let is_of_it = self
             .group(&peer)
             .is_none_or(|group| !group.terminated && group.members.contains(&own) && group.members.contains(&from));
@@ -367,16 +364,19 @@ impl Device {
         self.conversations.contains_key(&peer).then_some(peer)
     }
 
+    // How a conversation names who wrote a message of its own: the owner, in a group the member, a contact's nobody.
+    fn author_key(&self, peer: &Peer, author: ServiceId) -> (bool, Option<ServiceId>) {
+        let is_owner = author == self.account.aci();
+        (is_owner, (!is_owner && matches!(peer, Peer::Group(_))).then_some(author))
+    }
+
     fn author_of(&self, peer: &Peer, author: &Identifier) -> Option<(bool, Option<ServiceId>)> {
         let service = match author {
             Identifier::Service(service) => self.aci_of(service),
             Identifier::Number(number) => self.aci_of_number(number)?,
             Identifier::Group(_) => return None,
         };
-        if service == self.account.aci() {
-            return Some((true, None));
-        }
-        Some((false, matches!(peer, Peer::Group(_)).then_some(service)))
+        Some(self.author_key(peer, service))
     }
 
     fn newest_of(&self, peer: &Peer, messages: &[(Identifier, u64)]) -> Option<u64> {

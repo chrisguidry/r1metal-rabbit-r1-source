@@ -1,5 +1,5 @@
 use super::frame::{
-    CHROMA_ACROSS, CHROMA_BLOCK, CHROMA_SUBBLOCKS, MACROBLOCK, SUBBLOCK, SUBBLOCKS, SUBBLOCKS_ACROSS, side,
+    CHROMA_ACROSS, CHROMA_BLOCK, CHROMA_SUBBLOCKS, MACROBLOCK, SUBBLOCK, SUBBLOCKS, SUBBLOCKS_ACROSS, side, subblock_at,
 };
 use super::inter::{self, Filter};
 use super::intra::{self, ABOVE_EDGE, ABOVE_RIGHT, Edges, LEFT_EDGE};
@@ -68,11 +68,8 @@ impl Lines {
         for (index, ((line, plane), geometry)) in self.planes.iter_mut().zip(&frame.planes).zip(geometries).enumerate()
         {
             let start = geometry.at(0, (row + 1) * side(index) - 1);
-            let Some(pixels) = plane.get(start..start + geometry.width) else {
-                continue;
-            };
             let put = |place: usize, bytes: &[u8]| line[place..place + bytes.len()].copy_from_slice(bytes);
-            write_line(put, pixels, (0, 1), index);
+            write_line(put, &plane[start..start + geometry.width], (0, 1), index);
         }
     }
 
@@ -131,7 +128,8 @@ fn add_block(block: &mut [i16; COEFFICIENTS], end: u8, dc: Option<i16>, plane: &
 fn add_luma(residue: &mut Residue, has_y2: bool, (plane, at, stride): Target<'_>) {
     let dcs = (has_y2 && residue.ends[Y2_BLOCK] > 0).then(|| transform::inverse_wht(&residue.blocks[Y2_BLOCK]));
     for block in 0..SUBBLOCKS {
-        let place = at + block / SUBBLOCKS_ACROSS * SUBBLOCK * stride + block % SUBBLOCKS_ACROSS * SUBBLOCK;
+        let (x, y) = subblock_at(block, SUBBLOCKS_ACROSS);
+        let place = at + y * stride + x;
         let dc = has_y2.then(|| dcs.map_or(0, |dcs| dcs[block]));
         add_block(&mut residue.blocks[block], residue.ends[block], dc, plane, place, stride);
     }
@@ -140,7 +138,8 @@ fn add_luma(residue: &mut Residue, has_y2: bool, (plane, at, stride): Target<'_>
 fn add_chroma(residue: &mut Residue, planes: [Target<'_>; 2]) {
     for ((plane, at, stride), first) in planes.into_iter().zip([U_FIRST, V_FIRST]) {
         for block in 0..CHROMA_SUBBLOCKS {
-            let place = at + block / CHROMA_ACROSS * SUBBLOCK * stride + block % CHROMA_ACROSS * SUBBLOCK;
+            let (x, y) = subblock_at(block, CHROMA_ACROSS);
+            let place = at + y * stride + x;
             add_block(&mut residue.blocks[first + block], residue.ends[first + block], None, plane, place, stride);
         }
     }
@@ -173,7 +172,7 @@ pub(super) fn subblock_edges(
     has_left: bool,
     block: usize,
 ) -> ([u8; SUBBLOCK + ABOVE_RIGHT], [u8; SUBBLOCK], u8) {
-    let (across, down) = (block % SUBBLOCKS_ACROSS * SUBBLOCK, block / SUBBLOCKS_ACROSS * SUBBLOCK);
+    let (across, down) = subblock_at(block, SUBBLOCKS_ACROSS);
     let place = at + down * stride + across;
     let mut pixels = [0u8; SUBBLOCK + ABOVE_RIGHT];
     if down == 0 {
@@ -236,7 +235,8 @@ fn predict_subblocks<R: Residual>(
     has_left: bool,
 ) {
     for block in 0..SUBBLOCKS {
-        let place = at + block / SUBBLOCKS_ACROSS * SUBBLOCK * stride + block % SUBBLOCKS_ACROSS * SUBBLOCK;
+        let (x, y) = subblock_at(block, SUBBLOCKS_ACROSS);
+        let place = at + y * stride + x;
         let (pixels, left, corner) = subblock_edges((plane, at, stride), above, has_left, block);
         let predicted = intra::predict_subblock(mb.modes[block], &pixels, &left, corner);
         put(&predicted, SUBBLOCK, (plane, place, stride));
@@ -324,7 +324,7 @@ fn predict_chroma(
         }
         for block in 0..CHROMA_SUBBLOCKS {
             let vector = chroma_vector(quarter(block).map(quarters), is_full_pixel);
-            let (across, down) = (block % CHROMA_ACROSS * SUBBLOCK, block / CHROMA_ACROSS * SUBBLOCK);
+            let (across, down) = subblock_at(block, CHROMA_ACROSS);
             let place = ((x + across) as i32, (y + down) as i32);
             let at = origin + down * stride + across;
             inter::predict(reference, place, vector, (SUBBLOCK, SUBBLOCK), filter, plane, at, stride);
@@ -344,7 +344,7 @@ pub(super) fn inter<R: Residual>(
     position: (usize, usize),
     (filter, is_full_pixel): (Filter, bool),
 ) {
-    let has_y2 = mb.y_mode != SPLITMV;
+    let has_y2 = mb.has_y2();
     add_luma(residual.luma(plane, at, stride, has_y2), has_y2, (plane, at, stride));
     let ([u, v], at, stride) = chroma;
     let references = [(&reference.planes[1][..], geometries[1]), (&reference.planes[2][..], geometries[2])];

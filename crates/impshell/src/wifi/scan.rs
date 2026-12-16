@@ -3,8 +3,8 @@ use crate::sys::{self, Epoll};
 use crate::wifi::association::Association;
 use crate::wifi::nl80211::Socket;
 use crate::wifi::{Preempt, iface};
-use r1_funcore::wifi::scan::{self, Event, Network, Scan, State};
-use r1_funcore::wifi::{TIMEOUT, netlink, time_left};
+use r1_funcore::wifi::netlink;
+use r1_funcore::wifi::scan::{self, Event, Network, Scan, Watch};
 use std::io;
 use std::time::Instant;
 
@@ -22,7 +22,8 @@ pub(super) fn run(
     if preempt.is_pending() {
         return Ok(None);
     }
-    let interface = sys::iface::index(iface::NAME, true)?;
+    sys::iface::up(iface::NAME)?;
+    let interface = sys::iface::index(iface::NAME)?;
     let mut socket = Socket::open()?;
     let family = socket.wireless_family()?;
     socket.listen(family.scans)?;
@@ -30,7 +31,7 @@ pub(super) fn run(
     socket.send(family.id, netlink::ACKNOWLEDGE, scan::TRIGGER_SCAN, 0, &trigger)?;
     let mut epoll = Epoll::new()?;
     epoll.add(socket.fd(), EVENTS)?;
-    epoll.add(preempt.nudge.fd(), NUDGE)?;
+    epoll.add(preempt.mailbox.nudge_fd(), NUDGE)?;
     if let Some(link) = &link {
         let (events, frames) = link.fds();
         epoll.add(events, LINK_EVENTS)?;
@@ -43,9 +44,9 @@ pub(super) fn run(
             log!("radio: telling the driver to end the scan: {e}");
         }
     };
-    let (mut state, mut trigger_time) = (State::Asked, Instant::now());
+    let (mut watch, start) = (Watch::default(), Instant::now());
     'scan: loop {
-        let Some(wait) = time_left(trigger_time.elapsed(), TIMEOUT) else {
+        let Some(wait) = watch.wait(start.elapsed()) else {
             abort(&mut socket);
             return Err(io::Error::other(scan::LATE));
         };
@@ -61,12 +62,9 @@ pub(super) fn run(
             continue;
         }
         for message in netlink::messages(&socket.datagram()?) {
-            match state.update(&message) {
+            match watch.update(&message, start.elapsed()) {
                 Event::Nothing => {}
-                Event::Retry => {
-                    socket.send(family.id, netlink::ACKNOWLEDGE, scan::TRIGGER_SCAN, 0, &trigger)?;
-                    trigger_time = Instant::now();
-                }
+                Event::Retry => socket.send(family.id, netlink::ACKNOWLEDGE, scan::TRIGGER_SCAN, 0, &trigger)?,
                 Event::Ended => break 'scan,
                 Event::Aborted => return Err(io::Error::other(scan::ABORTED)),
                 Event::Refused(code) => return Err(io::Error::from_raw_os_error(code)),

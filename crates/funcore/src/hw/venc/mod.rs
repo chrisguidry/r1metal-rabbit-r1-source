@@ -1,5 +1,7 @@
 //! The MT6765's H.264 encoder, programmed frame by frame as Rabbit's driver does with its rate control off.
 
+pub mod rate;
+
 use crate::codec::h264::MACROBLOCK;
 use crate::hw::Block;
 use crate::hw::Hardware;
@@ -57,7 +59,7 @@ const LUMA_BYTES: usize = 256;
 const CHROMA_BYTES: usize = 128;
 const LONGEST_GROUP: u32 = 1023;
 const SHORT_GROUP: u32 = 30;
-pub(super) const COARSEST: u32 = 51;
+const COARSEST: u32 = 51;
 const INTRA_QUANTISER_SHIFT: u32 = 26;
 const SHORT_GROUP_SHIFT: u32 = 14;
 const INTER_QUANTISER_SHIFT: u32 = 10;

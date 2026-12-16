@@ -261,8 +261,8 @@ fn trim_blocks<H: Hardware>(hw: &mut H, trim: Trim) {
 }
 
 fn is_calibrated<H: Hardware>(hw: &mut H, block: usize) -> bool {
-    let word = (Block::Analog, block + ANALOG_CALIBRATION);
-    poll(hw, word, (CALIBRATION_POLLS, CALIBRATION_POLL_PAUSE), |state| state & CALIBRATION_DONE != 0)
+    let read = |hw: &mut H| hw.read(Block::Analog, block + ANALOG_CALIBRATION);
+    poll(hw, (CALIBRATION_POLLS, CALIBRATION_POLL_PAUSE), read, |state| state & CALIBRATION_DONE != 0).is_ok()
 }
 
 /// Brings the receiver up for four data lanes of 10 bit pixels; tells whether both analog blocks finished their offset calibration.
@@ -380,14 +380,7 @@ fn clear_status<H: Hardware>(hw: &mut H) {
 }
 
 fn await_frames<H: Hardware>(hw: &mut H, pauses: u32) -> Health {
-    for _ in 0..pauses {
-        let state = health(hw);
-        if state.is_framed() {
-            return state;
-        }
-        hw.pause(HEALTH_PAUSE);
-    }
-    health(hw)
+    poll(hw, (pauses, HEALTH_PAUSE), health, Health::is_framed).unwrap_or_else(|late| late)
 }
 
 /// The receiver's view of a begun stream: whole frames waited for, the latched status cleared, and whole frames waited for again, each wait at least `timeout` where it runs out.

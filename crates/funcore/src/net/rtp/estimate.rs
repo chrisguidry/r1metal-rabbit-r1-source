@@ -1,6 +1,6 @@
 use super::transport_cc::Outcome;
 use crate::base::math::{power_f64, sqrt};
-use crate::base::time::MICROS_PER_SECOND;
+use crate::base::time::{MICROS_PER_MILLI, MICROS_PER_SECOND};
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::time::Duration;
@@ -79,7 +79,6 @@ const LEAST_RATE: u64 = 5_000;
 // The pacer's rate over the target: 2.5 until transport-wide feedback comes, 1.1 from then on (goog_cc_network_control.cc:55, 58, 661-665).
 const PACE_FIRST: f64 = 2.5;
 const PACE: f64 = 1.1;
-const MICROS_PER_MILLI: f64 = 1_000.0;
 const KILO: f64 = 1_000.0;
 
 // The rate a call allows this side, in bits a second: the least, the first and the most.
@@ -198,6 +197,10 @@ fn micros(time: Duration) -> i64 {
     i64::try_from(time.as_micros()).unwrap_or(i64::MAX)
 }
 
+fn millis(micros: i64) -> f64 {
+    micros as f64 / MICROS_PER_MILLI as f64
+}
+
 impl Groups {
     // The send and arrival deltas in milliseconds where a packet ends a group and one stood before it (inter_arrival_delta.cc, `ComputeDeltas`).
     fn take(&mut self, sent: i64, arrival: i64, system: i64) -> Option<(f64, f64)> {
@@ -225,7 +228,7 @@ impl Groups {
                     return None;
                 }
                 self.reordered = 0;
-                deltas = Some((send_delta as f64 / MICROS_PER_MILLI, arrival_delta as f64 / MICROS_PER_MILLI));
+                deltas = Some((millis(send_delta), millis(arrival_delta)));
             }
             self.previous = Some(current);
             current = Group { first_sent: sent, sent, first_arrival: arrival, complete: arrival, system };
@@ -643,7 +646,7 @@ impl Estimator {
     }
 
     // Takes the outcomes of a feedback message received now (goog_cc_network_control.cc, `OnTransportPacketsFeedback`; delay_based_bwe.cc, `IncomingPacketFeedbackVector`).
-    pub(crate) fn take(&mut self, outcomes: &[Outcome], now: Duration) {
+    pub(super) fn take(&mut self, outcomes: &[Outcome], now: Duration) {
         if outcomes.is_empty() {
             return;
         }
@@ -666,7 +669,7 @@ impl Estimator {
         self.last_feedback = Some(now);
         for packet in &received {
             if let Some((send_delta, arrival_delta)) = self.groups.take(packet.sent, packet.arrival, micros(now)) {
-                self.trend.update(arrival_delta, send_delta, packet.arrival as f64 / MICROS_PER_MILLI);
+                self.trend.update(arrival_delta, send_delta, millis(packet.arrival));
             }
         }
         let throughput = self.throughput.bitrate();

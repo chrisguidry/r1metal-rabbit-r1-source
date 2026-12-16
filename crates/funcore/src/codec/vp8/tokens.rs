@@ -1,7 +1,8 @@
 use super::frame::{CHROMA_ACROSS, CHROMA_SUBBLOCKS, SUBBLOCKS, SUBBLOCKS_ACROSS};
+use super::header::{Header, SEGMENTS, State};
 use super::tables::{
-    BLOCK_TYPES, COEFF_BANDS, COEFF_BANDS_OF, CoeffProbs, DCT_CAT_BASE, ENTROPY_NODES, PCAT1, PCAT2, PCAT3, PCAT4,
-    PCAT5, PCAT6, PREV_COEFF_CONTEXTS, ZIGZAG,
+    AC_QLOOKUP, BLOCK_TYPES, COEFF_BANDS, COEFF_BANDS_OF, CoeffProbs, DC_QLOOKUP, DCT_CAT_BASE, ENTROPY_NODES, PCAT1,
+    PCAT2, PCAT3, PCAT4, PCAT5, PCAT6, PREV_COEFF_CONTEXTS, QINDEX_RANGE, ZIGZAG,
 };
 use crate::codec::boolean::{BoolDecoder, BoolEncoder, EVEN};
 
@@ -37,6 +38,11 @@ const U_CONTEXT: usize = SUBBLOCKS_ACROSS;
 const V_CONTEXT: usize = U_CONTEXT + CHROMA_ACROSS;
 const Y2_CONTEXT: usize = V_CONTEXT + CHROMA_ACROSS;
 pub(super) const CONTEXTS: usize = Y2_CONTEXT + 1;
+// The scaling and the bounds of Y2's and chroma's factors (the reference's dequant_init).
+const Y2_DC_SCALE: i32 = 2;
+const Y2_AC_SCALE: (i32, i32) = (155, 100);
+const Y2_AC_FLOOR: i32 = 8;
+const UV_DC_CEILING: i32 = 132;
 
 // The dequantisation factors of a segment, of the DC and of the other coefficients (RFC 6386, 14.1).
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -44,6 +50,30 @@ pub(super) struct Factors {
     pub(super) y1: [i32; 2],
     pub(super) y2: [i32; 2],
     pub(super) uv: [i32; 2],
+}
+
+// Each segment's factors by the frame's quantizer indices and the segment's (RFC 6386, 9.6 and 14.1).
+pub(super) fn dequantization(header: &Header, state: &State) -> [Factors; SEGMENTS] {
+    let segmentation = &state.segmentation;
+    let quantizers = &header.quantizers;
+    core::array::from_fn(|segment| {
+        let mut index = quantizers.index;
+        if segmentation.is_enabled {
+            let value = segmentation.quantizer[segment];
+            index = if segmentation.is_absolute { value } else { index + value };
+        }
+        // An index is held to the table after its delta is added, as the reference's dc_q and ac_q do (14.1).
+        let step =
+            |table: &[i32; QINDEX_RANGE], delta: i32| table[(index + delta).clamp(0, QINDEX_RANGE as i32 - 1) as usize];
+        Factors {
+            y1: [step(&DC_QLOOKUP, quantizers.y_dc), step(&AC_QLOOKUP, 0)],
+            y2: [
+                step(&DC_QLOOKUP, quantizers.y2_dc) * Y2_DC_SCALE,
+                (step(&AC_QLOOKUP, quantizers.y2_ac) * Y2_AC_SCALE.0 / Y2_AC_SCALE.1).max(Y2_AC_FLOOR),
+            ],
+            uv: [step(&DC_QLOOKUP, quantizers.uv_dc).min(UV_DC_CEILING), step(&AC_QLOOKUP, quantizers.uv_ac)],
+        }
+    })
 }
 
 // A macroblock's dequantised coefficients in raster order, and the place after each block's last that is not nought.
@@ -65,11 +95,6 @@ impl Residue {
     }
 }
 
-#[inline]
-fn extra(decoder: &mut BoolDecoder<'_>, probabilities: &[u8]) -> i32 {
-    probabilities.iter().fold(0, |value, &probability| value << 1 | i32::from(decoder.read(probability)))
-}
-
 // The magnitude of a token that is not zero, and the context it leaves (RFC 6386, 13.2).
 #[inline]
 fn read_value(decoder: &mut BoolDecoder<'_>, probabilities: &[u8; ENTROPY_NODES]) -> (i32, usize) {
@@ -86,20 +111,20 @@ fn read_value(decoder: &mut BoolDecoder<'_>, probabilities: &[u8; ENTROPY_NODES]
         }
     } else if !decoder.read(probabilities[HIGH_LOW_NODE]) {
         if !decoder.read(probabilities[CAT_ONE_NODE]) {
-            DCT_CAT_BASE[0] + extra(decoder, &PCAT1)
+            DCT_CAT_BASE[0] + decoder.literal_by(&PCAT1)
         } else {
-            DCT_CAT_BASE[1] + extra(decoder, &PCAT2)
+            DCT_CAT_BASE[1] + decoder.literal_by(&PCAT2)
         }
     } else if !decoder.read(probabilities[CAT_THREE_FOUR_NODE]) {
         if !decoder.read(probabilities[CAT_THREE_NODE]) {
-            DCT_CAT_BASE[2] + extra(decoder, &PCAT3)
+            DCT_CAT_BASE[2] + decoder.literal_by(&PCAT3)
         } else {
-            DCT_CAT_BASE[3] + extra(decoder, &PCAT4)
+            DCT_CAT_BASE[3] + decoder.literal_by(&PCAT4)
         }
     } else if !decoder.read(probabilities[CAT_FIVE_NODE]) {
-        DCT_CAT_BASE[4] + extra(decoder, &PCAT5)
+        DCT_CAT_BASE[4] + decoder.literal_by(&PCAT5)
     } else {
-        DCT_CAT_BASE[5] + extra(decoder, &PCAT6)
+        DCT_CAT_BASE[5] + decoder.literal_by(&PCAT6)
     };
     (value, AFTER_MORE)
 }
@@ -349,10 +374,30 @@ pub(super) fn write_macroblock<S: Sink>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::header::{Quantizers, Segmentation};
     use super::super::tables::DEFAULT_COEFF_PROBS;
     use super::*;
 
     const FACTORS: Factors = Factors { y1: [3, 5], y2: [7, 11], uv: [2, 13] };
+
+    #[test]
+    fn quantizer_indices_held() {
+        let mut state = State::default();
+        let header = |index, y2_ac| Header {
+            quantizers: Quantizers { index, y2_ac, uv_dc: -3, ..Quantizers::default() },
+            ..Header::default()
+        };
+        let factors = dequantization(&header(0, 0), &state)[0];
+        assert_eq!(factors, Factors { y1: [4, 4], y2: [8, 8], uv: [4, 4] }, "index 0: 4 * 155 / 100 is 6, raised to 8");
+        let factors = dequantization(&header(127, 5), &state)[0];
+        assert_eq!(factors.y2[1], 284 * 155 / 100, "an index of 127 plus 5 is held at 127");
+        assert_eq!(factors.uv[0], 132, "chroma's DC is held at 132: index 124 gives 148");
+        state.segmentation = Segmentation { is_enabled: true, quantizer: [-20, 0, 0, 10], ..Segmentation::default() };
+        let factors = dequantization(&header(10, 0), &state);
+        assert_eq!((factors[0].y1, factors[3].y1), ([4, 4], [21, 24]), "deltas of a segment below 0 and to 20");
+        state.segmentation.is_absolute = true;
+        assert_eq!(dequantization(&header(10, 0), &state)[3].y1, [13, 14], "an absolute index of 10");
+    }
 
     fn write_value(encoder: &mut BoolEncoder, node: &[u8; ENTROPY_NODES], value: i32) {
         let magnitude = value.unsigned_abs();

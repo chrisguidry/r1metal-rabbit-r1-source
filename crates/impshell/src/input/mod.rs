@@ -2,7 +2,7 @@ pub mod tilt;
 
 use crate::{log, sys};
 use r1_funcore::base::bytes::until_zero;
-use r1_funcore::input::evdev::{self, Decoder, Held, KEY_STATE_BYTES, RECORD_SIZE};
+use r1_funcore::input::evdev::{self, Decoder, Held, KEY_STATE_BYTES, RECORD_SIZE, RECORDS_PER_READ};
 use r1_funcore::input::{Devices, Event, to_open_order};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
@@ -96,17 +96,19 @@ impl Inputs {
 
     /// Drains device `index` into `events`; a closed one adds none.
     pub fn read(&mut self, index: usize, events: &mut Vec<Event>) -> io::Result<()> {
-        let mut record = [0u8; RECORD_SIZE];
+        let mut records = [0u8; RECORDS_PER_READ * RECORD_SIZE];
         let Some(mut file) = self.devices.file(index) else {
             return Ok(());
         };
         loop {
-            match file.read(&mut record) {
-                Ok(RECORD_SIZE) => {
-                    let (kind, code, value) = evdev::parse_record(&record);
-                    events.extend(self.decoder.feed(kind, code, value));
-                    if self.decoder.take_drop() {
-                        events.extend(self.decoder.resync(&held_keys(&self.devices)).into_iter().flatten());
+            match file.read(&mut records) {
+                Ok(count) if count > 0 && count.is_multiple_of(RECORD_SIZE) => {
+                    for record in records[..count].as_chunks::<RECORD_SIZE>().0 {
+                        let (kind, code, value) = evdev::parse_record(record);
+                        events.extend(self.decoder.feed(kind, code, value));
+                        if self.decoder.take_drop() {
+                            events.extend(self.decoder.resync(&held_keys(&self.devices)).into_iter().flatten());
+                        }
                     }
                 }
                 Ok(_) => return Err(io::ErrorKind::UnexpectedEof.into()),
@@ -130,5 +132,39 @@ mod tests {
         assert_eq!(std::mem::offset_of!(libc::input_event, type_), evdev::TYPE_OFFSET);
         assert_eq!(std::mem::offset_of!(libc::input_event, code), evdev::CODE_OFFSET);
         assert_eq!(std::mem::offset_of!(libc::input_event, value), evdev::VALUE_OFFSET);
+    }
+
+    // A named pipe stands in for a device: a read of it gives what waits, as a device's queue does.
+    #[test]
+    fn waiting_records_read_at_once() {
+        use std::ffi::CString;
+        use std::io::Write;
+        use std::os::unix::ffi::OsStrExt;
+        // A key's record and the wheel's key of a detent down (linux/input-event-codes.h).
+        const EV_KEY: u16 = 0x01;
+        const KEY_DOWN: u16 = 108;
+        let folder = std::env::temp_dir().join(format!("r1-input-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("event0");
+        let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let mut inputs = Inputs { devices: Devices::default(), decoder: Decoder::default() };
+        let (index, _) = inputs.add(&path).expect("the pipe opened as a device");
+        let mut writer = OpenOptions::new().write(true).open(&path).unwrap();
+        let mut detent = [0u8; RECORD_SIZE];
+        detent[evdev::TYPE_OFFSET..][..2].copy_from_slice(&EV_KEY.to_ne_bytes());
+        detent[evdev::CODE_OFFSET..][..2].copy_from_slice(&KEY_DOWN.to_ne_bytes());
+        detent[evdev::VALUE_OFFSET..][..4].copy_from_slice(&1i32.to_ne_bytes());
+        let count = RECORDS_PER_READ + 3;
+        writer.write_all(&detent.repeat(count)).unwrap();
+        let mut events = Vec::new();
+        inputs.read(index, &mut events).unwrap();
+        assert_eq!(events, vec![Event::Wheel(1); count], "every record that waited, past what one read holds too");
+        inputs.read(index, &mut events).unwrap();
+        assert_eq!(events.len(), count, "and nothing where nothing waits");
+        writer.write_all(&detent[..RECORD_SIZE - 1]).unwrap();
+        let cut = inputs.read(index, &mut events).map_err(|e| e.kind());
+        assert_eq!(cut, Err(io::ErrorKind::UnexpectedEof), "a record cut short ends the device");
+        fs::remove_dir_all(folder).unwrap();
     }
 }

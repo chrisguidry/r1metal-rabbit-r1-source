@@ -1,29 +1,30 @@
-use super::Shared;
+use super::State;
 use super::search::Scans;
 use crate::crypto::Library;
 use crate::crypto::curve::P256;
 use crate::storage::settings::Networks;
+use crate::sync::Mailbox;
 use crate::wifi::association::Association;
-use crate::wifi::{address, iface, reach};
+use crate::wifi::{Preempt, address, iface, reach};
 use crate::{log, sys};
 use r1_funcore::net::arp;
 use r1_funcore::net::dhcp::Leases;
+use r1_funcore::net::dns::{Transport, to_endpoints};
 use r1_funcore::wifi::credential::{self, Cache};
 use r1_funcore::wifi::join::{
     Limits, LinkError, NO_TRIAL_LINE, Purpose, StayEnd, to_joining_line, to_proved_line, to_stay_line, to_unheard_line,
 };
 use r1_funcore::wifi::known::{self, Change, Known, TrialError};
-use r1_funcore::wifi::radio::{NO_LOOK, TrialEnd};
-use r1_funcore::wifi::reach::to_resolvers;
+use r1_funcore::wifi::radio::{Intake, NO_LOOK, TrialEnd};
 use r1_funcore::wifi::scan::Network;
 use r1_funcore::wifi::search::{ScanOutcome, find_known};
-use r1_funcore::wifi::{station, to_wifi_line};
+use r1_funcore::wifi::{station, to_tagged_line};
 use std::time::{Duration, Instant};
 
 fn enter(
-    shared: &Shared,
+    shared: &Mailbox<State>,
     networks: &Networks,
-    urgent_count: usize,
+    intake: Intake,
     (purpose, limits): (Purpose, Limits),
     (network, access): (&known::Network, &Network),
     leases: &mut Leases,
@@ -38,7 +39,7 @@ fn enter(
     let credential = credential::derive(&Library, P256::new, network, &access.rsn, access.address, station, keys)
         .map_err(|reason| LinkError::Failed(reason.into()))?;
     log!("{}", to_joining_line(network, access, credential.as_ref(), credential_start.elapsed().as_millis()));
-    let preempt = shared.preempt(urgent_count);
+    let preempt = Preempt { mailbox: shared, intake };
     let now = Duration::from_nanos(sys::boottime_ns());
     let cached_lease = leases.find_current(&access.address, now);
     sys::iface::write_ipv6(iface::NAME, "wifi", purpose.to_ipv6_writes());
@@ -80,15 +81,15 @@ fn enter(
     }
 }
 
-// Has the network joined prove its reach within `limit`: a resolver answers through it.
+// Has the network joined prove its reach within `limit`: a resolver answers through it, at either port a name is asked on.
 fn prove_reach(
-    shared: &Shared,
-    urgent_count: usize,
+    shared: &Mailbox<State>,
+    intake: Intake,
     association: &mut Association,
     limit: Duration,
 ) -> Result<(), LinkError> {
-    let preempt = shared.preempt(urgent_count);
-    match reach::prove(&to_resolvers(), Some(association), &preempt, limit) {
+    let preempt = Preempt { mailbox: shared, intake };
+    match reach::prove(&to_endpoints(Transport::default()), Some(association), &preempt, limit) {
         Ok(Ok(())) => Ok(()),
         Ok(Err(error)) => Err(LinkError::from_reach(error)),
         Err(e) => Err(LinkError::Failed(format!("asking the resolvers: {e}"))),
@@ -97,17 +98,17 @@ fn prove_reach(
 
 // Joins the first of `known` that is heard, each step within its time of `limits`, and proves its reach where they ask for it.
 pub(super) fn join(
-    shared: &Shared,
+    shared: &Mailbox<State>,
     networks: &Networks,
     known: &Known,
-    (urgent_count, is_narrow): (usize, bool),
+    (intake, is_narrow): (Intake, bool),
     limits: Limits,
     leases: &mut Leases,
     keys: &mut Option<Cache>,
 ) -> Result<Box<Association>, StayEnd> {
     let start = Instant::now();
     let places = networks.places();
-    let scans = &mut Scans { shared, networks, urgent_count, link: None };
+    let scans = &mut Scans { shared, networks, intake, link: None };
     let (outcome, is_everywhere) = find_known(scans, known, &places, is_narrow);
     let heard = match outcome {
         ScanOutcome::Found(heard) => heard,
@@ -118,9 +119,9 @@ pub(super) fn join(
         return Err(LinkError::Failed(known.to_unheard_text()).to_stay_end(None));
     };
     let terms = (Purpose::Stay, limits);
-    let mut association = enter(shared, networks, urgent_count, terms, (network, access), leases, keys)
+    let mut association = enter(shared, networks, intake, terms, (network, access), leases, keys)
         .map_err(|error| error.to_stay_end(Some(network)))?;
-    let proved = limits.reach.map_or(Ok(()), |limit| prove_reach(shared, urgent_count, &mut association, limit));
+    let proved = limits.reach.map_or(Ok(()), |limit| prove_reach(shared, intake, &mut association, limit));
     if let Err(error) = proved {
         super::leave(*association, false);
         return Err(error.to_stay_end(Some(network)));
@@ -132,10 +133,10 @@ pub(super) fn join(
 }
 
 pub(super) fn run_trial(
-    shared: &Shared,
+    shared: &Mailbox<State>,
     networks: &Networks,
     change: &Change,
-    (urgent_count, is_narrow): (usize, bool),
+    (intake, is_narrow): (Intake, bool),
     limits: Limits,
     leases: &mut Leases,
     keys: &mut Option<Cache>,
@@ -152,7 +153,7 @@ pub(super) fn run_trial(
     candidate.remember(network.clone());
     let places = networks.places();
     let (outcome, is_everywhere) =
-        find_known(&mut Scans { shared, networks, urgent_count, link: None }, &candidate, &places, is_narrow);
+        find_known(&mut Scans { shared, networks, intake, link: None }, &candidate, &places, is_narrow);
     let heard = match outcome {
         ScanOutcome::Found(heard) => heard,
         ScanOutcome::GaveWay => return TrialEnd::GaveWay,
@@ -163,7 +164,7 @@ pub(super) fn run_trial(
         return TrialEnd::Done(Err(TrialError::NotHeard));
     };
     let terms = (Purpose::Trial, limits);
-    let error = match enter(shared, networks, urgent_count, terms, (&network, access), leases, keys) {
+    let error = match enter(shared, networks, intake, terms, (&network, access), leases, keys) {
         Ok(association) => {
             super::leave(*association, false);
             log!("{}", to_proved_line(start.elapsed().as_millis()));
@@ -174,6 +175,6 @@ pub(super) fn run_trial(
     let Some(reason) = error.to_trial_error(network.is_locked()) else {
         return TrialEnd::GaveWay;
     };
-    log!("{}", to_wifi_line(&error.to_log_line()));
+    log!("{}", to_tagged_line(&error.to_log_line()));
     TrialEnd::Done(Err(reason))
 }

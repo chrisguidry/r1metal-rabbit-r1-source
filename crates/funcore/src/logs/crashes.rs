@@ -1,3 +1,4 @@
+use crate::base::bytes::contains;
 use crate::base::checksum::crc32;
 use alloc::format;
 use alloc::string::String;
@@ -7,7 +8,7 @@ const ORDERLY_ENDS: [&str; 3] = ["reboot: Restarting system", "reboot: System ha
 
 fn is_orderly_end(record: &[u8]) -> bool {
     let last = record.trim_ascii_end().rsplit(|byte| *byte == b'\n').next().unwrap_or_default();
-    ORDERLY_ENDS.iter().any(|end| last.windows(end.len()).any(|at| at == end.as_bytes()))
+    ORDERLY_ENDS.iter().any(|end| contains(last, end.as_bytes()))
 }
 
 /// The list to write where it differs from `previous`.

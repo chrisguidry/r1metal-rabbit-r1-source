@@ -11,17 +11,12 @@ use crate::ui::words::{CONNECTING, READING, cause_word};
 
 const PAUSED: &str = "PAUSED";
 
+#[derive(Default)]
 pub(crate) struct Aloud {
     round: Round,
     is_held: bool,
     start_block: usize,
     pub(super) phase: Phase,
-}
-
-impl Aloud {
-    pub(crate) fn new() -> Aloud {
-        Aloud { round: Round::default(), is_held: false, start_block: 0, phase: Phase::Idle }
-    }
 }
 
 impl Ui {

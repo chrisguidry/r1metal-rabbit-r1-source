@@ -241,7 +241,7 @@ impl Ui {
         }
     }
 
-    pub(super) fn view_item(&mut self, kind: Kind) {
+    pub(super) fn open_item(&mut self, kind: Kind) {
         if self.rolls.grid.items.is_some_and(|count| count > 0) {
             self.rolls.picture.words.clear();
             (self.rolls.id, self.rolls.is_current, self.note) = (self.ids.next(), false, None);
@@ -318,8 +318,9 @@ impl Ui {
         self.rolls.id = self.ids.next();
     }
 
-    /// Takes the gallery's picture of an item, with the item's file, and hands back the roll's previous one.
-    pub fn take_roll_picture(&mut self, (item, file): (usize, String), picture: &mut Picture) {
+    /// Takes the gallery's picture of an item, with the item's file, and hands back the roll's previous one; true if the screen changed.
+    #[must_use]
+    pub fn take_roll_picture(&mut self, (item, file): (usize, String), picture: &mut Picture) -> bool {
         if self.rolls.is_current
             && item == self.rolls.grid.selection
             && self.screen == Some(Screen::Roll(Kind::Photo))
@@ -336,11 +337,14 @@ impl Ui {
             let (width, height) = (self.rolls.picture.width, self.rolls.picture.height());
             self.rolls.carousel.show(if self.quarters() % 2 == 1 { width } else { height } as f32);
         }
+        matches!(self.screen, Some(Screen::Grid(_) | Screen::Roll(_))) && self.rolls.grid.opening() > 0.0
     }
 
-    /// Sets whether the roll plays a video.
-    pub const fn set_playing(&mut self, is_on: bool) {
-        self.rolls.is_playing = is_on;
+    /// Sets whether the roll plays a video; true if the screen changed.
+    #[must_use]
+    pub fn set_playing(&mut self, is_on: bool) -> bool {
+        let has_changed = core::mem::replace(&mut self.rolls.is_playing, is_on) != is_on;
+        has_changed && self.screen == Some(Screen::Roll(Kind::Video))
     }
 
     /// True while a video of the roll shows large and plays.

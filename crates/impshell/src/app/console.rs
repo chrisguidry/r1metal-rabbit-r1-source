@@ -3,12 +3,12 @@ use crate::sys::{self, Epoll};
 use crate::usb::Console;
 use crate::{clock, log};
 use r1_funcore::cell::sim::Pin;
+use r1_funcore::domain::app::cycle::Pass;
 use r1_funcore::domain::console::answer::{key_answer, pong_answer, to_record_answer};
 use r1_funcore::domain::console::command::{Capabilities, Command, Refusal, read_line};
 use r1_funcore::domain::console::queue::Queue;
 use r1_funcore::domain::console::wire::{Line, Reply, TOO_LONG};
 use r1_funcore::domain::settings::Settings;
-use r1_funcore::hw::power::Power;
 use r1_funcore::input::Event;
 use r1_funcore::input::pose::Pose;
 use r1_funcore::net::wireguard::config::Config;
@@ -61,6 +61,7 @@ fn execute(
     line: &str,
     reply: &mut Reply,
     ui: &mut Ui,
+    pass: &mut Pass,
     (requests, dispatch): (&mut Requests, &mut Dispatch),
     (is_recordable, is_cell_usable): (bool, bool),
 ) {
@@ -84,7 +85,7 @@ fn execute(
         match dispatch.shell.as_ref().map(|shell| shell.read_tunnel(&command)) {
             Some(Ok(config)) => {
                 requests.tunnel = Some(config);
-                dispatch.queue.end_command(needs_thread, power, reply);
+                dispatch.queue.end_command(needs_thread, reply);
             }
             Some(Err(reason)) => drop(reply.err(reason)),
             None => drop(reply.err(Refusal::NoShellThread.message())),
@@ -94,7 +95,7 @@ fn execute(
     match command {
         Command::Ping(word) => reply.data(pong_answer(word.as_deref())),
         Command::Anim(is_on) => {
-            ui.set_pacing(is_on);
+            requests.redraw |= ui.set_pacing(is_on);
             ui.pacing().to_answer().iter().for_each(|line| reply.data(line));
         }
         Command::Reboot | Command::Bootloader | Command::PowerOff => {}
@@ -139,24 +140,25 @@ fn execute(
             return;
         }
     }
-    dispatch.queue.end_command(needs_thread, power, reply);
+    dispatch.queue.end_command(needs_thread, reply);
+    pass.add_power(power);
 }
 
 fn run_lines(
     console: &mut Console,
     ui: &mut Ui,
+    pass: &mut Pass,
     (requests, dispatch): (&mut Requests, &mut Dispatch),
     abilities: (bool, bool),
-) -> Option<Power> {
+) {
     let mut reply = Reply::default();
     while let Some(line) = dispatch.queue.next_line() {
         match line {
-            Line::Command(line) => execute(&line, &mut reply, ui, (requests, dispatch), abilities),
+            Line::Command(line) => execute(&line, &mut reply, ui, pass, (requests, dispatch), abilities),
             Line::TooLong => drop(reply.err(TOO_LONG)),
         }
     }
     console.answer(&reply);
-    dispatch.queue.take_power()
 }
 
 pub(super) fn open_console(epoll: &mut Epoll) -> Option<Console> {
@@ -164,13 +166,15 @@ pub(super) fn open_console(epoll: &mut Epoll) -> Option<Console> {
 }
 
 impl Host {
-    pub(super) fn serve(&mut self, epoll: &mut Epoll, ui: &mut Ui, is_cell_usable: bool) -> Option<Power> {
+    pub(super) fn serve(&mut self, epoll: &mut Epoll, ui: &mut Ui, is_cell_usable: bool, pass: &mut Pass) {
         let Host { console, requests, dispatch, is_recordable } = self;
-        let port = console.as_mut()?;
+        let Some(port) = console.as_mut() else {
+            return;
+        };
         match port.read_lines() {
             Ok(lines) => {
                 dispatch.queue.add(lines);
-                run_lines(port, ui, (requests, dispatch), (*is_recordable, is_cell_usable))
+                run_lines(port, ui, pass, (requests, dispatch), (*is_recordable, is_cell_usable));
             }
             Err(_) => {
                 if let Err(e) = epoll.remove(port.fd()) {
@@ -179,7 +183,6 @@ impl Host {
                 *console = None;
                 *console = open_console(epoll);
                 dispatch.note_hang_up();
-                None
             }
         }
     }
@@ -190,26 +193,31 @@ impl Host {
         result: Result<(), String>,
         ui: &mut Ui,
         is_cell_usable: bool,
-    ) -> Option<Power> {
+        pass: &mut Pass,
+    ) {
         let Host { console, requests, dispatch, is_recordable } = self;
         let answer = dispatch.queue.take_keep_answer(&result);
-        let port = console.as_mut()?;
+        let Some(port) = console.as_mut() else {
+            return;
+        };
         answer.iter().for_each(|reply| port.answer(reply));
-        run_lines(port, ui, (requests, dispatch), (*is_recordable, is_cell_usable))
+        run_lines(port, ui, pass, (requests, dispatch), (*is_recordable, is_cell_usable));
     }
 
     #[cfg(feature = "debug-shell")]
-    pub(super) fn answer_shell(&mut self, ui: &mut Ui, is_cell_usable: bool) -> Option<Power> {
+    pub(super) fn answer_shell(&mut self, ui: &mut Ui, is_cell_usable: bool, pass: &mut Pass) {
         let Host { console, requests, dispatch, is_recordable } = self;
         let replies = dispatch.shell.as_ref().map(super::shell::Shell::latest).unwrap_or_default();
         if replies.is_empty() {
-            return None;
+            return;
         }
         let needs_answer = dispatch.queue.take_answer();
-        let port = console.as_mut()?;
+        let Some(port) = console.as_mut() else {
+            return;
+        };
         if needs_answer {
             replies.iter().for_each(|reply| port.answer(reply));
         }
-        run_lines(port, ui, (requests, dispatch), (*is_recordable, is_cell_usable))
+        run_lines(port, ui, pass, (requests, dispatch), (*is_recordable, is_cell_usable));
     }
 }

@@ -7,9 +7,12 @@ use crate::openai::models::chat::{CACHE_HOURS, COMPACT_THRESHOLD, DETAIL, SEARCH
 use crate::openai::models::writer::VERBOSITY;
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::fmt::Write;
 
 const BODY_SLACK: usize = 512;
+/// The output of a function call where nothing of what was asked exists.
+pub const NOTHING: &str = "Nothing.";
 
 /// The device's location for a web search.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -45,6 +48,7 @@ pub fn build_tools(location: Option<&Location>, has_search: bool, functions: &st
     if inner.is_empty() { format!("[{search}]") } else { format!("[{search},{inner}]") }
 }
 
+// The instructions go as the first item of a thread sent whole, where the prompt cache keeps them: GPT-6.2 puts top-level instructions after the input, uncached.
 pub(super) fn response_create(
     thinking: Thinking,
     instructions: &str,
@@ -52,21 +56,17 @@ pub(super) fn response_create(
     tools: &str,
     previous: Option<&str>,
 ) -> String {
-    let size = instructions.len() + tools.len() + items.iter().map(|item| item.len() + 1).sum::<usize>();
+    let developer = previous.is_none().then(|| message("developer", instructions, &[]));
+    let items: Vec<&str> = developer.as_deref().into_iter().chain(items.iter().copied()).collect();
+    let size = tools.len() + items.iter().map(|item| item.len() + 1).sum::<usize>();
     let mut body = String::with_capacity(size + BODY_SLACK);
     let _ = write!(
         body,
-        "{{\"type\":\"response.create\",\"model\":\"{}\",\"reasoning\":{{\"effort\":\"{}\"}},\"text\":{{\"verbosity\":\"{VERBOSITY}\"}},\"instructions\":\"{}\",\"input\":[",
+        "{{\"type\":\"response.create\",\"model\":\"{}\",\"reasoning\":{{\"effort\":\"{}\"}},\"text\":{{\"verbosity\":\"{VERBOSITY}\"}},\"input\":[",
         thinking.model().to_word(),
-        thinking.effort().to_word(),
-        escape(instructions)
+        thinking.effort().to_word()
     );
-    for (index, item) in items.iter().enumerate() {
-        if index > 0 {
-            body.push(',');
-        }
-        body.push_str(item);
-    }
+    body.push_str(&items.join(","));
     let _ = write!(
         body,
         "],\"tools\":{tools},\"include\":[\"reasoning.encrypted_content\",\"web_search_call.action.sources\"],\"context_management\":[{{\"type\":\"compaction\",\"compact_threshold\":{COMPACT_THRESHOLD}}}],\"prompt_cache_options\":{{\"mode\":\"implicit\",\"ttl\":\"{CACHE_HOURS}h\"}},\"store\":false"
@@ -80,8 +80,12 @@ pub(super) fn response_create(
 
 /// The item of a user message with the JPEG photos that go with it, each after its words.
 pub fn user_message(text: &str, photos: &[&[u8]]) -> String {
+    message("user", text, photos)
+}
+
+fn message(role: &str, text: &str, photos: &[&[u8]]) -> String {
     let mut item = format!(
-        "{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"{}\"}}",
+        "{{\"type\":\"message\",\"role\":\"{role}\",\"content\":[{{\"type\":\"input_text\",\"text\":\"{}\"}}",
         escape(text)
     );
     for photo in photos {
@@ -140,7 +144,7 @@ mod tests {
         let body =
             response_create(chat, "You are the robot.", &[&message, &function_output("call_1", "saved")], &tools, None);
         assert!(body.starts_with(
-            "{\"type\":\"response.create\",\"model\":\"gpt-6.1-terra\",\"reasoning\":{\"effort\":\"high\"},\"text\":{\"verbosity\":\"low\"},\"instructions\":\"You are the robot.\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"[Friday 16 October 2026, 14:02, Vienna, spoken] Wie wird das \\\"Wetter\\\"?\\nMorgen.\"}]},{\"type\":\"function_call_output\",\"call_id\":\"call_1\",\"output\":\"saved\"}],\"tools\":[{\"type\":\"web_search\""
+            "{\"type\":\"response.create\",\"model\":\"gpt-6.1-terra\",\"reasoning\":{\"effort\":\"high\"},\"text\":{\"verbosity\":\"low\"},\"input\":[{\"type\":\"message\",\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"You are the robot.\"}]},{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"[Friday 16 October 2026, 14:02, Vienna, spoken] Wie wird das \\\"Wetter\\\"?\\nMorgen.\"}]},{\"type\":\"function_call_output\",\"call_id\":\"call_1\",\"output\":\"saved\"}],\"tools\":[{\"type\":\"web_search\""
         ));
         assert!(
             body.ends_with(
@@ -156,6 +160,10 @@ mod tests {
                 "\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"call_1\",\"output\":\"saved\"}]"
             ) && next.ends_with(",\"store\":false,\"previous_response_id\":\"resp_1\"}"),
             "a request after an answer carries only what is new to it, and names the answer: {next}"
+        );
+        assert!(
+            !next.contains("You are the robot."),
+            "the instructions stand at the head of the answer it goes on from"
         );
     }
 

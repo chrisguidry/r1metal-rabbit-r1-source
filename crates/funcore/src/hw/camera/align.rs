@@ -1,7 +1,7 @@
 // Where each tile of a burst's reference lies in another of its frames: coarse to fine over a pyramid of four levels (IPOL's HDR+).
 
 use crate::base::fft::SIDE;
-use crate::base::sampling::{filter_down, filter_row, reflect};
+use crate::base::sampling::{filter_down, filter_row, gaussian, reflect};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -102,18 +102,10 @@ impl Image {
     }
 
     fn blurred_down(&self, factor: usize) -> Image {
-        let sigma = factor as f64 / 2.0;
-        let reach = (TRUNCATE * sigma + 0.5) as isize;
-        let raw: Vec<f64> = (-reach..=reach)
-            .map(|at| {
-                crate::base::math::pow2_f64(-((at * at) as f64) / (2.0 * sigma * sigma) * core::f64::consts::LOG2_E)
-            })
-            .collect();
-        let total: f64 = raw.iter().sum();
         // A Gaussian of a deviation of half a pixel or more weighs no tap as much as one, so each weight fits 16 bits.
-        let weights: Vec<u16> = raw
+        let weights: Vec<u16> = gaussian(factor as f64 / 2.0, TRUNCATE)
             .iter()
-            .map(|weight| (weight / total * f64::from(1u32 << WEIGHT_BITS) + 0.5) as u64)
+            .map(|weight| (weight * f64::from(1u32 << WEIGHT_BITS) + 0.5) as u64)
             .map(|weight| u16::try_from(weight).expect("a weight under one"))
             .collect();
         let (width, height) = (self.width / factor, self.height / factor);

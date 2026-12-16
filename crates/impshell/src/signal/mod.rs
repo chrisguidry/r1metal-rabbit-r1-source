@@ -4,7 +4,6 @@ mod files;
 mod groups;
 mod link;
 mod names;
-mod pictures;
 mod socket;
 mod stay;
 mod transfers;
@@ -15,19 +14,20 @@ pub use drafts::Drafts;
 use crate::clock;
 use crate::crypto::Library;
 use crate::log;
+use crate::media::still;
 use crate::openai::Account;
 use crate::power::alarm::Alarm;
 use crate::storage::Data;
 use crate::storage::settings::Uses;
 use crate::sync::Board;
 use crate::sys::{self, Epoll, Wake};
-use crate::wifi::radio::{Online, RadioGrant};
+use crate::wifi::radio::{self, Online};
 use files::Traces;
 use r1_funcore::base::pixel::PixelFormat;
 use r1_funcore::domain::signal::auto::Limits;
 use r1_funcore::domain::signal::robot::{self, Question};
 use r1_funcore::domain::signal::state::{
-    Await, CallReport, FETCH_LINE, LEFTOVERS_LINE, LinkStep, Need, Report, SignalView, State, Work,
+    Await, CallReport, FETCH_LINE, LEFTOVERS_LINE, LinkStep, Need, Publication, Report, State, View, Work,
 };
 use r1_funcore::gfx::palette::Roles;
 use r1_funcore::hw::power::alarm::Reason;
@@ -82,8 +82,11 @@ impl Shared {
         }
     }
 
+    // The device is read outside the lock, which the drawing thread takes every pass.
     fn publish(&self, device: &Device) {
-        self.board.lock().publish(device, sys::realtime_ms());
+        let wants = self.board.lock().wants();
+        let publication = Publication::read(device, wants, sys::realtime_ms());
+        self.board.lock().take_published(publication);
         self.board.raise();
         self.board.notify();
     }
@@ -229,7 +232,10 @@ impl Signal {
         let (carrier, decoder, player) = (Arc::clone(&shared), Arc::clone(&shared), Arc::clone(&shared));
         let (carrying, decoding, playing) = (Arc::clone(&resources), Arc::clone(&resources), Arc::clone(&resources));
         sys::spawn_background(MEDIA_THREAD, move || transfers::work(&carrier, &carrying))?;
-        sys::spawn_background(PICTURES_THREAD, move || pictures::work(&decoder, &decoding, format))?;
+        sys::spawn_background(PICTURES_THREAD, move || {
+            let (take, give) = (State::take_picture, State::give_pictures);
+            still::decode_wanted(&decoder.board, &decoding.data, (format, THREAD), take, give)
+        })?;
         sys::spawn_background(VOICES_THREAD, move || voices::work(&player, &playing))?;
         let thread = Arc::clone(&shared);
         sys::spawn_background(THREAD, move || {
@@ -256,7 +262,7 @@ impl Signal {
     }
 
     /// Sets the Signal screen that shows, whether the device is awake, the alarm's fetch period in minutes, nought for none, auto mode's limits, and whether photos and voice notes are fetched.
-    pub fn want(&self, view: SignalView, is_awake: bool, period: u8, (limits, is_fetching): (Limits, bool)) {
+    pub fn want(&self, view: View, is_awake: bool, period: u8, (limits, is_fetching): (Limits, bool)) {
         let is_changed = self.shared.board.lock().set_wanted(view, is_awake, period, limits, is_fetching);
         if is_changed {
             self.shared.wake_thread();
@@ -281,7 +287,7 @@ impl Signal {
     }
 
     /// Hands the thread the radio's grant for what it does while the device sleeps.
-    pub fn grant_radio(&self, _: &RadioGrant) {
+    pub fn grant_radio(&self, _: &radio::Grant) {
         if self.shared.board.lock().grant_radio() {
             self.shared.wake_thread();
         }

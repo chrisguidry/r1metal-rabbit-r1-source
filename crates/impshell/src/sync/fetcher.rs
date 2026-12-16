@@ -58,6 +58,7 @@ impl<R, A> Drop for Fetcher<R, A> {
 mod tests {
     use super::*;
     use crate::sys::Epoll;
+    use std::time::Duration;
 
     #[test]
     fn answers_in_order() {
@@ -67,7 +68,11 @@ mod tests {
         fetcher.board.lock().orders.add(5);
         fetcher.board.notify();
         while fetcher.latest().is_none_or(|answer| answer != 10) {
-            assert_eq!(epoll.wait(None).unwrap(), vec![7], "the thread tells when it has answered");
+            assert_eq!(
+                epoll.wait(Some(Duration::from_secs(10))).unwrap(),
+                vec![7],
+                "the thread tells when it has answered"
+            );
         }
         assert_eq!(fetcher.latest(), None, "the newest is answered last");
     }

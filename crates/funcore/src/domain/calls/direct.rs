@@ -1,10 +1,9 @@
 use super::{Ending, Phase};
 use crate::domain::cause::Cause;
 use crate::signal::address::ServiceId;
-use crate::signal::call::data::{Message, Sending};
+use crate::signal::call::data::{Message, SenderStatus};
 use crate::signal::call::{Candidate, Hangup, Parameters, Signal};
-use crate::signal::command::{Outbound, Target};
-use crate::signal::device::Course;
+use crate::signal::command::{Course, Outbound, Target};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
@@ -63,9 +62,9 @@ pub(super) enum Effect {
     // Sound and pictures flow from now on, over the way to that device.
     Media(u32),
     // What the far side sends of itself.
-    Far(Sending),
-    // The most the far side wants sent to it, in bits a second.
-    Limit(u64),
+    Far(SenderStatus),
+    // The most a device of the far side wants sent to it, in bits a second.
+    Limit(u32, u64),
     // The call log's word of the call.
     Log(Course),
 }
@@ -89,7 +88,7 @@ struct Far {
     // What it is told over its way as it stands, every change counted in its sequence number.
     told: Message,
     // The newest word taken of what it sends of itself and of the most it wants sent, each by its sequence number.
-    sending: Option<(u64, Sending)>,
+    sending: Option<(u64, SenderStatus)>,
     limit: Option<(u64, u64)>,
 }
 
@@ -125,7 +124,7 @@ pub(super) struct Call {
     began: Duration,
     retell_at: Option<Duration>,
     has_rung: bool,
-    sending: Sending,
+    sending: SenderStatus,
 }
 
 impl Call {
@@ -145,7 +144,7 @@ impl Call {
             began,
             retell_at: None,
             has_rung: false,
-            sending: Sending { is_video_on: Some(is_video), is_sharing_screen: None, is_audio_on: Some(true) },
+            sending: SenderStatus { is_video_on: Some(is_video), is_sharing_screen: None, is_audio_on: Some(true) },
         }
     }
 
@@ -162,7 +161,7 @@ impl Call {
         (is_video, offer): (bool, Parameters),
         now: Duration,
     ) -> Call {
-        let sending = Sending { is_video_on: Some(false), is_sharing_screen: None, is_audio_on: Some(true) };
+        let sending = SenderStatus { is_video_on: Some(false), is_sharing_screen: None, is_audio_on: Some(true) };
         Call {
             own_device: Some(own_device),
             is_outgoing: false,
@@ -399,7 +398,7 @@ impl Call {
         {
             let is_new = far.limit.is_none_or(|(_, held)| held != limit);
             far.limit = Some((seqnum, limit));
-            effects.extend((is_new && is_heard).then_some(Effect::Limit(limit)));
+            effects.extend((is_new && is_heard).then_some(Effect::Limit(device, limit)));
         }
         effects
     }
@@ -498,7 +497,7 @@ impl Call {
         let (id, sending, is_callee) = (self.id, self.sending, !self.is_outgoing);
         let Some(far) = self.far_mut(device) else { return Vec::new() };
         let mut effects = Vec::new();
-        effects.extend(far.limit.map(|(_, limit)| Effect::Limit(limit)));
+        effects.extend(far.limit.map(|(_, limit)| Effect::Limit(device, limit)));
         effects.extend(far.sending.map(|(_, sending)| Effect::Far(sending)));
         effects.push(far.tell(|told| {
             told.accepted = told.accepted.or(is_callee.then_some(id));
@@ -524,7 +523,7 @@ impl Call {
     }
 
     // What this side sends from now on, which the far side is told once the call is talked in.
-    pub(super) fn set_sending(&mut self, sending: Sending) -> Vec<Effect> {
+    pub(super) fn set_sending(&mut self, sending: SenderStatus) -> Vec<Effect> {
         self.sending = sending;
         let id = self.id;
         let is_told = self.ending.is_none() && self.stage.is_talked_in();
@@ -670,7 +669,7 @@ mod tests {
         );
         assert_eq!(effects[1], to_all(hangup(Hangup::Accepted, Some(1))), "and all of them through the service");
         assert_eq!(effects[2], Effect::Close(3));
-        let sending = Sending { is_video_on: Some(false), is_sharing_screen: None, is_audio_on: Some(true) };
+        let sending = SenderStatus { is_video_on: Some(false), is_sharing_screen: None, is_audio_on: Some(true) };
         assert_eq!(
             told(&effects[3]),
             (1, Message { sending: Some((CALL, sending)), seqnum: Some(1), ..Message::default() }),
@@ -702,7 +701,7 @@ mod tests {
         assert_eq!(call.phase(), None, "nothing rings before the way stands");
         assert!(call.accept(NOW).is_empty(), "nor can it be taken");
         let status = |video, seqnum| Message {
-            sending: Some((CALL, Sending { is_video_on: Some(video), ..Sending::default() })),
+            sending: Some((CALL, SenderStatus { is_video_on: Some(video), ..SenderStatus::default() })),
             max_bitrate: Some((CALL, 500_000)),
             seqnum: Some(seqnum),
             ..Message::default()
@@ -714,13 +713,16 @@ mod tests {
             call.take_word(1, &Message { accepted: Some(CALL), ..Message::default() }, NOW).is_empty(),
             "a caller's accept is none"
         );
-        call.set_sending(Sending { is_video_on: Some(true), is_sharing_screen: None, is_audio_on: Some(false) });
+        call.set_sending(SenderStatus { is_video_on: Some(true), is_sharing_screen: None, is_audio_on: Some(false) });
         let later = NOW + Duration::from_secs(5);
         let effects = call.accept(later);
-        let sent = Sending { is_video_on: Some(true), is_sharing_screen: None, is_audio_on: Some(false) };
+        let sent = SenderStatus { is_video_on: Some(true), is_sharing_screen: None, is_audio_on: Some(false) };
         assert_eq!(
             effects[..2],
-            [Effect::Limit(500_000), Effect::Far(Sending { is_video_on: Some(true), ..Sending::default() })],
+            [
+                Effect::Limit(1, 500_000),
+                Effect::Far(SenderStatus { is_video_on: Some(true), ..SenderStatus::default() })
+            ],
             "what the caller told while it rang counts now"
         );
         let whole =
@@ -735,10 +737,10 @@ mod tests {
         assert!(call.take_word(1, &status(false, 4), later).is_empty(), "a word no newer than the last taken");
         assert_eq!(
             call.take_word(1, &status(false, 5), later),
-            [Effect::Far(Sending { is_video_on: Some(false), ..Sending::default() })],
+            [Effect::Far(SenderStatus { is_video_on: Some(false), ..SenderStatus::default() })],
             "a newer one counts at once, and the limit that did not change is not told again"
         );
-        let muted = Sending { is_audio_on: Some(true), ..sent };
+        let muted = SenderStatus { is_audio_on: Some(true), ..sent };
         let effects = call.set_sending(muted);
         assert_eq!(
             told(&effects[0]).1,

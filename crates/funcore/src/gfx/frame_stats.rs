@@ -23,15 +23,16 @@ pub fn frame_line(line: &mut String, seq: u64, started_ns: u64, drawn_ns: u64, p
     );
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) struct Summary {
     pub(crate) count: u64,
     pub(crate) min_ns: u64,
     pub(crate) mean_ns: u64,
     pub(crate) max_ns: u64,
+    pub(crate) sum_ns: u64,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) struct Spans {
     count: u64,
     min_ns: u64,
@@ -53,6 +54,7 @@ impl Spans {
             min_ns: self.min_ns,
             mean_ns: self.sum_ns / self.count,
             max_ns: self.max_ns,
+            sum_ns: self.sum_ns,
         })
     }
 }
@@ -182,7 +184,7 @@ mod tests {
         for t in [10, 40, 60] {
             stats.record(t);
         }
-        assert_eq!(stats.summary(), Some(Summary { count: 3, min_ns: 10, mean_ns: 20, max_ns: 30 }));
+        assert_eq!(stats.summary(), Some(Summary { count: 3, min_ns: 10, mean_ns: 20, max_ns: 30, sum_ns: 60 }));
     }
 
     #[test]

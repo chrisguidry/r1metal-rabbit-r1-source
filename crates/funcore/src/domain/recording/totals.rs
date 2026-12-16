@@ -23,7 +23,6 @@ impl Totals {
         self.skips += u64::from(skips);
     }
 
-    /// Counts a record of `bytes` bytes.
     pub fn record(&mut self, bytes: usize) {
         self.bytes += bytes as u64;
     }

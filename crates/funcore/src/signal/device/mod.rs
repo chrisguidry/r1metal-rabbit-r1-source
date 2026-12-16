@@ -8,6 +8,7 @@ mod delivery;
 mod files;
 mod groups;
 mod identities;
+mod listing;
 mod outbox;
 mod prekeys;
 mod records;
@@ -33,10 +34,9 @@ use outbox::SentRecord;
 use sealing::Certificates;
 
 pub(super) use calls::Call;
-pub(crate) use calls::call_of_era;
-pub use calls::{Course, GroupMember, Incoming, Membership, Note, Status};
+pub use calls::{GroupMember, Incoming, Membership, Status};
 pub(crate) use contacts::UNNAMED;
-pub use delivery::{DropReason, Event};
+pub use delivery::{DropReason, Event, to_dropped_line};
 pub use files::{
     CONVERSATIONS, DIRECTORY, FOLDERS, File, LinkState, SENDER_KEYS, SESSIONS, to_removed, to_unforgotten_line,
 };
@@ -97,8 +97,9 @@ impl core::fmt::Debug for Device {
 }
 
 impl Device {
-    pub(super) fn new(account: Account, rings: BTreeMap<Identity, Ring>) -> Device {
-        let mut device = Device {
+    // A device that keeps an account with its pre-keys and nothing else.
+    fn empty(account: Account, rings: BTreeMap<Identity, Ring>) -> Device {
+        Device {
             account,
             rings,
             sessions: BTreeMap::new(),
@@ -128,7 +129,11 @@ impl Device {
             calls: Vec::new(),
             relays: None,
             owed_hangups: Vec::new(),
-        };
+        }
+    }
+
+    pub(super) fn new(account: Account, rings: BTreeMap<Identity, Ring>) -> Device {
+        let mut device = Device::empty(account, rings);
         device.dirty.insert(File::Account);
         device.dirty.extend(device.rings.keys().map(|identity| File::Ring(*identity)));
         device.add_own_identities();

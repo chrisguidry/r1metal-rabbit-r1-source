@@ -1,7 +1,8 @@
 use super::{Address, Device, DropReason, Event, File, Peer, Reception, SenderKeys, ServiceId};
 use crate::base::code::{UUID_RANDOM, to_uuid};
+use crate::base::time::{MILLIS_PER_SECOND, SECONDS_PER_DAY};
 use crate::signal::Crypto;
-use crate::signal::group::{self, Context, Group, GroupFetch, GroupUpdate, SenderKey};
+use crate::signal::group::{self, Context, Group, SenderKey};
 use crate::signal::sender_keys::{self, Distribution};
 use crate::signal::session::Error;
 use alloc::boxed::Box;
@@ -9,7 +10,7 @@ use alloc::collections::btree_map;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-pub(super) const SENDER_KEY_AGE: u64 = 90 * 24 * 60 * 60 * 1000;
+pub(super) const SENDER_KEY_AGE: u64 = 90 * SECONDS_PER_DAY * MILLIS_PER_SECOND;
 
 impl Device {
     // The conversation of the group of that master key, made, and its file marked, only where none holds the group.
@@ -23,9 +24,9 @@ impl Device {
 
     pub(super) fn note_group(&mut self, crypto: &impl Crypto, context: &Context) -> Peer {
         let peer = self.ensure_group(crypto, &context.master_key);
-        if let Some(group) = self.group_mut(&peer) {
-            group.note_revision(context.revision);
-        }
+        self.change_conversation(peer, |conversation| {
+            conversation.group.as_mut().is_some_and(|group| group.note_revision(context.revision))
+        });
         peer
     }
 
@@ -184,7 +185,7 @@ impl Device {
     pub fn take_group_fetch(
         &mut self,
         crypto: &impl Crypto,
-        fetch: GroupFetch,
+        fetch: group::Fetch,
     ) -> (String, Vec<Event>, Vec<DropReason>) {
         let (updates, tokens, line) = fetch.finish();
         let (mut events, drops) = self.apply_group_updates(crypto, updates);
@@ -198,7 +199,7 @@ impl Device {
     pub(super) fn apply_group_updates(
         &mut self,
         crypto: &impl Crypto,
-        updates: Vec<(Peer, GroupUpdate)>,
+        updates: Vec<(Peer, group::Update)>,
     ) -> (Vec<Event>, Vec<DropReason>) {
         let (mut events, mut drops) = (Vec::new(), Vec::new());
         for (peer, update) in updates {
@@ -217,5 +218,23 @@ impl Device {
             }
         }
         (events, drops)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::signal::tests::Standin;
+
+    #[test]
+    fn group_named_again_keeps_nothing() {
+        let (mut device, crypto) = (Device::unkeyed(), Standin::default());
+        let context = Context { master_key: [9; 32], revision: 4 };
+        let peer = device.note_group(&crypto, &context);
+        assert!(device.take_dirty().contains(&File::Conversation(peer)), "a group first named is kept");
+        device.note_group(&crypto, &context);
+        assert!(!device.take_dirty().contains(&File::Conversation(peer)), "named again at its revision: nothing");
+        device.note_group(&crypto, &Context { revision: 5, ..context });
+        assert!(device.take_dirty().contains(&File::Conversation(peer)), "a later revision named is kept");
     }
 }

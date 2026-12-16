@@ -86,8 +86,7 @@ impl Socket {
     }
 
     pub(super) fn wireless_family(&mut self) -> io::Result<Family> {
-        let mut attributes = Vec::new();
-        netlink::add_attribute(&mut attributes, netlink::FAMILY_NAME, netlink::WIRELESS);
+        let attributes = netlink::family_attributes();
         self.send(netlink::CONTROL, 0, netlink::GET_FAMILY, netlink::CONTROL_VERSION, &attributes)?;
         let mut family = None;
         self.read(|message| {
@@ -116,8 +115,7 @@ impl Socket {
 }
 
 pub(super) fn channels() -> io::Result<Vec<Channel>> {
-    let attributes =
-        netlink::interface_attributes(sys::iface::index(iface::NAME, false)?, &[(netlink::SPLIT_WIPHY_DUMP, &[])]);
+    let attributes = netlink::wiphy_attributes(sys::iface::index(iface::NAME)?);
     let mut socket = Socket::open()?;
     let family = socket.wireless_family()?;
     let mut channels = Vec::new();

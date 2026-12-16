@@ -7,7 +7,7 @@ use look::Look;
 use crate::base::math::{floor, round, sine_cosine, xorshift32};
 use crate::base::time::{NANOS_PER_MS, NANOS_PER_SECOND};
 use crate::gfx::Rect;
-use crate::gfx::icon::{Icon, Point};
+use crate::gfx::icon::Point;
 use crate::gfx::mask::Mask;
 use crate::gfx::palette::Roles;
 use crate::gfx::pen::Pen;
@@ -16,18 +16,16 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use gestures::{
     ACTION, ADMIRE, AHEM, BLINK, BOOPED, CALM, CHEER, DROWSY, FALL_ASLEEP, FILMING, FIRST_LIGHT, FLASH, GLANCE_HOLD_MS,
-    GREET, Gesture, HARKING, HUSH, IDLE, LIFTED, MUSING, NOD, PAINTING, PEEK, PEEK_ASIDE, PERK, PLUGGED, POKED, PROUD,
-    RAPT, READY, RIPPLE, ROUSED, SATED, SCAN, SEEKING, SHAKE, SLEEPING, SLUMP, SPEAKING, STROKE, THINKING, UNHUSH,
-    UNPLUGGED, USUAL, WAKE, WARY, WINK, WORRIED,
+    Gesture, HARKING, HUSH, IDLE, LIFTED, MUSING, NOD, PAINTING, PEEK, PEEK_ASIDE, PERK, PLUGGED, POKED, PROUD, RAPT,
+    READY, RIPPLE, ROUSED, SATED, SCAN, SEEKING, SHAKE, SLEEPING, SLUMP, SPEAKING, STROKE, THINKING, UNHUSH, UNPLUGGED,
+    USUAL, WAKE, WARY, WINK, WORRIED,
 };
 use parts::{Parts, Z_RISE, Z_SIZE};
 
-pub(super) const DRAWING: &str = include_str!("../../../assets/icons/robot.svg");
 const RESTS_NS: (u64, u64) = (2 * NANOS_PER_SECOND, 5 * NANOS_PER_SECOND);
 const DROWSY_NS: u64 = 45 * NANOS_PER_SECOND;
 const ASLEEP_NS: u64 = 90 * NANOS_PER_SECOND;
 const SLEEP_RESTS_NS: (u64, u64) = (4 * NANOS_PER_SECOND, 9 * NANOS_PER_SECOND);
-const Z_SNORE: f32 = 0.45;
 const SPRING_SWINGS: f32 = 1.25;
 const QUARTER: f32 = 0.25;
 const WAVE_ROUNDING: f32 = 0.225;
@@ -50,6 +48,7 @@ const GLOW_UP_MS: u64 = 500;
 const GLOW_DOWN_MS: u64 = 700;
 const GLOW_PERIOD_NS: u64 = 10 * NANOS_PER_SECOND;
 const GLOW_NS: u64 = (GLOW_UP_MS + GLOW_DOWN_MS) * NANOS_PER_MS;
+const GLOW_UP_NS: u64 = GLOW_UP_MS * NANOS_PER_MS;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Easing {
@@ -261,7 +260,7 @@ pub struct Robot {
     is_asleep: bool,
     pub(super) mood: Mood,
     pub(super) scene: Scene,
-    pub(super) news: Option<News>,
+    news: Option<News>,
     gaze: (f32, f32),
     pub(super) glare: f32,
     activity: Activity,
@@ -270,6 +269,7 @@ pub struct Robot {
     notice: Option<((f32, f32), u64)>,
     z_rise: f32,
     is_beckoning: bool,
+    is_chosen: bool,
     glow_ns: Option<u64>,
     quiet_ns: u64,
     glow: f32,
@@ -306,6 +306,7 @@ impl Robot {
             notice: None,
             z_rise: Z_RISE,
             is_beckoning: false,
+            is_chosen: false,
             glow_ns: None,
             quiet_ns: 0,
             glow: 0.0,
@@ -313,8 +314,10 @@ impl Robot {
         }
     }
 
+    // True while the glow changes: its rise and fall, or only its rise where it then holds.
     fn is_glowing(&self, now_ns: u64) -> bool {
-        self.glow_ns.is_some_and(|start_ns| (start_ns..start_ns + GLOW_NS).contains(&now_ns))
+        let span = if self.is_chosen { GLOW_UP_NS } else { GLOW_NS };
+        self.glow_ns.is_some_and(|start_ns| (start_ns..start_ns + span).contains(&now_ns))
     }
 
     pub(super) fn beckon(&mut self, is_beckoning: bool, has_arrived: bool, quiet_ns: u64, now_ns: u64) {
@@ -325,9 +328,21 @@ impl Robot {
         }
     }
 
+    // The glow rises and holds while its place is chosen, and falls once it is not; one that had not risen whole ends as a beckon's does.
+    pub(super) fn choose(&mut self, is_chosen: bool, now_ns: u64) {
+        if core::mem::replace(&mut self.is_chosen, is_chosen) == is_chosen {
+            return;
+        }
+        if is_chosen && !self.is_glowing(now_ns) {
+            self.glow_ns = Some(now_ns);
+        } else if !is_chosen && self.glow >= 1.0 {
+            self.glow_ns = Some(now_ns.saturating_sub(GLOW_UP_NS));
+        }
+    }
+
     fn glow_due(&self) -> Option<u64> {
         let last = self.glow_ns.unwrap_or(0).max(self.quiet_ns);
-        self.is_beckoning.then_some(last + GLOW_PERIOD_NS)
+        (self.is_beckoning && !self.is_chosen).then_some(last + GLOW_PERIOD_NS)
     }
 
     fn glow_at(&self, now_ns: u64) -> f32 {
@@ -337,6 +352,8 @@ impl Robot {
         let (ms, up, down) = ((now_ns - start_ns) as f32 / NANOS_PER_MS as f32, GLOW_UP_MS as f32, GLOW_DOWN_MS as f32);
         if ms < up {
             Easing::Even.share(ms / up)
+        } else if self.is_chosen {
+            1.0
         } else if ms < up + down {
             1.0 - Easing::Even.share((ms - up) / down)
         } else {
@@ -376,10 +393,6 @@ impl Robot {
     pub(super) fn set_headroom(&mut self, headroom: f32) {
         let (low, high) = self.parts.extent;
         self.z_rise = headroom.max(0.0) * (high.y - low.y) + (self.parts.crown() - low.y) + Z_SIZE;
-    }
-
-    pub(super) const fn extent(&self) -> (Point, Point) {
-        self.parts.extent
     }
 
     pub(super) fn shape(&self) -> (f32, f32) {
@@ -618,10 +631,6 @@ impl Robot {
         self.perform(gesture, now_ns);
     }
 
-    pub(super) fn greet(&mut self, now_ns: u64) {
-        self.start_from(Look::REST, &GREET, now_ns);
-    }
-
     pub(super) fn wake(&mut self, now_ns: u64) {
         self.start_from(Look::ASLEEP, &WAKE, now_ns);
     }
@@ -664,6 +673,11 @@ impl Robot {
         self.is_moving = true;
     }
 
+    // Takes news it answers with a gesture at its next rest.
+    pub(super) const fn tell(&mut self, news: News) {
+        self.news = Some(news);
+    }
+
     pub(super) fn react(&mut self, reaction: Reaction, now_ns: u64) {
         let gesture = match reaction {
             Reaction::Flash => &FLASH,
@@ -684,13 +698,6 @@ impl Robot {
 
     pub(super) fn points(&self) -> usize {
         self.parts.points()
-    }
-
-    pub(super) fn asleep_icon(&self) -> Icon {
-        let mut outlines = Vec::new();
-        let look = Look::ASLEEP.snore(Z_SNORE);
-        self.parts.outlines(&look, Z_RISE, &mut Vec::new(), |_, outline| outlines.push(outline.to_vec()));
-        Icon::with_contours(outlines)
     }
 
     /// Adds the outlines of the pieces `is_wanted` accepts to a mask, drawn into a seat.

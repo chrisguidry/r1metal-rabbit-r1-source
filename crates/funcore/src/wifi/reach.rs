@@ -1,17 +1,9 @@
 //! A join's proof that its network reaches the resolvers every name is asked of: each is asked for a connection at once, and the first that answers proves it.
 
-use crate::net::dns::PORT;
-use crate::net::dns::RESOLVERS;
 use crate::wifi::time_left;
 use alloc::format;
 use alloc::string::String;
-use core::net::SocketAddr;
 use core::time::Duration;
-
-/// The resolvers' addresses, at the port names are asked on.
-pub fn to_resolvers() -> [SocketAddr; RESOLVERS.len()] {
-    RESOLVERS.map(|resolver| SocketAddr::new(resolver, PORT))
-}
 
 /// What a proof does next.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -30,7 +22,6 @@ pub struct Proof {
 }
 
 impl Proof {
-    /// Notes a resolver asked for a connection.
     pub const fn note_asked(&mut self) {
         self.asked += 1;
     }
@@ -64,13 +55,6 @@ mod tests {
     const MOMENT: Duration = Duration::from_millis(20);
 
     #[test]
-    fn resolvers_at_the_names_port() {
-        let resolvers = to_resolvers();
-        assert!(resolvers.iter().all(|resolver| resolver.port() == PORT));
-        assert_eq!(resolvers.map(|resolver| resolver.ip()), RESOLVERS, "every one a name could be asked of");
-    }
-
-    #[test]
     fn first_answer_proves() {
         let mut proof = Proof::default();
         assert_eq!(proof.next(Duration::ZERO, LIMIT), Next::Unreached, "nobody could be asked");
@@ -95,6 +79,10 @@ mod tests {
         refused.note_end(false);
         refused.note_end(false);
         assert_eq!(refused.next(MOMENT, LIMIT), Next::Unreached, "every asking failed: no wait for the limit");
+    }
+
+    #[test]
+    fn reached_line() {
         assert_eq!(to_reached_line("1.1.1.1", 23), "wifi: the resolver at 1.1.1.1 answered after 23 ms");
     }
 }

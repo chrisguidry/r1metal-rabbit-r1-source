@@ -5,7 +5,7 @@ use super::{Memo, Request};
 use crate::domain::cause::Cause;
 use crate::domain::scribe::Entry;
 use crate::domain::shelf::Shelf;
-use crate::domain::tally::{HomeView, Tally};
+use crate::domain::tally::{HomeView, Shelves};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -29,8 +29,8 @@ pub struct Report {
     pub playing: Option<String>,
     pub kept_count: u32,
     pub cause: Option<Cause>,
-    /// A new tally for home.
-    pub tally: Option<Tally>,
+    /// A new tally of the shelves for home.
+    pub tally: Option<Shelves>,
     /// New entries for the scribe.
     pub new_entries: Vec<Entry>,
 }
@@ -45,7 +45,7 @@ pub struct State {
     play_end: Option<u64>,
     is_busy: bool,
     home: HomeView,
-    pub report: Report,
+    report: Report,
 }
 
 impl State {
@@ -70,7 +70,6 @@ impl State {
         has_any
     }
 
-    /// Notes the end of the playing of that number.
     pub fn note_play_end(&mut self, number: u64) {
         self.play_end = Some(number);
     }

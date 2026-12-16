@@ -2,7 +2,7 @@ use super::vp8::Picture;
 use crate::base::bits::BitReader;
 use alloc::vec::Vec;
 
-// RFC 9628, 4.2: the first byte's I, P, L, F, B, E, V and Z bits; TID, U, SID and D; P_DIFF and N.
+// RFC 9628, 4.2: the first byte's I, P, L, F, B, E and V bits; TID, U, SID and D; P_DIFF and N.
 const PICTURE: u32 = 0x80;
 const INTER_PICTURE: u32 = 0x40;
 const LAYERS: u32 = 0x20;
@@ -10,14 +10,13 @@ const FLEXIBLE: u32 = 0x10;
 const BEGIN: u32 = 0x08;
 const END: u32 = 0x04;
 const STRUCTURE: u32 = 0x02;
-const NOT_UPPER_REFERENCE: u32 = 0x01;
 const TID_BITS: u32 = 3;
 const SID_BITS: u32 = 3;
 const DIFF_BITS: u32 = 7;
-// 4.2.1: N_S, Y, G and three bits reserved; a size of 16 bits each way; N_G; TID, U, R and two bits reserved.
+// 4.2.1: N_S, Y, G and three bits reserved; a layer's width and height, two octets each; N_G; TID, U, R and two bits reserved.
 const SPATIAL_COUNT_BITS: u32 = 3;
 const RESERVED_SS_BITS: u32 = 3;
-const SIZE_BITS: u32 = 16;
+const SIZE_BITS: u32 = 32;
 const GROUP_COUNT_BITS: u32 = 8;
 const GROUP_DIFFS_BITS: u32 = 2;
 const RESERVED_GROUP_BITS: u32 = 2;
@@ -25,7 +24,7 @@ const RESERVED_GROUP_BITS: u32 = 2;
 const MOST_SPATIAL: u8 = 5;
 const MOST_REFERENCES: usize = 3;
 
-// What a VP9 payload descriptor tells (RFC 9628, 4.2).
+// What of a VP9 payload descriptor a picture is put together by (RFC 9628, 4.2).
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub(super) struct Descriptor {
     pub(super) picture: Option<Picture>,
@@ -34,40 +33,20 @@ pub(super) struct Descriptor {
     pub(super) is_flexible: bool,
     pub(super) is_begin: bool,
     pub(super) is_end: bool,
-    is_not_upper_reference: bool,
     // P_DIFF of each picture referred to, in flexible mode.
     pub(super) diffs: Vec<u8>,
-    pub(super) structure: Option<Structure>,
 }
 
-// The layer indices of a layer frame, with TL0PICIDX in non-flexible mode.
+// A layer frame's spatial id and whether it leans on the layer below.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(super) struct Layer {
-    temporal: u8,
-    is_switch_up: bool,
     pub(super) spatial: u8,
     pub(super) is_inter_layer: bool,
-    tl0: Option<u8>,
-}
-
-// The scalability structure (4.2.1): the spatial layers, their sizes where present, and the pictures of a picture group.
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
-pub(super) struct Structure {
-    spatial_layers: u8,
-    sizes: Vec<(u16, u16)>,
-    group: Vec<GroupPicture>,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
-struct GroupPicture {
-    temporal: u8,
-    is_switch_up: bool,
-    diffs: Vec<u8>,
 }
 
 impl Descriptor {
-    // The descriptor at a payload's start and the VP9 data after it; none where it is cut short, references come without a picture id or past three, a spatial id lies past libwebrtc's, or no data follows (video_rtp_depacketizer_vp9.cc).
-    pub(crate) fn read(payload: &[u8]) -> Option<(Descriptor, &[u8])> {
+    // The descriptor at a payload's start and the VP9 data after it, what no picture is put together by read past; none where it is cut short, references come without a picture id or past three, a spatial id lies past libwebrtc's, or no data follows (video_rtp_depacketizer_vp9.cc).
+    pub(super) fn read(payload: &[u8]) -> Option<(Descriptor, &[u8])> {
         let mut reader = BitReader::new(payload);
         let first = reader.take(u8::BITS)?;
         let mut descriptor = Descriptor {
@@ -75,7 +54,6 @@ impl Descriptor {
             is_flexible: first & FLEXIBLE != 0,
             is_begin: first & BEGIN != 0,
             is_end: first & END != 0,
-            is_not_upper_reference: first & NOT_UPPER_REFERENCE != 0,
             ..Descriptor::default()
         };
         if first & PICTURE != 0 {
@@ -84,15 +62,17 @@ impl Descriptor {
             descriptor.picture = Some(Picture { id, is_long });
         }
         if first & LAYERS != 0 {
-            let temporal = reader.take(TID_BITS)? as u8;
-            let is_switch_up = reader.flag()?;
+            reader.skip(TID_BITS as usize)?;
+            reader.flag()?;
             let spatial = reader.take(SID_BITS)? as u8;
             let is_inter_layer = reader.flag()?;
-            let tl0 = if descriptor.is_flexible { None } else { Some(reader.take(u8::BITS)? as u8) };
+            if !descriptor.is_flexible {
+                reader.skip(u8::BITS as usize)?;
+            }
             if spatial >= MOST_SPATIAL {
                 return None;
             }
-            descriptor.layer = Some(Layer { temporal, is_switch_up, spatial, is_inter_layer, tl0 });
+            descriptor.layer = Some(Layer { spatial, is_inter_layer });
         }
         if descriptor.is_inter_picture && descriptor.is_flexible {
             descriptor.picture?;
@@ -107,7 +87,7 @@ impl Descriptor {
             }
         }
         if first & STRUCTURE != 0 {
-            descriptor.structure = Some(Structure::read(&mut reader)?);
+            skip_structure(&mut reader)?;
         }
         let rest = payload.get(payload.len() - reader.remaining() / u8::BITS as usize..)?;
         (!rest.is_empty()).then_some((descriptor, rest))
@@ -119,30 +99,23 @@ impl Descriptor {
     }
 }
 
-impl Structure {
-    fn read(reader: &mut BitReader) -> Option<Structure> {
-        let spatial_layers = reader.take(SPATIAL_COUNT_BITS)? as u8 + 1;
-        let has_sizes = reader.flag()?;
-        let has_group = reader.flag()?;
-        reader.skip(RESERVED_SS_BITS as usize)?;
-        let mut structure = Structure { spatial_layers, ..Structure::default() };
-        if has_sizes {
-            for _ in 0..spatial_layers {
-                let width = reader.take(SIZE_BITS)? as u16;
-                structure.sizes.push((width, reader.take(SIZE_BITS)? as u16));
-            }
-        }
-        let count = if has_group { reader.take(GROUP_COUNT_BITS)? } else { 0 };
-        for _ in 0..count {
-            let temporal = reader.take(TID_BITS)? as u8;
-            let is_switch_up = reader.flag()?;
-            let references = reader.take(GROUP_DIFFS_BITS)?;
-            reader.skip(RESERVED_GROUP_BITS as usize)?;
-            let diffs = (0..references).map(|_| Some(reader.take(u8::BITS)? as u8)).collect::<Option<Vec<_>>>()?;
-            structure.group.push(GroupPicture { temporal, is_switch_up, diffs });
-        }
-        Some(structure)
+// Reads past the scalability structure (4.2.1); none where it is cut short.
+fn skip_structure(reader: &mut BitReader) -> Option<()> {
+    let spatial_layers = reader.take(SPATIAL_COUNT_BITS)? as usize + 1;
+    let has_sizes = reader.flag()?;
+    let has_group = reader.flag()?;
+    reader.skip(RESERVED_SS_BITS as usize)?;
+    if has_sizes {
+        reader.skip(spatial_layers * SIZE_BITS as usize)?;
     }
+    let count = if has_group { reader.take(GROUP_COUNT_BITS)? } else { 0 };
+    for _ in 0..count {
+        reader.skip(TID_BITS as usize)?;
+        reader.flag()?;
+        let references = reader.take(GROUP_DIFFS_BITS)? as usize;
+        reader.skip(RESERVED_GROUP_BITS as usize + references * u8::BITS as usize)?;
+    }
+    Some(())
 }
 
 #[cfg(test)]
@@ -178,14 +151,17 @@ mod tests {
         );
         let mut packet = [0u8; 13];
         packet[..3].copy_from_slice(&[0x20, 2 << 5 | 1 << 4 | 1 << 1 | 1, 17]);
-        let layer = Layer { temporal: 2, is_switch_up: true, spatial: 1, is_inter_layer: true, tl0: Some(17) };
-        assert_eq!(read(&packet).map(|(read, at)| (read.layer, at)), Some((Some(layer), 3)), "non-flexible mode");
+        let layer = Layer { spatial: 1, is_inter_layer: true };
+        assert_eq!(
+            read(&packet).map(|(read, at)| (read.layer, at)),
+            Some((Some(layer), 3)),
+            "non-flexible mode: TID, U and TL0PICIDX read past"
+        );
         packet[..2].copy_from_slice(&[0x38, 2 << 5 | 1 << 4]);
-        let layer = Layer { temporal: 2, is_switch_up: true, ..Layer::default() };
         let (flexible, at) = read(&packet).unwrap();
         assert_eq!(
             (flexible.layer, flexible.is_flexible, flexible.is_begin, at),
-            (Some(layer), true, true, 2),
+            (Some(Layer::default()), true, true, 2),
             "flexible"
         );
         packet[..6].copy_from_slice(&[0xD8, 0x80, 17, 17 << 1 | 1, 18 << 1 | 1, 127 << 1]);
@@ -201,15 +177,10 @@ mod tests {
         assert_eq!(read(&packet), None, "ParseRefIdxFailsWithTooManyRefPics");
         let mut packet = [0u8; 23];
         packet[..6].copy_from_slice(&[0x0A, 1 << 5 | 1 << 3, 2, 1 << 4, 2 << 5 | 1 << 2, 33]);
-        let (structured, at) = read(&packet).unwrap();
-        let group = vec![
-            GroupPicture { temporal: 0, is_switch_up: true, diffs: vec![] },
-            GroupPicture { temporal: 2, is_switch_up: false, diffs: vec![33] },
-        ];
         assert_eq!(
-            (structured.structure, at),
-            (Some(Structure { spatial_layers: 2, sizes: vec![], group }), 6),
-            "ParseSsData"
+            read(&packet).map(|(_, at)| at),
+            Some(6),
+            "ParseSsData: a structure of two layers and a group of two pictures, the second with one reference, read past"
         );
         let (key, _) = read(&[0x08, 0]).unwrap();
         assert!(key.is_key() && key.is_begin && !key.is_end, "ParseFirstPacketInKeyFrame");
@@ -217,12 +188,10 @@ mod tests {
         assert!(!delta.is_key() && !delta.is_begin && delta.is_end, "ParseLastPacketInDeltaFrame");
         let mut packet = [0u8; 20];
         packet[..10].copy_from_slice(&[0x0A, 1 << 5 | 1 << 4, 0x02, 0x80, 0x01, 0x68, 0x05, 0x00, 0x02, 0xD0]);
-        let (sized, _) = read(&packet).unwrap();
-        assert_eq!(sized.structure.unwrap().sizes, [(640, 360), (1280, 720)], "ParseResolution");
+        assert_eq!(read(&packet).map(|(_, at)| at), Some(10), "ParseResolution: two layers' sizes read past");
         assert_eq!(read(&[]), None, "ParseFailsForNoPayloadLength");
         assert_eq!(read(&[0]), None, "ParseFailsForTooShortBufferToFitPayload");
-        assert!(!read(&[0x08, 0]).unwrap().0.is_not_upper_reference, "ParseNonRefForInterLayerPred");
-        assert!(read(&[0x05, 0]).unwrap().0.is_not_upper_reference);
+        assert!(read(&[0x05, 0]).is_some_and(|(read, _)| read.is_end), "ParseNonRefForInterLayerPred: Z passed over");
         let (inter_layer, _) = read(&[0x20, 0x01, 0, 0]).unwrap();
         assert!(!inter_layer.is_key(), "InterLayerPredOnlyFrameMerkedAsDelta");
         assert_eq!(read(&[0x20, 5 << 1, 0, 0]), None, "spatial id 5, past libwebrtc's");
@@ -236,17 +205,9 @@ mod tests {
         ];
         let (base, at) = read(&first).unwrap();
         assert_eq!(base.picture, Some(Picture { id: 0x0123, is_long: true }));
-        assert_eq!(
-            base.layer,
-            Some(Layer { temporal: 0, is_switch_up: false, spatial: 0, is_inter_layer: false, tl0: None })
-        );
+        assert_eq!(base.layer, Some(Layer { spatial: 0, is_inter_layer: false }));
         assert!(base.is_key() && base.is_begin && !base.is_end && base.is_flexible);
-        let structure = base.structure.unwrap();
-        assert_eq!(
-            (structure.spatial_layers, structure.sizes, at),
-            (3, vec![(160, 120), (320, 240), (640, 480)], 17),
-            "the scalability structure with each layer's size and no picture group"
-        );
+        assert_eq!(at, 17, "the scalability structure with each layer's size and no picture group read past");
         let (upper, at) = read(&[0xBC, 0x81, 0x23, 0x03, 0x9D]).unwrap();
         assert_eq!(
             (upper.layer.map(|layer| (layer.spatial, layer.is_inter_layer)), upper.is_key(), upper.is_end, at),

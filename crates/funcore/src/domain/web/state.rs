@@ -1,6 +1,6 @@
 //! State shared by the browser's threads and the main loop.
 
-use super::Page;
+use super::page::Page;
 use super::visit::Outcome;
 use crate::domain::voice::{Job, Keep, Phase, Query, Voice};
 use crate::net::fetch::MAX_BYTES;

@@ -1,4 +1,4 @@
-use super::{FIRST_CYCLE, extend};
+use super::extend_from;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::time::Duration;
@@ -26,9 +26,8 @@ struct Gap {
 
 impl Missing {
     // Takes a packet's sequence number, extended by those taken before it: the numbers skipped are missing, and this one no more.
-    pub(crate) fn receive(&mut self, sequence: u16) {
-        let first = FIRST_CYCLE << u16::BITS | u64::from(sequence);
-        let sequence = self.highest.map_or(first, |highest| extend(sequence, highest));
+    pub(super) fn receive(&mut self, sequence: u16) {
+        let sequence = extend_from(sequence, self.highest);
         let Some(highest) = self.highest.filter(|highest| sequence > *highest) else {
             self.highest = self.highest.or(Some(sequence));
             if let Ok(at) = self.gaps.binary_search_by_key(&sequence, |gap| gap.sequence) {
@@ -48,6 +47,11 @@ impl Missing {
             self.gaps.drain(..over);
         }
         self.highest = Some(sequence);
+    }
+
+    // Whether a packet is missing, asked for or not yet.
+    pub(super) fn has_gaps(&self) -> bool {
+        !self.gaps.is_empty()
     }
 
     // The sequence numbers to ask for now, in order: those never asked for and those asked for a round trip ago, those asked for too long or too often given up.

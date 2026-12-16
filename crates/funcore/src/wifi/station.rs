@@ -1,5 +1,6 @@
 //! The hardware address a station shows each network, derived from the device's secret and the network's name.
 
+use crate::base::bytes::to_local_address;
 use crate::crypto::Primitives;
 use alloc::vec::Vec;
 
@@ -8,8 +9,6 @@ pub const SECRET_BYTES: usize = 32;
 /// The file of the WiFi directory that holds the device's secret.
 pub const SECRET_FILE: &str = "secret";
 pub const SECRET_MADE_LINE: &str = "wifi: a secret of the device's own made and kept";
-const MULTICAST: u8 = 0x01;
-const LOCALLY_ADMINISTERED: u8 = 0x02;
 
 /// The secret a file holds, none for one of another length.
 pub fn parse_secret(bytes: Vec<u8>) -> Option<[u8; SECRET_BYTES]> {
@@ -18,11 +17,7 @@ pub fn parse_secret(bytes: Vec<u8>) -> Option<[u8; SECRET_BYTES]> {
 
 /// The hardware address shown to a network of that name: the same at every join of it, another for every other, no maker's.
 pub fn derive_address(crypto: &impl Primitives, secret: &[u8; SECRET_BYTES], name: &[u8]) -> [u8; ADDRESS_BYTES] {
-    let hash = crypto.hmac_sha256(secret, &[name]);
-    let mut address = [0u8; ADDRESS_BYTES];
-    address.copy_from_slice(&hash[..ADDRESS_BYTES]);
-    address[0] = address[0] & !MULTICAST | LOCALLY_ADMINISTERED;
-    address
+    to_local_address(&crypto.hmac_sha256(secret, &[name]))
 }
 
 #[cfg(test)]

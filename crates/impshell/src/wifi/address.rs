@@ -5,7 +5,7 @@ use crate::{crypto, log};
 use r1_funcore::net::MTU;
 use r1_funcore::net::dhcp::{Client, Lease, Next, Step};
 use r1_funcore::net::ipv6::{self, ALL_ROUTERS, LINK_HOPS};
-use r1_funcore::wifi::join::JoinError;
+use r1_funcore::wifi::join;
 use r1_funcore::wifi::time_left;
 use std::io;
 use std::net::{SocketAddr, SocketAddrV6};
@@ -33,16 +33,16 @@ pub(super) fn request_lease(
     link: &mut Association,
     preempt: &Preempt,
     limit: Duration,
-) -> io::Result<Result<Lease, JoinError>> {
+) -> io::Result<Result<Lease, join::Error>> {
     let interface = link.interface;
-    let socket = iface::packet_socket(interface, IPV4)?;
+    let socket = sys::iface::open_packets_on(iface::NAME, IPV4, libc::SOCK_DGRAM)?;
     let send = |message: &[u8]| iface::send_packet(&socket, interface, IPV4, BROADCAST, message);
     let id = crypto::random::<4>().ok_or_else(|| io::Error::other("no random bytes for a number to ask under"))?;
     let mut client = Client::new(link.station(), u32::from_be_bytes(id));
     let (events, frames) = link.fds();
     let mut epoll = Epoll::new()?;
     epoll.add(socket.as_raw_fd(), PACKETS)?;
-    epoll.add(preempt.nudge.fd(), NUDGE)?;
+    epoll.add(preempt.mailbox.nudge_fd(), NUDGE)?;
     epoll.add(events, LINK_EVENTS)?;
     epoll.add(frames, LINK_FRAMES)?;
     let start = Instant::now();
@@ -56,11 +56,11 @@ pub(super) fn request_lease(
                 send(&client.message())?;
                 continue;
             }
-            Next::Silent => return Ok(Err(JoinError::Silent)),
+            Next::Silent => return Ok(Err(join::Error::Silent)),
         };
         let ready = epoll.wait(Some(wait))?;
         if ready.contains(&NUDGE) && preempt.should_yield() {
-            return Ok(Err(JoinError::GaveWay));
+            return Ok(Err(join::Error::GaveWay));
         }
         if let Some(error) = link.read_news(ready.contains(&LINK_FRAMES), ready.contains(&LINK_EVENTS))? {
             return Ok(Err(error));
@@ -92,7 +92,7 @@ pub(super) fn apply_lease(lease: &Lease) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn clear_address() {
+pub(super) fn clear() {
     if let Err(e) = sys::iface::clear_ipv4(iface::NAME) {
         log!("wifi: taking the address off the interface: {e}");
     }

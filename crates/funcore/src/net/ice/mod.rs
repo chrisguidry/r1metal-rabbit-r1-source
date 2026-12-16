@@ -8,12 +8,12 @@ mod gather;
 mod tests;
 
 pub use agent::Agent;
-pub use candidate::Kind;
 
 use crate::net::stun::Transport;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use candidate::Kind;
 use core::net::{IpAddr, SocketAddr};
 
 /// The number the agent names a socket by; the owner keeps its socket under it.

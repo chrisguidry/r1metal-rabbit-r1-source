@@ -3,12 +3,12 @@
 use super::refusal::parse_refusal_bytes;
 use crate::base::handoff::{Orders, Ticket};
 use crate::codec::http::{FORBIDDEN, OK, UNAUTHORIZED};
+use crate::storage::OPENAI;
 use alloc::format;
 use alloc::string::String;
 
 const PREFIX: &str = "sk-";
-/// The key's directory under the data partition's private directory.
-pub const DIRECTORY: &str = ".r1metal/openai";
+/// The key's file, in `storage::OPENAI`.
 pub const FILE: &str = "key";
 /// The flasher's command that makes the code the key's window scans.
 pub const SCAN_COMMAND: &str = "r1 key --qr";
@@ -36,7 +36,7 @@ impl Source {
             Source::Flash => "the key the flash gave is",
             Source::Console => "a key the console handed over is",
         };
-        format!("openai: {key} kept in {DIRECTORY}/{FILE}")
+        format!("openai: {key} kept in {OPENAI}/{FILE}")
     }
 }
 

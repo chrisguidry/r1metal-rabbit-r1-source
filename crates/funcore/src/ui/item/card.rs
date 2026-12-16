@@ -2,9 +2,9 @@ use super::{CHEVRON, ENTRY_LINES, FIGURE_SCALE, Item, paint_gauge, split_value};
 use crate::gfx::Surface;
 use crate::ui::field::{paint_field, paint_lines, paint_scaled};
 use crate::ui::kit::{Kit, paint_card};
+use crate::ui::words::UNWRITTEN;
 
 const CARD_GAUGE: i32 = 10;
-const UNWRITTEN: &str = "NOT WRITTEN DOWN YET";
 
 pub(super) fn paint_primary_card(kit: &Kit<'_>, plate: &mut Surface<'_>, item: &Item, level: Option<u8>) {
     let (ruler, roles) = (kit.ruler, kit.roles);

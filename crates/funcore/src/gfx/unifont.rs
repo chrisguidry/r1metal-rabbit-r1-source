@@ -1,5 +1,6 @@
 //! The table of GNU Unifont's drawings, as `examples/glyphs.rs` writes it: a count for each width, then a record a drawing, each width's in the order of their characters.
 
+use crate::base::bytes::le32;
 use core::cmp::Ordering;
 use core::ops::RangeInclusive;
 
@@ -57,8 +58,7 @@ impl Drawing {
 }
 
 fn count(kind: usize) -> usize {
-    let bytes = TABLE.get(kind * COUNT_BYTES..(kind + 1) * COUNT_BYTES);
-    bytes.map_or(0, |bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize)
+    le32(TABLE, kind * COUNT_BYTES).map_or(0, |count| count as usize)
 }
 
 // The records of the drawings `width` wide: a character's number, then a row of the drawing a byte or two.

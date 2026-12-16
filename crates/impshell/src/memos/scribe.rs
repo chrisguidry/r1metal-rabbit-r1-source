@@ -11,9 +11,9 @@ use r1_funcore::codec::aac;
 use r1_funcore::domain::scribe::state::{Model, Report, State};
 use r1_funcore::domain::scribe::{self, Desk, Entry, Extent};
 use r1_funcore::gfx::palette::Roles;
+use r1_funcore::openai::background::{Text, Work};
 use r1_funcore::openai::fault::Fault;
 use r1_funcore::openai::ledger::SummaryKind;
-use r1_funcore::openai::summary::Summary;
 use r1_funcore::openai::transcript::Subject;
 use std::io;
 use std::os::fd::RawFd;
@@ -54,7 +54,7 @@ impl Desk for EntryDesk<'_, '_> {
 
     fn transcribe_whole(&mut self, sound: &SoundFile, down: &NetworkDown, seconds: u64) -> Result<String, Fault> {
         let recording = (&sound.read_all()?[..], seconds);
-        transcript::transcribe(&self.shared.account, down, recording, (Subject::Note, ""), None)
+        transcript::transcribe(&self.shared.account, down, recording, (Subject::Note, "", &[]), None)
     }
 
     fn transcribe_piece(
@@ -66,7 +66,7 @@ impl Desk for EntryDesk<'_, '_> {
     ) -> Result<String, Fault> {
         let seconds = aac::cut_seconds(&sound.track, first, count);
         let piece = sound.cut(first, count, sys::realtime_seconds())?;
-        transcript::transcribe(&self.shared.account, down, (&piece, seconds), (Subject::Note, ""), None)
+        transcript::transcribe(&self.shared.account, down, (&piece, seconds), (Subject::Note, "", &[]), None)
     }
 
     fn book_note(&mut self) {
@@ -74,17 +74,19 @@ impl Desk for EntryDesk<'_, '_> {
     }
 
     fn note_written(&mut self) {
-        self.shared.board.lock().report.has_changed = true;
+        self.shared.board.lock().note_written();
         self.shared.board.raise();
     }
 
     fn set_model(&mut self, model: Model) {
-        self.shared.board.lock().backlog.set_busy(self.entry, model);
+        self.shared.board.lock().set_model(self.entry, model);
         self.shared.board.raise();
     }
 
-    fn summarize(&mut self, kind: SummaryKind, words: &str) -> Result<Summary, Fault> {
-        self.worker.ask_last(|slot| write::write_summary(&self.shared.account, slot, kind, words))
+    fn summarize(&mut self, kind: SummaryKind, words: &str) -> Result<Text, Fault> {
+        let to_request = |thinking, words: &str| scribe::to_request(kind, thinking, words);
+        let account = &self.shared.account;
+        self.worker.ask_last(|slot| write::write_text(account, slot, Work::Summary(kind), words, to_request))
     }
 
     fn to_page_marks(&mut self) -> ((u64, i16), Roles) {
@@ -120,7 +122,6 @@ fn run(shared: &Shared) -> ! {
         let result = shared.run_entry(&mut worker, &entry);
         shared.board.lock().take_outcome(&entry, &result, is_new);
         shared.board.raise();
-        shared.board.notify();
     }
 }
 
@@ -143,13 +144,13 @@ impl Scribe {
 
     /// Queues a new entry to be written at once.
     pub fn add_new(&self, kind: SummaryKind, stem: String) {
-        self.0.board.lock().backlog.add_new((kind, stem));
+        self.0.board.lock().add_new((kind, stem));
         self.0.board.notify();
     }
 
     /// Drops a deleted entry.
     pub fn forget(&self, kind: SummaryKind, stem: &str) {
-        self.0.board.lock().backlog.forget(&(kind, stem.to_string()));
+        self.0.board.lock().forget(&(kind, stem.to_string()));
     }
 
     /// Sets the stem of the note being recorded.
@@ -159,7 +160,7 @@ impl Scribe {
 
     /// Sets whether a notes or translator screen shows; one that opens retries every entry that lacks something.
     pub fn want(&self, is_wanted: bool) {
-        if self.0.board.lock().backlog.set_wanted(is_wanted) {
+        if self.0.board.lock().set_wanted(is_wanted) {
             self.0.board.notify();
         }
     }

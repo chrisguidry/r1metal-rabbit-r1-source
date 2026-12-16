@@ -4,8 +4,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # On macOS what the build fetched lies in the Lima VM that setupcodebase.sh makes, and this runs there.
+VM=r1metal
 if [[ $(uname -s) == Darwin ]]; then
-    exec limactl shell --start --workdir "$(pwd -P)" r1metal scripts/backupdependencies.sh
+    exec limactl shell --start --workdir "$(pwd -P)" "$VM" scripts/vmdisk.sh scripts/backupdependencies.sh
 fi
 
 BACKUPS=dependencies

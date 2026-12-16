@@ -2,18 +2,21 @@
 
 use super::memory::Memory;
 use super::onboarding::Progress;
-use super::state::Lapse;
+use super::picture;
+use super::state::{Lapse, Milestone};
 use super::tools::{Act, Asked, DONE, MemoryCall, ReadTarget, ToolCall, Words};
-use super::transcript::{EntryKind, to_source_line};
 use crate::base::time::Moment;
 use crate::base::time::stamp::is_compact_day;
+use crate::domain::hue;
 use crate::domain::settings::{Setting, Settings, Tool, Value};
 use crate::domain::signal::robot::{Question, Reply};
-use crate::openai::chat::answer::{Answer, Call};
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 
+// The answer of the function that ends the first conversation.
+const ONBOARDING_ANSWER: &str = "The first conversation is over. From now on, talk as you always will.";
 const THREAD: &str = "thread";
 const FORGET_OPENED: &str =
     "It opens on its screen once your reply is over, and only the user's click there forgets it: say so.";
@@ -29,13 +32,18 @@ pub enum Step<'a> {
     Read { target: ReadTarget, day: Option<&'a str> },
     // The main loop is asked, and `to_asked_answer` makes the answer of its reply.
     Ask(Asked),
-    EndOnboarding,
+    // Answered as it stands once the turn has made the effects.
+    Effects(&'static str, Vec<Effect>),
     // The facts and the days are read, and `to_forget_answer` makes the answer of them.
     Forget(&'a str),
     // The memory takes it (`apply_to_memory`).
     Remember(&'a MemoryCall),
     // Answered as it stands, the device acting once the reply is over.
     Answer(&'static str, Act),
+    // The turn runs the Hue bridge's errand (`hue::Errand`), whose end is the answer.
+    Hue(&'a hue::Call),
+    // The turn runs the picture's errand (`picture::Errand`), whose end is the answer and the day's entry of a picture that shows.
+    Picture(&'a picture::Call),
 }
 
 // As its call: what is searched for and what is forgotten are told by no log.
@@ -45,10 +53,12 @@ impl core::fmt::Debug for Step<'_> {
             Step::Search { .. } => "Search",
             Step::Read { .. } => "Read",
             Step::Ask(_) => "Ask",
-            Step::EndOnboarding => "EndOnboarding",
+            Step::Effects(..) => "Effects",
             Step::Forget(_) => "Forget",
             Step::Remember(_) => "Remember",
             Step::Answer(..) => "Answer",
+            Step::Hue(_) => "Hue",
+            Step::Picture(_) => "Picture",
         })
     }
 }
@@ -60,24 +70,30 @@ pub fn to_step<'a>(call: &'a ToolCall, settings: &Settings) -> Step<'a> {
         ToolCall::Read { target, day } => Step::Read { target: *target, day: day.as_deref() },
         ToolCall::ReadSignal(name) => Step::Ask(Asked::Signal(Question::Read(name.clone()))),
         ToolCall::DraftSignal { conversation, .. } => Step::Ask(Asked::Signal(Question::Draft(conversation.clone()))),
+        ToolCall::CallSignal(conversation) => Step::Ask(Asked::Signal(Question::Call(conversation.clone()))),
         ToolCall::Bell(change) => Step::Ask(Asked::Bell(change.clone())),
-        ToolCall::EndOnboarding => Step::EndOnboarding,
+        ToolCall::Spellings(change) => Step::Ask(Asked::Spellings(change.clone())),
+        ToolCall::EndOnboarding => Step::Effects(ONBOARDING_ANSWER, vec![Effect::Onboarded, Effect::Stale]),
         ToolCall::Forget(which) => Step::Forget(which),
         ToolCall::Device(act) => Step::Answer(DONE, act.clone()),
         ToolCall::Change(setting, value) => {
             Step::Answer(to_change_answer(settings, *setting, *value), Act::Change(*setting, *value))
         }
         ToolCall::Memory(call) => Step::Remember(call),
+        ToolCall::Hue(call) => Step::Hue(call),
+        ToolCall::Picture(call) => Step::Picture(call),
     }
 }
 
-/// The answer to a call the main loop was asked for, with the draft it opens where Signal found its conversation.
+/// The answer to a call the main loop was asked for, with the draft or the call's choice it opens where Signal found whom it is for, or the change of the spellings made once the reply is over.
 pub fn to_asked_answer(call: &ToolCall, reply: Reply) -> (String, Option<Act>) {
-    let draft = match call {
-        ToolCall::DraftSignal { text, .. } => reply.draft.map(|peer| Act::Draft(peer, Words(text.clone()))),
+    let act = match (call, reply.found) {
+        (ToolCall::DraftSignal { text, .. }, Some(peer)) => Some(Act::Draft(peer, Words(text.clone()))),
+        (ToolCall::CallSignal(_), Some(peer)) => Some(Act::Call(peer)),
+        (ToolCall::Spellings(change), _) => Some(Act::Spellings(change.clone())),
         _ => None,
     };
-    (reply.told, draft)
+    (reply.told, act)
 }
 
 /// The answer to a forget of `which`, with the act that opens the line where a click forgets it.
@@ -145,62 +161,39 @@ pub fn knows_enough(memory: &Memory) -> bool {
     Progress::from_memory(memory).is_enough
 }
 
-/// The effects of a call the memory answered.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct Effects {
-    /// The instructions are rebuilt.
-    pub is_stale: bool,
-    /// The robot's name changed.
-    pub is_renamed: bool,
-    /// The robot got a name.
-    pub is_named: bool,
-    /// The first conversation ended.
-    pub is_onboarded: bool,
+/// What a call has the turn do as it is answered, each in its order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Effect {
+    // The robot's name changed: the screen is told whether it is muted and its name.
+    Renamed,
+    Milestone(Milestone),
+    // The first conversation ends.
+    Onboarded,
+    // The instructions are rebuilt.
+    Stale,
 }
 
-/// The effects of that call, given the robot's name before and after it.
+/// The effects of a call the memory answered, in their order, given the robot's name before and after it.
 pub fn effects_of(
     call: &MemoryCall,
     old_name: Option<&str>,
     new_name: Option<&str>,
     has_enough: bool,
     is_meeting: bool,
-) -> Effects {
+) -> Vec<Effect> {
     let is_onboarded = has_enough && is_meeting;
     let is_renamed = old_name != new_name;
-    Effects {
-        is_stale: is_onboarded || matches!(call, MemoryCall::Name(_) | MemoryCall::Tone(_)),
-        is_renamed,
-        is_named: is_renamed && new_name.is_some(),
-        is_onboarded,
-    }
-}
-
-/// The entries an answer writes into the day's file, in order.
-pub fn to_entries(answer: &Answer) -> Vec<(EntryKind, String)> {
-    let (terms, text) = (answer.search_terms(), answer.text());
-    let sources: Vec<String> =
-        answer.sources().iter().map(|source| to_source_line(&source.title, &source.url)).collect();
-    let mut entries = Vec::new();
-    if !terms.is_empty() {
-        entries.push((EntryKind::Searches, terms.join("\n")));
-    }
-    if !text.is_empty() {
-        entries.push((EntryKind::Robot, text));
-    }
-    if !sources.is_empty() {
-        entries.push((EntryKind::Sources, sources.join("\n")));
-    }
-    entries
-}
-
-pub(super) fn continues_turn(answer: &Answer, calls: &[Call], needs_answer: bool) -> bool {
-    needs_answer || (!calls.is_empty() && answer.text().is_empty())
-}
-
-/// The log line of an answer the model did not finish.
-pub fn to_cut_line(answer: &Answer) -> Option<String> {
-    answer.cut_reason().map(|reason| format!("chat: the answer was cut short: {reason}"))
+    let is_stale = is_onboarded || matches!(call, MemoryCall::Name(_) | MemoryCall::Tone(_));
+    [
+        (is_renamed, Effect::Renamed),
+        (is_renamed && new_name.is_some(), Effect::Milestone(Milestone::Name)),
+        (is_onboarded, Effect::Onboarded),
+        (is_onboarded, Effect::Milestone(Milestone::Enough)),
+        (is_stale, Effect::Stale),
+    ]
+    .into_iter()
+    .filter_map(|(is_made, effect)| is_made.then_some(effect))
+    .collect()
 }
 
 /// The log line of a function call.
@@ -219,6 +212,7 @@ mod tests {
     use crate::domain::chat::memory::Area;
     use crate::domain::chat::tools::Readout;
     use crate::domain::settings::Tools;
+    use crate::domain::signal::spellings::Change;
     use crate::signal::address::Peer;
     use alloc::vec;
 
@@ -243,22 +237,43 @@ mod tests {
         let draft = ToolCall::DraftSignal { conversation: "Anna".into(), text: "Lunch?".into() };
         assert_eq!(to_step(&draft, &settings), Step::Ask(Asked::Signal(Question::Draft("Anna".into()))));
         assert_eq!(to_step(&ToolCall::ReadSignal(None), &settings), Step::Ask(Asked::Signal(Question::Read(None))));
+        assert_eq!(
+            to_step(&ToolCall::CallSignal("Anna".into()), &settings),
+            Step::Ask(Asked::Signal(Question::Call("Anna".into()))),
+            "Signal's thread finds whom a call goes to, as it finds a draft's conversation"
+        );
         let cancel = crate::domain::bell::Change::Cancel("all".into());
         assert_eq!(
             to_step(&ToolCall::Bell(cancel.clone()), &settings),
             Step::Ask(Asked::Bell(cancel)),
             "the interface holds the bell, and answers what it set or cancelled"
         );
-        assert_eq!(to_step(&ToolCall::EndOnboarding, &settings), Step::EndOnboarding);
-        assert_eq!(to_step(&ToolCall::Forget("thread".into()), &settings), Step::Forget("thread"));
+        let change = Change { add: vec!["man".into()], remove: Vec::new() };
         assert_eq!(
-            [format!("{:?}", to_step(&search, &settings)), format!("{:?}", to_step(&draft, &settings))],
-            ["Search", "Ask"],
-            "formatted, a step tells its kind alone"
+            to_step(&ToolCall::Spellings(change.clone()), &settings),
+            Step::Ask(Asked::Spellings(change)),
+            "the interface holds the spellings, and answers what a change comes to"
         );
+        assert_eq!(
+            to_step(&ToolCall::EndOnboarding, &settings),
+            Step::Effects(ONBOARDING_ANSWER, vec![Effect::Onboarded, Effect::Stale]),
+            "the first conversation ends and the instructions are rebuilt, with no milestone"
+        );
+        assert_eq!(to_step(&ToolCall::Forget("thread".into()), &settings), Step::Forget("thread"));
         let tone = MemoryCall::Tone(Vec::new());
         assert_eq!(to_step(&ToolCall::Memory(tone.clone()), &settings), Step::Remember(&tone));
         assert_eq!(to_step(&ToolCall::Device(Act::Home), &settings), Step::Answer(DONE, Act::Home));
+        assert_eq!(
+            to_step(&ToolCall::Hue(hue::Call::Read), &settings),
+            Step::Hue(&hue::Call::Read),
+            "the turn runs the bridge's errand, whose end is the answer"
+        );
+        let draw = picture::Call::Draw("A knot.".into());
+        assert_eq!(
+            to_step(&ToolCall::Picture(draw.clone()), &settings),
+            Step::Picture(&draw),
+            "and the picture's, whose end is the answer and the day's entry"
+        );
         let (limit, shown) = ((Setting::Limit, Value::Step(None)), (Setting::Drive, Value::Switch(true)));
         let changes = [limit, shown].map(|(setting, value)| ToolCall::Change(setting, value));
         assert_eq!(
@@ -269,23 +284,48 @@ mod tests {
     }
 
     #[test]
+    fn steps_told_by_kind() {
+        let settings = Settings::default();
+        let (search, draft) = (
+            ToolCall::Search("tea".into()),
+            ToolCall::DraftSignal { conversation: "Anna".into(), text: "Lunch?".into() },
+        );
+        assert_eq!(
+            [format!("{:?}", to_step(&search, &settings)), format!("{:?}", to_step(&draft, &settings))],
+            ["Search", "Ask"],
+            "formatted, a step tells its kind alone"
+        );
+    }
+
+    #[test]
     fn asked_and_forget_answers() {
         let peer = Peer::Group([1; 32]);
-        let found = || Reply { told: "Drafted.".into(), draft: Some(peer) };
+        let found = || Reply { told: "Drafted.".into(), found: Some(peer) };
         let draft = ToolCall::DraftSignal { conversation: "Anna".into(), text: "Lunch?".into() };
         assert_eq!(
             to_asked_answer(&draft, found()),
             ("Drafted.".into(), Some(Act::Draft(peer, Words("Lunch?".into())))),
             "the draft opens in the conversation Signal found"
         );
+        let nobody = || Reply { told: "Nobody of that name.".into(), found: None };
+        assert_eq!(to_asked_answer(&draft, nobody()), ("Nobody of that name.".into(), None));
+        let call = ToolCall::CallSignal("Anna".into());
         assert_eq!(
-            to_asked_answer(&draft, Reply { told: "Nobody of that name.".into(), draft: None }),
-            ("Nobody of that name.".into(), None)
+            to_asked_answer(&call, found()),
+            ("Drafted.".into(), Some(Act::Call(peer))),
+            "the call's choice opens for whom Signal found"
         );
+        assert_eq!(to_asked_answer(&call, nobody()), ("Nobody of that name.".into(), None), "nobody found: no act");
         assert_eq!(
             to_asked_answer(&ToolCall::ReadSignal(None), found()),
             ("Drafted.".into(), None),
             "a reading drafts nothing"
+        );
+        let change = Change { add: vec!["Jörg".into()], remove: Vec::new() };
+        assert_eq!(
+            to_asked_answer(&ToolCall::Spellings(change.clone()), nobody()),
+            ("Nobody of that name.".into(), Some(Act::Spellings(change))),
+            "the interface tells what a change of the spellings comes to, and makes it once the reply is over"
         );
         let memory = Memory::default();
         assert_eq!(to_forget_answer("thread", &memory, &[]), (FORGET_OPENED.into(), Some(Act::Forget(Lapse::Thread))));
@@ -318,20 +358,17 @@ mod tests {
     fn call_effects() {
         let save = MemoryCall::Save { content: "x".into(), is_core: false, replaces: None };
         let table = [
-            ((&save, None, None, false, true), Effects::default()),
+            ((&save, None, None, false, true), Vec::new()),
             (
                 (&MemoryCall::Name(Some("P".into())), None, Some("P"), false, false),
-                Effects { is_stale: true, is_renamed: true, is_named: true, is_onboarded: false },
+                vec![Effect::Renamed, Effect::Milestone(Milestone::Name), Effect::Stale],
             ),
+            ((&MemoryCall::Name(None), Some("P"), None, false, false), vec![Effect::Renamed, Effect::Stale]),
             (
-                (&MemoryCall::Name(None), Some("P"), None, false, false),
-                Effects { is_stale: true, is_renamed: true, is_named: false, is_onboarded: false },
+                (&save, None, None, true, true),
+                vec![Effect::Onboarded, Effect::Milestone(Milestone::Enough), Effect::Stale],
             ),
-            ((&save, None, None, true, true), Effects { is_stale: true, is_onboarded: true, ..Effects::default() }),
-            (
-                (&MemoryCall::Tone(Vec::new()), None, None, true, false),
-                Effects { is_stale: true, ..Effects::default() },
-            ),
+            ((&MemoryCall::Tone(Vec::new()), None, None, true, false), vec![Effect::Stale]),
         ];
         for ((call, old_name, new_name, has_enough, is_meeting), expected) in table {
             assert_eq!(effects_of(call, old_name, new_name, has_enough, is_meeting), expected, "{call:?}");
@@ -363,31 +400,8 @@ mod tests {
     }
 
     #[test]
-    fn answer_entries() {
-        let search = r#"{"type":"web_search_call","status":"completed","action":{"type":"search","query":"Wetter Wien","sources":[{"type":"url","url":"https://wetter.at/wien"}]}}"#;
-        let message = r#"{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Regen.","annotations":[]}]}"#;
-        let answer = |output: &[&str]| Answer {
-            output: output.iter().map(|item| (*item).into()).collect(),
-            ..Answer::default()
-        };
-        assert_eq!(
-            to_entries(&answer(&[search, message])),
-            [
-                (EntryKind::Searches, "Wetter Wien".into()),
-                (EntryKind::Robot, "Regen.".into()),
-                (EntryKind::Sources, to_source_line("", "https://wetter.at/wien")),
-            ],
-            "what was searched for, the words, then the pages they rest on"
-        );
-        assert_eq!(to_entries(&answer(&[message])), [(EntryKind::Robot, "Regen.".into())], "words alone");
-        assert!(to_entries(&Answer::default()).is_empty(), "an answer of calls alone writes nothing");
-    }
-
-    #[test]
     fn call_lines() {
         assert_eq!(to_called_line("x"), "chat: the model called x");
         assert_eq!(to_unknown_call_line("x"), "chat: the model called x with arguments that are not its own");
-        let cut = Answer { status: "incomplete".into(), reason: Some("max_output_tokens".into()), ..Answer::default() };
-        assert_eq!(to_cut_line(&cut).as_deref(), Some("chat: the answer was cut short: max_output_tokens"));
     }
 }

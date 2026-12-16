@@ -78,8 +78,8 @@ pub fn sources_line(report: &str) -> &str {
     report.lines().next().unwrap_or_default()
 }
 
-/// The model's input for a rundown: the day, written `yyyy-mm-dd`, and the report of its stories.
-pub fn to_input(day: &str, report: &str) -> String {
+// The model's input for a rundown: the day, written `yyyy-mm-dd`, and the report of its stories.
+pub(super) fn to_input(day: &str, report: &str) -> String {
     format!("Date: {day}\n{report}")
 }
 

@@ -18,16 +18,15 @@ use alloc::vec::Vec;
 
 const VIDEO_WIDTH: usize = 9;
 const VIDEO_HEIGHT: usize = 16;
-// Blocks of the row for a burst's development: merged, then saved, before the pixel cam's.
-const DEVELOP_BLOCKS: usize = 2;
-// Blocks of the whole row.
+// The row's block for a burst's development, lit once it is merged, before the pixel cam's.
+const DEVELOP_BLOCKS: usize = 1;
+// Blocks of the whole row, one for each thing that happens to a photo.
 pub(crate) const ROW_BLOCKS: usize = DEVELOP_BLOCKS + magic::BLOCKS;
 
 pub(crate) struct Painting {
     pub(crate) drawing: Option<Progress>,
     pub(crate) development: Option<Development>,
     pub(crate) full_until: Option<u64>,
-    pub(crate) row_due: Option<u64>,
     pub(crate) stroke_count: usize,
     pub(crate) blocks: [Edge; ROW_BLOCKS],
     pub(crate) row: Edge,
@@ -40,7 +39,6 @@ impl Painting {
             drawing: None,
             development: None,
             full_until: None,
-            row_due: None,
             stroke_count: 0,
             blocks: [Edge::still(0.0); ROW_BLOCKS],
             row: Edge::still(0.0),
@@ -49,10 +47,10 @@ impl Painting {
     }
 
     // The row's lit blocks: the pixel cam's past the development's, or the development's alone while no photo is redrawn.
-    pub(crate) fn lit_blocks(&self, now_ns: u64) -> usize {
+    pub(crate) fn lit_blocks(&self) -> usize {
         match (self.drawing, self.development) {
-            (Some(drawing), _) => DEVELOP_BLOCKS + drawing.lit_blocks(now_ns),
-            (None, Some(Development::Finishing)) => 1,
+            (Some(drawing), _) => DEVELOP_BLOCKS + drawing.lit_blocks(),
+            (None, Some(Development::Finishing)) => DEVELOP_BLOCKS,
             (None, _) => 0,
         }
     }

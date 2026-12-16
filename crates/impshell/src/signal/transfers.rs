@@ -3,7 +3,7 @@ use crate::crypto::Library;
 use crate::log;
 use crate::net::web;
 use r1_funcore::domain::signal::state::State;
-use r1_funcore::signal::attachment::{Finish, Job, Step, Took, Transfer, to_finished_line};
+use r1_funcore::signal::attachment::{Finish, Job, Outcome, Step, Transfer, to_finished_line};
 
 // Carries a transfer out step by step, holding the network for it alone.
 fn carry(shared: &Shared, resources: &Resources, job: Job) -> (Job, Finish) {
@@ -21,20 +21,20 @@ fn carry(shared: &Shared, resources: &Resources, job: Job) -> (Job, Finish) {
             Step::Finished(finish) => return (job, finish),
             Step::Read(directory, name) => {
                 let file = resources.data.read(directory, name);
-                Took::Read(file.inspect_err(|e| log!("signal: an attachment is not read: {e}")).ok().flatten())
+                Outcome::Read(file.inspect_err(|e| log!("signal: an attachment is not read: {e}")).ok().flatten())
             }
             Step::Keep(directory, name, bytes) => {
                 let result = resources.data.put(directory, name, bytes);
                 if let Err(e) = &result {
                     log!("signal: an attachment is not kept: {e}");
                 }
-                Took::Kept(result.is_ok())
+                Outcome::Kept(result.is_ok())
             }
             Step::Ask(request) => match web::ask_request(&request, hold.down()) {
-                Ok((head, body)) => Took::Answered(head, body),
+                Ok((head, body)) => Outcome::Answered(head, body),
                 Err(e) => {
                     log!("signal: a transfer's request: {e}");
-                    Took::Broke
+                    Outcome::Broke
                 }
             },
         };

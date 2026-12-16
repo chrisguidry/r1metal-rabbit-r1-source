@@ -181,9 +181,9 @@ impl<H, O, W> State<H, O, W> {
     }
 
     /// Takes how the first check a hold made at `now_s` ended; returns the waiters to wake.
-    pub fn end_hold_check(&mut self, hold: &mut HoldCheck, is_set: bool, now_s: u64) -> Vec<W> {
-        hold.stage = HoldStage::Checked(is_set);
-        self.end_check(true, is_set, now_s)
+    pub fn end_hold_check(&mut self, hold: &mut HoldCheck, is_answered: bool, now_s: u64) -> Vec<W> {
+        hold.stage = HoldStage::Checked(is_answered);
+        self.end_check(true, is_answered, now_s)
     }
 
     /// The clock thread begins a check: true where it is the first since the start, which none made or makes, so that `end_check` ends that.
@@ -191,11 +191,11 @@ impl<H, O, W> State<H, O, W> {
         self.first.end_count() == 0 && self.first.take()
     }
 
-    /// A check ended at `now_s`, the first or not, the clocks set or not: the next is due a period later, or, where this one failed, after a wait that doubles from one failure to the next; returns the waiters of a first to wake.
-    pub fn end_check(&mut self, is_first: bool, is_set: bool, now_s: u64) -> Vec<W> {
-        self.retry_s = if is_set { 0 } else { (2 * self.retry_s).clamp(FIRST_RETRY_S, CHECK_PERIOD_S) };
-        self.check_due_s = now_s + if is_set { CHECK_PERIOD_S } else { self.retry_s };
-        if is_first { self.first.end((!is_set).then_some(())) } else { Vec::new() }
+    /// A check ended at `now_s`, the first or not, a server's time had or not: the next is due a period later, or, where this one failed, after a wait that doubles from one failure to the next; returns the waiters of a first to wake.
+    pub fn end_check(&mut self, is_first: bool, is_answered: bool, now_s: u64) -> Vec<W> {
+        self.retry_s = if is_answered { 0 } else { (2 * self.retry_s).clamp(FIRST_RETRY_S, CHECK_PERIOD_S) };
+        self.check_due_s = now_s + if is_answered { CHECK_PERIOD_S } else { self.retry_s };
+        if is_first { self.first.end((!is_answered).then_some(())) } else { Vec::new() }
     }
 
     pub fn take_report(&mut self) -> Report {
@@ -224,7 +224,7 @@ enum HoldStage {
     Begun,
     // Waits for the first check, an end count noted.
     Waiting(u64),
-    // Made the first check, the clocks set or not.
+    // Made the first check, a server's time had or not.
     Checked(bool),
 }
 
@@ -311,7 +311,7 @@ mod tests {
         assert_eq!(
             state.next_hold_step(&mut first, 11),
             HoldStep::Order(StayCheck::Locate),
-            "the clocks set, only the place is asked beside the stay"
+            "the check answered, only the place is asked beside the stay"
         );
         assert_eq!(state.next_hold_step(&mut second, 11), HoldStep::Done, "and nothing is due for the waiter");
         assert_eq!(state.next_hold_step(&mut third, 11 + CHECK_PERIOD_S), HoldStep::Order(StayCheck::Check));
@@ -353,9 +353,14 @@ mod tests {
         assert!(state.begin_check(), "the clock thread's check, nobody's yet, is the first");
         state.end_check(true, true, 20);
         assert_eq!(state.next_hold_step(&mut HoldCheck::new(false), 21), HoldStep::Done, "after it nobody waits");
+    }
+
+    #[test]
+    fn check_schedule() {
         assert_eq!(
             [next_check_s(0, 5), next_check_s(3_605, 3_604), next_check_s(3_605, 3_605)],
-            [Some(3_605), None, Some(7_205)]
+            [Some(3_605), None, Some(7_205)],
+            "a check due at its second or before moves a period past now, and none before it"
         );
     }
 }

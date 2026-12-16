@@ -42,7 +42,7 @@ const fn is_followed(action: Use) -> bool {
             | Destination::Debug,
         ) => false,
         Use::Chat | Use::Open(_) => true,
-        Use::Robot | Use::Forget => false,
+        Use::Forget => false,
     }
 }
 
@@ -54,10 +54,7 @@ impl Ui {
     }
 
     pub(super) fn does_rail_show(&self) -> bool {
-        let is_whole = matches!(
-            self.screen,
-            Some(Screen::Finder(_) | Screen::Roll(_) | Screen::Key | Screen::Safe | Screen::Ring | Screen::Incoming)
-        );
+        let is_whole = matches!(self.screen, Some(Screen::Finder(_) | Screen::Roll(_))) || self.open_window().is_some();
         let is_opening = matches!(self.screen, Some(Screen::Grid(_))) && self.rolls.grid.opening() > 0.0;
         self.look().has_rail && !is_whole && !is_opening && self.keys_up().is_none()
     }

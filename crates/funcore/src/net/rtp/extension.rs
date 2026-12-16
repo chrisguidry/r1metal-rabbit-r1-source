@@ -43,19 +43,10 @@ pub(super) struct Extensions<'a> {
     bytes: &'a [u8],
 }
 
-// The quarter turns clockwise a picture is to be turned by to be shown (the calling server's `VideoRotation`, rtp.rs).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Turn {
-    None,
-    Quarter,
-    Half,
-    ThreeQuarters,
-}
-
-// Coordination of video orientation (3GPP TS 26.114, 7.4.5).
+// Coordination of video orientation (3GPP TS 26.114, 7.4.5): the quarter turns clockwise, 0 to 3, a picture is to be turned by to be shown (the calling server's `VideoRotation`, rtp.rs), its flip and its camera.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Orientation {
-    pub(crate) turn: Turn,
+    pub(crate) quarters: u8,
     pub(crate) is_flipped: bool,
     pub(crate) is_back: bool,
 }
@@ -97,7 +88,7 @@ impl<'a> Extensions<'a> {
     }
 
     // The data of the first element of an identifier.
-    pub(crate) fn get(&self, id: u8) -> Option<&'a [u8]> {
+    pub(super) fn get(&self, id: u8) -> Option<&'a [u8]> {
         self.elements().find(|(found, _)| *found == id).map(|(_, data)| data)
     }
 
@@ -113,8 +104,11 @@ impl<'a> Extensions<'a> {
 
     pub(super) fn orientation(&self) -> Option<Orientation> {
         let [byte] = *<&[u8; 1]>::try_from(self.get(ORIENTATION)?).ok()?;
-        let turn = [Turn::None, Turn::Quarter, Turn::Half, Turn::ThreeQuarters][usize::from(byte & TURN_BITS)];
-        Some(Orientation { turn, is_flipped: byte & FLIP_BIT != 0, is_back: byte & CAMERA_BIT != 0 })
+        Some(Orientation {
+            quarters: byte & TURN_BITS,
+            is_flipped: byte & FLIP_BIT != 0,
+            is_back: byte & CAMERA_BIT != 0,
+        })
     }
 
     pub(super) fn audio_level(&self) -> Option<AudioLevel> {
@@ -168,7 +162,7 @@ impl Orientation {
     fn to_byte(self) -> u8 {
         let camera = if self.is_back { CAMERA_BIT } else { 0 };
         let flip = if self.is_flipped { FLIP_BIT } else { 0 };
-        camera | flip | self.turn as u8
+        camera | flip | self.quarters & TURN_BITS
     }
 }
 
@@ -278,7 +272,7 @@ mod tests {
         assert_eq!(extensions.transport_sequence(), Some(0x0B0C));
         assert_eq!(
             extensions.orientation(),
-            Some(Orientation { turn: Turn::Quarter, is_flipped: true, is_back: true }),
+            Some(Orientation { quarters: 1, is_flipped: true, is_back: true }),
             "C, F and R of 3GPP's byte"
         );
         assert_eq!(extensions.audio_level(), Some(AudioLevel { level: 127, is_voice: true }));
@@ -288,8 +282,21 @@ mod tests {
     }
 
     #[test]
+    fn turn_by_quarters() {
+        for quarters in 0..4 {
+            let orientation = Orientation { quarters, is_flipped: true, is_back: true };
+            assert_eq!(
+                orientation.to_byte(),
+                CAMERA_BIT | FLIP_BIT | quarters,
+                "the byte's low two bits are the quarter turns (3GPP TS 26.114, 7.4.5)"
+            );
+            assert_eq!(Extensions::new(ONE_BYTE, &[0x40, orientation.to_byte()]).orientation(), Some(orientation));
+        }
+    }
+
+    #[test]
     fn written_and_read_back() {
-        let orientation = Orientation { turn: Turn::ThreeQuarters, is_flipped: false, is_back: true };
+        let orientation = Orientation { quarters: 3, is_flipped: false, is_back: true };
         let level = AudioLevel { level: 30, is_voice: false };
         let small = [
             Element::TransportSequence(0xBEEF),

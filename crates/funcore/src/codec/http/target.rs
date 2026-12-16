@@ -1,7 +1,8 @@
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
-const PORT: u16 = 443;
+pub(crate) const PORT: u16 = 443;
 pub(crate) const SCHEME: &str = "https://";
 
 fn is_plain(text: &str) -> bool {
@@ -83,14 +84,14 @@ impl Target {
             return None;
         }
         if let Some(absolute) = Target::parse(location) {
-            return Some(absolute);
+            return Some(absolute.without_dots());
         }
         // A colon before the first separator names a scheme this code does not speak.
         if location[..location.find(['/', '?', '#']).unwrap_or(location.len())].contains(':') {
             return None;
         }
         if let Some(rest) = location.strip_prefix("//") {
-            return Target::parse(&format!("{SCHEME}{rest}"));
+            return Target::parse(&format!("{SCHEME}{rest}")).map(Target::without_dots);
         }
         let base = self.path.split_once('?').map_or(self.path.as_str(), |(path, _)| path);
         let path = if location.starts_with('/') {
@@ -100,7 +101,30 @@ impl Target {
         } else {
             format!("{}{location}", &base[..base.rfind('/').map_or(0, |at| at + 1)])
         };
-        Target::parse(&format!("{SCHEME}{}{path}", self.authority()))
+        Target::parse(&format!("{SCHEME}{}{path}", self.authority())).map(Target::without_dots)
+    }
+
+    // The target with the `.` and `..` segments of its path taken out (RFC 3986, 5.2.4), its question as it is.
+    fn without_dots(self) -> Target {
+        let (path, question) = self.path.find('?').map_or((self.path.as_str(), ""), |at| self.path.split_at(at));
+        let segments = path.split('/').skip(1);
+        let (last, mut kept) = (segments.clone().count().saturating_sub(1), Vec::new());
+        for (index, segment) in segments.enumerate() {
+            match segment {
+                "." => {}
+                ".." => drop(kept.pop()),
+                _ => {
+                    kept.push(segment);
+                    continue;
+                }
+            }
+            // A path that ends in a dot segment ends in the directory it names.
+            if index == last {
+                kept.push("");
+            }
+        }
+        let path = format!("/{}{question}", kept.join("/"));
+        Target { path, ..self }
     }
 }
 
@@ -191,6 +215,16 @@ mod tests {
                 " /go?to=https://example.net/x ",
                 "https://example.org:8080/go?to=https://example.net/x",
                 "an address inside a question is no address to go to",
+            ),
+            ("../x.html", "https://example.org:8080/x.html", "up from beside what was asked"),
+            ("./a/./b/../c", "https://example.org:8080/news/a/c", "segments that name this place and the one above"),
+            ("../../../x", "https://example.org:8080/x", "no further up than the root"),
+            ("/a/b/..", "https://example.org:8080/a/", "a path that ends on the way up ends in that directory"),
+            ("/a//b/.", "https://example.org:8080/a//b/", "an empty segment stays"),
+            (
+                "https://feeds.example.net/a/../all?x=../y",
+                "https://feeds.example.net/all?x=../y",
+                "a URL whole, its question as it is",
             ),
         ] {
             assert_eq!(url_of(&base, location).as_deref(), Some(url), "{reason}");

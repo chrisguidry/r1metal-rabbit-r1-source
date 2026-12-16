@@ -1,9 +1,10 @@
 //! A visit, step by step: what was asked resolved, the page fetched by the device where it can read it, and the model asked for what it cannot.
 
-use super::to_unread_line;
-use super::{Page, Reply, Request, parse, read_document, read_reply, to_input, to_page_input, to_read_line};
+use super::page::{Page, read_document, to_read_line, to_unread_line};
+use super::{Reply, Request, parse, read_reply, to_input, to_page_input};
 use crate::base::text::has_words;
 use crate::codec::http::Target;
+use crate::domain::voice::Phase;
 use crate::net::fetch::{Fetched, MAX_HOPS};
 use crate::openai::fault::Fault;
 use alloc::format;
@@ -30,6 +31,17 @@ pub enum Step<'a> {
     Fetch(&'a Target),
     Ask(&'a str),
     Done(Outcome),
+}
+
+impl Step<'_> {
+    /// What the screen tells the visit is at while the shell takes the step; none at its end.
+    pub const fn phase(&self) -> Option<Phase> {
+        match self {
+            Step::Fetch(_) => Some(Phase::Searching),
+            Step::Ask(_) => Some(Phase::Thinking),
+            Step::Done(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -90,22 +102,23 @@ impl Visit {
         }
     }
 
-    /// Takes what a fetch gave in `ms` milliseconds, or why it gave nothing: a page the device reads ends the visit, an asker sent on is fetched there, `MAX_HOPS` times at the most, and whatever else came has the model write the page. Returns the log line of a page read or not read.
-    pub fn take_fetched(&mut self, fetched: Result<Fetched, String>, ms: u128) -> Option<String> {
+    /// Takes what a fetch gave in `ms` milliseconds, or why it gave nothing, within the network held for it or the fault that left none: a page the device reads ends the visit, an asker sent on is fetched there, `MAX_HOPS` times at the most, whatever else came has the model write the page, and no network ends the visit with its fault. Returns the log line of a page read or not read.
+    pub fn take_fetched(&mut self, fetched: Result<Result<Fetched, String>, Fault>, ms: u128) -> Option<String> {
         let Stage::Fetch(target, hops) = &self.stage else { return None };
         let unread =
             |reason: &str| (Stage::Ask(to_page_input(&target.to_address()), true), Some(to_unread_line(&reason)));
         let (stage, line) = match fetched {
-            Ok(Fetched::Redirect(next)) if *hops < MAX_HOPS => (Stage::Fetch(next, hops + 1), None),
-            Ok(Fetched::Redirect(_)) => unread(SENT_ON),
-            Ok(Fetched::Document(bytes)) => match read_document(&String::from_utf8_lossy(&bytes), target) {
+            Err(fault) => (Stage::End(Outcome::Failed(fault)), None),
+            Ok(Ok(Fetched::Redirect(next))) if *hops < MAX_HOPS => (Stage::Fetch(next, hops + 1), None),
+            Ok(Ok(Fetched::Redirect(_))) => unread(SENT_ON),
+            Ok(Ok(Fetched::Document(bytes))) => match read_document(&String::from_utf8_lossy(&bytes), target) {
                 Some(page) => {
                     let line = to_read_line(&page, bytes.len(), ms);
                     (Stage::End(Outcome::Page(page)), Some(line))
                 }
                 None => unread(&format!("a document of {} bytes that holds no words", bytes.len())),
             },
-            Err(reason) => unread(&reason),
+            Ok(Err(reason)) => unread(&reason),
         };
         self.stage = stage;
         line
@@ -161,16 +174,17 @@ mod tests {
         Some(Outcome::Failed(Fault::Temporary(reason.into())))
     }
 
-    fn document(words: &str) -> Result<Fetched, String> {
-        Ok(Fetched::Document(format!("<main><p>{words}</p></main>").into_bytes()))
+    fn document(words: &str) -> Result<Result<Fetched, String>, Fault> {
+        Ok(Ok(Fetched::Document(format!("<main><p>{words}</p></main>").into_bytes())))
     }
 
     #[test]
     fn link_fetched_and_read() {
         let mut visit = visit("the first link");
+        assert_eq!(visit.step().phase(), Some(Phase::Searching), "the screen searches while the device fetches");
         assert_eq!(visit.step(), Step::Fetch(&Target::parse("https://news.example/one").unwrap()));
         let moved = Target::parse("https://www.news.example/one/").unwrap();
-        assert_eq!(visit.take_fetched(Ok(Fetched::Redirect(moved.clone())), 5), None);
+        assert_eq!(visit.take_fetched(Ok(Ok(Fetched::Redirect(moved.clone()))), 5), None);
         assert_eq!(visit.step(), Step::Fetch(&moved), "sent on, it is fetched there");
         assert_eq!(
             visit.take_fetched(document("The story."), 9).as_deref(),
@@ -187,7 +201,7 @@ mod tests {
     #[test]
     fn unread_page_is_the_models() {
         for (fetched, reason) in [
-            (Err(String::from("status 403")), "status 403"),
+            (Ok(Err(String::from("status 403"))), "status 403"),
             (document(""), "a document of 20 bytes that holds no words"),
         ] {
             let mut visit = visit("news.example/app");
@@ -199,17 +213,30 @@ mod tests {
         let mut sent_on = visit("1");
         for _ in 0..MAX_HOPS {
             let next = Target::parse("https://news.example/again").unwrap();
-            assert_eq!(sent_on.take_fetched(Ok(Fetched::Redirect(next)), 5), None);
+            assert_eq!(sent_on.take_fetched(Ok(Ok(Fetched::Redirect(next))), 5), None);
         }
         let next = Target::parse("https://news.example/again").unwrap();
-        assert_eq!(sent_on.take_fetched(Ok(Fetched::Redirect(next)), 5), Some(to_unread_line(&SENT_ON)));
+        assert_eq!(sent_on.take_fetched(Ok(Ok(Fetched::Redirect(next))), 5), Some(to_unread_line(&SENT_ON)));
         sent_on.take_reply(Ok("# Written\n\nBy the model.".into()));
         assert!(matches!(outcome(sent_on), Some(Outcome::Page(page)) if page.title == "Written"));
     }
 
     #[test]
+    fn no_network_ends_visit() {
+        let mut visit = visit("news.example/app");
+        let offline = Fault::Offline("no network is known".into());
+        assert_eq!(visit.take_fetched(Err(offline.clone()), 5), None, "no page was read or left unread");
+        assert_eq!(
+            outcome(visit),
+            Some(Outcome::Failed(offline)),
+            "the visit ends with the fault that left no network, and the model is not asked for the page"
+        );
+    }
+
+    #[test]
     fn asked_requests() {
         let mut named = visit("the guardian");
+        assert_eq!(named.step().phase(), Some(Phase::Thinking), "and thinks while the model takes its step");
         assert_eq!(
             asked(&mut named),
             "Request: the guardian\nThe address of the page that shows: https://news.example/\nThe page that shows:\n# News\n\nOne **\\[1]**\n"

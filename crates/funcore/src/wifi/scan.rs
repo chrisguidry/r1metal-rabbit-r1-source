@@ -2,7 +2,6 @@
 
 use crate::base::bytes::le16;
 use crate::base::bytes::le32;
-use crate::wifi::VENDOR;
 use crate::wifi::elements;
 use crate::wifi::netlink::Channel;
 use crate::wifi::netlink::Message;
@@ -11,9 +10,11 @@ use crate::wifi::netlink::find_attribute;
 use crate::wifi::netlink::interface_attributes;
 use crate::wifi::rsn;
 use crate::wifi::rsn::Akm;
+use crate::wifi::{TIMEOUT, VENDOR, time_left};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::time::Duration;
 
 pub const GET_SCAN: u8 = 32;
 pub const TRIGGER_SCAN: u8 = 33;
@@ -131,10 +132,11 @@ pub fn to_gave_way_line(ms: u128) -> String {
     format!("radio: the scan gave way to a new wish after {ms} ms")
 }
 
-/// The state of a scan that was asked for, by the kernel's messages since.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum State {
+// The state of a scan that was asked for, by the kernel's messages since.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum State {
     // Not yet answered: a scan that ends before the answer is an earlier one.
+    #[default]
     Asked,
     // Taken by the kernel: the next end of a scan is its own.
     Running,
@@ -157,8 +159,8 @@ pub enum Event {
 }
 
 impl State {
-    /// Takes a message off the socket that asked for the scan and hears of every scan's end.
-    pub fn update(&mut self, message: &Message) -> Event {
+    // Takes a message off the socket that asked for the scan and hears of every scan's end.
+    fn update(&mut self, message: &Message) -> Event {
         let end = message
             .command()
             .map(|(command, _)| command)
@@ -174,6 +176,29 @@ impl State {
         };
         *self = next;
         event
+    }
+}
+
+/// A scan that was asked for: its state by the kernel's messages, and when it was last asked, counted from its first asking.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Watch {
+    state: State,
+    asked_at: Duration,
+}
+
+impl Watch {
+    /// Takes a message off the socket that asked for the scan, `elapsed` after its first asking: a scan asked anew has the whole of `TIMEOUT` anew.
+    pub fn update(&mut self, message: &Message, elapsed: Duration) -> Event {
+        let event = self.state.update(message);
+        if event == Event::Retry {
+            self.asked_at = elapsed;
+        }
+        event
+    }
+
+    /// How long the kernel's next message is waited for `elapsed` after the first asking; none once the scan is late.
+    pub fn wait(&self, elapsed: Duration) -> Option<Duration> {
+        time_left(elapsed.saturating_sub(self.asked_at), TIMEOUT)
     }
 }
 
@@ -230,7 +255,7 @@ fn parse_network(result: &[u8]) -> Option<Network> {
         address: find_attribute(bss, BSS_BSSID)?.try_into().ok()?,
         frequency: le32(find_attribute(bss, BSS_FREQUENCY)?, 0)?,
         signal: le32(find_attribute(bss, BSS_SIGNAL_MBM)?, 0)? as i32 / MBM_PER_DBM,
-        name: rsn::find_element(ies, ELEMENT_SSID).map_or_else(Vec::new, |name| name[2..].to_vec()),
+        name: elements(ies).find(|element| element[0] == ELEMENT_SSID).map_or_else(Vec::new, |name| name[2..].to_vec()),
         security: parse_security(ies, capability),
         rsn: rsn::find_rsn(ies).unwrap_or_default(),
     })
@@ -471,6 +496,27 @@ pub(super) mod tests {
             (update(&mut State::Running, &answer(16)), update(&mut State::Busy, &answer(0))),
             (Event::Refused(16), Event::Nothing),
             "busy is an answer to the asking alone"
+        );
+    }
+
+    #[test]
+    fn scan_window() {
+        let (second, asked_again) = (Duration::from_secs(1), Duration::from_secs(4));
+        let end = request(21, 0, 0, NEW_SCAN_RESULTS, 1, &interface_attributes(30, &[]));
+        let update =
+            |watch: &mut Watch, datagram: &[u8], elapsed| watch.update(&messages(datagram).next().unwrap(), elapsed);
+        let mut watch = Watch::default();
+        assert_eq!(
+            [watch.wait(Duration::ZERO), watch.wait(TIMEOUT - second), watch.wait(TIMEOUT)],
+            [Some(TIMEOUT), Some(second), None],
+            "a scan is waited for `TIMEOUT` from its asking"
+        );
+        assert_eq!(update(&mut watch, &answer(7, -16), second), Event::Nothing, "refused while another runs");
+        assert_eq!(update(&mut watch, &end, asked_again), Event::Retry);
+        assert_eq!(
+            [watch.wait(TIMEOUT), watch.wait(asked_again + TIMEOUT)],
+            [Some(asked_again), None],
+            "asked anew, it has the whole of it anew"
         );
     }
 

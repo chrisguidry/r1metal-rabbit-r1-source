@@ -93,21 +93,24 @@ impl<T> JobHandle<T> {
     }
 }
 
-/// Runs every job on a thread named `name`; each result in order: an error if its thread did not start, none if it died.
+/// Runs every job on a thread named `name`; each result in order: an error if its thread did not start, one that says `died` if it died.
 pub fn run_all<'a, T: Send + 'a>(
     name: &str,
+    died: &str,
     jobs: impl IntoIterator<Item = impl FnOnce() -> T + Send + 'a>,
-) -> Vec<io::Result<Option<T>>> {
+) -> Vec<io::Result<T>> {
     thread::scope(|scope| {
         let threads: Vec<_> =
             jobs.into_iter().map(|job| thread::Builder::new().name(name.into()).spawn_scoped(scope, job)).collect();
-        threads.into_iter().map(|thread| thread.map(|handle| handle.join().ok())).collect()
+        let join = |handle: thread::ScopedJoinHandle<'_, T>| handle.join().map_err(|_| io::Error::other(died));
+        threads.into_iter().map(|thread| thread.and_then(join)).collect()
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync::tests::wait_until;
     use r1_funcore::hw::CORES;
 
     #[test]
@@ -115,21 +118,38 @@ mod tests {
         static POOL: ThreadPool = ThreadPool::new("test");
         let is_idle = || lock(&POOL.queue).has_idle();
         let first = POOL.run(|| thread::current().id()).unwrap().join();
-        while !is_idle() {
-            thread::yield_now();
-        }
+        wait_until(is_idle);
         assert_eq!(POOL.run(|| thread::current().id()).unwrap().join(), first, "the thread that sleeps takes the next");
         let (go, waiting) = mpsc::channel::<()>();
         let blocked = POOL.run(move || waiting.recv().is_ok()).unwrap();
         let second = POOL.run(|| 7).unwrap();
         assert!(second.join() == Some(7) && !blocked.is_finished(), "a job is done while another is at work");
         go.send(()).unwrap();
-        while !blocked.is_finished() {
-            thread::yield_now();
-        }
+    }
+
+    #[test]
+    fn job_results() {
+        static POOL: ThreadPool = ThreadPool::new("test");
+        let (go, waiting) = mpsc::channel::<()>();
+        let blocked = POOL.run(move || waiting.recv().is_ok()).unwrap();
+        go.send(()).unwrap();
+        wait_until(|| blocked.is_finished());
         assert_eq!(blocked.join(), Some(true), "what a job returned is kept once its end is seen");
         let failed = POOL.run(|| -> u32 { panic!("the job fails") }).unwrap();
         assert_eq!(failed.join(), None, "a job that died returned nothing");
+    }
+
+    #[test]
+    fn jobs_each_on_thread() {
+        let jobs: [Box<dyn FnOnce() -> Option<String> + Send>; 2] =
+            [Box::new(|| thread::current().name().map(String::from)), Box::new(|| panic!("the job fails"))];
+        let results: Vec<_> =
+            run_all("test", "it died", jobs).into_iter().map(|result| result.map_err(|e| e.to_string())).collect();
+        assert_eq!(
+            results,
+            [Ok(Some(String::from("test"))), Err(String::from("it died"))],
+            "each result in its job's place, on a thread of the name given, and one that died told by the words given"
+        );
     }
 
     fn core_count() -> libc::c_int {
@@ -150,9 +170,7 @@ mod tests {
         });
         let (thread, count, pinned) = started.join().unwrap().unwrap();
         assert_eq!((count, pinned.unwrap()), (free, 1), "a thread one core's thread started, then kept on one itself");
-        while !lock(&POOL.queue).has_idle() {
-            thread::yield_now();
-        }
+        wait_until(|| lock(&POOL.queue).has_idle());
         assert_eq!(
             POOL.run(|| (thread::current().id(), core_count())).unwrap().join(),
             Some((thread, free)),

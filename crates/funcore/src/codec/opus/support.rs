@@ -1,3 +1,5 @@
+extern crate std;
+
 use alloc::vec::Vec;
 
 // The packets of a file as `opus_demo` writes it: each behind its length and its encoder's final range, four bytes each, highest first.
@@ -31,6 +33,17 @@ pub(super) fn read_samples(bytes: &[u8]) -> Vec<i16> {
     let (samples, rest) = bytes.as_chunks::<2>();
     assert!(rest.is_empty(), "a file of whole samples");
     samples.iter().map(|sample| i16::from_le_bytes(*sample)).collect()
+}
+
+// How far a sound lies from another, the squares of their samples' differences summed.
+pub(super) fn distance(sound: &[i16], other: &[i16]) -> f64 {
+    sound.iter().zip(other).map(|(&one, &other)| (f64::from(one) - f64::from(other)).powi(2)).sum()
+}
+
+// The decibels of a reference above a sound's distance from it, over the samples both have.
+pub(super) fn agreement(sound: &[i16], reference: &[i16]) -> f64 {
+    let signal: f64 = reference.iter().take(sound.len()).map(|&sample| f64::from(sample).powi(2)).sum();
+    10.0 * (signal / distance(sound, reference).max(1.0)).log10()
 }
 
 #[test]

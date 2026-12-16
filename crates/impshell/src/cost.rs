@@ -1,16 +1,13 @@
 use crate::sync::Fetcher;
 use crate::{clock, log};
-use r1_funcore::base::time::Moment;
+
 use r1_funcore::domain::cost::{Figure, to_figures};
 use r1_funcore::openai::ledger::Ledger;
 use std::io;
 
 fn read_figures(read_ledger: &impl Fn() -> io::Result<Ledger>) -> Vec<Figure> {
     match read_ledger() {
-        Ok(ledger) => {
-            let now = Moment::from_seconds(clock::local());
-            to_figures(&ledger, now.year, now.month)
-        }
+        Ok(ledger) => to_figures(&ledger, clock::local()),
         Err(e) => {
             log!("cost: the book of what the services were paid: {e}");
             vec![Figure::unknown()]

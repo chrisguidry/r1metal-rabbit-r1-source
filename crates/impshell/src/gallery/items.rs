@@ -17,7 +17,7 @@ pub(super) fn delete(shared: &Shared, item: &Item, kind: Kind) -> io::Result<()>
     Ok(())
 }
 
-pub(super) fn list_items(data: Option<&Data>, kind: Kind) -> Vec<Item> {
+pub(super) fn list(data: Option<&Data>, kind: Kind) -> Vec<Item> {
     let (directory, extension) = location(kind);
     let Some(data) = data else {
         return Vec::new();
@@ -41,7 +41,7 @@ mod tests {
 
     #[test]
     fn no_partition_empty_roll_no_delete() {
-        assert_eq!(list_items(None, Kind::Photo), Vec::new());
+        assert_eq!(list(None, Kind::Photo), Vec::new());
         let photo = photos(&["20261010_100000_original.jpg".into(), "20261010_100000_pixel.jpg".into()], &[]);
         let shared = Shared::new(Data::unusable(), 1000).unwrap();
         assert!(

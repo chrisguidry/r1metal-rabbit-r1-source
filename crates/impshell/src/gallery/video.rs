@@ -5,6 +5,7 @@ use crate::media::recording::{SoundFile, VideoFile};
 use crate::media::vdec::Decoder;
 use crate::sound::{self, SoundStream};
 use crate::storage::Data;
+use crate::sync::Board;
 use crate::sys;
 use r1_funcore::base::pixel::PixelFormat;
 use r1_funcore::codec::h264::read::Sequence;
@@ -16,6 +17,7 @@ use r1_funcore::domain::gallery::items::Item;
 use r1_funcore::domain::gallery::player::{PlayStep, Player, VideoStep};
 use r1_funcore::domain::gallery::projection::{self, upright_size};
 use r1_funcore::domain::gallery::show::{SoundClock, due_ns, time_scale};
+use r1_funcore::domain::gallery::state::State;
 use r1_funcore::domain::gallery::stats::{self, PlayStats};
 use r1_funcore::domain::gallery::{Kind, Label, RollRequest, Room, Thumbnail};
 use r1_funcore::gfx::{Picture, bands};
@@ -33,6 +35,17 @@ fn unsupported_size(sequence: &Sequence) -> io::Error {
 
 fn projector(sequence: &Sequence, quarters: u8, format: PixelFormat, room: Room, pose: Pose) -> io::Result<Projector> {
     projection::screen_projector(sequence, quarters, format, room, pose).ok_or_else(|| unsupported_size(sequence))
+}
+
+// The sample due at the speaker, the card's pending samples ahead; the speaker's thread never waits for the board, so where another thread holds it the ask last read there stands.
+fn sound_place(board: Arc<Board<State>>, clock: SoundClock) -> impl FnMut(usize) -> Option<f64> + Send + 'static {
+    let mut ask = None;
+    move |pending| {
+        if let Some(state) = board.try_lock() {
+            ask = state.show.last_ask();
+        }
+        ask.map(|ask| clock.sample_at(ask, sys::monotonic_ns(), pending))
+    }
 }
 
 fn project(
@@ -118,14 +131,13 @@ impl<'a> Playback<'a> {
         // A file without a track of sound is no fault: it plays silent, with nothing to tell.
         let file = context.data.open(VIDEOS, name).and_then(SoundFile::open);
         let file = file.inspect_err(|e| log!("gallery: {name}: no sound: {e}")).ok().flatten()?;
-        let board = Arc::clone(&shared.board);
         let clock = SoundClock {
             scale: self.scale,
             ticks_per_second: self.video.movie.ticks_per_second,
             rate: file.track.sound.rate,
             refresh_ns: context.refresh_ns,
         };
-        let place = move |ahead: usize| board.lock().show.sound_place(&clock, sys::monotonic_ns(), ahead);
+        let place = sound_place(Arc::clone(&shared.board), clock);
         sound::play_along(file, place).inspect_err(|e| log!("gallery: {name}: no sound: {e}")).ok()
     }
 
@@ -401,5 +413,27 @@ mod tests {
             ((64, 2), 64, 128),
             "fewer lines than threads"
         );
+    }
+
+    #[test]
+    fn sound_place_without_wait() {
+        let board = Arc::new(Board::new(State::default()).unwrap());
+        let clock = SoundClock { scale: (1, 1), ticks_per_second: 1, rate: 1, refresh_ns: 1 };
+        let mut place = sound_place(Arc::clone(&board), clock);
+        assert_eq!(place(0), None, "nothing plays");
+        let mut state = board.lock();
+        state.show.play();
+        for number in 0..state.show.missing_count() as u32 {
+            state.show.add(word_picture(number), 5 + u64::from(number));
+        }
+        state.show.take_frame(&mut Picture::default(), clock.refresh_ns, (0, 0));
+        let due = state.show.last_ask().map(|ask| clock.sample_at(ask, u64::MAX, 0));
+        drop(state);
+        assert!(due.is_some() && place(0) == due, "by the ask the screen made, at most a refresh back");
+        let mut held = board.lock();
+        held.show.hold();
+        assert_eq!(place(0), due, "a board another holds leaves the ask last read standing, and nothing waits");
+        drop(held);
+        assert_eq!(place(0), None, "a clock stopped is read once the board is free");
     }
 }

@@ -1,24 +1,27 @@
 use super::apply::{DELETE_GRACE, DELETE_WINDOW};
-use super::contacts::{ListStatus, UNREGISTERED_AGE};
+use super::contacts::UNREGISTERED_AGE;
 use super::delivery::MAX_EARLY;
 use super::groups::SENDER_KEY_AGE;
 use super::identities::{ALTERNATE_FIRST, ALTERNATE_SECOND, DEFAULT, TRUST_DELAY, UNVERIFIED, VERIFIED};
+use super::listing::ListStatus;
 use super::outbox::{MAX_RETRY_COUNTS, RESEND_AGE, RETRY_LIMIT, SENT_AGE};
 use super::sealing::{DISABLED, ENABLED, UNKNOWN, UNRESTRICTED, access_key};
 use super::*;
 use crate::base::proto::Message;
 use crate::base::proto::Writer;
 use crate::signal::Crypto;
-use crate::signal::attachment::Attachment;
+use crate::signal::account::Notify;
+use crate::signal::attachment::support::pointed;
 use crate::signal::content::{
     self, ACCEPT, BLOCK, BLOCK_AND_DELETE, Content, DELETE, DecryptionError, DeleteForMe, Identifier, PniChange, Text,
 };
 use crate::signal::conversation::{Deleter, Entry, Status};
 use crate::signal::curve::{self, Pair};
 use crate::signal::errand::{Errand, Outcome, Step};
-use crate::signal::group::{self, Context, GroupUpdate};
+use crate::signal::group::{self, Context};
 use crate::signal::keys::{CHECK_PERIOD, KyberKey, MAX_CONFIRMED_AGE, RENEW_AGE};
 use crate::signal::message::{encode_key, encode_kyber};
+use crate::signal::placeholder::Placeholder;
 use crate::signal::sender_keys::tests::{distribution, seal};
 use crate::signal::session::{Bundle, ChainKey, Error, State};
 use crate::signal::storage::samples::contact_record;
@@ -69,7 +72,7 @@ impl Device {
     pub(crate) fn add_incoming(
         &mut self,
         from: ServiceId,
-        (body, placeholders): (&str, &[content::Placeholder]),
+        (body, placeholders): (&str, &[Placeholder]),
         timestamp: u64,
         now: u64,
     ) {
@@ -79,15 +82,7 @@ impl Device {
 
     // A JPEG of a contact's message, which the CDN holds under the key `k`, its digest `[digest; 32]`.
     pub(crate) fn add_incoming_photo(&mut self, from: ServiceId, (timestamp, digest): (u64, u8), now: u64) {
-        let pointer = Writer::new()
-            .text(2, "image/jpeg")
-            .bytes(3, &[3; 64])
-            .varint(4, 15)
-            .bytes(6, &[digest; 32])
-            .text(15, "k")
-            .finish();
-        let attachment = Attachment::read(&Message::parse(&pointer).expect("a pointer")).expect("an attachment");
-        let text = Text { timestamp, attachments: vec![attachment], ..Text::default() };
+        let text = Text { timestamp, attachments: vec![pointed("image/jpeg", 0, 15, digest)], ..Text::default() };
         self.apply(&Standin::default(), Content::Text(text), &Address { service: from, device: 1 }, now);
     }
 
@@ -140,9 +135,9 @@ impl Device {
         let group = self.group_mut(&peer).expect("the group");
         let revision = group.latest_revision();
         group.apply(if members.is_empty() {
-            GroupUpdate::Gone
+            group::Update::Gone
         } else {
-            GroupUpdate::State(group::State { revision, members: members.to_vec(), ..group::State::default() })
+            group::Update::State(group::State { revision, members: members.to_vec(), ..group::State::default() })
         });
         peer
     }
@@ -484,8 +479,8 @@ fn later_revision_waits() {
         terminated,
         ..group::State::default()
     };
-    let (events, drops) =
-        device.apply_group_updates(&crypto, vec![(group, GroupUpdate::State(state(&[own, ALICE], &[], false, false)))]);
+    let (events, drops) = device
+        .apply_group_updates(&crypto, vec![(group, group::Update::State(state(&[own, ALICE], &[], false, false)))]);
     assert_eq!(
         events,
         [Event::Arrived { peer: group, timestamp: 7, text: "Up?".into(), is_noticed: true }],
@@ -504,15 +499,14 @@ fn later_revision_waits() {
     );
     device.apply_group_updates(
         &crypto,
-        vec![(group, GroupUpdate::State(state(&[own, ALICE, BORIS], &[ALICE], true, false)))],
+        vec![(group, group::Update::State(state(&[own, ALICE, BORIS], &[ALICE], true, false)))],
     );
     assert_eq!(
         device.receive_content(&crypto, &content_of(9, "Me too", Some(2)), boris, (9, true, 0), 1_200, false).err(),
         Some(DropReason::NotMember),
         "where only administrators send"
     );
-    assert!(device.recipients(&group, 0).is_empty(), "where the owner is none either, nothing of the owner's goes");
-    device.apply_group_updates(&crypto, vec![(group, GroupUpdate::State(state(&[own, ALICE], &[], false, true)))]);
+    device.apply_group_updates(&crypto, vec![(group, group::Update::State(state(&[own, ALICE], &[], false, true)))]);
     device.owed_receipts.clear();
     device.group_mut(&group).unwrap().response = ACCEPT;
     assert_eq!(
@@ -521,8 +515,7 @@ fn later_revision_waits() {
         "to an ended group"
     );
     assert_eq!(device.owed_receipts, [(ALICE, group, 10)], "after its delivery receipt");
-    assert!(device.recipients(&group, 0).is_empty(), "and nothing of the owner's goes to an ended group");
-    device.apply_group_updates(&crypto, vec![(group, GroupUpdate::Gone)]);
+    device.apply_group_updates(&crypto, vec![(group, group::Update::Gone)]);
     assert_eq!(
         device.receive_content(&crypto, &content_of(11, "Hello?", Some(2)), alice, (11, false, 0), 1_400, false).err(),
         Some(DropReason::NotMember),
@@ -545,6 +538,21 @@ fn later_revision_waits() {
         Some(DropReason::Blocked),
         "from a blocked account"
     );
+}
+
+#[test]
+fn group_recipients() {
+    let crypto = Standin::default();
+    let mut device = Device::unkeyed();
+    let own = device.account.aci();
+    let group = device.add_group(&crypto, &[8; 32], &[own, ALICE, BORIS]);
+    let held = device.group_mut(&group).unwrap();
+    (held.announcements_only, held.admins) = (true, vec![ALICE]);
+    assert!(device.recipients(&group, 0).is_empty(), "where only administrators send and the owner is none, nothing");
+    device.group_mut(&group).unwrap().admins.push(own);
+    assert_eq!(device.recipients(&group, 0), [ALICE, BORIS], "where the owner is one, every member but the owner");
+    device.group_mut(&group).unwrap().terminated = true;
+    assert!(device.recipients(&group, 0).is_empty(), "and nothing of the owner's goes to an ended group");
 }
 
 #[test]
@@ -1309,14 +1317,16 @@ fn key_upkeep() {
     let crypto = Standin::default();
     let mut device = Device::keyed(&crypto, 0);
     assert_eq!((device.upkeep_due(CHECK_PERIOD - 1), device.upkeep_due(CHECK_PERIOD)), (vec![], vec![Identity::Aci]));
-    assert_eq!(device.renew_keys(&crypto, Identity::Aci, (10, 200), RENEW_AGE - 1), None, "nothing new");
+    assert_eq!(device.renew_keys(&crypto, Identity::Aci, (10, 200), RENEW_AGE - 1), Some(None), "nothing new");
     assert!(device.upkeep_due(RENEW_AGE - 2 + CHECK_PERIOD).is_empty(), "the check ended whole");
     let now = RENEW_AGE;
-    let (body, (signed, last_resort)) = device.renew_keys(&crypto, Identity::Aci, (201, 10), now).expect("an upload");
+    let (body, (signed, last_resort)) =
+        device.renew_keys(&crypto, Identity::Aci, (201, 10), now).flatten().expect("an upload");
     assert!(body.contains(r#""preKeys""#) && !body.contains(r#""pqPreKeys""#), "too many EC keys, Kyber's enough");
     assert!(signed.is_some() && last_resort.is_some(), "both a day and a half old");
     assert!(!device.keys_out_of_date(now), "the earlier keys confirmed still");
-    let (_, new_ids) = device.renew_keys(&crypto, Identity::Aci, (100, 100), now).expect("the upload not taken");
+    let (_, new_ids) =
+        device.renew_keys(&crypto, Identity::Aci, (100, 100), now).flatten().expect("the upload not taken");
     assert_ne!(new_ids.0, signed, "a key never confirmed is renewed anew");
     device.note_uploaded(Identity::Aci, new_ids, now + 1);
     assert_eq!(device.rings[&Identity::Aci].signed_keys[0].confirmed, Some(now + 1), "confirmed once taken");
@@ -1407,6 +1417,29 @@ fn delete_for_everyone() {
 }
 
 #[test]
+fn unknown_service_time() {
+    let crypto = Standin::default();
+    let mut device = Device::unkeyed();
+    let alice = Address { service: ALICE, device: 1 };
+    let delete = content_with_action(2_000, (17, Writer::new().varint(1, 1_000)), None);
+    device.receive_content(&crypto, &delete, alice, (2_000, true, 0), 2_000, false).unwrap();
+    assert_eq!(device.early_contents[0].server, 2_000, "a content the service told no time of is held at the R1's");
+    let late = 1_000 + DELETE_WINDOW + DELETE_GRACE + 1;
+    device.receive_content(&crypto, &content_of(1_000, "Oops", None), alice, (1_000, true, late), late, false).unwrap();
+    assert_eq!(
+        device.entries(&Peer::Contact(ALICE))[0].deleter,
+        Some(Deleter::Author),
+        "a deletion held so counts from when the R1 took it in, not from when its message came"
+    );
+    let kept = EarlyContent { content: delete, sender: alice, timestamp: 2_000, server: 0, at: 3_000 };
+    assert_eq!(
+        EarlyContent::read(&Message::parse(&kept.write().finish()).unwrap()).map(|early| early.server),
+        Some(3_000),
+        "and so does one kept without the service's time"
+    );
+}
+
+#[test]
 fn admin_delete() {
     let crypto = Standin::default();
     let mut device = Device::unkeyed();
@@ -1415,7 +1448,7 @@ fn admin_delete() {
     let state =
         group::State { revision: 2, members: vec![own, ALICE, BORIS], admins: vec![BORIS], ..group::State::default() };
     device.note_group_revision(&crypto, &[8; 32], 2);
-    device.apply_group_updates(&crypto, vec![(group, GroupUpdate::State(state))]);
+    device.apply_group_updates(&crypto, vec![(group, group::Update::State(state))]);
     let (alice, boris) = (Address { service: ALICE, device: 1 }, Address { service: BORIS, device: 1 });
     device
         .receive_content(&crypto, &content_of(1_000, "Up?", Some(2)), alice, (1_000, true, 1_000), 1_000, false)
@@ -1434,6 +1467,10 @@ fn admin_delete() {
     );
     device.receive_content(&crypto, &admin(&ALICE, 1_000, 1_300), boris, (1_300, true, 1_300), 1_300, false).unwrap();
     assert_eq!(device.entries(&group)[0].deleter, Some(Deleter::Admin), "the administrator does");
+    device.compose(&crypto, group, ("Mine", &[]), 1_400, false);
+    let stamp = device.entries(&group)[2].timestamp;
+    device.receive_content(&crypto, &admin(&own, stamp, 1_500), boris, (1_500, true, 1_500), 1_500, false).unwrap();
+    assert_eq!(device.entries(&group)[2].deleter, Some(Deleter::Admin), "the owner's too, named by the owner's id");
 }
 
 #[test]
@@ -1480,12 +1517,12 @@ fn owner_syncs() {
         admins: admins.to_vec(),
         ..group::State::default()
     };
-    device.apply_group_updates(&crypto, vec![(group, GroupUpdate::State(state(&[])))]);
+    device.apply_group_updates(&crypto, vec![(group, group::Update::State(state(&[])))]);
     let said = Text { timestamp: 4_000, body: "Up?".into(), group: Some(climbing(2)), ..Text::default() };
     device.apply(&crypto, Content::Text(said), &Address { service: ALICE, device: 1 }, 4_000);
     let admin_delete = || Content::SentAdminDelete { author: ALICE, target: 4_000, group: Some(climbing(2)) };
     assert_eq!(device.apply(&crypto, admin_delete(), &own, 4_100), None, "the owner is no administrator");
-    device.apply_group_updates(&crypto, vec![(group, GroupUpdate::State(state(&[own.service])))]);
+    device.apply_group_updates(&crypto, vec![(group, group::Update::State(state(&[own.service])))]);
     assert_eq!(device.apply(&crypto, admin_delete(), &own, 4_200), Some(Event::Changed(group)));
     assert_eq!(
         device.entries(&group)[0].deleter,
@@ -1684,9 +1721,9 @@ fn muted_notices() {
         quote: Some(content::Quote { timestamp: 9, author: own, text: "?".into() }),
         ..text_with_timer(3, 0, 1)
     };
-    device.account.listing.notify = (true, false, false);
+    device.account.listing.notify = Notify { mentions: true, replies: false, calls: false };
     assert!(!noticed(&mut device, reply, 5_000), "a reply is not where the owner says so");
-    device.account.listing.notify = (false, true, false);
+    device.account.listing.notify = Notify { mentions: false, replies: true, calls: false };
     assert!(!noticed(&mut device, Text { mentions: vec![mention], ..text_with_timer(4, 0, 1) }, 5_000));
     assert!(noticed(&mut device, text_with_timer(5, 0, 1), 10_000), "and all is once the muting ran out");
 }
@@ -1727,7 +1764,7 @@ fn list_state_merge() {
         pins: vec![Pin::Group([8; 32]), Pin::Contact(ALICE), Pin::Number("+15550000000".into())],
         keep_muted_archived: false,
         count_muted: true,
-        notify: (false, true, true),
+        notify: Notify { mentions: false, replies: true, calls: true },
     };
     device.merge_account(&crypto, account);
     let group = Peer::Group(group::id_of(&crypto, &[8; 32]));
@@ -1773,7 +1810,7 @@ fn conversation_kept_on_change() {
                 blocked: false,
                 whitelisted: true,
                 list_state: archived,
-                notify: (Some(true), None, None),
+                notify: Notify { mentions: Some(true), ..Notify::default() },
             },
         );
         let account = AccountRecord {
@@ -1784,7 +1821,7 @@ fn conversation_kept_on_change() {
             pins: vec![Pin::Group([8; 32]), Pin::Contact(ALICE)],
             keep_muted_archived: false,
             count_muted: false,
-            notify: (true, true, false),
+            notify: Notify { mentions: true, replies: true, calls: false },
         };
         device.merge_account(&crypto, account);
     };
@@ -1977,6 +2014,14 @@ fn delete_for_me() {
         (device.early_contents.len(), device.take_dropped()),
         (1, false),
         "a deletion held for a message that has not come takes nothing away as it is tried again, and nothing is swept"
+    );
+    device.compose(&crypto, peer, ("Mine", &[]), 2_000, false);
+    let stamp = device.entries(&peer)[1].timestamp;
+    let mine = Content::DeleteForMe(messages(vec![(Identifier::Service(own.service), stamp)]));
+    assert_eq!(
+        device.apply(&crypto, mine, &own, 2_100),
+        Some(Event::Changed(peer)),
+        "the owner's own, by the owner's id"
     );
 }
 

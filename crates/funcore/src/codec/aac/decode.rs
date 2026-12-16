@@ -348,24 +348,27 @@ fn read_scales(reader: &mut Reader, channel: &mut Channel, gain: i32) -> Result<
     Ok(())
 }
 
-// The pulses a pulse_data tells, each the line it adds to and its amplitude (Table 4.7).
-fn read_pulses(reader: &mut Reader, bands: &[u16]) -> Result<Vec<(usize, i32)>, Flaw> {
+// The pulses of a block, each the line it adds to and its amplitude, and how many of them there are.
+type Pulses = ([(usize, i32); MOST_PULSES as usize], usize);
+
+// The pulses a pulse_data tells (Table 4.7).
+fn read_pulses(reader: &mut Reader, bands: &[u16]) -> Result<Pulses, Flaw> {
     let count = reader.take(PULSE_COUNT_BITS)? as usize + 1;
     let first = reader.take(PULSE_BAND_BITS)? as usize;
     if first >= bands.len() - 1 {
         return Err(Flaw::Broken);
     }
     let mut line = usize::from(bands[first]);
-    (0..count)
-        .map(|_| {
-            line += reader.take(PULSE_OFFSET_BITS)? as usize;
-            let amplitude = reader.take(PULSE_AMPLITUDE_BITS)? as i32;
-            if line >= usize::from(bands[bands.len() - 1]) {
-                return Err(Flaw::Broken);
-            }
-            Ok((line, amplitude))
-        })
-        .collect()
+    let mut pulses = [(0, 0); MOST_PULSES as usize];
+    for pulse in &mut pulses[..count] {
+        line += reader.take(PULSE_OFFSET_BITS)? as usize;
+        let amplitude = reader.take(PULSE_AMPLITUDE_BITS)? as i32;
+        if line >= usize::from(bands[bands.len() - 1]) {
+            return Err(Flaw::Broken);
+        }
+        *pulse = (line, amplitude);
+    }
+    Ok((pulses, count))
 }
 
 // The filters a tns_data tells for every window of the block, designed (Table 4.48, 4.6.9.3).
@@ -456,13 +459,13 @@ fn read_channel(
     channel.tns = Tns::default();
     read_sections(reader, channel)?;
     read_scales(reader, channel, gain)?;
-    let pulses = if reader.bit()? != 0 {
+    let (pulses, count) = if reader.bit()? != 0 {
         if info.is_short() {
             return Err(Flaw::Broken);
         }
         read_pulses(reader, bands)?
     } else {
-        Vec::new()
+        Pulses::default()
     };
     if reader.bit()? != 0 {
         read_tns(reader, channel)?;
@@ -485,7 +488,7 @@ fn read_channel(
         }
         first += info.lengths[group];
     }
-    for &(line, amplitude) in &pulses {
+    for &(line, amplitude) in &pulses[..count] {
         let band = bands.partition_point(|&begin| usize::from(begin) <= line) - 1;
         if band < info.max_sfb && (1..=BOOKS).contains(&usize::from(channel.books[0][band])) {
             let quantized = &mut channel.quantized[line];
@@ -1321,8 +1324,10 @@ mod tests {
         let pulses = [(1, 1), (2, 2), (0, 6), (0, 5), (2, 4), (3, 5), (5, 4), (1, 5), (4, 4), (0, 1), (0, 1)];
         let mut fields = single_element(1, &[1, 0, 0, -1, 0, 0, 0, 0], 2, &pulses, 100);
         fields.push(END_FIELDS);
-        let mut decoder = Decoder::new();
-        assert_eq!(decoder.elements(&written(&fields)), Ok(()));
+        let (mut decoder, packet) = (Decoder::new(), written(&fields));
+        let before = allocations();
+        assert_eq!(decoder.elements(&packet), Ok(()));
+        assert_eq!(allocations(), before, "a packet with pulses is read into the decoder's own room");
         let lifted = |amount: f64| amount.powf(4.0 / 3.0) as f32;
         let expected = [lifted(3.0), 0.0, 0.0, -lifted(6.0), -lifted(4.0), 0.0, 0.0, 0.0];
         for (at, (&actual, &expected)) in decoder.channels[0].spectrum.iter().zip(&expected).enumerate() {

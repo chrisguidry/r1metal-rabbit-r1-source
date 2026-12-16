@@ -17,10 +17,6 @@ const TICK_REST_NS: u64 = 2_618_033_989;
 const TICK_TRAVEL_NS: u64 = 1_618_033_989;
 const CONNECTORS: [char; 7] = [',', ';', ':', '/', '+', '-', '&'];
 
-pub(super) fn cells(room: i32, font: &Font) -> usize {
-    (room / (font.width as i32).max(1)).max(0) as usize
-}
-
 pub(super) fn cut(text: &str, room: usize) -> &str {
     let Some(end) = glyph::overflow_at(text, room) else {
         return text;
@@ -243,7 +239,7 @@ pub(super) fn paint_lines(
     colour: Color,
 ) {
     let (body, small) = (&kit.ruler.body, kit.ruler.small());
-    let room = cells(width, body);
+    let room = body.cells(width);
     let max_lines = (height / small.max(1)).max(0) as usize;
     let count = sentence_count(text, room);
     let (mut line, mut y) = (0, top);
@@ -291,14 +287,14 @@ pub(super) fn draw_field(
 pub(super) fn draw_field_within(
     kit: &Kit<'_>,
     pen: &mut Pen<'_, '_>,
-    at: (i32, i32),
+    (font, at): (&Font, (i32, i32)),
     text: &str,
     room: i32,
     colour: Color,
     within: Rect,
 ) {
-    write_field(pen, (&kit.ruler.body, 1), at, text, (room, Some(within)), colour, |pen, room| {
-        draw_ticking(kit, pen, TextSize::Small, (room, within), text, colour);
+    write_field(pen, (font, 1), at, text, (room, Some(within)), colour, |pen, room| {
+        draw_ticking(kit, pen, TextSize::from_font(font, kit.ruler), (room, within), text, colour);
     });
 }
 

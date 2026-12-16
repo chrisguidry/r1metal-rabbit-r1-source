@@ -271,6 +271,14 @@ pub(crate) mod iterated {
     }
 }
 
+pub(crate) const fn gcd(one: u64, other: u64) -> u64 {
+    let (mut divisor, mut remainder) = (one, other);
+    while remainder != 0 {
+        (divisor, remainder) = (remainder, divisor % remainder);
+    }
+    divisor
+}
+
 pub(crate) const fn xorshift64(state: u64) -> u64 {
     let first = state ^ state << 13;
     let second = first ^ first >> 7;
@@ -487,6 +495,11 @@ mod tests {
             let scale: f64 = (0..count).map(|at| (f64::from(samples[at]) * f64::from(samples[at + 1])).abs()).sum();
             assert!((f64::from(whole) - exact).abs() <= scale * 1.0e-6, "{count} samples: {whole} for {exact}");
         }
+    }
+
+    #[test]
+    fn greatest_divisors() {
+        assert_eq!([gcd(44_100, 48_000), gcd(48_000, 44_100), gcd(7, 0), gcd(0, 9)], [300, 300, 7, 9]);
     }
 
     #[test]

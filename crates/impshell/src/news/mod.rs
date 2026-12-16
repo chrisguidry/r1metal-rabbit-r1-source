@@ -5,9 +5,9 @@ use crate::openai::Account;
 use crate::openai::write::{self, WorkPoller};
 use crate::power::alarm::Alarm;
 use crate::storage::Data;
-use crate::sync::Board;
-use crate::sys::{self, Epoll, Wake};
-use crate::wifi::radio::{NetworkDown, RadioGrant};
+use crate::sync::Mailbox;
+use crate::sys::{self, Epoll};
+use crate::wifi::radio::{self, NetworkDown};
 use crate::{log, pool};
 use r1_funcore::base::time::Moment;
 use r1_funcore::base::time::offset::to_local;
@@ -17,14 +17,15 @@ use r1_funcore::domain::news::silent::{self, Silent};
 use r1_funcore::domain::news::state::{EditionRequest, Report, State};
 use r1_funcore::domain::news::stories::{TopicStories, sources_line};
 use r1_funcore::domain::news::topics::{Topic, Topics};
-use r1_funcore::domain::news::{self, Edition, NO_PARTITION_LINE};
+use r1_funcore::domain::news::{self, Edition, NO_PARTITION_LINE, fetch};
 use r1_funcore::domain::paper::names;
 use r1_funcore::domain::paper::pages::to_pages;
 use r1_funcore::domain::paper::sheet::{self, Subject};
 use r1_funcore::gfx::palette::Roles;
 use r1_funcore::hw::power::alarm::Reason;
+use r1_funcore::openai::background::{Poll, Text, WorkStatus};
 use r1_funcore::openai::fault::Fault;
-use r1_funcore::openai::summary::{Poll, Summary, WorkStatus};
+use std::convert::identity;
 use std::io;
 use std::os::fd::RawFd;
 use std::sync::Arc;
@@ -34,8 +35,7 @@ const ALARM: u64 = 0;
 const NUDGE: u64 = 1;
 
 struct Shared {
-    board: Board<State>,
-    nudge: Wake,
+    mailbox: Mailbox<State>,
     data: Data,
     account: Account,
 }
@@ -69,15 +69,15 @@ fn arm(alarm: &Alarm, (offset, edition): (i16, Edition), look: Option<u64>) -> O
 
 impl Shared {
     fn read_pending<R>(&self, read: impl FnMut(&Rundowns) -> R) -> R {
-        self.board.read_loan(|state| &state.pending, read)
+        self.mailbox.board.read_loan(|state| &state.pending, read)
     }
 
     fn change_pending<R>(&self, change: impl FnOnce(&mut Rundowns) -> R) -> R {
-        self.board.change_loan(|state| &mut state.pending, change)
+        self.mailbox.board.change_loan(|state| &mut state.pending, change)
     }
 
     fn topics(&self) -> Topics {
-        self.board.lock().topics()
+        self.mailbox.board.lock().topics()
     }
 
     fn missing(&self, now: u64, edition: Edition, is_forced: bool) -> io::Result<Vec<Topic>> {
@@ -99,8 +99,8 @@ impl Shared {
         }
         match self.data.text(news::STATE_DIR, silent::FILE) {
             Ok(Some(text)) => {
-                self.board.lock().set_silent(Silent::parse(&text));
-                self.board.raise();
+                self.mailbox.board.lock().set_silent(Silent::parse(&text));
+                self.mailbox.board.raise();
             }
             Ok(None) => {}
             Err(e) => log!("news: the feeds that gave no story cannot be read: {e}"),
@@ -110,10 +110,10 @@ impl Shared {
     // Keeps the feeds a gathering found silent, where that is news, and tells the screens.
     fn note_silent(&self, topics: &[Topic], stories: &[TopicStories]) {
         let found = topics.iter().zip(stories).map(|(topic, stories)| (topic.name.as_str(), &stories.silent[..]));
-        let Some(text) = self.board.lock().note_silent(found) else {
+        let Some(text) = self.mailbox.board.lock().note_silent(found) else {
             return;
         };
-        self.board.raise();
+        self.mailbox.board.raise();
         if let Err(e) = self.data.put(news::STATE_DIR, silent::FILE, text.as_bytes()) {
             log!("news: the feeds that gave no story cannot be kept: {e}");
         }
@@ -146,44 +146,39 @@ impl Shared {
     }
 
     fn begin(&self) {
-        self.board.lock().begin();
-        self.board.raise();
-        self.board.wait(|state| state.has_radio().then_some(()));
+        let board = &self.mailbox.board;
+        board.lock().begin();
+        board.raise();
+        board.wait(|state| state.has_radio().then_some(()));
     }
 
     fn set_stage(&self, gathering_day: Option<&str>, writing_day: Option<&str>) {
-        let mut state = self.board.lock();
+        let board = &self.mailbox.board;
+        let mut state = board.lock();
         (state.gathering_day, state.writing_day) = (gathering_day.map(String::from), writing_day.map(String::from));
         drop(state);
-        self.board.raise();
+        board.raise();
     }
 
     fn note_written(&self) {
-        self.board.lock().report.has_changed = true;
-        self.board.raise();
+        self.mailbox.board.lock().report.has_changed = true;
+        self.mailbox.board.raise();
     }
 
     fn end(&self, result: &EditionResult, writing_day: Option<String>) {
-        self.board.lock().end(result, writing_day);
-        self.board.raise();
+        self.mailbox.board.lock().end(result, writing_day);
+        self.mailbox.board.raise();
     }
 
-    fn write_rundown(
-        &self,
-        day: &str,
-        topic: &str,
-        sources: &str,
-        summary: &Summary,
-        offset: i16,
-    ) -> Result<(), Fault> {
+    fn write_rundown(&self, day: &str, topic: &str, sources: &str, text: &Text, offset: i16) -> Result<(), Fault> {
         let subject = Subject::Rundown(day, topic, sources);
         let (place, created) = (names::edition_folder(day), Some((to_local(sys::realtime_seconds(), offset), offset)));
-        let file = sheet::to_summary_file(subject, &summary.text, summary.usage.model);
+        let file = sheet::to_summary_file(subject, &text.text, text.usage.model);
         // The Markdown first, as soon as the answer is read: it is what was paid for, and what says the rundown is made.
         self.data.put(&place, &names::rundown_file(day, topic), file.as_bytes())?;
         self.note_written();
-        let roles = self.board.lock().roles;
-        let pages = to_pages(subject, &summary.text, created, &roles);
+        let roles = self.mailbox.board.lock().roles;
+        let pages = to_pages(subject, &text.text, created, &roles);
         let result = self.data.put(&place, &names::rundown_pages_file(day, topic), &pages);
         if let Err(e) = result {
             log!("news: the day's {topic} is kept as Markdown, its pages are not: {e}");
@@ -203,10 +198,11 @@ impl Shared {
         let today = Moment::from_seconds(now);
         let (day, sources, name) = (today.to_compact_date(), sources_line(&report), topic.name.as_str());
         let start = Instant::now();
-        let asked = (name, topic.task());
-        let work_status = write::ask_rundown(&self.account, down, (asked.0, &asked.1), &today.to_iso_date(), &report)?;
-        let summary = match work_status {
-            WorkStatus::Done(summary) => summary,
+        let work_status = write::ask_rundown(&self.account, down, (name, &report), |thinking| {
+            topic.to_request(thinking, &today.to_iso_date(), &report)
+        })?;
+        let text = match work_status {
+            WorkStatus::Done(text) => text,
             WorkStatus::Pending(work, _) => {
                 // The work's name goes on the partition first: no end of the stay, or of the app, has it asked for twice.
                 self.add_pending(Rundown::new(name, work, sys::realtime_seconds(), day, sources));
@@ -214,8 +210,8 @@ impl Shared {
                 return Ok(Outcome::Pending);
             }
         };
-        write::log_rundown(name, &summary, start.elapsed());
-        self.write_rundown(&day, name, sources, &summary, offset)?;
+        write::log_rundown(name, &text, start.elapsed());
+        self.write_rundown(&day, name, sources, &text, offset)?;
         Ok(Outcome::Kept)
     }
 
@@ -238,12 +234,12 @@ impl Shared {
             };
             let now = sys::realtime_seconds();
             match remaining.take_look(entry.clone(), poll, now) {
-                Seen::Written(summary) => {
-                    write::log_rundown(name, &summary, entry.elapsed(now));
-                    match self.write_rundown(&entry.day, name, &entry.sources, &summary, offset) {
+                Seen::Written(text) => {
+                    write::log_rundown(name, &text, entry.elapsed(now));
+                    match self.write_rundown(&entry.day, name, &entry.sources, &text, offset) {
                         Ok(()) => result.add(&Ok(Outcome::Kept)),
                         Err(fault) => {
-                            log!("news: the day's {name} is not kept: {fault}");
+                            log!("{}", rundowns::to_unwritten_line(name, &fault));
                             result.add_fault(&fault);
                         }
                     }
@@ -295,21 +291,22 @@ impl Shared {
     fn ask(&self, topics: &[Topic], (now, offset): (u64, i16), down: &NetworkDown) -> Vec<TopicOutcome> {
         let day = Moment::from_seconds(now).to_compact_date();
         self.set_stage(Some(&day), None);
-        let stories = gather::gather(topics, down);
+        let stories = gather::stories(topics, down);
         self.note_silent(topics, &stories);
         self.set_stage(None, Some(&day));
-        let jobs = topics
-            .iter()
-            .zip(&stories)
-            .map(|(topic, stories)| move || self.make_rundown(topic, now, offset, stories, down));
-        let lost_thread = || Err(Fault::Temporary("the thread that had it written died".into()));
+        // The rundowns in turns of as many as funcore has at once, as their feeds are read (`gather::fetch_all`).
+        let turns = topics.chunks(fetch::most_at_once()).zip(stories.chunks(fetch::most_at_once()));
+        let results = turns.flat_map(|(topics, stories)| {
+            let jobs = topics
+                .iter()
+                .zip(stories)
+                .map(|(topic, stories)| move || self.make_rundown(topic, now, offset, stories, down));
+            pool::run_all("rundown", "the thread that had it written died", jobs)
+        });
         topics
             .iter()
-            .zip(pool::run_all("rundown", jobs))
-            .map(|(topic, result)| {
-                let outcome = result.map_err(Fault::from).and_then(|outcome| outcome.unwrap_or_else(lost_thread));
-                (topic.name.clone(), outcome)
-            })
+            .zip(results)
+            .map(|(topic, result)| (topic.name.clone(), result.map_err(Fault::from).and_then(identity)))
             .collect()
     }
 
@@ -363,7 +360,7 @@ fn work(shared: &Shared, alarm: &Alarm, epoll: &mut Epoll) {
     // An edition that was due while the device was off is made when it starts.
     let mut schedule = Schedule::default();
     loop {
-        let request = shared.board.lock().take_request();
+        let request = shared.mailbox.take(State::take_request);
         schedule.begin_pass(request.filter(|_| has_partition), sys::realtime_seconds());
         loop {
             match schedule.next_step() {
@@ -383,7 +380,6 @@ fn work(shared: &Shared, alarm: &Alarm, epoll: &mut Epoll) {
             return log!("news: waiting: {e}");
         }
         alarm.acknowledge();
-        shared.nudge.clear();
     }
 }
 
@@ -396,72 +392,65 @@ impl Editor {
     /// Starts the thread and its alarm, with editions on `data` and the model services through `account`.
     pub fn start(data: Data, account: Account) -> io::Result<Editor> {
         let alarm = Alarm::new(Reason::DailyNews)?;
-        let shared = Arc::new(Shared { board: Board::new(State::default())?, nudge: Wake::new()?, data, account });
+        let shared = Arc::new(Shared { mailbox: Mailbox::new(State::default())?, data, account });
         let mut epoll = Epoll::new()?;
         epoll.add_wakeup(alarm.fd(), ALARM)?;
-        epoll.add(shared.nudge.fd(), NUDGE)?;
+        epoll.add(shared.mailbox.nudge_fd(), NUDGE)?;
         let worker = Arc::clone(&shared);
         sys::spawn_background("news", move || {
             work(&worker, &alarm, &mut epoll);
-            worker.board.lock().end_thread();
-            worker.board.raise();
+            worker.mailbox.board.lock().end_thread();
+            worker.mailbox.board.raise();
         })?;
         Ok(Editor { shared })
     }
 
     /// Readable when the making of an edition begins, moves on or ends.
     pub fn fd(&self) -> RawFd {
-        self.shared.board.fd()
+        self.shared.mailbox.board.fd()
     }
 
     /// Sets the screen clock's lead on UTC in minutes and the edition the owner set, which set an edition's hour; none is made before they are known.
     pub fn set_schedule(&self, schedule: Option<(i16, Edition)>) {
-        if self.shared.board.lock().set_schedule(schedule) {
-            self.shared.nudge.raise();
-        }
+        self.shared.mailbox.tell(|state| state.set_schedule(schedule));
     }
 
     /// Sets the rundowns the owner keeps, which an edition makes; none is made before they are known.
     pub fn set_topics(&self, topics: Topics) {
-        if self.shared.board.lock().set_topics(topics) {
-            self.shared.nudge.raise();
-        }
+        self.shared.mailbox.tell(|state| state.set_topics(topics));
     }
 
     /// Sets the colours of an edition's pages.
     pub fn set_roles(&self, roles: Roles) {
-        self.shared.board.lock().roles = roles;
+        self.shared.mailbox.board.lock().roles = roles;
     }
 
     /// Sets whether a news screen shows; one that opens retries an edition that is due and lacks something.
     pub fn want(&self, is_wanted: bool) {
-        if self.shared.board.lock().set_wanted(is_wanted) {
-            self.shared.nudge.raise();
-        }
+        self.shared.mailbox.tell(|state| state.set_wanted(is_wanted));
     }
 
     /// Has the day's edition made anew, whatever the hour and the files: the console's order.
     pub fn make_edition(&self) {
-        if self.shared.board.lock().force() {
-            self.shared.nudge.raise();
-        }
+        self.shared.mailbox.tell(State::force);
     }
 
     /// True while there is no edition to make, so neither a sleep nor the radio's rest waits for one.
     pub fn is_off(&self) -> bool {
-        self.shared.board.lock().is_off()
+        self.shared.mailbox.board.lock().is_off()
     }
 
     /// Hands the thread the radio's grant for the edition it has to make.
-    pub fn grant_radio(&self, _: &RadioGrant) {
-        if self.shared.board.lock().grant_radio() {
-            self.shared.board.notify();
+    pub fn grant_radio(&self, _: &radio::Grant) {
+        let board = &self.shared.mailbox.board;
+        if board.lock().grant_radio() {
+            board.notify();
         }
     }
 
     /// Takes the report for the main loop.
     pub fn latest(&self) -> Report {
-        self.shared.board.take(State::take_report)
+        self.shared.mailbox.board.take(State::take_report)
     }
 }
 
@@ -483,7 +472,7 @@ mod tests {
         (editor, radio, epoll)
     }
 
-    fn next_report(editor: &Editor, epoll: &mut Epoll, grant: &RadioGrant) -> Report {
+    fn next_report(editor: &Editor, epoll: &mut Epoll, grant: &radio::Grant) -> Report {
         assert_eq!(epoll.wait(Some(Duration::from_secs(10))).unwrap(), vec![7], "the thread tells of what it does");
         let report = editor.latest();
         editor.grant_radio(grant);
@@ -496,7 +485,7 @@ mod tests {
         let grant = radio.set_resting(false).expect("awake the radio does not rest");
         assert!(editor.is_off() && editor.latest() == Report::default());
         editor.grant_radio(&grant);
-        assert!(!editor.shared.board.lock().has_radio(), "leave nobody asked for is none");
+        assert!(!editor.shared.mailbox.board.lock().has_radio(), "leave nobody asked for is none");
         let shared = Arc::clone(&editor.shared);
         let thread = thread::spawn(move || {
             shared.begin();
@@ -516,7 +505,7 @@ mod tests {
             (true, Report { has_changed: true, kept_count: 1, ..Report::default() }, Report::default()),
             "made: a file was written and a rundown kept, told once, and the device may sleep again"
         );
-        assert!(!editor.shared.board.lock().has_radio(), "the leave was for that one making");
+        assert!(!editor.shared.mailbox.board.lock().has_radio(), "the leave was for that one making");
     }
 
     fn request(is_forced: bool, is_asked: bool) -> EditionRequest {

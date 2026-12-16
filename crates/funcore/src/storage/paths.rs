@@ -1,7 +1,7 @@
 //! Paths inside the data partition.
 
-use super::safe::{KEY_FILES, Kind};
-use super::{PRIVATE, RESTORE};
+use super::safe::KEY_FILES;
+use super::{Kind, PRIVATE, RESTORE};
 use crate::base::file_names::{has_extension, is_plain};
 use alloc::format;
 use alloc::string::String;
@@ -75,9 +75,19 @@ pub fn new_name(name: &str) -> String {
     format!("{name}{NEW_SUFFIX}")
 }
 
+// The name of the file a name of `new_name`'s form is to replace; none for any other name.
+pub(crate) fn whole_name(name: &str) -> Option<&str> {
+    name.strip_suffix(NEW_SUFFIX)
+}
+
 // True for a name of `new_name`'s form.
 pub(crate) fn is_half_written(name: &str) -> bool {
-    name.ends_with(NEW_SUFFIX)
+    whole_name(name).is_some()
+}
+
+/// The directory a restore's files are staged in until a commit confirms them, from the partition's root.
+pub fn staging() -> String {
+    new_name(RESTORE)
 }
 
 /// What a listing of a directory holds.
@@ -107,7 +117,7 @@ impl Listed<'_> {
 /// True for an entry a USB host is shown: all but the private directory, the safe's key files, written or half written, and a restore's files, staged or confirmed, at the root.
 pub fn is_shown_to_hosts(name: &str, is_at_root: bool) -> bool {
     let is_key_file = KEY_FILES.iter().any(|file| name == *file || name == new_name(file));
-    !is_at_root || name != PRIVATE && !is_key_file && name != RESTORE && name != new_name(RESTORE)
+    !is_at_root || name != PRIVATE && !is_key_file && name != RESTORE && name != staging()
 }
 
 #[cfg(test)]
@@ -153,6 +163,7 @@ mod tests {
             (new_name("gauge"), is_half_written("gauge.new"), is_half_written("gauge")),
             ("gauge.new".into(), true, false)
         );
+        assert_eq!((whole_name("gauge.new"), whole_name("gauge")), (Some("gauge"), None));
         assert!(
             !is_shown_to_hosts(PRIVATE, true) && is_shown_to_hosts(PRIVATE, false) && is_shown_to_hosts(PICTURES, true)
         );

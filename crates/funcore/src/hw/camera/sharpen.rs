@@ -1,6 +1,6 @@
 //! A photo's luma sharpened by three unsharp masks of growing reach, each only where its detail stands above the photo's noise (IPOL's HDR+ finishing).
 
-use crate::base::sampling::{filter_down, filter_row, reflect_101};
+use crate::base::sampling::{filter_down, filter_row, gaussian, reflect_101};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -20,15 +20,9 @@ const NOISE_DEVIATIONS: f32 = 3.0;
 const HAAR_STEPS: usize = 4 * u8::MAX as usize + 1;
 
 fn kernel(deviation: f64) -> Vec<u32> {
-    let reach = (REACH_DEVIATIONS * deviation + 0.5) as i64;
-    let raw: Vec<f64> = (-reach..=reach)
-        .map(|at| {
-            crate::base::math::power_f64(core::f64::consts::E, -((at * at) as f64) / (2.0 * deviation * deviation))
-        })
-        .collect();
-    let total: f64 = raw.iter().sum();
     let unit = f64::from(1u32 << WEIGHT_BITS);
-    let mut weights: Vec<u32> = raw.iter().map(|weight| (weight / total * unit + 0.5) as u32).collect();
+    let mut weights: Vec<u32> =
+        gaussian(deviation, REACH_DEVIATIONS).iter().map(|weight| (weight * unit + 0.5) as u32).collect();
     // What rounding took or gave goes to the middle, so that a flat picture stays flat.
     let middle = weights.len() / 2;
     let sum: u32 = weights.iter().sum();

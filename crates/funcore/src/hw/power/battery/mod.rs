@@ -3,9 +3,8 @@
 use crate::base::lines::numbers;
 use crate::base::lines::value;
 use crate::base::text::to_tenths;
-use crate::base::time::MILLIS_PER_SECOND;
+use crate::base::time::MILLIS_PER_MINUTE;
 use crate::base::time::NANOS_PER_MS;
-use crate::base::time::SECONDS_PER_MINUTE;
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
@@ -17,6 +16,7 @@ use core::time::Duration;
 mod meter;
 #[cfg(test)]
 pub(super) mod tests;
+pub mod usage;
 
 pub use meter::{Actions, Cell, Meter, Reading, Recall, Record, Report, Shutdown, State, Step, Supply, Switch};
 
@@ -25,7 +25,7 @@ pub const DIRECTORY: &str = ".r1metal/battery";
 /// The gauge's file in that directory.
 pub const FILE: &str = "gauge";
 const LEVEL_SCALE: i64 = 1_000_000;
-pub(super) const PERCENT: i64 = 100;
+const PERCENT: i64 = 100;
 const CUTOFF_MV: i32 = 3400;
 const CUTOFF_WINDOW: usize = 10;
 const SAMPLE_PERIOD: Duration = Duration::from_secs(1);
@@ -37,7 +37,6 @@ const EMPTY_LEVEL: f64 = 0.5 / PERCENT as f64;
 const ASSUMED_CAPACITY: f64 = 5_000.0;
 const CAPACITIES: RangeInclusive<f64> = 1000.0..=30_000.0;
 const MAX_RUNS: f64 = 4.0;
-const MINUTE_MS: u64 = SECONDS_PER_MINUTE * MILLIS_PER_SECOND;
 const TAPER_MINUTES: usize = 10;
 const CHARGER_MV: f64 = 4350.0;
 const RISE_MV: f64 = 2.0;
@@ -144,7 +143,7 @@ pub struct Sample {
 }
 
 impl Sample {
-    pub(super) const fn at_ms(&self) -> u64 {
+    const fn at_ms(&self) -> u64 {
         self.at_ns / NANOS_PER_MS
     }
 
@@ -218,7 +217,7 @@ impl Taper {
     }
 
     fn add_sample(&mut self, sample: &Sample) -> Option<End> {
-        let index = sample.at_ms().saturating_sub(self.start_ms) / MINUTE_MS;
+        let index = sample.at_ms().saturating_sub(self.start_ms) / MILLIS_PER_MINUTE;
         let (at, current, voltage, count) = self.minute;
         let end = if index != at && count > 0.0 {
             self.minute = (index, 0.0, 0.0, 0.0);

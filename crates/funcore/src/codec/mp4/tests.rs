@@ -350,6 +350,12 @@ fn fixed_size_bounds_count() {
     put(&mut greedy, b"stsz", 2, u32::MAX);
     put(&mut greedy, b"stsc", 3, u32::MAX);
     assert_eq!(samples(&greedy, 5150), Ok(103), "an index that names billions of samples takes memory for 103");
+    put(&mut greedy, b"stsz", 1, 1);
+    assert_eq!(
+        samples(&greedy, 5150),
+        Ok(1287),
+        "and one of samples of a byte each for no more than a table of their sizes would name in the file's bytes"
+    );
     let mut unbounded = foreign_index(b"avc1", &[], &[1000, 5000]);
     put(&mut unbounded, b"stsz", 2, u32::MAX);
     assert_eq!(
@@ -459,6 +465,19 @@ fn sample_units() {
     assert_eq!(units(&[], 4).count(), 0);
 }
 
+#[test]
+fn units_behind_lengths() {
+    let mut sample = vec![0xEE];
+    assert_eq!(pack(&[0, 0, 0, 1, 0x41, 0x9A, 0, 0, 1, 0x06, 5, 0x80, 0], &mut sample), 2);
+    assert_eq!(sample, [0xEE, 0, 0, 0, 2, 0x41, 0x9A, 0, 0, 0, 3, 0x06, 5, 0x80]);
+    assert_eq!(
+        units(&sample[1..], 4).collect::<Vec<_>>(),
+        [&[0x41, 0x9A][..], &[0x06, 5, 0x80]],
+        "and read back by the lengths the index tells of"
+    );
+    assert_eq!(pack(&[0, 0, 1, 0, 0, 1], &mut sample), 0, "empty units are left out");
+}
+
 fn sound() -> Sound {
     Sound { rate: 48_000, frame: 1024, channels: 1, configuration: vec![0x11, 0x88], lead: 1024 }
 }
@@ -469,7 +488,7 @@ fn tracks(index: &[u8]) -> Vec<&[u8]> {
 
 #[test]
 fn sound_file() {
-    let (mut writer, head) = Content::Sound(sound(), 1_791_500_000).begin();
+    let (mut writer, head) = Content::Sound { sound: sound(), creation_time: 1_791_500_000 }.begin();
     assert_eq!((head.len(), &head[8..12], &head[16..28]), (44, &b"M4A "[..], &b"M4A mp42isom"[..]));
     (0..70).for_each(|_| writer.add_packet(100));
     assert_eq!((writer.packet_count(), writer.sample_count(), writer.length(), writer.ticks()), (70, 0, 44 + 7000, 0));
@@ -517,7 +536,7 @@ fn sound_file() {
 
 #[test]
 fn sound_round_trip() {
-    let (mut writer, _) = Content::Sound(sound(), 0).begin();
+    let (mut writer, _) = Content::Sound { sound: sound(), creation_time: 0 }.begin();
     (0..40u32).for_each(|number| writer.add_packet(100 + number));
     let read = read_sound(inside(&writer.finish().index, b"moov"), u64::MAX).unwrap();
     assert_eq!(read.sound, sound());
@@ -527,11 +546,11 @@ fn sound_round_trip() {
         (place(0), place(1), place(39)),
         ((44, 100, 0), (144, 101, 1024), (44 + 39 * 100 + 741, 139, 39 * 1024))
     );
-    let (empty, _) = Content::Sound(sound(), 0).begin();
+    let (empty, _) = Content::Sound { sound: sound(), creation_time: 0 }.begin();
     let read = read_sound(inside(&empty.finish().index, b"moov"), u64::MAX).unwrap();
     assert_eq!((read.packets.len(), read.sound.lead), (0, 1024));
     let long = Sound { configuration: (0..200).map(|byte| byte as u8).collect(), ..sound() };
-    let (mut writer, _) = Content::Sound(long.clone(), 0).begin();
+    let (mut writer, _) = Content::Sound { sound: long.clone(), creation_time: 0 }.begin();
     writer.add_packet(100);
     let read = read_sound(inside(&writer.finish().index, b"moov"), u64::MAX).unwrap();
     assert_eq!(
@@ -544,11 +563,16 @@ fn sound_round_trip() {
 fn file_starts() {
     let video = Content::Video(track(), sound());
     assert_eq!(
-        [video.starts_file(true), video.starts_file(false), Content::Sound(sound(), 0).starts_file(false)],
+        [
+            video.starts_file(true),
+            video.starts_file(false),
+            Content::Sound { sound: sound(), creation_time: 0 }.starts_file(false)
+        ],
         [true, false, true],
         "a file of video begins with a frame, one of sound alone with a packet"
     );
-    let ((_, video_head), (_, sound_head)) = (video.begin(), Content::Sound(sound(), 1_791_500_000).begin());
+    let ((_, video_head), (_, sound_head)) =
+        (video.begin(), Content::Sound { sound: sound(), creation_time: 1_791_500_000 }.begin());
     assert_eq!((&video_head[8..12], &sound_head[8..12]), (&b"isom"[..], &b"M4A "[..]));
 }
 
@@ -565,7 +589,7 @@ fn sample_fits() {
 
 #[test]
 fn cut_keeps_lead() {
-    let (mut writer, _) = Content::Sound(sound(), 0).begin();
+    let (mut writer, _) = Content::Sound { sound: sound(), creation_time: 0 }.begin();
     (0..100).for_each(|_| writer.add_packet(10));
     let track = read_sound(inside(&writer.finish().index, b"moov"), u64::MAX).unwrap();
     assert_eq!([track.lead_from(0), track.lead_from(40)], [1024, 0], "a cut from a later packet keeps no lead");
@@ -868,6 +892,9 @@ fn chunk_place_widths() {
     );
     assert_eq!(found(&places_in_32, false), Ok(expected.clone()), "places of 32 bits, as every phone writes them");
     assert_eq!(found(&places_in_64, false), Ok(expected.clone()), "and of 64");
+    let far =
+        |out: &mut Vec<u8>| put_table(out, b"co64", &[100u64, 300, (1 << 33) + 500], |out, &place| put_u64(out, place));
+    assert_eq!(found(&far, false).map(|(_, packets)| packets[3].0), Ok((1 << 33) + 500), "a chunk past four gigabytes");
     assert_eq!(
         found(&places_in_32, true),
         Ok(expected),
@@ -1062,7 +1089,7 @@ fn ffmpeg_plays_sound() {
         (0..50 * FRAME).map(|at| (8000.0 * tone(at, 440.0) + 3000.0 * tone(at, 2000.0)) as i16).collect();
     let lead = DELAY as u32;
     let sound = Sound { rate: RATE, frame: FRAME as u32, channels: 1, configuration: CONFIGURATION.to_vec(), lead };
-    let (mut writer, mut file) = Content::Sound(sound, 1_791_500_000).begin();
+    let (mut writer, mut file) = Content::Sound { sound, creation_time: 1_791_500_000 }.begin();
     let (mut encoder, mut packet) = (Encoder::new(128_000), Vec::new());
     for frame in wave.as_chunks::<FRAME>().0.iter().chain([&[0i16; FRAME]]) {
         encoder.encode(frame, &mut packet);

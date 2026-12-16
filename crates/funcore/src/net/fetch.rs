@@ -1,7 +1,7 @@
-//! A document fetched over HTTPS, a feed or a page of the browser's: what its answer's head announces, and the limits of its read.
+//! A document fetched over HTTPS, a feed, a page of the browser's or a picture the robot shows: what its answer's head announces, and the limits of its read.
 
 use super::race;
-use crate::codec::http::{AnswerFault, Head, Target};
+use crate::codec::http::{CLOSE, Head, IDENTITY, OK, Target, USER_AGENT};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -40,15 +40,6 @@ impl fmt::Display for Fault {
 
 impl core::error::Error for Fault {}
 
-impl From<AnswerFault> for Fault {
-    fn from(fault: AnswerFault) -> Fault {
-        match fault {
-            AnswerFault::Status(status) => Fault::Status(status),
-            AnswerFault::Encoding(encoding) => Fault::Encoded(encoding),
-        }
-    }
-}
-
 /// What an answer's head announces.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ResponseKind {
@@ -63,9 +54,17 @@ pub enum Fetched {
     Document(Vec<u8>),
 }
 
+// The headers of a request for a document of the kinds `accept` names, not packed, over a connection closed behind it.
+pub(crate) const fn headers(accept: &'static str) -> [(&'static str, &'static str); 4] {
+    [("User-Agent", USER_AGENT), ("Accept", accept), ("Accept-Encoding", IDENTITY), ("Connection", CLOSE)]
+}
+
 /// Refuses an answer whose head announces no plain document, one that sends the asker on among them.
 pub fn check_plain(head: &Head) -> Result<(), Fault> {
-    Ok(head.check_document()?)
+    if head.status != OK {
+        return Err(Fault::Status(head.status));
+    }
+    head.content_encoding().map_or(Ok(()), |encoding| Err(Fault::Encoded(encoding.into())))
 }
 
 /// What an answer's head announces for a fetch at `target`, or why it is no document's.
@@ -81,16 +80,40 @@ fn check_size(bytes: usize) -> Result<(), Fault> {
     if bytes > MAX_BYTES { Err(Fault::TooLarge) } else { Ok(()) }
 }
 
+// What is left of a document's time `elapsed` into it; none once it is spent.
+fn left(elapsed: Duration) -> Result<Duration, Fault> {
+    TIMEOUT.checked_sub(elapsed).filter(|left| !left.is_zero()).ok_or(Fault::TooSlow)
+}
+
 /// Refuses a read past the size or time limit.
 pub fn check_read(bytes: usize, elapsed: Duration) -> Result<(), Fault> {
     check_size(bytes)?;
-    if elapsed >= TIMEOUT { Err(Fault::TooSlow) } else { Ok(()) }
+    left(elapsed).map(drop)
+}
+
+/// How long a wait on a connection may take, `timeout` at the most: on one a document is fetched over, `elapsed` into its time, no longer than what is left of it, and none once it is spent.
+pub fn to_wait(timeout: Duration, elapsed: Option<Duration>) -> Result<Duration, Fault> {
+    elapsed.map_or(Ok(timeout), |elapsed| Ok(timeout.min(left(elapsed)?)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloc::string::ToString;
+
+    #[test]
+    fn request_headers() {
+        assert_eq!(
+            headers("text/html"),
+            [
+                ("User-Agent", USER_AGENT),
+                ("Accept", "text/html"),
+                ("Accept-Encoding", "identity"),
+                ("Connection", "close")
+            ],
+            "under the firmware's own name, for the kinds asked, not packed, and closed behind"
+        );
+    }
 
     #[test]
     fn head_checks() {
@@ -138,6 +161,17 @@ mod tests {
         assert_eq!(check_read(MAX_BYTES, TIMEOUT - Duration::from_secs(1)), Ok(()));
         assert_eq!(check_read(MAX_BYTES + 1, Duration::ZERO), Err(Fault::TooLarge));
         assert_eq!(check_read(0, TIMEOUT), Err(Fault::TooSlow));
+        let silence = race::TIMEOUT;
+        assert_eq!(
+            [
+                to_wait(silence, None),
+                to_wait(silence, Some(Duration::ZERO)),
+                to_wait(silence, Some(TIMEOUT - Duration::from_secs(4))),
+                to_wait(silence, Some(TIMEOUT))
+            ],
+            [Ok(silence), Ok(silence), Ok(Duration::from_secs(4)), Err(Fault::TooSlow)],
+            "a wait as long as the silence that ends it, on a fetch's connection no longer than the document's time left"
+        );
     }
 
     #[test]

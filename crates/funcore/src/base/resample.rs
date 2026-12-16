@@ -1,6 +1,6 @@
 // Sound brought to another rate by a polyphase filter, a sinc under a Kaiser window, the lowpass that keeps what the lower of the two rates can hold.
 
-use super::math::{bessel, ceil, dot, sine_cosine, sqrt, to_sample};
+use super::math::{bessel, ceil, dot, gcd, sine_cosine, sqrt, to_sample};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::f64::consts::PI;
@@ -13,10 +13,6 @@ const LENGTH_SUBTRAHEND: f64 = 7.95;
 const LENGTH_DIVISOR: f64 = 14.36;
 const BETA_FACTOR: f64 = 0.1102;
 const BETA_SUBTRAHEND: f64 = 8.7;
-
-fn gcd(one: u32, other: u32) -> u32 {
-    if other == 0 { one } else { gcd(other, one % other) }
-}
 
 // Each sample made is the sum of the `taps` samples about its place, which is its number times the ratio of the rates, each times a coefficient of the phase the place has between two samples; where the stream begins and ends it is silence.
 pub(crate) struct Resampler {
@@ -35,7 +31,7 @@ pub(crate) struct Resampler {
 
 impl Resampler {
     pub(crate) fn new(from: u32, to: u32) -> Resampler {
-        let divisor = gcd(from, to).max(1);
+        let divisor = gcd(u64::from(from), u64::from(to)).max(1) as u32;
         let (up, down) = (to / divisor, from / divisor);
         // The lower rate's Nyquist frequency in cycles per sample taken, the transition above the passband, and the cutoff in the middle of it.
         let nyquist = 0.5 * (f64::from(up) / f64::from(down)).min(1.0);

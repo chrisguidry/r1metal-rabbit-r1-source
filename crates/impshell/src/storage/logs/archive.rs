@@ -47,13 +47,11 @@ fn write_tape<'a, R: Read>(
         let mut total = 0;
         for file in files {
             let (name, size, modified, content) = file?;
-            let header =
-                tar::header(name, size, modified).ok_or_else(|| io::Error::other(tar::to_no_room_text(name)))?;
-            packer.write_all(&header)?;
+            packer.write_all(&tar::header(name, size, modified).map_err(io::Error::other)?)?;
             if io::copy(&mut content.take(size), packer)? != size {
                 return Err(io::Error::other(format!("{name}: shorter than it said")));
             }
-            packer.write_all(&[0u8; tar::BLOCK][..tar::padding(size)])?;
+            packer.write_all(tar::padding(size))?;
             total += size;
         }
         packer.write_all(&tar::END)?;
@@ -122,7 +120,7 @@ mod tests {
             };
             let size = usize::from_str_radix(&text(&head[124..136]), 8).unwrap();
             files.push((text(&head[..100]), tape[at + tar::BLOCK..at + tar::BLOCK + size].to_vec()));
-            at += tar::BLOCK + size + tar::padding(size as u64);
+            at += tar::BLOCK + size + tar::padding(size as u64).len();
         }
         assert_eq!(&tape[at..], &tar::END[..], "two empty blocks end the tape");
         files

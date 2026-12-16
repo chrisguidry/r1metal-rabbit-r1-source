@@ -2,6 +2,7 @@
 
 use super::key;
 use super::refusal::{Refusal, is_temporary};
+use crate::storage::OPENAI;
 use alloc::string::{String, ToString};
 use core::fmt;
 
@@ -28,7 +29,7 @@ impl<E: core::error::Error> From<E> for Fault {
 impl fmt::Display for Fault {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Fault::NoKey => write!(formatter, "no key to the services in {}/{}", key::DIRECTORY, key::FILE),
+            Fault::NoKey => write!(formatter, "no key to the services in {OPENAI}/{}", key::FILE),
             Fault::Limit => formatter.write_str("the month's spending limit is reached"),
             Fault::Offline(reason) => write!(formatter, "not in a network: {reason}"),
             Fault::Refused(reason) => write!(formatter, "refused: {reason}"),

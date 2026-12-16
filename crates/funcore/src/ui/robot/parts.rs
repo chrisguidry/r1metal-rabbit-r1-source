@@ -1,7 +1,7 @@
 use super::look::Look;
-use super::{DRAWING, Easing, Piece, fraction, wave};
+use super::{Easing, Piece, fraction, wave};
 use crate::base::math::{short_sine_cosine, sqrt};
-use crate::gfx::icon::{Icon, Point, extent};
+use crate::gfx::icon::{Icon, Point, ROBOT, extent};
 use alloc::vec::Vec;
 
 const HEAD: &str = "head";
@@ -87,7 +87,7 @@ impl Outline {
 }
 
 fn read_part(name: &str) -> (Vec<Outline>, (Point, Point)) {
-    let icon = Icon::part(DRAWING, name).expect("the embedded drawing has the part");
+    let icon = Icon::part(ROBOT, name).expect("the embedded drawing has the part");
     let extent = icon.extent().expect("a part of the drawing has outlines");
     (icon.contours().iter().map(|points| Outline::from_points(points)).collect(), extent)
 }
@@ -171,7 +171,7 @@ pub(super) struct Parts {
 
 impl Parts {
     pub(super) fn new() -> Parts {
-        let drawing = Icon::from_svg(DRAWING).ok();
+        let drawing = Icon::from_svg(ROBOT).ok();
         let extent = drawing.and_then(|icon| icon.extent()).expect("the embedded drawing is valid");
         let head = read_part(HEAD).0;
         let antennas = ANTENNAS.map(read_antenna);

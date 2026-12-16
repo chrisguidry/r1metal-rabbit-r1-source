@@ -1,5 +1,5 @@
 use crate::domain::chat::tools::Destination;
-use crate::domain::tally::Tally;
+use crate::domain::tally::{Rolls, Shelves, Tally};
 use crate::domain::uses::Use;
 use crate::ui::Ui;
 
@@ -18,14 +18,12 @@ impl Ui {
 
     /// Takes the gallery's count of what the rolls hold; true if the screen changed.
     #[must_use]
-    pub fn set_rolls(&mut self, rolls: Tally) -> bool {
-        let Tally { notes, newest_note_s, has_edition, .. } = self.tally;
-        self.set_tally(Tally { notes, newest_note_s, has_edition, ..rolls })
+    pub fn set_rolls(&mut self, rolls: Rolls) -> bool {
+        self.set_tally(Tally { rolls, ..self.tally })
     }
 
-    pub(super) fn set_shelves(&mut self, shelves: Tally) -> bool {
-        let Tally { notes, newest_note_s, has_edition, .. } = shelves;
-        self.set_tally(Tally { notes, newest_note_s, has_edition, ..self.tally })
+    pub(super) fn set_shelves(&mut self, shelves: Shelves) -> bool {
+        self.set_tally(Tally { shelves, ..self.tally })
     }
 
     /// Takes what the device holds; true if the screen changed.

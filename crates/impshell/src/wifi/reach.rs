@@ -1,7 +1,7 @@
 use crate::wifi::Preempt;
 use crate::wifi::association::Association;
 use crate::{log, sys};
-use r1_funcore::wifi::join::JoinError;
+use r1_funcore::wifi::join;
 use r1_funcore::wifi::reach::{Next, Proof, to_reached_line};
 use std::io;
 use std::net::SocketAddr;
@@ -21,14 +21,14 @@ pub(super) fn prove(
     mut link: Option<&mut Association>,
     preempt: &Preempt,
     limit: Duration,
-) -> io::Result<Result<(), JoinError>> {
+) -> io::Result<Result<(), join::Error>> {
     let (start, mut proof) = (Instant::now(), Proof::default());
     let log_failure =
         |resolver: &SocketAddr, e: &io::Error| log!("wifi: asking the resolver at {}: {e}", resolver.ip());
     let mut asked: Vec<(SocketAddr, OwnedFd)> = Vec::new();
     for resolver in resolvers {
         // A resolver whose asking fails at once, as where no route leads to it, counts as not asked.
-        match sys::begin_connect(resolver) {
+        match sys::begin_connect(None, resolver) {
             Ok(socket) => {
                 proof.note_asked();
                 asked.push((*resolver, socket));
@@ -41,9 +41,9 @@ pub(super) fn prove(
         let wait = match proof.next(start.elapsed(), limit) {
             Next::Wait(wait) => wait,
             Next::Reached => return Ok(Ok(())),
-            Next::Unreached => return Ok(Err(JoinError::Silent)),
+            Next::Unreached => return Ok(Err(join::Error::Silent)),
         };
-        let mut fds = vec![sys::readable(preempt.nudge.fd()), sys::readable(events), sys::readable(frames)];
+        let mut fds = vec![sys::readable(preempt.mailbox.nudge_fd()), sys::readable(events), sys::readable(frames)];
         fds.extend(asked.iter().map(|(_, socket)| libc::pollfd {
             fd: socket.as_raw_fd(),
             events: libc::POLLOUT,
@@ -51,7 +51,7 @@ pub(super) fn prove(
         }));
         sys::poll(&mut fds, Some(Instant::now() + wait))?;
         if fds[NUDGE].revents != 0 && preempt.should_yield() {
-            return Ok(Err(JoinError::GaveWay));
+            return Ok(Err(join::Error::GaveWay));
         }
         if let Some(link) = link.as_deref_mut()
             && let Some(error) = link.read_news(fds[LINK_FRAMES].revents != 0, fds[LINK_EVENTS].revents != 0)?
@@ -78,15 +78,15 @@ pub(super) fn prove(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sync::Board;
-    use crate::sys::Wake;
+    use crate::sync::Mailbox;
     use crate::wifi::radio::State;
+    use r1_funcore::wifi::radio::Intake;
     use std::net::{Ipv4Addr, TcpListener};
 
     #[test]
     fn first_answer_proves_reach() {
-        let (board, nudge) = (Board::new(State::default()).unwrap(), Wake::new().unwrap());
-        let preempt = Preempt { nudge: &nudge, board: &board, urgent_count: 0 };
+        let mailbox = Mailbox::new(State::default()).unwrap();
+        let preempt = Preempt { mailbox: &mailbox, intake: Intake::default() };
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let open = listener.local_addr().unwrap();
         // A port nothing listens on: bound and let go of.
@@ -97,15 +97,19 @@ mod tests {
             Ok(()),
             "one resolver that answers proves the network, whatever another does"
         );
-        nudge.raise();
+        mailbox.nudge();
         assert_eq!(
             prove(&[open], None, &preempt, limit).unwrap(),
             Ok(()),
             "a nudge for a wish that waits its turn ends nothing"
         );
         let start = Instant::now();
-        assert_eq!(prove(&[closed], None, &preempt, limit).unwrap(), Err(JoinError::Silent));
+        assert_eq!(prove(&[closed], None, &preempt, limit).unwrap(), Err(join::Error::Silent));
         assert!(start.elapsed() < limit, "refused by every resolver, the proof ends before its limit");
-        assert_eq!(prove(&[], None, &preempt, limit).unwrap(), Err(JoinError::Silent), "nobody to ask proves nothing");
+        assert_eq!(
+            prove(&[], None, &preempt, limit).unwrap(),
+            Err(join::Error::Silent),
+            "nobody to ask proves nothing"
+        );
     }
 }

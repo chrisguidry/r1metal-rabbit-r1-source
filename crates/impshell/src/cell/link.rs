@@ -22,7 +22,8 @@ pub(super) fn configure(interface: &Interface) -> io::Result<()> {
     if let Some(mtu) = interface.mtu {
         iface::set_mtu(&name, mtu)?;
     }
-    let index = iface::index(&name, true)?;
+    iface::up(&name)?;
+    let index = iface::index(&name)?;
     if let Some(address) = interface.ipv4 {
         iface::set_ipv4(&name, address.octets(), IPV4_MASK)?;
         iface::add_default_route(&name, None)?;
@@ -46,7 +47,7 @@ pub(super) fn route(name: &str) -> io::Result<Routed> {
     let routed = Routed { address: iface::ipv4(&name)?.map(Ipv4Addr::from), mtu: iface::mtu(&name)? as usize };
     // The TUN interface first: where the forwarder has made none, the modem's interface is left as it is.
     iface::set_mtu(&own, routed.to_outside().mtu as u32)?;
-    iface::index(&own, true)?;
+    iface::up(&own)?;
     iface::set_ipv4(&own, OWN_ADDRESS.octets(), IPV4_MASK)?;
     iface::set_merging(&name, false)?;
     iface::clear_ipv4(&name)?;

@@ -1,12 +1,11 @@
 use super::frames::Frames;
 use super::rig::Stream;
 use super::swivel::Swivel;
-use super::{Rig, Shared, Stop};
+use super::{Rig, Shared, Stop, convert};
 use crate::crew::Crew;
 use crate::media::reel::{PendingFile, Reel, Summary};
 use crate::media::venc::Venc;
 use crate::sound::{self, Recording};
-use crate::storage::Data;
 use crate::{clock, log, sys};
 use r1_funcore::base::pixel::PixelFormat;
 use r1_funcore::base::planes::{self, part_lines};
@@ -20,8 +19,8 @@ use r1_funcore::hw::camera::frame::Frame;
 use r1_funcore::hw::camera::recording::{self, FULL_LINE, MODE, NO_ROOM, SOUND_BITS_PER_SECOND, Timeline};
 use r1_funcore::hw::camera::tone::Tone;
 use r1_funcore::hw::camera::video::{Chroma, NO_PLANES, Planes, Scratch};
-use r1_funcore::hw::rate::Rate;
 use r1_funcore::hw::sound::record::sound_format;
+use r1_funcore::hw::venc::rate::Rate;
 use r1_funcore::storage::{VIDEO_EXTENSION, VIDEOS, is_full};
 use std::io;
 use std::os::fd::RawFd;
@@ -50,7 +49,7 @@ struct VideoRecording {
 impl VideoRecording {
     fn open(
         floor: RawFd,
-        data: &Data,
+        shared: &Shared,
         frame: Frame,
         quarters: u8,
         tone: &Tone,
@@ -59,12 +58,14 @@ impl VideoRecording {
         let Some(settings) = recording::settings(frame) else {
             return Err(io::Error::other(recording::to_unfit_text(frame)).into());
         };
-        let shape = settings.shape;
+        let (shape, data) = (settings.shape, &shared.data);
         if is_full(data.free().ok()) {
             return Err(Stop { error: io::Error::other(NO_ROOM), outcome: Some(Outcome::Full) });
         }
         let planes =
             Planes::new(frame, shape.stride(), tone).ok_or_else(|| io::Error::other(NO_PLANES))?.with_lens(MODE.lens());
+        // Told before the encoder takes the codec block, so that the darkroom begins no encode behind it, which the kernel would refuse in the end.
+        shared.set_recording(true);
         let encoder = Venc::open(floor, settings)?;
         let track = recording::track(&settings, pace, quarters, sys::realtime_seconds());
         let timeline = Timeline::new(track.ticks_per_frame);
@@ -104,16 +105,9 @@ impl VideoRecording {
         let is_key = settings.is_key_frame(index);
         let quantiser = self.rate.quantiser(is_key);
         let (luma, chroma) = self.encoder.source().split_at_mut(stride * lines);
-        {
-            let planes = &self.planes;
-            let mut pieces = planes::parts(luma, chroma, stride, part_lines(lines, PARTS)).zip(&mut self.scratch);
-            let mut parts: [_; PARTS] = std::array::from_fn(|_| pieces.next());
-            crew.for_each(&mut parts, |_, part| {
-                if let Some(((lines, luma, chroma), scratch)) = part {
-                    planes.convert(raw, lines.clone(), luma, Chroma::Pairs(chroma), scratch);
-                }
-            });
-        }
+        let parts = planes::parts(luma, chroma, stride, part_lines(lines, PARTS));
+        let parts = parts.map(|(lines, luma, chroma)| (lines, luma, Chroma::Pairs(chroma)));
+        convert(crew, (&self.planes, &mut self.scratch), raw, parts);
         self.encoder.start(index, quantiser)?;
         self.stats.add_picture(start.elapsed(), quantiser);
         let (is_first, time) = self.timeline.take_frame(count);
@@ -161,8 +155,10 @@ struct Recordings {
 impl Recordings {
     fn end_current(&mut self, shared: &Shared, outcome: Option<Outcome>) {
         if let Some(recording) = self.current.take() {
+            // Told once the encoder has let go of the codec block with the recording, so that the darkroom begins no encode behind it.
+            let file = recording.close();
             shared.set_recording(false);
-            self.pending_files.push((recording.close(), outcome));
+            self.pending_files.push((file, outcome));
         }
     }
 
@@ -250,12 +246,10 @@ impl Rig<'_> {
                 camera::Recording::End => recordings.end_current(shared, None),
                 camera::Recording::Begin(quarters) => {
                     let (frame, pace) = (stream.frame(), auto.pace());
-                    match VideoRecording::open(self.floor(), &shared.data, frame, quarters, stream.tone(), pace) {
-                        Ok(recording) => {
-                            recordings.current = Some(recording);
-                            shared.set_recording(true);
-                        }
+                    match VideoRecording::open(self.floor(), shared, frame, quarters, stream.tone(), pace) {
+                        Ok(recording) => recordings.current = Some(recording),
                         Err(stop) => {
+                            shared.set_recording(false);
                             log!("camera: no recording: {}", stop.error);
                             shared.set_outcome(stop.outcome.unwrap_or(Outcome::NoVideo));
                         }

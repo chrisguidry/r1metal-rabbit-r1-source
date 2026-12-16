@@ -53,7 +53,8 @@ impl Edge {
         self.at += self.speed * TICK_S;
     }
 
-    fn crosses(&mut self, target: f32, spring: Spring) -> bool {
+    // Follows the target a tick; true where that took it past.
+    fn follow_past(&mut self, target: f32, spring: Spring) -> bool {
         let before = self.at - target;
         self.follow(target, spring);
         before * (self.at - target) < 0.0
@@ -126,7 +127,7 @@ impl Swing {
     ) -> bool {
         let has_landed = self.has_landed;
         let (front, rear) = self.front_and_rear();
-        let is_past = front.crosses(front_goal, spring);
+        let is_past = front.follow_past(front_goal, spring);
         if has_landed {
             rear.follow(rear_goal, HOLD);
         } else {
@@ -154,16 +155,16 @@ impl Swing {
 }
 
 #[derive(Default)]
-pub(crate) struct Pace {
+struct Pace {
     done_ns: u64,
 }
 
 impl Pace {
-    pub(crate) const fn begin(&mut self, now_ns: u64) {
+    const fn begin(&mut self, now_ns: u64) {
         self.done_ns = now_ns;
     }
 
-    pub(crate) fn take_ticks(&mut self, now_ns: u64, is_resting: bool) -> u64 {
+    fn take_ticks(&mut self, now_ns: u64, is_resting: bool) -> u64 {
         let start_ns = if is_resting { now_ns } else { self.done_ns };
         let ticks = now_ns.saturating_sub(start_ns) / TICK_NS;
         self.done_ns = if ticks > CATCH_UP_TICKS { now_ns } else { start_ns + ticks * TICK_NS };
@@ -185,6 +186,15 @@ impl Clock {
     pub(crate) const fn stir(&mut self) {
         self.is_stirred |= self.is_resting;
         self.is_resting = false;
+    }
+
+    // Stirs it at a time it is handed, which its steps count from, where `stir` has them count from its next run.
+    pub(crate) const fn stir_at(&mut self, now_ns: u64) {
+        if self.is_resting || self.is_stirred {
+            self.pace.begin(now_ns);
+        }
+        self.is_resting = false;
+        self.is_stirred = false;
     }
 
     pub(crate) const fn halt(&mut self) {
@@ -362,5 +372,25 @@ mod tests {
         clock.stir();
         clock.halt();
         assert_eq!((clock.is_resting, clock.take_ticks(30_000_000)), (true, 0));
+    }
+
+    #[test]
+    fn clock_stirred_at_time_counts_from_it() {
+        let mut clock = Clock::new();
+        assert_eq!(clock.take_ticks(5_000_000), 0);
+        clock.stir_at(9_000_000);
+        assert_eq!((clock.is_resting, clock.take_ticks(12_000_000)), (false, 3), "from the time it was stirred at");
+        clock.stir_at(13_500_000);
+        assert_eq!(clock.take_ticks(14_000_000), 2, "one that moves counts on from its last step");
+        clock.halt();
+        clock.stir();
+        clock.stir_at(20_000_000);
+        assert_eq!(clock.take_ticks(24_000_000), 4, "and one stirred with no time takes the time handed after it");
+        let mut steps = 0;
+        clock.run(27_000_000, || {
+            steps += 1;
+            steps < 2
+        });
+        assert_eq!((steps, clock.is_resting), (2, true), "it rests once a step tells nothing moves");
     }
 }

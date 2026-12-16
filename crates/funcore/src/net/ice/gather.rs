@@ -1,10 +1,10 @@
-use super::agent::{Agent, Base, Local, MOST_CANDIDATES, Own, Relay, Via};
+use super::agent::{Agent, Base, Local, MOST_CANDIDATES, MOST_PAIRS, Own, Relay, Via};
 use super::candidate::{
-    Candidate, DISCARD_PORT, Direction, HOST, Kind, SRFLX, foundation, local_preference, priority, tcp_preference,
-    type_preference,
+    Candidate, DISCARD_PORT, Direction, HOST, IPV4_PREFERENCE, IPV6_PREFERENCE, Kind, SRFLX, foundation,
+    local_preference, priority, relay_preference, tcp_preference, type_preference,
 };
 use super::{Socket, Step, to_discard_line, to_relay_line};
-use crate::net::stun::{Crypto, Frames, Framing, IPV4, IPV6, Transport, family_of};
+use crate::net::stun::{Crypto, Frames, Framing, IPV4, IPV6, STREAM_WAIT, Transport, family_of};
 use crate::net::turn::{self, Client, Failure};
 use alloc::borrow::Cow;
 use alloc::string::String;
@@ -12,26 +12,13 @@ use alloc::vec::Vec;
 use core::net::{IpAddr, SocketAddr};
 use core::time::Duration;
 
-// Host candidates' local preferences, this side's and a server's: IPv6 above IPv4 (RFC 8421, 4), each address of a family one below the one before (RFC 8445, 5.1.2.1).
-pub(super) const IPV6_PREFERENCE: u32 = 0xFFFF;
-pub(super) const IPV4_PREFERENCE: u32 = 0x7FFF;
-// A relay's local preference: its transport, UDP above TCP above TLS, above its order (RFC 8445, 5.1.2.2; RFC 6544, 4.2).
-const TRANSPORT_SHIFT: u32 = 13;
-const ORDER_MOST: u32 = 8191;
 // A server-reflexive binding is kept alive by a Binding request every Tr while no pair is selected (RFC 8445, 5.1.1.4, 11).
 pub(super) const KEEPALIVE: Duration = Duration::from_secs(15);
-
-const fn rank(transport: Transport) -> u32 {
-    match transport {
-        Transport::Udp => 3,
-        Transport::Tcp => 2,
-        Transport::Tls => 1,
-    }
-}
 
 impl Agent {
     /// Takes an address of this side: a host candidate on a socket of its own, its reflexive ones and relayed ones through the relays of its family.
     pub fn local(&mut self, ip: IpAddr) {
+        self.is_stirred = true;
         if self.is_closed || self.locals.iter().any(|local| local.ip == ip) || self.locals.len() >= MOST_CANDIDATES {
             return;
         }
@@ -63,6 +50,7 @@ impl Agent {
 
     // Lets an address of this side go: its sockets closed, its candidates told gone and their pairs dropped.
     pub(crate) fn drop_local(&mut self, crypto: &impl Crypto, ip: IpAddr, now: Duration) {
+        self.is_stirred = true;
         let Some(at) = self.locals.iter().position(|local| local.ip == ip) else { return };
         let local = self.locals.remove(at);
         let mut sockets: Vec<Socket> = local.socket.into_iter().collect();
@@ -91,6 +79,7 @@ impl Agent {
 
     // Takes a STUN server, which the host candidates of its family ask for their reflexive candidates.
     pub(crate) fn add_stun(&mut self, server: SocketAddr) {
+        self.is_stirred = true;
         if self.is_closed || self.stuns.contains(&server) || self.stuns.len() >= MOST_CANDIDATES {
             return;
         }
@@ -105,6 +94,7 @@ impl Agent {
 
     // Takes a relay: each address of its family allocates a relayed candidate of each family on it; a relay over UDP is asked for reflexive candidates too.
     pub(crate) fn add_relay(&mut self, server: turn::Server) {
+        self.is_stirred = true;
         if self.is_closed || self.servers.contains(&server) || self.servers.len() >= MOST_CANDIDATES {
             return;
         }
@@ -141,17 +131,18 @@ impl Agent {
                 return;
             }
             let server = self.servers[index].clone();
-            let order = (self.relays.len() as u32).min(ORDER_MOST);
-            let preference = rank(server.transport) << TRANSPORT_SHIFT | (ORDER_MOST - order);
+            let preference = relay_preference(server.transport, self.relays.len() as u32);
             let (id, socket) = (self.id(), self.socket());
             let is_stream = server.transport != Transport::Udp;
             self.relays.push(Relay {
                 id,
                 local: ip,
                 socket,
-                client: Client::new(server, family),
+                // As many permissions at the relay as the agent has pairs (RFC 8445, 6.1.2.5).
+                client: Client::new(server, family, MOST_PAIRS),
                 frames: is_stream.then(|| Frames::new(Framing::Messages)),
                 is_open: false,
+                open_by: None,
                 candidate: None,
                 preference,
                 permitted: Vec::new(),
@@ -181,11 +172,30 @@ impl Agent {
         self.steps.push_back(Step::Close(self.relays[at].socket));
         let socket = self.socket();
         let relay = &mut self.relays[at];
-        (relay.socket, relay.is_open) = (socket, false);
+        (relay.socket, relay.is_open, relay.open_by) = (socket, false, None);
         if relay.frames.is_some() {
             relay.frames = Some(Frames::new(Framing::Messages));
         }
         self.open_relay(at);
+    }
+
+    // Gives up what did not open within the time a transaction over a stream waits for its answer (RFC 8489, 6.2.2), from the first pass after it was asked for: a pair's stream ends as one closed, and a relay whose socket did not open is let go.
+    pub(super) fn keep_opening(&mut self, now: Duration) {
+        let is_late = |open_by: &mut Option<Duration>| now >= *open_by.get_or_insert(now + STREAM_WAIT);
+        let unopened = self.streams.iter_mut().filter(|stream| !stream.is_open);
+        let streams: Vec<Socket> =
+            unopened.filter_map(|stream| is_late(&mut stream.open_by).then_some(stream.socket)).collect();
+        let unopened = self.relays.iter_mut().filter(|relay| !relay.is_open);
+        let relays: Vec<(u32, Transport)> = unopened
+            .filter_map(|relay| is_late(&mut relay.open_by).then(|| (relay.id, relay.client.transport())))
+            .collect();
+        for socket in streams {
+            self.take_closed(socket);
+        }
+        for (id, transport) in relays {
+            self.log(to_relay_line(transport, Failure::Timeout));
+            self.drop_relay(id);
+        }
     }
 
     // Takes what opening a UDP socket came to: its bound address, or none where it failed.
@@ -196,6 +206,7 @@ impl Agent {
         bound: Option<SocketAddr>,
         now: Duration,
     ) {
+        self.is_stirred = true;
         if self.is_closed {
             return;
         }
@@ -237,6 +248,7 @@ impl Agent {
         connected: Option<SocketAddr>,
         now: Duration,
     ) {
+        self.is_stirred = true;
         if self.is_closed {
             return;
         }
@@ -269,6 +281,7 @@ impl Agent {
 
     // Takes the end of a stream, or of a socket that failed.
     pub(crate) fn take_closed(&mut self, socket: Socket) {
+        self.is_stirred = true;
         if self.is_closed {
             return;
         }
@@ -291,6 +304,10 @@ impl Agent {
 
     // What a relay's client tells: bytes for the relay, its allocation, data from peers, a move, an answer passed over, or its end.
     pub(super) fn relayed(&mut self, crypto: &impl Crypto, at: usize, events: Vec<turn::Event>, now: Duration) {
+        // A peer's data is taken up as it arrives; whatever else the client tells changes what `tick` reads.
+        if events.iter().any(|event| !matches!(event, turn::Event::Data(..))) {
+            self.is_stirred = true;
+        }
         let id = self.relays[at].id;
         for event in events {
             let Some(at) = self.relays.iter().position(|relay| relay.id == id) else { return };

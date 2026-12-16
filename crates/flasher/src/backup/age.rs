@@ -142,8 +142,8 @@ pub struct Writer<W: Write> {
 }
 
 impl<W: Write> Writer<W> {
-    /// Begins a file under a passphrase, its header written.
-    pub fn new(out: W, passphrase: &str) -> Result<Writer<W>> {
+    // Begins a file under a passphrase, its header written.
+    pub(super) fn new(out: W, passphrase: &str) -> Result<Writer<W>> {
         Writer::with(out, passphrase, WORK, &Draws::random()?)
     }
 

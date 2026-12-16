@@ -4,8 +4,8 @@ use super::Script;
 use super::pace::{LEAD_FACTOR, Pace};
 use crate::base::json::{text_at, unescape};
 use crate::base::text::words;
-use crate::codec::aac;
-use crate::hw::sound::{self, to_span};
+use crate::base::time::span_of;
+use crate::hw::sound;
 use crate::openai::aloud;
 use crate::openai::fault::{Ending, Fault};
 use crate::openai::models::reader;
@@ -42,6 +42,11 @@ pub fn to_gone_line(is_wanted: bool) -> String {
 /// The log line of a session that stood after `ms`.
 pub fn to_session_line(ms: u128) -> String {
     format!("aloud: a session stands after {ms} ms")
+}
+
+/// The log line of a session that did not open in `ms`.
+pub fn to_no_session_line(ms: u128, fault: &Fault) -> String {
+    format!("aloud: no session after {ms} ms: {fault}")
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -260,7 +265,7 @@ impl Reading {
     }
 
     fn voice_left(&self) -> Duration {
-        to_span(self.pending_samples as u64, aac::RATE)
+        span_of(self.pending_samples as u64, sound::card::RATE)
     }
 
     /// The next step of the pass at `now`, the speaker playing where `is_playing` and a session standing where `has_link`.
@@ -483,8 +488,7 @@ impl Reading {
 
     fn check_verbatim(&mut self, transcript: Option<&str>) -> Option<String> {
         let spoken = transcript.map(unescape)?;
-        let index = self.next_index.min(self.passages.len().saturating_sub(1));
-        let passage = &self.passages[index];
+        let passage = &self.passages[self.next_index];
         if is_verbatim(passage, &spoken) {
             return None;
         }
@@ -520,8 +524,7 @@ impl Reading {
         };
         let (micros, usage) = aloud::parse_done(message);
         self.micros = self.micros.saturating_add(micros);
-        let index = self.next_index.min(self.passages.len().saturating_sub(1));
-        let characters = self.passages[index].chars().count();
+        let characters = self.passages[self.next_index].chars().count();
         let first_voice = if flight.has_begun {
             format!("its voice began after {} ms", self.first_voice_delay.as_millis())
         } else {
@@ -556,9 +559,9 @@ impl Reading {
             self.next_index,
             self.passages.len(),
             self.misread_passages,
-            to_span(self.voiced_samples, reader::RATE).as_secs(),
+            span_of(self.voiced_samples, reader::RATE).as_secs(),
             dollars(self.micros),
-            to_span(missing, aac::RATE).as_millis(),
+            span_of(missing, sound::card::RATE).as_millis(),
             sessions.total.as_secs(),
             sessions.count
         );
@@ -907,5 +910,9 @@ mod tests {
         assert_eq!(to_gone_line(true), "aloud: the network is gone");
         assert_eq!(to_gone_line(false), "aloud: the network is gone, and the screen has let the reading go");
         assert_eq!(to_session_line(12), "aloud: a session stands after 12 ms");
+        assert_eq!(
+            to_no_session_line(12, &Fault::Temporary("refused".into())),
+            "aloud: no session after 12 ms: refused"
+        );
     }
 }

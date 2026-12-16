@@ -1,5 +1,5 @@
 use crate::base::text::to_tenths;
-use crate::base::time::{MILLIS_PER_SECOND, MINUTES_PER_HOUR, SECONDS_PER_MINUTE};
+use crate::base::time::{MILLIS_PER_MINUTE, MINUTES_PER_HOUR};
 use crate::hw::power::battery::{Cell, Supply, is_low};
 use alloc::format;
 use alloc::string::String;
@@ -9,7 +9,6 @@ pub(crate) const MEASURING: &str = "MEASURING";
 const NO_COUNT: &str = "NOT COUNTED YET";
 const AFTER_FULL_CHARGE: &str = "KNOWN AFTER A FULL CHARGE";
 const ON_THE_CABLE: &str = "RUNS ON THE CABLE";
-const MS_PER_MINUTE: u64 = MILLIS_PER_SECOND * SECONDS_PER_MINUTE;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Line {
@@ -25,8 +24,8 @@ pub(crate) enum Line {
 pub(crate) const LINES: [Line; 7] =
     [Line::Battery, Line::TimeLeft, Line::Cable, Line::Awake, Line::Charge, Line::Cell, Line::Capacity];
 
-fn to_span(ms: u64) -> String {
-    let minutes = ms / MS_PER_MINUTE;
+pub(crate) fn to_span(ms: u64) -> String {
+    let minutes = ms / MILLIS_PER_MINUTE;
     match minutes / MINUTES_PER_HOUR {
         0 => format!("{minutes} MIN"),
         hours => format!("{hours} H {} MIN", minutes % MINUTES_PER_HOUR),
@@ -122,6 +121,29 @@ impl State {
     }
 }
 
+// How long the cell lasts, or takes to its goal, in milliseconds, by what feeds the device.
+pub(crate) enum TimeLeft {
+    OnCable,
+    Uncounted,
+    Measuring,
+    NearGoal(u8),
+    ToGoal(u64, u8),
+    ToEmpty(u64),
+}
+
+impl TimeLeft {
+    pub(crate) fn to_word(&self) -> String {
+        match self {
+            TimeLeft::OnCable => ON_THE_CABLE.into(),
+            TimeLeft::Uncounted => NO_COUNT.into(),
+            TimeLeft::Measuring => MEASURING.into(),
+            TimeLeft::NearGoal(goal) => format!("NEARLY AT {goal}%"),
+            TimeLeft::ToGoal(ms, goal) => format!("ABOUT {} TO {goal}%", to_span(*ms)),
+            TimeLeft::ToEmpty(ms) => format!("ABOUT {}, AS USED", to_span(*ms)),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Facts {
     pub(crate) reading: Option<(u8, Supply)>,
@@ -149,22 +171,17 @@ impl Facts {
         };
     }
 
-    pub(crate) fn to_time_left_word(self, cell: &Cell, is_folded: bool) -> String {
+    pub(crate) fn time_left(&self, cell: &Cell) -> TimeLeft {
         let (out, usable) = (cell.figures.out, Some(cell.figures.capacity));
-        let or_measuring = |ms: Option<u64>, to_word: &dyn Fn(String) -> String| {
-            ms.map_or_else(|| MEASURING.into(), |ms| to_word(to_span(ms)))
-        };
         match self.reading.map(|reading| reading.1) {
-            Some(Supply::Cable | Supply::Charged) => ON_THE_CABLE.into(),
-            _ if out.is_none() => NO_COUNT.into(),
+            Some(Supply::Cable | Supply::Charged) => TimeLeft::OnCable,
+            _ if out.is_none() => TimeLeft::Uncounted,
             Some(Supply::Charging) => match cell.figures.time_to_goal(cell.goal) {
-                Some(0) => format!("NEARLY AT {}%", cell.goal),
-                ms => or_measuring(ms, &|time| format!("ABOUT {time} TO {}%", cell.goal)),
+                Some(0) => TimeLeft::NearGoal(cell.goal),
+                Some(ms) => TimeLeft::ToGoal(ms, cell.goal),
+                None => TimeLeft::Measuring,
             },
-            _ if is_folded => {
-                or_measuring(cell.usage.time_to_empty(out, usable), &|time| format!("ABOUT {time} LEFT, AS USED"))
-            }
-            _ => or_measuring(cell.usage.time_to_empty(out, usable), &|time| format!("ABOUT {time}, AS USED")),
+            _ => cell.usage.time_to_empty(out, usable).map_or(TimeLeft::Measuring, TimeLeft::ToEmpty),
         }
     }
 
@@ -176,7 +193,7 @@ impl Facts {
                 self.write_charge(&mut word);
                 ("BATTERY", word)
             }
-            Line::TimeLeft => ("TIME LEFT", from_cell(&|cell| self.to_time_left_word(cell, false))),
+            Line::TimeLeft => ("TIME LEFT", from_cell(&|cell| self.time_left(cell).to_word())),
             Line::Cable => ("CABLE", from_cell(&to_cable_word)),
             Line::Awake => ("AWAKE", from_cell(&to_awake_word)),
             Line::Charge => ("CHARGE", from_cell(&to_charge_word)),
@@ -197,8 +214,8 @@ impl Facts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hw::power::battery::usage::Usage;
     use crate::hw::power::battery::{Charger, Figures, Sample};
-    use crate::hw::power::usage::Usage;
 
     // Off the cable for 5 h 12 min from 80 %, 3 h 20 min of it awake, the charge out counted from the stretch's start, 360 mAh drawn in the last hour.
     const OFF: &str =
@@ -329,17 +346,17 @@ mod tests {
 
     #[test]
     fn time_left_by_supply() {
-        let word = |supply, cell: Cell, is_folded| facts(Some((50, supply)), None).to_time_left_word(&cell, is_folded);
+        let word = |supply, cell: Cell| facts(Some((50, supply)), None).time_left(&cell).to_word();
         let off = cell(OFF, Some(600), true);
         assert_eq!(
             [
-                word(Supply::Cable, off, false),
-                word(Supply::Charged, off, false),
-                word(Supply::Battery, cell(OFF, None, false), false),
-                word(Supply::Charging, off, false),
-                word(Supply::Charging, cell(ON, Some(2600), true), false),
-                word(Supply::Battery, off, true),
-                word(Supply::Battery, cell(ON, Some(600), true), false)
+                word(Supply::Cable, off),
+                word(Supply::Charged, off),
+                word(Supply::Battery, cell(OFF, None, false)),
+                word(Supply::Charging, off),
+                word(Supply::Charging, cell(ON, Some(2600), true)),
+                word(Supply::Battery, off),
+                word(Supply::Battery, cell(ON, Some(600), true))
             ],
             [
                 "RUNS ON THE CABLE",
@@ -347,7 +364,7 @@ mod tests {
                 "NOT COUNTED YET",
                 "NEARLY AT 80%",
                 "ABOUT 30 MIN TO 80%",
-                "ABOUT 56 MIN LEFT, AS USED",
+                "ABOUT 56 MIN, AS USED",
                 "MEASURING"
             ],
             "held or charged nothing runs out; charging, the time to the goal: 180 mAh at 360 mA; off the cable the time as used, and none to tell by on it"

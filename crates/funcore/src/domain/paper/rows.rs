@@ -1,7 +1,13 @@
-use super::markdown::{Block, INDENT, Span, Style, add_text};
+use super::markdown::{Block, Blocks, INDENT, Span, Style, add_text};
+use crate::gfx::Lettering;
+use crate::gfx::glyph;
 use crate::gfx::wrap::{self, Rows, Step};
 use alloc::string::String;
 use alloc::vec::Vec;
+
+// The blanks between two columns of a table: a design choice.
+const COLUMN_GAP: usize = 2;
+const NAME_END: char = ':';
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Kind {
@@ -36,8 +42,8 @@ impl Row {
 
     // A row of text written one way throughout.
     pub(crate) fn plain(text: String, is_stressed: bool) -> Row {
-        let span = Span { text, is_strong: false, is_stressed, is_mark: false };
-        Row { kind: Kind::Text, indent: 0, spans: alloc::vec![span] }
+        let style = Lettering { is_strong: false, is_stressed }.into();
+        Row { kind: Kind::Text, indent: 0, spans: alloc::vec![Span { text, style }] }
     }
 
     fn to_plain(&self) -> String {
@@ -46,12 +52,12 @@ impl Row {
     }
 
     pub(crate) fn is_marked(&self, span: &Span) -> bool {
-        matches!(self.kind, Kind::Heading(_)) || span.is_mark || span.is_strong || span.is_stressed
+        matches!(self.kind, Kind::Heading(_)) || span.style != Style::default()
     }
 }
 
 fn to_styled(spans: &[Span]) -> impl Iterator<Item = (char, Style)> + '_ {
-    spans.iter().flat_map(|span| span.text.chars().map(move |character| (character, span.style())))
+    spans.iter().flat_map(|span| span.text.chars().map(move |character| (character, span.style)))
 }
 
 fn wrap(
@@ -71,10 +77,10 @@ fn wrap(
         Step::Piece { word, has_blank } => {
             if has_blank {
                 // The blank between two words written one way is written that way with them, so that they stay one span; a mark stands by itself.
-                let (is_strong, is_stressed) =
-                    row.spans.last().map_or((false, false), |span| (span.is_strong, span.is_stressed));
-                let (is_next_strong, is_next_stressed, _) = word[0].1;
-                add_text(&mut row.spans, " ", (is_strong && is_next_strong, is_stressed && is_next_stressed, false));
+                let last = row.spans.last().map(|span| span.style.lettering).unwrap_or_default();
+                let next = word[0].1.lettering;
+                let (is_strong, is_stressed) = (last.is_strong && next.is_strong, last.is_stressed && next.is_stressed);
+                add_text(&mut row.spans, " ", Lettering { is_strong, is_stressed }.into());
             }
             for &(character, style) in word {
                 add_text(&mut row.spans, character.encode_utf8(&mut glyph), style);
@@ -90,14 +96,8 @@ fn wrap(
 pub(crate) fn wrap_lines(text: &str, width: usize, indent: usize) -> Vec<String> {
     let (width, mut rows) = (width.max(1), Vec::new());
     let indent = indent.min(width / 2);
-    wrap(
-        text.chars().map(|character| (character, (false, false, false))),
-        Kind::Text,
-        width,
-        indent,
-        indent,
-        &mut rows,
-    );
+    let characters = text.chars().map(|character| (character, Style::default()));
+    wrap(characters, Kind::Text, width, indent, indent, &mut rows);
     rows.iter().map(Row::to_plain).collect()
 }
 
@@ -118,18 +118,66 @@ pub(crate) fn lay_block(
         Block::Item { mark, depth, text } => {
             // The mark stands out to the left of the item's text, however many rows that takes, as a span of its own.
             let (indent, mark_width) = ((depth * INDENT).min(width / 2), mark.chars().count() + 1);
-            let head =
-                mark.chars().map(|character| (character, (false, false, true))).chain([(' ', (false, false, false))]);
+            let style = Style { is_mark: true, ..Style::default() };
+            let head = mark.chars().map(|character| (character, style)).chain([(' ', Style::default())]);
             wrap(head.chain(to_styled(text)), Kind::Text, width, indent, (indent + mark_width).min(width / 2), rows);
         }
         Block::Rule => rows.push(Row { kind: Kind::Rule, indent: 0, spans: Vec::new() }),
+        Block::Table { has_names, rows: table } => lay_table(*has_names, table, width, rows),
     }
 }
 
-pub(super) fn lay_out(blocks: &[Block], width: usize, heading_width: usize) -> Vec<Row> {
+fn cells_of(cell: &[Span]) -> usize {
+    cell.iter().map(|span| glyph::cells_of(&span.text)).sum()
+}
+
+// A table's rows: side by side in columns as wide as their widest cell, the names strong, where they fit `width`; else each row's cells under each other, each behind its column's name.
+fn lay_table(has_names: bool, table: &[Vec<Vec<Span>>], width: usize, rows: &mut Vec<Row>) {
+    let columns = table.iter().map(Vec::len).max().unwrap_or(0);
+    let widest = |column: usize| table.iter().filter_map(|row| row.get(column)).map(|cell| cells_of(cell)).max();
+    let widths: Vec<usize> = (0..columns).map(|column| widest(column).unwrap_or(0)).collect();
+    if widths.iter().sum::<usize>() + COLUMN_GAP * columns.saturating_sub(1) <= width {
+        for (number, cells) in table.iter().enumerate() {
+            let is_name = has_names && number == 0;
+            let (mut row, mut start) = (Row { kind: Kind::Text, indent: 0, spans: Vec::new() }, 0);
+            for (cell, column) in cells.iter().zip(&widths) {
+                // An empty cell writes nothing, so that no row ends in blanks.
+                if !cell.is_empty() {
+                    let blanks = " ".repeat(start - cells_of(&row.spans));
+                    add_text(&mut row.spans, &blanks, Style::default());
+                }
+                for Span { text, style: Style { lettering, .. } } in cell {
+                    let is_strong = lettering.is_strong || is_name;
+                    add_text(&mut row.spans, text, Lettering { is_strong, ..*lettering }.into());
+                }
+                start += column + COLUMN_GAP;
+            }
+            rows.push(row);
+        }
+        return;
+    }
+    let names = table.first().filter(|_| has_names);
+    for (number, cells) in table[usize::from(has_names)..].iter().enumerate() {
+        if number > 0 {
+            rows.push(Row::gap());
+        }
+        for (column, cell) in cells.iter().enumerate().filter(|(_, cell)| !cell.is_empty()) {
+            let name = names.and_then(|names| names.get(column)).filter(|name| !name.is_empty());
+            let named = name.into_iter().flat_map(|name| {
+                let strong = |lettering| Style::from(Lettering { is_strong: true, ..lettering });
+                let name = to_styled(name).map(move |(character, style)| (character, strong(style.lettering)));
+                name.chain([(NAME_END, strong(Lettering::default())), (' ', Style::default())])
+            });
+            wrap(named.chain(to_styled(cell)), Kind::Text, width, 0, INDENT.min(width / 2), rows);
+        }
+    }
+}
+
+// The rows of a whole document.
+pub(crate) fn lay_text(text: &str, width: usize, heading_width: usize) -> Vec<Row> {
     let (mut rows, mut previous) = (Vec::new(), None);
-    for block in blocks {
-        lay_block(block, previous, width, heading_width, &mut rows);
+    for (block, _) in Blocks::new(text, 0) {
+        lay_block(&block, previous, width, heading_width, &mut rows);
         previous = Some(block.is_item());
     }
     rows
@@ -137,12 +185,11 @@ pub(super) fn lay_out(blocks: &[Block], width: usize, heading_width: usize) -> V
 
 #[cfg(test)]
 mod tests {
-    use super::super::markdown::parse;
     use super::*;
     use alloc::vec;
 
     fn span(text: &str, is_strong: bool, is_stressed: bool) -> Span {
-        Span { text: text.into(), is_strong, is_stressed, is_mark: false }
+        Span { text: text.into(), style: Lettering { is_strong, is_stressed }.into() }
     }
 
     fn to_texts(rows: &[Row]) -> Vec<(Kind, String)> {
@@ -151,7 +198,7 @@ mod tests {
 
     #[test]
     fn stress_over_rows() {
-        let rows = lay_out(&parse("say *one two three four* now"), 9, 9);
+        let rows = lay_text("say *one two three four* now", 9, 9);
         assert_eq!(
             to_texts(&rows),
             [(Kind::Text, "say one".into()), (Kind::Text, "two three".into()), (Kind::Text, "four now".into())]
@@ -165,11 +212,10 @@ mod tests {
 
     #[test]
     fn block_rows() {
-        let blocks = parse(
-            "## A heading that is long\n\nOne two three four five six.\n\n- an item that goes on\n- next\n\n---\n\nEnd",
-        );
+        let blocks =
+            "## A heading that is long\n\nOne two three four five six.\n\n- an item that goes on\n- next\n\n---\n\nEnd";
         assert_eq!(
-            to_texts(&lay_out(&blocks, 12, 9)),
+            to_texts(&lay_text(blocks, 12, 9)),
             [
                 (Kind::Heading(2), "A heading".into()),
                 (Kind::Heading(2), "that is".into()),
@@ -190,9 +236,9 @@ mod tests {
             ],
             "an item's rows stand in from its mark, and no gap parts two items"
         );
-        let nested = parse("- a\n  - bb cc\n    1. ddd eee");
+        let nested = "- a\n  - bb cc\n    1. ddd eee";
         assert_eq!(
-            to_texts(&lay_out(&nested, 8, 8)),
+            to_texts(&lay_text(nested, 8, 8)),
             [
                 (Kind::Text, "\u{2022} a".into()),
                 (Kind::Text, "  \u{2022} bb".into()),
@@ -206,15 +252,77 @@ mod tests {
     }
 
     #[test]
+    fn table_rows() {
+        let table = "| Model | Price | Note |\n|---|---|---|\n| Pixel 11 | $699 |\n| \u{65E5}\u{672C} | | **new** |";
+        let side_by_side = lay_text(table, 21, 21);
+        assert_eq!(
+            to_texts(&side_by_side),
+            [
+                (Kind::Text, "Model     Price  Note".into()),
+                (Kind::Text, "Pixel 11  $699".into()),
+                (Kind::Text, alloc::format!("\u{65E5}\u{672C}{}new", " ".repeat(13)))
+            ],
+            "columns as wide as their widest cell, two blanks apart, a character of two cells counted as two; an empty cell writes nothing"
+        );
+        assert_eq!(
+            side_by_side[0]
+                .spans
+                .iter()
+                .map(|span| (span.text.as_str(), span.style.lettering.is_strong))
+                .collect::<Vec<_>>(),
+            [("Model", true), ("     ", false), ("Price", true), ("  ", false), ("Note", true)],
+            "the columns' names are strong, the blanks between them plain"
+        );
+        assert!(
+            side_by_side[2].spans.last().is_some_and(|span| span.style.lettering.is_strong),
+            "a cell keeps its own marks"
+        );
+        let records = lay_text(table, 20, 20);
+        assert_eq!(
+            to_texts(&records),
+            [
+                (Kind::Text, "Model: Pixel 11".into()),
+                (Kind::Text, "Price: $699".into()),
+                (Kind::Gap, String::new()),
+                (Kind::Text, "Model: \u{65E5}\u{672C}".into()),
+                (Kind::Text, "Note: new".into())
+            ],
+            "a cell narrower, each row's cells stand under each other behind their column's name, a gap between two rows"
+        );
+        assert_eq!(
+            records[0].spans,
+            [span("Model:", true, false), span(" Pixel 11", false, false)],
+            "the name strong up to its colon"
+        );
+        assert_eq!(
+            to_texts(&lay_text("| a | b |\n| long words that wrap | c |", 8, 8)),
+            [
+                (Kind::Text, "a".into()),
+                (Kind::Text, "b".into()),
+                (Kind::Gap, String::new()),
+                (Kind::Text, "long".into()),
+                (Kind::Text, "  words".into()),
+                (Kind::Text, "  that".into()),
+                (Kind::Text, "  wrap".into()),
+                (Kind::Text, "c".into())
+            ],
+            "rows that name no columns stand as their cells alone, a cell's further rows in from its first"
+        );
+        let after = lay_text("Words.\n| a |\nMore.", 8, 8);
+        assert_eq!(
+            after.iter().map(|row| row.kind).collect::<Vec<_>>(),
+            [Kind::Text, Kind::Gap, Kind::Text, Kind::Gap, Kind::Text],
+            "a gap parts a table from what stands over and under it"
+        );
+    }
+
+    #[test]
     fn marked_runs() {
         fn marked(row: &Row) -> Vec<(&str, bool)> {
             row.spans.iter().map(|span| (span.text.as_str(), row.is_marked(span))).collect()
         }
-        let rows = lay_out(
-            &parse("## A **head**\n\nPlain and **strong** and *stressed*.\n\n- an item\n12. **Ben** calls"),
-            40,
-            40,
-        );
+        let rows =
+            lay_text("## A **head**\n\nPlain and **strong** and *stressed*.\n\n- an item\n12. **Ben** calls", 40, 40);
         assert_eq!(
             rows.iter().filter(|row| row.kind != Kind::Gap).map(marked).collect::<Vec<_>>(),
             [
@@ -226,11 +334,12 @@ mod tests {
             "all of a heading, strong and stressed words, and the mark of an item, which is a run of its own"
         );
         let mark = &rows.iter().find(|row| row.to_plain().starts_with('\u{2022}')).expect("the item's row").spans[0];
-        assert!(
-            mark.is_mark && !mark.is_strong && !mark.is_stressed,
-            "a mark is neither strong nor stressed: {mark:?}"
+        assert_eq!(
+            mark.style,
+            Style { lettering: Lettering::default(), is_mark: true },
+            "a mark is neither strong nor stressed"
         );
-        let item_rows = lay_out(&parse("- one two three"), 7, 7);
+        let item_rows = lay_text("- one two three", 7, 7);
         assert_eq!(
             item_rows.iter().map(marked).collect::<Vec<_>>(),
             [vec![("\u{2022}", true), (" one", false)], vec![("two", false)], vec![("three", false)]],
@@ -240,7 +349,7 @@ mod tests {
 
     #[test]
     fn long_word_cut() {
-        let rows = lay_out(&parse("ab **cdefghijkl** m"), 5, 5);
+        let rows = lay_text("ab **cdefghijkl** m", 5, 5);
         assert_eq!(
             to_texts(&rows),
             [
@@ -250,16 +359,16 @@ mod tests {
                 (Kind::Text, "m".into())
             ]
         );
-        assert!(rows[1].spans[0].is_strong && rows[2].spans[0].is_strong && !rows[3].spans[0].is_strong);
-        let mixed = lay_out(&parse("one **two** three"), 80, 80);
+        let is_strong = |row: &Row| row.spans[0].style.lettering.is_strong;
+        assert!(is_strong(&rows[1]) && is_strong(&rows[2]) && !is_strong(&rows[3]));
+        let mixed = lay_text("one **two** three", 80, 80);
         assert_eq!(
             mixed[0].spans,
             [span("one ", false, false), span("two", true, false), span(" three", false, false)]
         );
         assert!(mixed.iter().chain(&rows).all(|row| row.to_plain().chars().count() <= 80));
         for width in 1..12 {
-            let rows =
-                lay_out(&parse("# H\u{E4}ding\n\n- K\u{E4}se und **Br\u{F6}tchen** kaufen\n\n12. x"), width, width);
+            let rows = lay_text("# H\u{E4}ding\n\n- K\u{E4}se und **Br\u{F6}tchen** kaufen\n\n12. x", width, width);
             assert!(
                 rows.iter().all(|row| row.to_plain().chars().count() <= width),
                 "rows of {width}: {:?}",

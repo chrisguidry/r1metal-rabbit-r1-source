@@ -6,16 +6,13 @@ use crate::gfx::{Picture, Rect};
 use crate::ui::Ui;
 use crate::ui::edit::{band_aim, band_foot, band_height, band_top};
 use crate::ui::field::draw_field;
-use crate::ui::keys::Keyboard;
 use crate::ui::robot::Seat;
 use crate::ui::screen::Screen;
 use crate::ui::screen::bar::BarWords;
 use crate::ui::screen::typing::KeyboardId;
-use crate::ui::screen::voice::{PageId, Voice};
+use crate::ui::screen::voice::PageId;
 use crate::ui::textroom::talk::{Line, LineKind, TalkForm, TalkStyle};
-use crate::ui::textroom::{
-    Plate, TextRoom, TextRows, draw_disc, draw_scroll_mark, max_scroll, paint_artwork_over, paint_rows,
-};
+use crate::ui::textroom::{Plate, TextRoom, draw_disc, draw_scroll_mark, max_scroll, paint_artwork_over, paint_rows};
 
 // A room of text, by the screen it fills.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -50,16 +47,6 @@ impl TextRoomId {
     }
 }
 
-// A page as its room's layout reads it: its voice, its keys by their name, how far their band stands down, its rows, its scroll, and the picture over its rows.
-struct Page<'a> {
-    voice: &'a Voice,
-    keys: (KeyboardId, &'a Keyboard),
-    band: f32,
-    rows: &'a TextRows,
-    scroll: f32,
-    picture: Option<&'a Picture>,
-}
-
 impl Ui {
     pub(in crate::ui) fn talk_form(&self) -> TalkForm<'_> {
         TalkForm { kit: self.kit(), style: self.look().room.talk }
@@ -67,10 +54,6 @@ impl Ui {
 
     fn does_name_speakers(&self) -> bool {
         self.look().room.talk == TalkStyle::Named
-    }
-
-    fn has_robot_head(&self) -> bool {
-        self.look().room.has_head
     }
 
     pub(in crate::ui) fn reflow_speakers(&mut self) {
@@ -98,9 +81,9 @@ impl Ui {
     fn chat_room_as(&self, is_muted: bool) -> Rect {
         let room = self.ruler.under_bar();
         let top = if is_muted { room.y } else { self.chat_top() };
-        let foot = match (is_muted, self.talk_disc()) {
+        let foot = match (is_muted, self.disc_foot()) {
             (true, _) => self.chat_band_top(),
-            (false, Some(disc)) => disc.y - self.ruler.gap,
+            (false, Some(foot)) => foot,
             (false, None) if self.is_chat_robot_large() => self.chat_foot_top() - self.ruler.gap,
             (false, None) => room.bottom(),
         };
@@ -108,16 +91,17 @@ impl Ui {
     }
 
     pub(in crate::ui) fn is_chat_robot_large(&self) -> bool {
-        self.has_robot_head() && !self.chat.is_muted
+        self.look().room.has_head && !self.chat.is_muted
     }
 
     pub(in crate::ui) fn chat_seat(&self) -> Seat {
-        let seat = self.seat_in_square((self.ruler.width - self.ruler.home_side()) / 2, 0);
+        let side = self.ruler.home_side();
+        let seat = self.seat_in_square((self.ruler.width - side) / 2, 0, side);
         Seat { x: (self.ruler.width as f32 - seat.width) / 2.0, y: 2.0 * self.ruler.gap as f32, ..seat }
     }
 
     fn chat_top(&self) -> i32 {
-        if !self.has_robot_head() {
+        if !self.look().room.has_head {
             return self.ruler.bar();
         }
         let seat = self.chat_seat();
@@ -136,8 +120,9 @@ impl Ui {
         band_height(&self.ruler, &self.chat.keys)
     }
 
-    pub(in crate::ui) fn chat_band_aim(&self) -> f32 {
-        band_aim(&self.ruler, &self.chat.keys, self.keys_up() == Some(KeyboardId::Chat))
+    // Where a keyboard's band stands at rest: in place where its keys are up, else out of the screen.
+    pub(in crate::ui) fn band_aim_of(&self, id: KeyboardId) -> f32 {
+        band_aim(&self.ruler, self.keyboard(id), self.keys_up() == Some(id))
     }
 
     fn chat_aim_as(&self, is_muted: bool) -> f32 {
@@ -147,7 +132,8 @@ impl Ui {
     pub(in crate::ui) fn chat_offset(&self) -> i32 {
         let height = self.chat_band_height() as f32;
         let shift = self.chat_aim_as(true) - self.chat_aim_as(false);
-        let lag = if height > 0.0 { shift * (self.chat.band.at - self.chat_band_aim()) / height } else { 0.0 };
+        let lag =
+            if height > 0.0 { shift * (self.chat.band.at - self.band_aim_of(KeyboardId::Chat)) / height } else { 0.0 };
         (self.chat.room.scroll.at - lag) as i32 - self.chat_drop()
     }
 
@@ -175,10 +161,6 @@ impl Ui {
         self.chat_aim_as(self.keys_up() == Some(KeyboardId::Chat))
     }
 
-    pub(in crate::ui) fn conversation_band_aim(&self) -> f32 {
-        band_aim(&self.ruler, &self.signal.keys, self.keys_up() == Some(KeyboardId::Signal))
-    }
-
     pub(in crate::ui) fn conversation_rest_room(&self) -> Rect {
         let room = self.ruler.under_bar();
         let is_up = self.keys_up() == Some(KeyboardId::Signal);
@@ -186,8 +168,13 @@ impl Ui {
         self.room_down_to(room.y, foot.min(room.bottom()))
     }
 
+    // Where a room over the disc ends, none where the look has none.
+    fn disc_foot(&self) -> Option<i32> {
+        self.talk_disc().map(|disc| disc.y - self.ruler.gap)
+    }
+
     fn voice_foot(&self) -> i32 {
-        self.talk_disc().map_or(self.ruler.under_bar().bottom(), |disc| disc.y - self.ruler.gap)
+        self.disc_foot().unwrap_or_else(|| self.ruler.under_bar().bottom())
     }
 
     pub(in crate::ui) fn conversation_visible_room(&self) -> Rect {
@@ -207,34 +194,18 @@ impl Ui {
         self.room_aim(self.signal.height, self.conversation_rest_room(), self.signal.room.at)
     }
 
-    fn page(&self, paged: PageId) -> Page<'_> {
-        let paging = self.paging(paged);
-        let id = match paged {
-            PageId::Pokedex => KeyboardId::Pokedex,
-            PageId::Web => KeyboardId::Web,
-        };
-        Page {
-            voice: &paging.voice,
-            keys: (id, &paging.keys),
-            band: paging.band.at,
-            rows: &paging.rows,
-            scroll: paging.room.scroll.at,
-            picture: paging.picture(),
-        }
-    }
-
     pub(in crate::ui) const fn paged_room_mut(&mut self, paged: PageId) -> &mut TextRoom<i32> {
         &mut self.paging_mut(paged).room
     }
 
-    fn picture_height(&self, page: &Page<'_>) -> i32 {
-        page.picture.map_or(0, |picture| picture.height() as i32 + self.ruler.gap)
+    fn picture_height(&self, picture: Option<&Picture>) -> i32 {
+        picture.map_or(0, |picture| picture.height() as i32 + self.ruler.gap)
     }
 
     // The room the microphone's level takes over a page while what is said is heard: its row and a gap under it.
     pub(in crate::ui) fn paged_meter_height(&self, paged: PageId) -> i32 {
         let (body, heading) = (self.ruler.small(), self.ruler.large());
-        if self.page(paged).voice.is_listening() {
+        if self.paging(paged).voice.is_listening() {
             Kind::Text.height(body, heading) + Kind::Gap.height(body, heading)
         } else {
             0
@@ -247,24 +218,20 @@ impl Ui {
     }
 
     fn paged_height(&self, paged: PageId) -> i32 {
-        let page = self.page(paged);
-        self.paged_meter_height(paged) + self.picture_height(&page) + page.rows.height
-    }
-
-    pub(in crate::ui) fn paged_band_aim(&self, paged: PageId) -> f32 {
-        let (id, keys) = self.page(paged).keys;
-        band_aim(&self.ruler, keys, self.keys_up() == Some(id))
+        let paging = self.paging(paged);
+        self.paged_meter_height(paged) + self.picture_height(paging.picture()) + paging.rows.height
     }
 
     fn paged_rest_room(&self, paged: PageId) -> Rect {
-        let (room, (id, keys)) = (self.ruler.under_bar(), self.page(paged).keys);
-        let foot = if self.keys_up() == Some(id) { band_top(&self.ruler, keys) } else { room.bottom() };
+        let room = self.ruler.under_bar();
+        let is_up = self.keys_up() == Some(paged.keys());
+        let foot = if is_up { band_top(&self.ruler, &self.paging(paged).keys) } else { room.bottom() };
         self.room_down_to(room.y, foot.min(room.bottom()))
     }
 
     pub(super) fn paged_visible_room(&self, paged: PageId) -> Rect {
-        let (room, page) = (self.ruler.under_bar(), self.page(paged));
-        let foot = band_foot(&self.ruler, page.keys.1, page.band);
+        let (room, paging) = (self.ruler.under_bar(), self.paging(paged));
+        let foot = band_foot(&self.ruler, &paging.keys, paging.band.at);
         self.room_down_to(room.y, foot.min(room.bottom()))
     }
 
@@ -273,7 +240,7 @@ impl Ui {
     }
 
     fn paged_offset(&self, paged: PageId) -> i32 {
-        round(self.page(paged).scroll) - self.room_lift(self.paged_rest_room(paged), self.paged_height(paged))
+        round(self.paging(paged).room.scroll.at) - self.room_lift(self.paged_rest_room(paged), self.paged_height(paged))
     }
 
     fn paged_room(&self, paged: PageId) -> (Rect, i32, i32) {
@@ -422,7 +389,8 @@ impl Ui {
         let offset = self.chat_offset();
         let (distance, change_top) = self.chat_change(offset);
         let mut plate = core::mem::take(&mut self.chat.room.plate);
-        let (form, rows) = (self.talk_form(), (&self.chat.lines[..], self.chat.speaker.as_str(), &[][..]));
+        let rows = (&self.chat.lines[..], self.chat.speaker.as_str(), self.chat.pictures.as_photos());
+        let form = self.talk_form();
         let (room, origin) = (self.chat_rest_room(), self.ruler.bar());
         plate.ready(&form.kit, (offset, distance, change_top), |surface, shift| {
             form.paint(surface, rows, room, origin - shift, offset);
@@ -434,10 +402,10 @@ impl Ui {
         let (offset, page_top) = (self.paged_offset(paged), self.paged_top(paged));
         let mut plate = core::mem::take(&mut self.paged_room_mut(paged).plate);
         let distance = plate.key.map(|key| offset - key);
-        let (kit, page) = (self.kit(), self.page(paged));
-        let artwork = (page.picture, self.picture_height(&page));
+        let (kit, paging) = (self.kit(), self.paging(paged));
+        let artwork = (paging.picture(), self.picture_height(paging.picture()));
         plate.ready(&kit, (offset, distance, None), |surface, shift| {
-            paint_artwork_over(surface, &kit, artwork, page.rows, (shift, -page_top));
+            paint_artwork_over(surface, &kit, artwork, &paging.rows, (shift, -page_top));
         });
         self.paged_room_mut(paged).plate = plate;
     }
@@ -518,7 +486,7 @@ impl Ui {
 
     pub(in crate::ui) fn draw_disc(&self, pen: &mut Pen<'_, '_>, is_lit: bool) {
         if let Some(disc) = self.talk_disc() {
-            draw_disc(pen, &self.kit(), (&self.disc, disc), is_lit);
+            draw_disc(pen, &self.kit(), (self.disc(), disc), is_lit);
         }
     }
 

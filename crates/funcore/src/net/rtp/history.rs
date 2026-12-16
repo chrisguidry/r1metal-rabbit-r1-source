@@ -24,6 +24,8 @@ struct Kept {
     sequence: u16,
     sent: Duration,
     resent: Option<Duration>,
+    // A copy waits in the pacer, which no NACK queues again (rtp_packet_history.cc, `pending_transmission_`).
+    is_queued: bool,
     packet: Vec<u8>,
 }
 
@@ -53,20 +55,32 @@ impl History {
         spare.clear();
         spare.extend_from_slice(packet);
         self.bytes += packet.len();
-        self.packets.push_back(Kept { sequence, sent: now, resent: None, packet: spare });
+        self.packets.push_back(Kept { sequence, sent: now, resent: None, is_queued: false, packet: spare });
     }
 
-    // The packet of a sequence number to send again as it went: a plain retransmission, which is to be protected unchanged under its index and sent as it was; none where it is let go, older than the lifetime or resent less than a round trip ago.
-    pub(super) fn resend(&mut self, sequence: u16, now: Duration, round_trip: Duration) -> Option<&[u8]> {
+    fn find(&mut self, sequence: u16) -> Option<&mut Kept> {
         let first = self.packets.front()?.sequence;
-        let kept = self.packets.get_mut(usize::from(sequence.wrapping_sub(first)))?;
+        self.packets.get_mut(usize::from(sequence.wrapping_sub(first)))
+    }
+
+    // The packet of a sequence number to send again as it went: a plain retransmission, which is to be protected unchanged under its index and sent as it was; none where it is let go, older than the lifetime, a copy of it waits to be sent, or one went less than a round trip ago (rtp_packet_history.cc, `VerifyRtt`).
+    pub(super) fn resend(&mut self, sequence: u16, now: Duration, round_trip: Duration) -> Option<&[u8]> {
+        let kept = self.find(sequence)?;
         let is_due = now.saturating_sub(kept.sent) < LIFETIME
+            && !kept.is_queued
             && kept.resent.is_none_or(|resent| now.saturating_sub(resent) >= round_trip);
         if !is_due {
             return None;
         }
-        kept.resent = Some(now);
+        kept.is_queued = true;
         Some(&kept.packet)
+    }
+
+    // Notes the copy of a sequence number gone at `now`, from which the next waits a round trip.
+    pub(super) fn note_resent(&mut self, sequence: u16, now: Duration) {
+        if let Some(kept) = self.find(sequence) {
+            (kept.is_queued, kept.resent) = (false, Some(now));
+        }
     }
 
     // Appends the RTX packet (RFC 4588) of a sequence number under the retransmission stream's next sequence number, its SSRC and a payload type; false as `resend` gives none.
@@ -106,9 +120,15 @@ mod tests {
             "across the wrap"
         );
         assert_eq!(
+            history.resend(0xFFFF, Duration::from_millis(100), round_trip),
+            None,
+            "not while its copy waits to be sent"
+        );
+        history.note_resent(0xFFFF, Duration::from_millis(20));
+        assert_eq!(
             history.resend(0xFFFF, Duration::from_millis(60), round_trip),
             None,
-            "not again within a round trip"
+            "not again within a round trip of its copy's going"
         );
         assert!(history.resend(0xFFFF, at, round_trip).is_some(), "again after one");
         assert_eq!(history.resend(1, at, round_trip), None, "not sent yet");

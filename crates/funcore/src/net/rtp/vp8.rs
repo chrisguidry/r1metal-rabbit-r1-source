@@ -33,12 +33,12 @@ pub(super) struct Descriptor {
 // A picture id, as VP8's and VP9's descriptors carry it, and whether it counts in 15 bits or in 7.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Picture {
-    pub(crate) id: u16,
+    pub(super) id: u16,
     pub(super) is_long: bool,
 }
 
 impl Picture {
-    pub(crate) fn bits(self) -> u32 {
+    pub(super) fn bits(self) -> u32 {
         if self.is_long { LONG_PICTURE_BITS } else { SHORT_PICTURE_BITS }
     }
 }
@@ -61,7 +61,7 @@ pub(super) struct Budget {
 
 impl Descriptor {
     // The descriptor at a payload's start and the VP8 data after it; none where the descriptor is cut short or no data follows, as libwebrtc refuses (video_rtp_depacketizer_vp8.cc, `ParseRtpPayload`).
-    pub(crate) fn read(payload: &[u8]) -> Option<(Descriptor, &[u8])> {
+    pub(super) fn read(payload: &[u8]) -> Option<(Descriptor, &[u8])> {
         let (&first, mut rest) = payload.split_first()?;
         let mut descriptor = Descriptor {
             is_non_reference: first & NON_REFERENCE != 0,
@@ -100,7 +100,7 @@ impl Descriptor {
     }
 
     // Appends the descriptor as libwebrtc writes it (rtp_format_vp8.cc, `BuildHeader`), a picture id of 7 bits where it is one.
-    pub(crate) fn write(&self, out: &mut Vec<u8>) {
+    pub(super) fn write(&self, out: &mut Vec<u8>) {
         let extension = if self.picture.is_some() { PICTURE } else { 0 }
             | if self.tl0.is_some() { TL0 } else { 0 }
             | if self.temporal.is_some() { TID } else { 0 }
@@ -133,7 +133,7 @@ impl Descriptor {
     }
 
     // The bytes `write` appends.
-    pub(crate) fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         let mut out = Vec::new();
         self.write(&mut out);
         out.len()

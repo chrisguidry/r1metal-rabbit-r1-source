@@ -8,6 +8,7 @@ use crate::base::sampling::filter_down;
 use crate::base::sampling::filter_row;
 use crate::base::sampling::reflect_101;
 use crate::base::sampling::sum_rows;
+use crate::base::srgb;
 use crate::gfx::bands;
 use crate::hw::PARTS;
 use crate::hw::camera::BLUE;
@@ -15,18 +16,14 @@ use crate::hw::camera::GREEN;
 use crate::hw::camera::LIGHT_STEPS;
 use crate::hw::camera::RED;
 use crate::hw::camera::UNITY;
-use crate::hw::camera::burst::Merged;
+use crate::hw::camera::burst::Merge;
 use crate::hw::camera::frame::BLACK;
 use crate::hw::camera::frame::WHITE;
 use crate::hw::camera::merge::FINE_BITS;
 use crate::hw::camera::mosaic::PAD;
 use crate::hw::camera::raw::Square;
-use crate::hw::camera::shading::Axis;
 use crate::hw::camera::shading::Lens;
-use crate::hw::camera::shading::Span;
 use crate::hw::camera::tone::Recipe;
-use crate::hw::camera::tone::light_to_srgb;
-use crate::hw::camera::tone::srgb_to_light;
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -234,7 +231,7 @@ pub(super) struct GainMap {
 impl GainMap {
     // The map of `merged`, taken `under` (in 1024ths) below the light `recipe` asks for, its lens made up for over `view`, its work in parts `run` may run at once; none where it was not taken below.
     pub(super) fn new(
-        merged: &Merged,
+        merged: &Merge,
         recipe: &Recipe,
         under: i32,
         lens: Option<(Lens, Square)>,
@@ -247,19 +244,14 @@ impl GainMap {
         let (side, stride) = (planes.side(), planes.stride());
         let range = ((WHITE - BLACK) << FINE_BITS) as f32;
         let lift = under as f32 / UNITY as f32;
-        let span = lens.map(|(lens, view)| {
-            let area = lens.area;
-            (
-                lens,
-                view,
-                Span::evenly(Axis::Horizontal, area.left + area.scale * view.left, area.scale * view.side, side, false),
-            )
+        let correction = lens.map(|(lens, view)| {
+            lens.quad_rows((view.left, view.side), side, (0..side as u32).map(|row| view.top + 2 * row))
         });
         let (mut short, mut long) = (Layer::new(side, side), Layer::new(side, side));
         // The short exposure's light again, which the gains take it out of.
         let mut shorts = vec![0.0; side * side];
-        let (compress, expand) = (Table::new(light_to_srgb), Table::new(srgb_to_light));
-        let (span, compress, expand) = (&span, &compress, &expand);
+        let (compress, expand) = (Table::new(srgb::from_light), Table::new(srgb::to_light));
+        let (correction, compress, expand) = (&correction, &compress, &expand);
         let rows = bands(&mut short.values, side, PARTS).zip(bands(&mut long.values, side, PARTS));
         let parts =
             rows.zip(bands(&mut shorts, side, PARTS)).map(|(((rows, short_rows), (_, long_rows)), (_, light_rows))| {
@@ -268,11 +260,10 @@ impl GainMap {
                     let mut shades: [Vec<u16>; 3] = core::array::from_fn(|_| vec![UNITY as u16; side]);
                     let rows = short_rows.chunks_exact_mut(side).zip(long_rows.chunks_exact_mut(side));
                     for (row, ((shorts, longs), lights)) in (first..).zip(rows.zip(light_rows.chunks_exact_mut(side))) {
-                        if let Some((lens, view, span)) = span {
-                            let line = lens.area.top + lens.area.scale * (view.top + 2 * row as u32 + 1);
-                            for (gains, points) in shades.iter_mut().zip(&lens.shading.profile(Axis::Horizontal, line))
-                            {
-                                span.fill(points, 0, gains);
+                        if let Some(correction) = correction {
+                            let profile = correction.shading.profile(correction.axis, correction.lines[row]);
+                            for (gains, points) in shades.iter_mut().zip(&profile) {
+                                correction.span.fill(points, 0, gains);
                             }
                         }
                         let at = (row + PAD) * stride + PAD;

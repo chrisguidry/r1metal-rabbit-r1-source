@@ -1,5 +1,5 @@
+use super::card::RATE;
 use crate::base::math::{dot, sqrt, to_sample};
-use crate::codec::aac::RATE;
 
 const AIM: f32 = 3277.0;
 const CEILING: f32 = 29_205.0;

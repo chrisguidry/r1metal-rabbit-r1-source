@@ -1,11 +1,11 @@
-//! The translator's microphone stream toward the service.
+//! The translator: a session with the service, its sound up and down, and what its thread and the main loop share.
 
 pub mod session;
 pub mod state;
 
-use crate::codec::aac;
+use crate::base::time::span_of;
 use crate::hw::sound::record::Settle;
-use crate::hw::sound::{PEAK_FLOOR, peak, to_span};
+use crate::hw::sound::{PEAK_FLOOR, card, peak};
 use crate::openai::models::interpreter;
 use alloc::collections::VecDeque;
 use core::iter::repeat_n;
@@ -55,7 +55,7 @@ fn classify_block(block: &[i16], pending: usize) -> BlockKind {
     } else if u32::from(loudest) < PEAK_FLOOR {
         BlockKind::Silence(loudest)
     } else {
-        BlockKind::Voice(to_span((pending + block.len()) as u64, aac::RATE) + ECHO)
+        BlockKind::Voice(span_of((pending + block.len()) as u64, card::RATE) + ECHO)
     }
 }
 

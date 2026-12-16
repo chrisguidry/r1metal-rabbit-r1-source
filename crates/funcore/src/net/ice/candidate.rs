@@ -20,11 +20,17 @@ const RELAY: u32 = 0;
 // The direction preference of an active TCP candidate and of a passive one (RFC 6544, 4.2).
 const ACTIVE: u32 = 6;
 const PASSIVE: u32 = 4;
-const DIRECTION_SHIFT: u32 = 13;
-const OTHER_MOST: u32 = 8191;
+// A local preference of a TCP candidate is its direction's above 13 bits of the other preference (RFC 6544, 4.2); a relayed one's is its transport's above its order, laid out the same.
+const OTHER_BITS: u32 = 13;
+const OTHER_MOST: u32 = (1 << OTHER_BITS) - 1;
+// Host candidates' local preferences, this side's and a server's: IPv6 above IPv4 (RFC 8421, 4), each address of a family one below the one before (RFC 8445, 5.1.2.1).
+pub(super) const IPV6_PREFERENCE: u32 = 0xFFFF;
+pub(super) const IPV4_PREFERENCE: u32 = 0x7FFF;
 // Of a host's local preference of 16 bits, the bit that tells its family, and the most its order takes of the 13 bits below a direction, under that bit.
 const FAMILY_SHIFT: u32 = 15;
 const ORDER_MOST: u32 = OTHER_MOST >> 1;
+// The transports a candidate is reached over, ranked from UDP's down.
+const TRANSPORTS: u32 = below_udp(Transport::Tls) + 1;
 // A candidate's priority is at least 1 and below 2^31 (RFC 8445, 5.1.2).
 pub(super) const PRIORITIES: core::ops::RangeInclusive<u32> = 1..=(1 << 31) - 1;
 // The port an active TCP candidate is told with (RFC 6544, 4.5).
@@ -34,9 +40,9 @@ const FOUNDATION_MOST: usize = 32;
 const LINE_PREFIX: &str = "candidate:";
 const SDP_PREFIX: &str = "a=";
 
-/// A candidate's type (RFC 8445, 5.1.1).
+// A candidate's type (RFC 8445, 5.1.1).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Kind {
+pub(super) enum Kind {
     Host,
     Srflx,
     Prflx,
@@ -92,21 +98,30 @@ pub(super) const fn local_preference(priority: u32) -> u32 {
     priority >> LOCAL_SHIFT & LOCAL_MOST
 }
 
-// The type preference of a kind over a transport: TCP below UDP, TLS below TCP.
-pub(super) const fn type_preference(kind: Kind, transport: Transport) -> u32 {
-    let below = match transport {
+// How far below UDP a transport's candidates stand: TCP one, TLS two.
+const fn below_udp(transport: Transport) -> u32 {
+    match transport {
         Transport::Udp => 0,
         Transport::Tcp => 1,
         Transport::Tls => 2,
-    };
-    kind.preference().saturating_sub(below)
+    }
+}
+
+// The type preference of a kind over a transport: TCP below UDP, TLS below TCP.
+pub(super) const fn type_preference(kind: Kind, transport: Transport) -> u32 {
+    kind.preference().saturating_sub(below_udp(transport))
 }
 
 // The local preference of a TCP candidate: its direction above the preference of its address (RFC 6544, 4.2), of which the family stays above the order, as in the host preference of 16 bits it is made of.
 pub(super) const fn tcp_preference(is_active: bool, address: u32) -> u32 {
     let family = (address >> FAMILY_SHIFT) & 1;
     let other = (family * (ORDER_MOST + 1)) | (address & ORDER_MOST);
-    (if is_active { ACTIVE } else { PASSIVE }) << DIRECTION_SHIFT | other
+    (if is_active { ACTIVE } else { PASSIVE }) << OTHER_BITS | other
+}
+
+// The local preference of a relayed candidate: its transport, UDP above TCP above TLS, above its order among the relays, the first highest (RFC 8445, 5.1.2.2; RFC 6544, 4.2).
+pub(super) fn relay_preference(transport: Transport, order: u32) -> u32 {
+    (TRANSPORTS - below_udp(transport)) << OTHER_BITS | (OTHER_MOST - order.min(OTHER_MOST))
 }
 
 // A foundation, the same for candidates of one type, base address, server and transport (RFC 8445, 5.1.1.3).
@@ -248,6 +263,22 @@ mod tests {
             "UDP before TCP before TLS"
         );
         assert_eq!(type_preference(Kind::Relay, Transport::Tls), 0);
+    }
+
+    #[test]
+    fn relay_preferences() {
+        assert_eq!(
+            [Transport::Udp, Transport::Tcp, Transport::Tls]
+                .map(|transport| relay_preference(transport, 0) >> OTHER_BITS),
+            [3, 2, 1],
+            "UDP above TCP above TLS"
+        );
+        assert_eq!(
+            [relay_preference(Transport::Udp, 0), relay_preference(Transport::Udp, 1)],
+            [3 << 13 | 8191, 3 << 13 | 8190],
+            "each relay one below the one before"
+        );
+        assert_eq!(relay_preference(Transport::Tls, 9000), 1 << 13, "an order past the 13 bits stays the lowest");
     }
 
     #[test]

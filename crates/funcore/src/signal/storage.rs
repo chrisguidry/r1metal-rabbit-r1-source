@@ -1,9 +1,10 @@
 //! The storage service, read for names and groups.
 
-use super::account::{Account, NOTIFY_IF_MUTED};
-use super::address::ServiceId;
+use super::account::{Account, NOTIFY_IF_MUTED, Notify};
+use super::address::{ServiceId, parse_uuid};
+use super::content::read_aci;
+use super::hosts::{Request, storage_headers, storage_url};
 use super::message::decode_key;
-use super::service::{Request, storage_headers, storage_url};
 use super::{Crypto, hkdf};
 use crate::base::json;
 use crate::base::proto::Message;
@@ -114,8 +115,8 @@ pub(super) struct GroupRecord {
     pub(super) blocked: bool,
     pub(super) whitelisted: bool,
     pub(super) list_state: ListState,
-    // Whether it tells mentions, replies and calls while muted, where the record says.
-    pub(super) notify: (Option<bool>, Option<bool>, Option<bool>),
+    // Whether it tells each while muted, where the record says.
+    pub(super) notify: Notify<Option<bool>>,
 }
 
 impl core::fmt::Debug for GroupRecord {
@@ -144,7 +145,7 @@ pub(super) struct AccountRecord {
     pub(super) pins: Vec<Pin>,
     pub(super) keep_muted_archived: bool,
     pub(super) count_muted: bool,
-    pub(super) notify: (bool, bool, bool),
+    pub(super) notify: Notify<bool>,
 }
 
 impl core::fmt::Debug for AccountRecord {
@@ -164,10 +165,7 @@ fn join_names(given: Option<&str>, family: Option<&str>) -> Option<String> {
 }
 
 fn read_contact(record: &Message) -> Option<ContactRecord> {
-    let aci = match record.bytes(25).filter(|bytes| bytes.len() == 16) {
-        Some(bytes) => ServiceId::Aci(bytes.try_into().ok()?),
-        None => ServiceId::from_text(record.text(1)?).filter(|id| matches!(id, ServiceId::Aci(_)))?,
-    };
+    let aci = read_aci(record, 25, 1)?;
     let nickname = record.message(22).and_then(|name| join_names(name.text(1), name.text(2)));
     let system_name = record
         .text(19)
@@ -178,7 +176,7 @@ fn read_contact(record: &Message) -> Option<ContactRecord> {
     let has_name = |field| record.text(field).is_some_and(|name| !name.is_empty());
     let pni = match record.bytes(26).filter(|bytes| !bytes.is_empty()) {
         Some(bytes) => Some(ServiceId::Pni(bytes.try_into().ok()?)),
-        None => record.text(15).and_then(|text| ServiceId::from_text(&format!("PNI:{text}"))),
+        None => record.text(15).and_then(parse_uuid).map(ServiceId::Pni),
     };
     let identity = record.bytes(4).and_then(decode_key).map(|key| (key, record.u32(5).unwrap_or(0)));
     Some(ContactRecord {
@@ -214,7 +212,7 @@ fn read_group(record: &Message) -> Option<GroupRecord> {
         blocked: record.bool(2).unwrap_or(false),
         whitelisted: record.bool(3).unwrap_or(false),
         list_state: ListState::read(record, (4, 5, 6)),
-        notify: (mentions, read_optional(record, 16), read_optional(record, 14)),
+        notify: Notify { mentions, replies: read_optional(record, 16), calls: read_optional(record, 14) },
     })
 }
 
@@ -245,16 +243,16 @@ fn read_account(record: &Message) -> AccountRecord {
         pins: record.repeated(14).filter_map(Message::parse).filter_map(|item| read_pin(&item)).collect(),
         keep_muted_archived: record.bool(25).unwrap_or(false),
         count_muted: read_optional(record, 54).unwrap_or(false),
-        notify: (
-            read_optional(record, 57).unwrap_or(NOTIFY_IF_MUTED.0),
-            read_optional(record, 58).unwrap_or(NOTIFY_IF_MUTED.1),
-            read_optional(record, 56).unwrap_or(NOTIFY_IF_MUTED.2),
-        ),
+        notify: Notify {
+            mentions: read_optional(record, 57).unwrap_or(NOTIFY_IF_MUTED.mentions),
+            replies: read_optional(record, 58).unwrap_or(NOTIFY_IF_MUTED.replies),
+            calls: read_optional(record, 56).unwrap_or(NOTIFY_IF_MUTED.calls),
+        },
     }
 }
 
 // Takes the records of an answer to a read; how many did not open, an answer that is none counting as one.
-fn read_records(crypto: &impl Crypto, manifest: &Manifest, answer: &[u8], records: &mut StorageRecords) -> usize {
+fn read_records(crypto: &impl Crypto, manifest: &Manifest, answer: &[u8], records: &mut Records) -> usize {
     let Some(items) = Message::parse(answer) else { return 1 };
     let mut unopened = 0;
     for item in items.repeated(1).filter_map(Message::parse) {
@@ -277,26 +275,26 @@ fn read_records(crypto: &impl Crypto, manifest: &Manifest, answer: &[u8], record
 }
 
 /// A reading of the contacts, groups and account settings under the authorization of `GET /v1/storage/auth`: the manifest, then its records `READ_BATCH` at a time.
-pub struct StorageRead {
+pub struct Read {
     authorization: String,
     key: [u8; 32],
     manifest: Option<Manifest>,
     next: usize,
-    records: StorageRecords,
+    records: Records,
     refusals: Vec<u16>,
     unopened: usize,
     failure: Option<String>,
 }
 
-impl StorageRead {
+impl Read {
     /// A reading under an authorization, with the storage key of the account's master key.
-    pub fn new(crypto: &impl Crypto, account: &Account, authorization: String) -> StorageRead {
-        StorageRead {
+    pub fn new(crypto: &impl Crypto, account: &Account, authorization: String) -> Read {
+        Read {
             authorization,
             key: storage_key(crypto, &account.master_key),
             manifest: None,
             next: 0,
-            records: StorageRecords { version: 0, contacts: Vec::new(), groups: Vec::new(), account: None },
+            records: Records::default(),
             refusals: Vec::new(),
             unopened: 0,
             failure: None,
@@ -341,34 +339,37 @@ impl StorageRead {
         self.failure = Some(reason);
     }
 
-    pub(super) fn finish(self) -> (Option<StorageRecords>, String) {
+    pub(super) fn finish(self) -> (Option<Records>, String) {
         let manifest = match (self.failure, self.manifest) {
             (Some(reason), _) => return (None, format!("no names from the storage service: {reason}")),
             (None, None) => return (None, String::from("no names from the storage service: no manifest")),
             (None, Some(manifest)) => manifest,
         };
-        let records = StorageRecords { version: manifest.version, ..self.records };
+        let records = Records { version: manifest.version, ..self.records };
         let has_none = records.contacts.is_empty() && records.groups.is_empty() && records.account.is_none();
-        if self.unopened > 0 && has_none {
-            let line = format!("no names from the storage service: {} records that do not open", self.unopened);
-            return (None, line);
+        let mut flaws = String::new();
+        for status in self.refusals {
+            let _ = write!(flaws, ", a read answered {status}");
+        }
+        if self.unopened > 0 {
+            let _ = write!(flaws, ", {} records that do not open", self.unopened);
+        }
+        // A reading that listed nothing and had a read refused or records unopened counts as none: the next stay reads again.
+        if let (true, Some(flaws)) = (has_none, flaws.strip_prefix(", ")) {
+            return (None, format!("no names from the storage service: {flaws}"));
         }
         let mut line =
             format!("{} names and {} groups from the storage service", records.contacts.len(), records.groups.len());
         if records.account.is_some() {
             line.push_str(", the account's settings");
         }
-        for status in self.refusals {
-            let _ = write!(line, ", a read answered {status}");
-        }
-        if self.unopened > 0 {
-            let _ = write!(line, ", {} records that do not open", self.unopened);
-        }
+        line.push_str(&flaws);
         (Some(records), line)
     }
 }
 
-pub(super) struct StorageRecords {
+#[derive(Default)]
+pub(super) struct Records {
     pub(super) version: u64,
     pub(super) contacts: Vec<ContactRecord>,
     pub(super) groups: Vec<GroupRecord>,
@@ -402,7 +403,7 @@ pub(super) mod samples {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::device::{Device, File};
     use super::super::tests::Standin;
     use super::*;
@@ -463,12 +464,21 @@ mod tests {
         item(answer, GROUP_ID, &climbing).finish()
     }
 
+    // A reading that listed: its manifest opened under the account's key, and no read was refused.
+    pub(in crate::signal) fn listed_read(account: &Account) -> Read {
+        let crypto = Standin::default();
+        let mut read = Read::new(&crypto, account, String::from(AUTHORIZATION));
+        read.next_request();
+        read.take_answer(&crypto, 200, &manifest_answer(9, 0, &storage_key(&crypto, &account.master_key), RECORD_KEY));
+        read
+    }
+
     #[test]
     fn manifest_then_records() {
         use super::super::address::Peer;
         let crypto = Standin::default();
         let storage = storage_key(&crypto, &MASTER);
-        let mut read = StorageRead::new(&crypto, &account(), String::from(AUTHORIZATION));
+        let mut read = Read::new(&crypto, &account(), String::from(AUTHORIZATION));
         let headers = vec![
             (String::from("Authorization"), String::from(AUTHORIZATION)),
             (String::from("Content-Type"), String::from("application/x-protobuf")),
@@ -499,7 +509,7 @@ mod tests {
         device.take_dirty();
         assert_eq!(
             device.take_storage_read(&crypto, read, 77),
-            "2501 names and 1 groups from the storage service, the account's settings"
+            (String::from("2501 names and 1 groups from the storage service, the account's settings"), true)
         );
         assert_eq!(
             (device.contacts().len(), device.storage_version, device.storage_read_at, device.has_listed_groups),
@@ -527,15 +537,15 @@ mod tests {
     fn optional_settings() {
         let to_group =
             |fields: Writer| read_group(&Message::parse(&fields.bytes(1, &CLIMBING).finish()).unwrap()).unwrap();
-        assert_eq!(to_group(Writer::new()).notify, (None, None, None), "not set: the account's");
+        assert_eq!(to_group(Writer::new()).notify, Notify::default(), "not set: the account's");
         assert_eq!(
             to_group(Writer::new().varint(15, ENABLED).varint(16, DISABLED).varint(14, ENABLED)).notify,
-            (Some(true), Some(false), Some(true)),
+            Notify { mentions: Some(true), replies: Some(false), calls: Some(true) },
             "set on and set off, calls among them"
         );
         assert_eq!(
             to_group(Writer::new().bool(7, true).varint(15, ENABLED)).notify,
-            (Some(false), None, None),
+            Notify { mentions: Some(false), ..Notify::default() },
             "the deprecated field holds mentions off"
         );
         let to_account = |fields: Writer| read_account(&Message::parse(&fields.finish()).unwrap());
@@ -547,7 +557,7 @@ mod tests {
         );
         let off =
             to_account(Writer::new().varint(54, ENABLED).varint(57, DISABLED).varint(58, DISABLED).varint(56, ENABLED));
-        assert_eq!((off.count_muted, off.notify), (true, (false, false, true)));
+        assert_eq!((off.count_muted, off.notify), (true, Notify { mentions: false, replies: false, calls: true }));
         let contact = |fields: Writer| {
             let aci = Writer::new().bytes(25, &[1; 16]);
             read_contact(&Message::parse(&[aci.finish(), fields.finish()].concat()).unwrap()).unwrap().notify_calls
@@ -564,10 +574,44 @@ mod tests {
     }
 
     #[test]
+    fn contact_by_aci() {
+        let contact =
+            |fields: Writer| read_contact(&Message::parse(&fields.finish()).unwrap()).map(|record| record.aci);
+        let text = "01010101-0101-0101-0101-010101010101";
+        assert_eq!(contact(Writer::new().text(1, text)), Some(ServiceId::Aci([1; 16])), "its ACI as text alone");
+        assert_eq!(
+            contact(Writer::new().bytes(25, &[2; 15]).text(1, text)),
+            None,
+            "bytes that are no ACI are not passed over for the text"
+        );
+    }
+
+    #[test]
+    fn contact_pni() {
+        let pni = |fields: Writer| {
+            let aci = Writer::new().bytes(25, &[1; 16]);
+            read_contact(&Message::parse(&[aci.finish(), fields.finish()].concat()).unwrap()).map(|record| record.pni)
+        };
+        let text = "02020202-0202-0202-0202-020202020202";
+        assert_eq!(
+            pni(Writer::new().text(15, text)),
+            Some(Some(ServiceId::Pni([2; 16]))),
+            "its text, without the kind"
+        );
+        assert_eq!(pni(Writer::new().text(15, &format!("PNI:{text}"))), Some(None), "a text that names the kind: none");
+        assert_eq!(
+            pni(Writer::new().bytes(26, &[3; 16]).text(15, text)),
+            Some(Some(ServiceId::Pni([3; 16]))),
+            "its bytes before its text"
+        );
+        assert_eq!(pni(Writer::new().bytes(26, &[3; 15])), None, "bytes that are no PNI: no record");
+    }
+
+    #[test]
     fn refused_read() {
         let crypto = Standin::default();
         let storage = storage_key(&crypto, &MASTER);
-        let mut read = StorageRead::new(&crypto, &account(), String::from(AUTHORIZATION));
+        let mut read = Read::new(&crypto, &account(), String::from(AUTHORIZATION));
         read.next_request();
         read.take_answer(&crypto, 200, &manifest_answer(9, 1, &storage, RECORD_KEY));
         read.next_request();
@@ -576,10 +620,26 @@ mod tests {
         let mut device = Device::unkeyed();
         assert_eq!(
             device.take_storage_read(&crypto, read, 77),
-            "0 names and 0 groups from the storage service, a read answered 500"
+            (String::from("no names from the storage service: a read answered 500"), false)
         );
-        assert_eq!((device.contacts().len(), device.storage_version), (0, 9), "the manifest's version is kept");
-        let mut read = StorageRead::new(&crypto, &account(), String::from(AUTHORIZATION));
+        assert_eq!(
+            (device.contacts().len(), device.storage_version, device.has_listed_groups),
+            (0, 0, false),
+            "its one read refused, nothing is listed: the next stay reads again"
+        );
+        let mut read = Read::new(&crypto, &account(), String::from(AUTHORIZATION));
+        read.next_request();
+        read.take_answer(&crypto, 200, &manifest_answer(9, READ_BATCH + 1, &storage, RECORD_KEY));
+        read.next_request();
+        read.take_answer(&crypto, 200, &records_answer(0..READ_BATCH, false));
+        read.next_request();
+        read.take_answer(&crypto, 500, b"");
+        assert_eq!(
+            Device::unkeyed().take_storage_read(&crypto, read, 77),
+            (String::from("2500 names and 0 groups from the storage service, a read answered 500"), true),
+            "a read refused beside one that listed names is told, and the reading counts"
+        );
+        let mut read = Read::new(&crypto, &account(), String::from(AUTHORIZATION));
         read.next_request();
         read.take_answer(&crypto, 200, &manifest_answer(9, 1, &storage, RECORD_KEY));
         read.next_request();
@@ -587,7 +647,7 @@ mod tests {
         read.take_answer(&crypto, 200, &[records_answer(0..1, false), unsealed].concat());
         assert_eq!(
             device.take_storage_read(&crypto, read, 78),
-            "1 names and 0 groups from the storage service, 1 records that do not open",
+            (String::from("1 names and 0 groups from the storage service, 1 records that do not open"), true),
             "one that does not open beside one that does is told, and the reading counts"
         );
     }
@@ -596,17 +656,18 @@ mod tests {
     fn failed_reading() {
         let crypto = Standin::default();
         let storage = storage_key(&crypto, &MASTER);
-        let read_line = |answer: &dyn Fn(&mut StorageRead)| {
-            let mut read = StorageRead::new(&crypto, &account(), String::from(AUTHORIZATION));
+        let read_line = |answer: &dyn Fn(&mut Read)| {
+            let mut read = Read::new(&crypto, &account(), String::from(AUTHORIZATION));
             answer(&mut read);
             let mut device = Device::unkeyed();
             device.take_dirty();
-            let line = device.take_storage_read(&crypto, read, 77);
+            let (line, has_listed) = device.take_storage_read(&crypto, read, 77);
             assert_eq!(
                 (device.contacts().len(), device.storage_version, device.storage_read_at, device.has_listed_groups),
                 (0, 0, 77, false),
                 "nothing listed: the next stay reads again"
             );
+            assert!(!has_listed, "which the stay is told");
             assert_eq!(device.take_dirty(), [File::Seen], "when it was read is kept");
             line
         };

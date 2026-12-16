@@ -4,7 +4,7 @@ use super::tree::MAX_NAMED_CHILDREN;
 use crate::base::text::capitalize_at;
 use crate::domain::scene::{EVERYTHING, SETTINGS};
 use crate::ui::Ui;
-use crate::ui::field::{cells, sentence_count};
+use crate::ui::field::sentence_count;
 use crate::ui::gauge::Gauge;
 use crate::ui::kit::find_glyph;
 use crate::ui::ruler::SENTENCE_LINES;
@@ -69,10 +69,10 @@ impl Ui {
     }
 
     pub(crate) fn sentence_room(&self) -> usize {
-        cells(self.ruler.width - 2 * self.sentence_left(), &self.ruler.body)
+        self.ruler.body.cells(self.ruler.width - 2 * self.sentence_left())
     }
 
-    fn write_greeting(&self, greeting: &mut String) {
+    pub(in crate::ui) fn write_greeting(&self, greeting: &mut String) {
         let hour = self.local_now().map(|now| now.hour);
         greeting.push_str(match hour {
             Some(hour) if (MORNING..AFTERNOON).contains(&hour) => "Good morning.",
@@ -93,10 +93,10 @@ impl Ui {
             (name, 1) => add_if_fits(greeting, room, format_args!(" {name} wrote.")),
             (_, people) => add_if_fits(greeting, room, format_args!(" {people} people wrote.")),
         }
-        if self.tally.has_edition {
+        if self.tally.shelves.has_edition {
             add_if_fits(greeting, room, format_args!(" Today's news is ready."));
         }
-        match self.tally.notes {
+        match self.tally.shelves.notes {
             0 => {}
             1 => add_if_fits(greeting, room, format_args!(" I keep a note.")),
             notes => add_if_fits(greeting, room, format_args!(" I keep {notes} notes.")),
@@ -133,15 +133,13 @@ impl Ui {
         }
     }
 
-    pub(super) fn view_menus<'a>(&'a self, sentence: &'a mut String) -> View<'a> {
+    pub(super) fn view_menus<'a>(&'a self, word: &'a mut String) -> View<'a> {
         let (level, front) = (self.tree.level(), self.tree.front());
         if level.is_rail() {
-            return self.view_rail_line(sentence);
+            return self.view_rail_line(word);
         }
         if front == 0 || level.stage().is_some() {
-            self.write_greeting(sentence);
-            let sentence: &'a str = sentence;
-            return View::Home { sentence };
+            return View::Home { greeting: word };
         }
         let words = BarWords {
             place: self.place_in(List::Menu(front)),

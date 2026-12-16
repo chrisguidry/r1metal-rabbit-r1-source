@@ -1,8 +1,10 @@
 mod board;
 mod fetcher;
+mod mailbox;
 
 pub use board::Board;
 pub use fetcher::Fetcher;
+pub use mailbox::Mailbox;
 
 use crate::sys::lock;
 use std::sync::{Condvar, Mutex, MutexGuard};
@@ -48,9 +50,20 @@ pub fn wait_for<T, R>(condition: &Condvar, mutex: &Mutex<T>, mut find: impl FnMu
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::sync::Arc;
+    use std::time::Instant;
+
+    /// Waits for what another thread brings about, as long as a busy machine may take to run that thread.
+    #[track_caller]
+    pub fn wait_until(mut is_done: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !is_done() {
+            assert!(start.elapsed() < Duration::from_secs(10), "what is waited for does not come");
+            std::thread::yield_now();
+        }
+    }
 
     #[test]
     fn lock_after_panic() {

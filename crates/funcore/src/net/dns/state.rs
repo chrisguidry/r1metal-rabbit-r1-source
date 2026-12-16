@@ -1,4 +1,5 @@
 use super::NoAddress;
+use super::Transport;
 use super::cache::Cache;
 use super::lookup::{Lookup, Stage};
 use crate::base::handoff::Turns;
@@ -19,16 +20,31 @@ pub enum Step {
     Done,
 }
 
-/// The state every asker of the resolver shares: the cache, and the turn to ask, one at a time; `E` is an asking's failure and `W` wakes a waiter.
+/// The state every asker of the resolver shares: the cache, the turn to ask, one at a time, and the transport that answered in each network; `E` is an asking's failure and `W` wakes a waiter.
 pub struct State<E, W> {
     cache: Cache,
     // The failure of an asking, with the stay it was made in.
     turns: Turns<(u64, E), W>,
+    // The networks whose last answer came over another transport than the first by default, each by its access point; none is the modem's connection.
+    firsts: Vec<(Option<[u8; 6]>, Transport)>,
 }
 
 impl<E: Clone, W> State<E, W> {
     pub const fn new() -> State<E, W> {
-        State { cache: Cache::new(), turns: Turns::new() }
+        State { cache: Cache::new(), turns: Turns::new(), firsts: Vec::new() }
+    }
+
+    /// The transport an asking begins with in the network of that access point, none over the modem: the one that answered there last.
+    pub fn first(&self, network: Option<[u8; 6]>) -> Transport {
+        self.firsts.iter().find(|(place, _)| *place == network).map_or_else(Transport::default, |(_, first)| *first)
+    }
+
+    /// Notes the transport that answered in that network: an order for the next asking's race, which a network that changed costs one refusal.
+    pub fn note_answered(&mut self, network: Option<[u8; 6]>, transport: Transport) {
+        self.firsts.retain(|(place, _)| *place != network);
+        if transport != Transport::default() {
+            self.firsts.push((network, transport));
+        }
     }
 
     fn find(&self, name: &str, now: u64, lines: &mut Vec<String>) -> Option<Vec<IpAddr>> {
@@ -144,6 +160,30 @@ mod tests {
         let mut literal = state.begin(&["192.0.2.9"], NOW);
         assert_eq!(state.next_step(&mut literal, STAY, NOW), Step::Done, "an address needs no turn");
         assert_eq!(literal.into_results(), [Ok(vec![address(9)])]);
+    }
+
+    #[test]
+    fn answered_transport_first() {
+        let mut state: State<&str, char> = State::new();
+        let (guest, home) = (Some([2, 0, 0, 0, 0, 1]), Some([2, 0, 0, 0, 0, 2]));
+        assert_eq!([state.first(guest), state.first(None)], [Transport::Tls; 2], "the stream, where nothing is known");
+        state.note_answered(guest, Transport::Https);
+        state.note_answered(home, Transport::Tls);
+        assert_eq!(
+            [state.first(guest), state.first(home), state.first(None)],
+            [Transport::Https, Transport::Tls, Transport::Tls],
+            "each network by itself, the modem's connection among them"
+        );
+        assert_eq!(state.firsts.len(), 1, "only what differs from the first by default is kept");
+        state.note_answered(guest, Transport::Https);
+        state.note_answered(None, Transport::Https);
+        assert_eq!((state.firsts.len(), state.first(None)), (2, Transport::Https), "a network has one word");
+        state.note_answered(guest, Transport::Tls);
+        assert_eq!(
+            (state.first(guest), state.firsts.len()),
+            (Transport::Tls, 1),
+            "a network whose stream answers again goes back to it"
+        );
     }
 
     #[test]

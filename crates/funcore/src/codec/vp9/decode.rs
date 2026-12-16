@@ -1,5 +1,5 @@
 use super::filter::{self, Levels};
-use super::header::{self, Compressed, Header, Kept, NUM_REF_FRAMES, Parsed};
+use super::header::{self, CompressedHeader, Header, NUM_REF_FRAMES, Start, State};
 use super::inter::{self, Scale, Source, Target};
 use super::intra::{self, Block};
 use super::modes::{self, Edges, Info, Motion, Mv, Place, Scope};
@@ -14,7 +14,7 @@ use super::tokens::Tokens;
 use super::transform;
 use crate::codec::Flaw;
 use crate::codec::boolean::BoolDecoder;
-use crate::codec::picture::{self, Frame, Geometry, Picture};
+use crate::codec::picture::{Frame, Geometry, Picture};
 use alloc::vec::Vec;
 
 // The frame contexts kept, and the buffers: one for each reference slot and one for the frame decoded (VP9 3).
@@ -59,7 +59,7 @@ pub(crate) struct Decoder {
     buffers: Vec<Buffer>,
     slots: [Option<usize>; NUM_REF_FRAMES],
     is_synced: bool,
-    kept: Kept,
+    state: State,
     contexts: [Probs; FRAME_CONTEXTS],
     // The type of the last frame whose header was read, and the last frame decoded: whether shown, its size.
     was_key: bool,
@@ -193,12 +193,12 @@ impl Decoder {
     // Decodes one frame: the bytes it took, and the buffer it shows.
     fn decode_frame(&mut self, frame: &[u8]) -> Result<(usize, Option<usize>), Flaw> {
         let sizes = self.slots.map(|slot| slot.map(|index| (self.buffers[index].width, self.buffers[index].height)));
-        let header = match header::read(frame, &mut self.kept, (&sizes, !self.is_synced), picture::check_size)? {
-            Parsed::Existing(slot) => {
+        let header = match header::read(frame, &mut self.state, (&sizes, !self.is_synced))? {
+            Start::Existing(slot) => {
                 let index = self.slots[slot].ok_or(Flaw::Missing("reference frame"))?;
                 return Ok((EXISTING_BYTES, self.is_synced.then_some(index)));
             }
-            Parsed::Frame(header) => *header,
+            Start::Frame(header) => *header,
         };
         let (was_key, was_intra_only) = (self.was_key, self.was_intra_only);
         (self.was_key, self.was_intra_only) = (header.is_key, header.is_intra_only);
@@ -313,7 +313,7 @@ impl Decoder {
     fn decode_tiles(
         &mut self,
         header: &Header,
-        (compressed, probs): (&Compressed, &Probs),
+        (compressed, probs): (&CompressedHeader, &Probs),
         (buffer, references, use_previous): (&mut Buffer, [Option<(usize, Scale)>; 3], bool),
         (mi_rows, mi_cols): (usize, usize),
         tiles: &[u8],
@@ -453,7 +453,7 @@ struct Decoding<'a> {
     left_partition: [u8; SUPERBLOCK_MI],
     coefficients: [i32; MOST_COEFFICIENTS],
     cache: [u8; MOST_COEFFICIENTS],
-    // The room the transform and the predictions work in, kept for the frame so that no block clears it whole.
+    // The room the transform works in, kept for the frame so that no block clears it whole.
     middle: [i64; MOST_COEFFICIENTS],
     inter_scratch: inter::Scratch,
     intra_scratch: intra::Scratch,

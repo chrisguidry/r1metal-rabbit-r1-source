@@ -2,17 +2,15 @@
 
 use super::answer::keep_refusal;
 use super::wire::{Line, Reply};
-use crate::hw::power::Power;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 
-/// The waiting lines, whether a verb is in progress, whether the port hung up during it, and the first way down asked for.
+/// The waiting lines, whether a verb is in progress and whether the port hung up during it.
 #[derive(Default)]
 pub struct Queue {
     lines: VecDeque<Line>,
     is_waiting: bool,
     is_stale: bool,
-    power: Option<Power>,
 }
 
 impl Queue {
@@ -30,19 +28,13 @@ impl Queue {
         self.is_waiting = true;
     }
 
-    /// Ends a command: one another thread answers holds the lines behind it, any other is answered here and the first way down stands.
-    pub fn end_command(&mut self, needs_thread: bool, power: Option<Power>, reply: &mut Reply) {
+    /// Ends a command: one another thread answers holds the lines behind it, any other is answered here.
+    pub fn end_command(&mut self, needs_thread: bool, reply: &mut Reply) {
         if needs_thread {
             self.begin_wait();
         } else {
             reply.ok();
-            self.power = self.power.or(power);
         }
-    }
-
-    /// Takes the way down the lines asked for.
-    pub const fn take_power(&mut self) -> Option<Power> {
-        self.power.take()
     }
 
     /// The port hung up: the waiting lines go, and a verb's answer has no reader.
@@ -96,14 +88,13 @@ mod tests {
     }
 
     #[test]
-    fn end_command_and_first_power() {
+    fn end_command_answers() {
         let (mut queue, mut reply) = (Queue::default(), Reply::default());
         queue.add(["ls /data".into()]);
-        queue.end_command(false, Some(Power::Reboot), &mut reply);
-        queue.end_command(false, Some(Power::PowerOff), &mut reply);
+        queue.end_command(false, &mut reply);
+        queue.end_command(false, &mut reply);
         assert_eq!(reply.bytes(), b"ok\r\nok\r\n");
-        assert_eq!((queue.take_power(), queue.take_power()), (Some(Power::Reboot), None));
-        queue.end_command(true, None, &mut reply);
+        queue.end_command(true, &mut reply);
         assert_eq!(reply.bytes(), b"ok\r\nok\r\n", "one that waits is answered by its thread");
         assert_eq!(queue.next_line(), None);
     }

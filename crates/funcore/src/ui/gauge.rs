@@ -6,7 +6,6 @@ use crate::base::pixel::Color;
 use crate::base::time::NANOS_PER_SECOND;
 use crate::gfx::Rect;
 use crate::gfx::icon::Icon;
-use crate::gfx::measures::PHI2;
 use crate::gfx::motion::Edge;
 use crate::gfx::palette::Roles;
 use crate::gfx::pen::Pen;
@@ -193,7 +192,7 @@ pub(super) struct ClockPlace {
 
 impl ClockPlace {
     pub(super) fn tick_row(&self, ruler: &Ruler, ticks: i32) -> (i32, i32, i32) {
-        let width = round(ruler.band / (PHI2 * PHI2));
+        let width = ruler.tick_width();
         let row = ticks * (width + self.tick_gap) - self.tick_gap;
         (self.scale_left.unwrap_or(ruler.centre_left(row)), width, width + self.tick_gap)
     }

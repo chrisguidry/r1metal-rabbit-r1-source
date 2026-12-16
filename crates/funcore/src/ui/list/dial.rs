@@ -6,8 +6,8 @@ use crate::gfx::motion::Edge;
 use crate::gfx::palette::{self, Roles};
 use crate::gfx::pen::Pen;
 use crate::gfx::store::{Placement, SOLE, SoleSpot, Store};
-use crate::ui::field::{draw_field, draw_tickers, paint_with_tickers};
-use crate::ui::item::{FIGURE_SCALE, Item, paint_band};
+use crate::ui::field::{draw_field, draw_tickers};
+use crate::ui::item::{FIGURE_SCALE, Form, Item, Table};
 use crate::ui::kit::{IconPlace, Kit, draw_rule, find_glyph, mix_colour};
 use crate::ui::ruler::Ruler;
 use alloc::borrow::Cow;
@@ -104,24 +104,17 @@ impl<L: Copy + PartialEq> Dial<L> {
     pub(in crate::ui) fn take_band(
         &mut self,
         kit: &Kit<'_>,
-        item: &Item,
+        (item, table): (&Item, Table),
         (place, size): ((L, usize), (usize, usize)),
         key: u64,
         is_still: bool,
     ) {
         let is_new = !self.is_in_band(place);
         if !self.band.holds(SOLE, key) {
-            let line = self.paint_selection(kit, item, size);
+            let line = LinePicture::paint(self.band.spare(SOLE), kit, (item, Form::Band, table), size, false);
             self.band.put(kit.ids, &SoleSpot(0), (SOLE, Some(key)), line, is_new || is_still);
         }
         self.band_line = Some(place);
-    }
-
-    fn paint_selection(&mut self, kit: &Kit<'_>, item: &Item, size: (usize, usize)) -> LinePicture {
-        let LinePicture { picture, tickers: slots, .. } = self.band.spare(SOLE).unwrap_or_default();
-        let (picture, tickers) =
-            paint_with_tickers(kit, (picture.words, slots), size, |plate| paint_band(kit, plate, item));
-        LinePicture { picture, tickers, reversed: None }
     }
 
     pub(in crate::ui) fn draw<'a>(

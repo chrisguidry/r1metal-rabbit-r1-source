@@ -1,17 +1,13 @@
 use super::cost::weigh;
 use super::frame::MACROBLOCK;
 use super::inter::{AFTER, BEFORE, HALF_EIGHTHS};
-use super::modes::{Mv, MvCosts, mv_cost};
+use super::modes::{Bounds, Mv, MvCosts, QUARTERS, mv_cost};
 use super::tables::SIXTAP_FILTERS;
 use crate::base::simd;
 use crate::codec::picture::Geometry;
-use alloc::vec;
-use core::ops::Range;
+use alloc::vec::Vec;
 
-// A vector counts quarters of a pixel (RFC 6386, 5), the filters eighths.
-const QUARTERS: i32 = 4;
 const HALF_QUARTERS: i32 = QUARTERS / 2;
-const TAPS: usize = BEFORE + 1 + AFTER;
 // The largest component a vector may have, so that it less any neighbour's codes in ten bits (RFC 6386, 17.1).
 const MOST_COMPONENT: i32 = 511;
 // The diamond's steps from the best start before the search stops: 64 coded the test scenes alike, 4 cost the moving test pattern 9 to 20 % more bytes (measured).
@@ -20,53 +16,32 @@ const MOST_STEPS: usize = 16;
 const DIAMOND: [(i32, i32); 4] = [(0, -QUARTERS), (-QUARTERS, 0), (QUARTERS, 0), (0, QUARTERS)];
 const RING: [(i32, i32); 8] = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)];
 
-// Fills the tile rows `tiles` of the half-pel planes of a reference's bordered luma: each sample the decoder's six taps half a pixel across, down, or both, the reference's edges repeated past its border as its prediction of a block repeats them; the sample between pixels x and x + 1 stands at x. Both is filtered down from the samples across, as the decoder's second pass is from its first.
+// Fills the lines of the half-pel planes of a reference's bordered luma from its line `first` on, in the columns a search reaches, those of the frame and a macroblock past each edge, whose taps the border holds: each sample the decoder's six taps half a pixel across, down, or both; the sample between pixels x and x + 1 stands at x. Both is filtered down from the samples across, as the decoder's second pass is from its first, which `middle` is the room of.
 pub(super) fn interpolate(
     (reference, geometry): (&[u8], Geometry),
-    tiles: Range<usize>,
+    first: usize,
     [across, down, both]: [&mut [u8]; 3],
+    middle: &mut Vec<u8>,
 ) {
-    let (stride, lines) = (geometry.stride, geometry.height + 2 * geometry.border);
-    let rows = tiles.start * MACROBLOCK..(tiles.end * MACROBLOCK).min(lines);
-    let taps = &SIXTAP_FILTERS[HALF_EIGHTHS];
-    // The lines across from BEFORE above the rows to AFTER below them, the plane's first and last lines' past its edges.
-    let mut middle = vec![0u8; (rows.len() + BEFORE + AFTER) * stride];
-    for (index, out) in middle.chunks_exact_mut(stride).enumerate() {
-        let line = (rows.start + index).saturating_sub(BEFORE).min(lines - 1);
-        filter_across(&reference[line * stride..][..stride], taps, out);
+    let stride = geometry.stride;
+    let (left, width) = (geometry.border - MACROBLOCK, geometry.width + 2 * MACROBLOCK);
+    let (lines, taps) = (across.len() / stride, &SIXTAP_FILTERS[HALF_EIGHTHS]);
+    // The lines across from BEFORE above the first to AFTER below the last.
+    let (start, rows) = ((first - BEFORE) * stride + left, lines + BEFORE + AFTER);
+    middle.resize(rows * width, 0);
+    simd::filter((&reference[start - BEFORE..], stride), 1, taps, (middle, width), (width, rows));
+    for (out, line) in across.chunks_exact_mut(stride).zip(middle.chunks_exact(width).skip(BEFORE)) {
+        out[left..left + width].copy_from_slice(line);
     }
-    across.copy_from_slice(&middle[BEFORE * stride..][..rows.len() * stride]);
-    filter_down((reference, stride, lines), rows.clone(), taps, down);
-    simd::filter((&middle, stride), stride, taps, (both, stride), (stride, rows.len()));
+    simd::filter((&reference[start..], stride), stride, taps, (&mut down[left..], stride), (width, lines));
+    simd::filter((middle, width), width, taps, (&mut both[left..], stride), (width, lines));
 }
 
-// A line filtered across by `taps` into `out`, its first and last pixels repeated past its ends.
-fn filter_across(line: &[u8], taps: &[i32; TAPS], out: &mut [u8]) {
-    let width = line.len();
-    simd::filter((line, width), 1, taps, (&mut out[BEFORE..], width), (width - BEFORE - AFTER, 1));
-    for x in (0..BEFORE).chain(width - AFTER..width) {
-        let samples: [u8; TAPS] = core::array::from_fn(|tap| line[(x + tap).saturating_sub(BEFORE).min(width - 1)]);
-        out[x] = simd::plain::tap(&samples, 1, taps);
-    }
-}
-
-// The lines `rows` of a plane of `lines` lines filtered down by `taps` into `out`, its first and last lines repeated past its edges.
-fn filter_down((plane, stride, lines): (&[u8], usize, usize), rows: Range<usize>, taps: &[i32; TAPS], out: &mut [u8]) {
-    let inner = rows.start.max(BEFORE)..rows.end.min(lines - AFTER);
-    if !inner.is_empty() {
-        let samples = (&plane[(inner.start - BEFORE) * stride..], stride);
-        let target = (&mut out[(inner.start - rows.start) * stride..], stride);
-        simd::filter(samples, stride, taps, target, (stride, inner.len()));
-    }
-    let mut repeated = vec![0u8; TAPS * stride];
-    for row in rows.clone().filter(|row| !inner.contains(row)) {
-        for (tap, line) in repeated.chunks_exact_mut(stride).enumerate() {
-            let source = (row + tap).saturating_sub(BEFORE).min(lines - 1);
-            line.copy_from_slice(&plane[source * stride..][..stride]);
-        }
-        let target = (&mut out[(row - rows.start) * stride..], stride);
-        simd::filter((&repeated, stride), stride, taps, target, (stride, 1));
-    }
+// The lines of a half-pel plane a search reaches: those of the frame and a macroblock past its top and bottom edges.
+pub(super) fn reached(plane: &mut [u8], geometry: Geometry) -> &mut [u8] {
+    let edge = (geometry.border - MACROBLOCK) * geometry.stride;
+    let end = plane.len() - edge;
+    &mut plane[edge..end]
 }
 
 // A block of the source to find in the reference: its top left in luma pixels, the vectors it may take, and the vector its own is coded against.
@@ -81,11 +56,10 @@ pub(super) struct Block {
 
 impl Block {
     // The vectors the macroblock at `row`, `column` may take: one macroblock past the frame's edges, as the decoder clamps those it predicts (RFC 6386, 16.3), and no component past MOST_COMPONENT.
-    pub(super) fn new((row, column): (usize, usize), (rows, columns): (usize, usize), predictor: Mv) -> Block {
-        let quarters = |count: usize| count as i32 * MACROBLOCK as i32 * QUARTERS;
+    pub(super) fn new((row, column): (usize, usize), size: (usize, usize), predictor: Mv) -> Block {
+        let bounds = Bounds::new((row, column), size);
         let limit = |low: i32, high: i32| (low.max(-MOST_COMPONENT) as i16, high.min(MOST_COMPONENT) as i16);
-        let (left, right) = limit(-quarters(column + 1), quarters(columns - column));
-        let (top, bottom) = limit(-quarters(row + 1), quarters(rows - row));
+        let ((left, right), (top, bottom)) = (limit(bounds.left, bounds.right), limit(bounds.top, bounds.bottom));
         let (x, y) = (column * MACROBLOCK, row * MACROBLOCK);
         Block { x, y, least: Mv { x: left, y: top }, most: Mv { x: right, y: bottom }, predictor }
     }
@@ -204,7 +178,7 @@ mod tests {
     use super::*;
     use crate::base::math::xorshift32;
     use crate::codec::picture::extend_plane;
-    use alloc::vec::Vec;
+    use alloc::vec;
 
     // The half-pel planes' vectors in eighths: across, down, and both.
     const HALF_VECTORS: [(i32, i32); 3] =
@@ -225,14 +199,14 @@ mod tests {
         (plane, geometry)
     }
 
-    // The half-pel planes of a plane, filled a job of one tile row at a time, as the encoder's jobs fill them apart.
+    // The half-pel planes of a plane, filled a job of one macroblock's height at a time, as the encoder's jobs fill them apart.
     fn halves(plane: &[u8], geometry: Geometry) -> [Vec<u8>; 3] {
         let mut halves = [vec![0; geometry.bytes()], vec![0; geometry.bytes()], vec![0; geometry.bytes()]];
-        let job = MACROBLOCK * geometry.stride;
-        let [across, down, both] = &mut halves;
-        let jobs = across.chunks_mut(job).zip(down.chunks_mut(job)).zip(both.chunks_mut(job));
-        for (tile, ((across, down), both)) in jobs.enumerate() {
-            interpolate((plane, geometry), tile..tile + 1, [across, down, both]);
+        let (job, mut middle) = (MACROBLOCK * geometry.stride, Vec::new());
+        let [across, down, both] = halves.each_mut().map(|plane| reached(plane, geometry).chunks_mut(job));
+        for (index, ((across, down), both)) in across.zip(down).zip(both).enumerate() {
+            let first = geometry.border + index * MACROBLOCK - MACROBLOCK;
+            interpolate((plane, geometry), first, [across, down, both], &mut middle);
         }
         halves
     }
@@ -241,17 +215,16 @@ mod tests {
     fn half_planes_are_predictions() {
         let (plane, geometry) = texture((3, 2), 7);
         let halves = halves(&plane, geometry);
-        let border = geometry.border as i32;
-        let (stride, lines) = (geometry.stride as i32, (geometry.height + 2 * geometry.border) as i32);
-        // Every block of 4x4 of each plane, its border's too, against the decoder's prediction of it.
-        let places = (-border..lines - border)
-            .step_by(4)
-            .flat_map(|y| (-border..stride - border).step_by(4).map(move |x| (x, y)));
+        let (border, edge) = (geometry.border as i32, MACROBLOCK as i32);
+        let (width, height) = (geometry.width as i32, geometry.height as i32);
+        // Every block of 4x4 a search reaches in each plane, a macroblock past each edge too, against the decoder's prediction of it.
+        let places =
+            (-edge..height + edge).step_by(4).flat_map(|y| (-edge..width + edge).step_by(4).map(move |x| (x, y)));
         for (half, vector) in halves.iter().zip(HALF_VECTORS) {
             for (x, y) in places.clone() {
                 let mut predicted = [0u8; 16];
                 inter::predict((&plane, geometry), (x, y), vector, (4, 4), Filter::Sixtap, &mut predicted, 0, 4);
-                let at = ((y + border) * stride + x + border) as usize;
+                let at = (y + border) as usize * geometry.stride + (x + border) as usize;
                 let lines: Vec<&[u8]> = (0..4).map(|line| &half[at + line * geometry.stride..][..4]).collect();
                 let expected: Vec<&[u8]> = predicted.chunks(4).collect();
                 assert_eq!(lines, expected, "the half-pel sample {vector:?} at {x}, {y} is the decoder's prediction");

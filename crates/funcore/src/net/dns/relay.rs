@@ -1,25 +1,28 @@
-use super::message::{HEAD, OPTION_HEAD, OPTION_PADDING, QR, TYPE_OPT, add_options, add_padding, skip_name, to_frame};
+use super::Transport;
+use super::message::{
+    ANSWERS, AUTHORITIES, COUNTS_AT, EXTRAS, FLAGS_AT, HEAD, LENGTH_AT, OPTION_HEAD, OPTION_PADDING, QR, RECORD_HEAD,
+    TYPE_OPT, add_options, add_padding, count, record_at, skip_questions, to_frame,
+};
 use crate::base::bytes::be16;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-const COUNTS_AT: usize = 4;
-const EXTRA_COUNT_AT: usize = 10;
-const FLAGS_AT: usize = 2;
+const EXTRA_COUNT_AT: usize = COUNTS_AT + 2 * EXTRAS;
 const TRUNCATED: u16 = 0x0200;
 // What a message over UDP holds at the most where its asker's options name no more (RFC 1035, 4.2.1).
 const PLAIN_BYTES: usize = 512;
-const RECORD_HEAD: usize = 10;
 const SIZE_AT: usize = 2;
-const LENGTH_AT: usize = 8;
 // The streams of askers kept at once: as many connections as Linux 4.19 lets wait for a listener (SOMAXCONN).
 const STREAMS: usize = 128;
 
-/// The log line of the relay's connection made, its times in milliseconds.
-pub fn to_relay_line(address: &str, connect_ms: u128, tls: &str, tls_ms: u128) -> String {
-    format!("names: the relay reached the resolver at {address} in {connect_ms} ms, {tls} after {tls_ms} ms")
+/// The log line of the relay's connection made over `transport`, its times in milliseconds.
+pub fn to_relay_line(transport: Transport, address: &str, connect_ms: u128, tls: &str, tls_ms: u128) -> String {
+    format!(
+        "names: the relay reached the resolver at {address}{} in {connect_ms} ms, {tls} after {tls_ms} ms",
+        transport.to_log_text()
+    )
 }
 
 fn to_relayed_line(asked: u64, answered: u64) -> String {
@@ -28,17 +31,13 @@ fn to_relayed_line(asked: u64, answered: u64) -> String {
 
 // Where a message's options record begins behind its name, if it ends with one.
 fn find_options(message: &[u8]) -> Option<usize> {
-    let count = |at: usize| be16(message, COUNTS_AT + 2 * at).map(usize::from);
-    let (questions, extra) = (count(0)?, count(3)?);
-    let mut at = HEAD;
-    for _ in 0..questions {
-        at = skip_name(message, at)? + 4;
-    }
+    let extra = count(message, EXTRAS)?;
+    let mut at = skip_questions(message)?;
     let mut last = None;
-    for _ in 0..count(1)? + count(2)? + extra {
-        let fields = skip_name(message, at)?;
-        last = (be16(message, fields) == Some(TYPE_OPT) && extra > 0).then_some(fields);
-        at = fields + RECORD_HEAD + usize::from(be16(message, fields + LENGTH_AT)?);
+    for _ in 0..count(message, ANSWERS)? + count(message, AUTHORITIES)? + extra {
+        let record = record_at(message, at)?;
+        last = (record.kind == TYPE_OPT && extra > 0).then_some(record.fields);
+        at = record.end;
     }
     last.filter(|_| at == message.len())
 }
@@ -106,7 +105,7 @@ impl<A> Default for Relay<A> {
 }
 
 impl<A> Relay<A> {
-    /// Takes a question, come over a stream or in a datagram: what goes to the resolver's stream; none for what is no question, for one too long for a stream's message once filled up, or while as many wait as there are numbers.
+    /// Takes a question, come over a stream or in a datagram: the message that goes to the resolver, which its transport frames; none for what is no question, for one too long for a stream's message once filled up, or while as many wait as there are numbers.
     pub fn ask(&mut self, asker: A, is_stream: bool, question: &[u8]) -> Option<Vec<u8>> {
         if question.len() < HEAD || be16(question, FLAGS_AT)? & QR != 0 {
             return None;
@@ -138,7 +137,7 @@ impl<A> Relay<A> {
         self.asked.insert(number, asked);
         self.sent += 1;
         set_count(&mut message, 0, number);
-        Some(to_frame(&message))
+        Some(message)
     }
 
     /// Takes an answer off the resolver's stream: its asker, and what goes back to it, a datagram or a message of a stream; none for an answer to nothing asked.
@@ -158,12 +157,11 @@ impl<A> Relay<A> {
             Some(limit) if message.len() <= limit => Some((asked.asker, message)),
             Some(_) => {
                 // Cut to its questions and marked so, which sends its asker to a stream (RFC 2181, 9).
-                let questions = be16(&message, COUNTS_AT).map_or(0, usize::from);
-                let end = (0..questions).try_fold(HEAD, |at, _| Some(skip_name(&message, at)? + 4));
+                let end = skip_questions(&message);
                 message.truncate(end.filter(|end| *end <= message.len()).unwrap_or(HEAD));
                 let flags = be16(&message, FLAGS_AT).unwrap_or_default() | TRUNCATED;
                 set_count(&mut message, FLAGS_AT, flags);
-                (1..4).for_each(|count| set_count(&mut message, COUNTS_AT + 2 * count, 0));
+                (ANSWERS..=EXTRAS).for_each(|section| set_count(&mut message, COUNTS_AT + 2 * section, 0));
                 if end.is_none() {
                     set_count(&mut message, COUNTS_AT, 0);
                 }
@@ -211,8 +209,7 @@ mod tests {
 
     // The answer a resolver gives the message it was sent: the same number and question, records of `bytes` in all, and the options sent back.
     fn answer_to(sent: &[u8], bytes: usize) -> Vec<u8> {
-        let message = &sent[2..];
-        let mut answer = message[..29].to_vec();
+        let mut answer = sent[..29].to_vec();
         answer[2..4].copy_from_slice(&[0x81, 0x80]);
         answer[6..8].copy_from_slice(&[0, 1]);
         answer.extend([0xC0, 12, 0, 16, 0, 1, 0, 0, 0, 60]);
@@ -227,21 +224,21 @@ mod tests {
         let mut relay = Relay::default();
         let sent = relay.ask('a', false, &plain(0x1234)).expect("a question goes on");
         assert_eq!(
-            (&sent[..2], &sent[2..4], sent.len(), sent[13]),
-            (&[0, 128][..], &[0, 0][..], 130, 1),
-            "a message of a stream, under the relay's first number, filled up to a block, with one record more"
+            (&sent[..2], sent.len(), sent[11]),
+            (&[0, 0][..], 128, 1),
+            "under the relay's first number, filled up to a block, with one record more"
         );
-        assert_eq!(&sent[14..31], &plain(0)[12..], "the question as it came, of whatever kind");
+        assert_eq!(&sent[12..29], &plain(0)[12..], "the question as it came, of whatever kind");
         assert_eq!(
-            sent[31..46],
+            sent[29..44],
             [0, 0, 41, 0x04, 0xD0, 0, 0, 0, 0, 0, 88, 0, 12, 0, 84],
             "the options the firmware's own questions carry"
         );
         let own = relay.ask('b', false, &with_options(7, 4096, &[0, 10, 0, 2, 9, 9])).unwrap();
-        assert_eq!((&own[2..4], own.len(), be16(&own, 2 + 29 + 9)), (&[0, 1][..], 130, Some(6 + 4 + 78)));
-        assert_eq!(own[2 + 46..2 + 50], [0, 12, 0, 78], "an asker's own options take the padding behind them");
+        assert_eq!((&own[..2], own.len(), be16(&own, 29 + 9)), (&[0, 1][..], 128, Some(6 + 4 + 78)));
+        assert_eq!(own[46..50], [0, 12, 0, 78], "an asker's own options take the padding behind them");
         let padded = with_options(8, 1232, &[0, 12, 0, 3, 0, 0, 0]);
-        assert_eq!(relay.ask('c', false, &padded).unwrap()[4..], padded[2..], "padding an asker made stands");
+        assert_eq!(relay.ask('c', false, &padded).unwrap()[2..], padded[2..], "padding an asker made stands");
         let mut reply = plain(9);
         reply[2] |= 0x80;
         assert_eq!((relay.ask('d', false, &reply), relay.ask('d', false, &plain(9)[..11])), (None, None));
@@ -257,7 +254,7 @@ mod tests {
         );
         assert_eq!((relay.asked.len(), relay.next), (3, 3), "and takes no number");
         let longest = relay.ask('e', true, &long(65393)).expect("the longest that fills up to a message of a stream");
-        assert_eq!((&longest[..2], longest.len()), (&[0xFF, 0x80][..], 2 + 65408));
+        assert_eq!(longest.len(), 65408);
     }
 
     #[test]
@@ -295,7 +292,7 @@ mod tests {
         let mut relay = Relay::default();
         let first = relay.ask(1, false, &plain(9)).unwrap();
         let second = relay.ask(2, false, &plain(9)).unwrap();
-        assert_ne!(first[2..4], second[2..4], "two askers' same number");
+        assert_ne!(first[..2], second[..2], "two askers' same number");
         assert_eq!(relay.answer(&answer_to(&second, 10)).map(|(asker, _)| asker), Some(2));
         relay.forget(|asker| *asker == 1);
         assert_eq!(relay.answer(&answer_to(&first, 10)), None, "an asker that left is answered nothing");
@@ -311,9 +308,16 @@ mod tests {
         }
         assert_eq!(relay.ask(4, false, &plain(1)), None, "as many as there are numbers");
         assert_eq!(
-            (to_relay_line("1.1.1.1:853", 20, "TLS 1.3", 61), to_relayed_line(12, 11)),
+            (
+                to_relay_line(Transport::Tls, "1.1.1.1:853", 20, "TLS 1.3", 61),
+                to_relay_line(Transport::Https, "1.1.1.1", 20, "TLS 1.3", 61),
+                to_relayed_line(12, 11)
+            ),
             (
                 String::from("names: the relay reached the resolver at 1.1.1.1:853 in 20 ms, TLS 1.3 after 61 ms"),
+                String::from(
+                    "names: the relay reached the resolver at 1.1.1.1 over HTTPS in 20 ms, TLS 1.3 after 61 ms"
+                ),
                 String::from("names: the relay's connection ended, 11 of 12 questions answered")
             )
         );

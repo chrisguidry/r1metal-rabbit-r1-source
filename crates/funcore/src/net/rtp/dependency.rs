@@ -42,7 +42,7 @@ pub(super) enum Dti {
     Required,
 }
 
-// A frame dependency template (A.8.1): its layer, its DTIs, its fdiffs and its chain diffs.
+// A frame dependency template (A.8.1): its layer, its DTIs, its fdiffs and its chain diffs; what a descriptor tells of its frame once its template is applied is one too (A.8.2, `frame_dependency_definition`).
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub(super) struct Template {
     pub(super) spatial: u8,
@@ -75,16 +75,6 @@ pub(super) struct Descriptor {
     dtis: Option<Vec<Dti>>,
     fdiffs: Option<Vec<u16>>,
     chains: Option<Vec<u16>>,
-}
-
-// What a descriptor tells of its frame once its template is applied (A.8.2, `frame_dependency_definition`).
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
-pub(crate) struct Frame {
-    pub(super) spatial: u8,
-    pub(super) temporal: u8,
-    pub(super) dtis: Vec<Dti>,
-    pub(super) fdiffs: Vec<u16>,
-    pub(super) chains: Vec<u16>,
 }
 
 impl Dti {
@@ -304,7 +294,7 @@ impl Descriptor {
     }
 
     // A descriptor and its frame under the structure it carries or else the one kept; none where it does not read whole, or neither structure holds its template, as libwebrtc's reader refuses (rtp_dependency_descriptor_reader.cc).
-    pub(crate) fn read(bytes: &[u8], kept: Option<&Structure>) -> Option<(Descriptor, Frame)> {
+    pub(super) fn read(bytes: &[u8], kept: Option<&Structure>) -> Option<(Descriptor, Template)> {
         let mut reader = BitReader::new(bytes);
         let (is_start, is_end, template, frame) = Descriptor::mandatory(bytes)?;
         reader.skip(MANDATORY_BYTES * u8::BITS as usize)?;
@@ -348,7 +338,7 @@ impl Descriptor {
                     .collect::<Option<Vec<_>>>()?,
             );
         }
-        let frame = Frame {
+        let frame = Template {
             spatial: chosen.spatial,
             temporal: chosen.temporal,
             dtis: descriptor.dtis.clone().unwrap_or_else(|| chosen.dtis.clone()),
@@ -361,7 +351,7 @@ impl Descriptor {
     // The descriptor of a frame of a structure, as libwebrtc's writer makes it (rtp_dependency_descriptor_writer.cc, `FindBestTemplate`, `CalculateMatch`, `ShouldWriteActiveDecodeTargetsBitmask`): of the templates of the frame's layer the one that leaves the fewest custom bits, its chains compared only where active; none where no template is of its layer or its counts are not the structure's.
     pub(super) fn of(
         structure: &Structure,
-        frame: &Frame,
+        frame: &Template,
         active_chains: u32,
         attached: bool,
         active: Option<u32>,
@@ -407,7 +397,7 @@ impl Descriptor {
     }
 
     // Appends the descriptor, the structure in force giving the counts of its custom fields; false, appending nothing, where a field does not fit it.
-    pub(crate) fn write(&self, kept: &Structure, out: &mut Vec<u8>) -> bool {
+    pub(super) fn write(&self, kept: &Structure, out: &mut Vec<u8>) -> bool {
         let start = out.len();
         let mut writer = BitWriter::with_bytes(core::mem::take(out));
         let written = self.put(kept, &mut writer).is_some();
@@ -573,18 +563,11 @@ mod tests {
             templates: vec![Template { chains: vec![2, 2], ..template(0, "SR", &[1]) }],
             ..Structure::default()
         };
-        let frame = |template: &Template| Frame {
-            spatial: template.spatial,
-            temporal: template.temporal,
-            dtis: template.dtis.clone(),
-            fdiffs: template.fdiffs.clone(),
-            chains: template.chains.clone(),
-        };
-        let perfect = Descriptor::of(&structure, &frame(&structure.templates[0]), 0b11, false, None).unwrap();
+        let perfect = Descriptor::of(&structure, &structure.templates[0], 0b11, false, None).unwrap();
         let mut out = Vec::new();
         assert!(perfect.write(&structure, &mut out) && out.len() == 3, "Writer3BytesForPerfectTemplate");
         structure.templates[0].chains = vec![1, 1];
-        let mut other = frame(&structure.templates[0]);
+        let mut other = structure.templates[0].clone();
         other.fdiffs = vec![2];
         let custom = Descriptor::of(&structure, &other, 0b11, false, None).unwrap();
         let mut out = vec![0xFF; 2];
@@ -595,7 +578,7 @@ mod tests {
             "WriteZeroInUnusedBits: the flag of custom fdiffs, fdiff 2, then noughts"
         );
         structure.templates[0] = Template { chains: vec![2, 2], ..template(0, "SR", &[]) };
-        let mut inactive = frame(&structure.templates[0]);
+        let mut inactive = structure.templates[0].clone();
         inactive.chains[1] = 1000;
         let skipped = Descriptor::of(&structure, &inactive, 0b01, false, None).unwrap();
         let mut out = Vec::new();
@@ -608,17 +591,17 @@ mod tests {
             "AcceptsInvalidChainDiffForInactiveChainWhenChainsAreCustom"
         );
         assert_eq!(custom.chains, Some(vec![1, 0]), "the inactive chain written as nought");
-        let mut wrong_layer = frame(&structure.templates[0]);
+        let mut wrong_layer = structure.templates[0].clone();
         wrong_layer.temporal = 1;
         assert_eq!(Descriptor::of(&structure, &wrong_layer, 0b11, false, None), None, "FailsToWriteInvalidDescriptor");
-        let mut one_chain = frame(&structure.templates[0]);
+        let mut one_chain = structure.templates[0].clone();
         one_chain.chains = vec![2];
         assert_eq!(
             Descriptor::of(&structure, &one_chain, 0b11, false, None),
             None,
             "FailsToWriteWhenNumberOfChainsMismatch"
         );
-        let mut one_target = frame(&structure.templates[0]);
+        let mut one_target = structure.templates[0].clone();
         one_target.dtis = vec![Dti::Switch];
         assert_eq!(
             Descriptor::of(&structure, &one_target, 0b11, false, None),
@@ -631,7 +614,7 @@ mod tests {
     #[test]
     fn single_layer_stream() {
         let structure = Structure::single(0, 640, 480);
-        let key = Frame { dtis: vec![Dti::Switch], ..Frame::default() };
+        let key = Template { dtis: vec![Dti::Switch], ..Template::default() };
         let mut first = Descriptor::of(&structure, &key, 0, true, Some(1)).unwrap();
         (first.is_start, first.frame) = (true, 0x1234);
         let mut out = Vec::new();
@@ -643,7 +626,7 @@ mod tests {
         );
         let (read, _) = Descriptor::read(&out, None).unwrap();
         assert_eq!(read.structure.as_ref(), Some(&structure));
-        let delta = Frame { fdiffs: vec![1], ..key.clone() };
+        let delta = Template { fdiffs: vec![1], ..key.clone() };
         let mut next = Descriptor::of(&structure, &delta, 0, false, None).unwrap();
         (next.is_start, next.is_end, next.frame) = (true, true, 0x1235);
         let mut out = Vec::new();

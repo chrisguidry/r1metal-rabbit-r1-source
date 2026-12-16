@@ -1,4 +1,4 @@
-// Discrete Fourier transforms: of 16 by 16 tiles, each step over whole rows of 16 at once, of a line of points of a length whose factors are 2, 3 and 5, each stage's butterflies over whole rows of points at once, and of real samples through a line of half as many.
+// Discrete Fourier transforms: of 16 by 16 tiles, each step over whole rows of 16 at once, of a line of points of a length whose factors are 2, 3 and 5, each stage's butterflies over whole rows of points at once, and of real samples through a line of half as many; and through such a line the cosine transform of the fourth kind.
 
 use super::math::sine_cosine;
 use alloc::vec;
@@ -76,12 +76,12 @@ impl Plan {
     }
 
     // X[k] = sum of x[n] e^(-2 pi i k n / len).
-    pub(crate) fn forward(&self, from: &[Complex], to: &mut [Complex]) {
+    fn forward(&self, from: &[Complex], to: &mut [Complex]) {
         self.transform(from, to, 1.0);
     }
 
     // x[n] = sum of X[k] e^(2 pi i k n / len), with no division by the length.
-    pub(crate) fn inverse(&self, from: &[Complex], to: &mut [Complex]) {
+    fn inverse(&self, from: &[Complex], to: &mut [Complex]) {
         self.transform(from, to, -1.0);
     }
 
@@ -214,6 +214,65 @@ impl Real {
         let scale = 1.0 / points as f32;
         for (pair, value) in samples.as_chunks_mut::<2>().0.iter_mut().zip(&self.transformed) {
             *pair = [value[0] * scale, value[1] * scale];
+        }
+    }
+}
+
+// The turns of a cosine transform over 2 * `POINTS` values: of each pair of values before its Fourier transform, and of each point after.
+pub(crate) struct Twiddles<const POINTS: usize> {
+    pre: [Complex; POINTS],
+    post: [Complex; POINTS],
+}
+
+impl<const POINTS: usize> Twiddles<POINTS> {
+    pub(crate) const fn new() -> Twiddles<POINTS> {
+        let values = (2 * POINTS) as f64;
+        let mut twiddles = Twiddles { pre: [[0.0; 2]; POINTS], post: [[0.0; 2]; POINTS] };
+        let mut point = 0;
+        while point < POINTS {
+            twiddles.pre[point] = from_turns(point as f64 / (2.0 * values));
+            twiddles.post[point] = from_turns((4 * point + 1) as f64 / (8.0 * values));
+            point += 1;
+        }
+        twiddles
+    }
+}
+
+const fn from_turns(turns: f64) -> Complex {
+    let (sine, cosine) = sine_cosine(turns);
+    [cosine as f32, sine as f32]
+}
+
+// The cosine transform of the fourth kind over a line of an even length, one Fourier transform of half as many points: X[k] = sum of x[n] cos(pi (n + 1/2) (k + 1/2) / length), which undoes itself but for half the length.
+pub(crate) struct Dct {
+    pre: &'static [Complex],
+    post: &'static [Complex],
+    plan: Plan,
+    folded: Vec<Complex>,
+    points: Vec<Complex>,
+}
+
+impl Dct {
+    pub(crate) fn new<const POINTS: usize>(twiddles: &'static Twiddles<POINTS>) -> Dct {
+        Dct {
+            pre: &twiddles.pre,
+            post: &twiddles.post,
+            plan: Plan::new(POINTS),
+            folded: vec![[0.0; 2]; POINTS],
+            points: vec![[0.0; 2]; POINTS],
+        }
+    }
+
+    pub(crate) fn transform(&mut self, from: &[f32], to: &mut [f32]) {
+        let last = 2 * self.points.len() - 1;
+        for (point, &by) in self.pre.iter().enumerate() {
+            self.folded[point] = rotate([from[2 * point], from[last - 2 * point]], by, -1.0);
+        }
+        self.plan.forward(&self.folded, &mut self.points);
+        for (point, &by) in self.post.iter().enumerate() {
+            let product = rotate(self.points[point], by, -1.0);
+            to[2 * point] = product[0];
+            to[last - 2 * point] = -product[1];
         }
     }
 }
@@ -351,6 +410,7 @@ impl Fft {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::base::math::iterated;
 
     fn sample(seed: usize) -> Rows {
         core::array::from_fn(|u| core::array::from_fn(|v| ((u * 37 + v * 11 + seed * 7) % 23) as f32 - 9.0))
@@ -450,6 +510,64 @@ mod tests {
                 );
             }
         }
+    }
+
+    static TWIDDLES: (Twiddles<1>, Twiddles<60>, Twiddles<64>, Twiddles<480>) =
+        (Twiddles::new(), Twiddles::new(), Twiddles::new(), Twiddles::new());
+
+    #[test]
+    fn dct_matches_definition() {
+        let transforms = [Dct::new(&TWIDDLES.0), Dct::new(&TWIDDLES.1), Dct::new(&TWIDDLES.2), Dct::new(&TWIDDLES.3)];
+        for (mut dct, len) in transforms.into_iter().zip([2usize, 120, 128, 960]) {
+            let values: alloc::vec::Vec<f32> = (0..len).map(|n| ((n * 37 + 11) % 23) as f32 - 11.0).collect();
+            let (mut transformed, mut back) = (vec![0.0; len], vec![0.0; len]);
+            dct.transform(&values, &mut transformed);
+            for (k, &actual) in transformed.iter().enumerate() {
+                let expected: f64 = values
+                    .iter()
+                    .enumerate()
+                    .map(|(n, &value)| {
+                        f64::from(value) * sine_cosine(((2 * n + 1) * (2 * k + 1)) as f64 / (8 * len) as f64).1
+                    })
+                    .sum();
+                assert!(
+                    (f64::from(actual) - expected).abs() < 2.0e-3,
+                    "length {len} line {k}: {actual} for {expected}"
+                );
+            }
+            dct.transform(&transformed, &mut back);
+            let scale = 2.0 / len as f32;
+            assert!(
+                back.iter().zip(&values).all(|(&actual, &value)| (scale * actual - value).abs() < 1.0e-4),
+                "length {len}: twice gives the line times half its length"
+            );
+        }
+    }
+
+    // The turns of a cosine transform over 2 * `points` values, before and after its Fourier transform, as iterators make them.
+    fn iterated_twiddles(points: usize) -> [alloc::vec::Vec<Complex>; 2] {
+        let values = (2 * points) as f64;
+        let from_turns = |turns: f64| {
+            let (sine, cosine) = iterated::sine_cosine(turns);
+            [cosine as f32, sine as f32]
+        };
+        [
+            (0..points).map(|point| from_turns(point as f64 / (2.0 * values))).collect(),
+            (0..points).map(|point| from_turns((4 * point + 1) as f64 / (8.0 * values))).collect(),
+        ]
+    }
+
+    #[test]
+    fn twiddles_bit_exact() {
+        let bits = |turns: &[Complex]| turns.iter().flatten().map(|value| value.to_bits()).collect::<Vec<u32>>();
+        for (pre, post) in [(&TWIDDLES.2.pre[..], &TWIDDLES.2.post[..]), (&TWIDDLES.3.pre, &TWIDDLES.3.post)] {
+            let [before, after] = iterated_twiddles(pre.len());
+            assert_eq!((bits(pre), bits(post)), (bits(&before), bits(&after)), "turns over {} values", 2 * pre.len());
+        }
+    }
+
+    #[test]
+    fn stage_order() {
         assert_eq!(radices(480), [4, 4, 2, 3, 5], "fours first, then two, then the odd factors");
         let stages: alloc::vec::Vec<(usize, usize)> =
             Plan::new(480).stages.iter().map(|stage| (stage.radix, stage.span)).collect();

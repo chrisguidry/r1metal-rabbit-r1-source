@@ -15,6 +15,13 @@ impl Picture {
     }
 }
 
+// A picture is told by its size, never by its words.
+impl core::fmt::Debug for Picture {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "Picture({}x{})", self.width, self.height())
+    }
+}
+
 /// The count each of `lots` lots holds of `count` things, at least one, the last maybe fewer.
 pub fn share(count: usize, lots: usize) -> usize {
     count.div_ceil(lots).max(1)

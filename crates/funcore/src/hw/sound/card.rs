@@ -4,7 +4,7 @@ use super::loudness;
 use super::volume::{self, UNITY};
 use crate::base::bytes::{le32, until_zero};
 use crate::base::time::MICROS_PER_SECOND;
-use crate::codec::aac;
+use crate::codec::{aac, opus};
 use alloc::format;
 use alloc::string::String;
 use core::ops::Range;
@@ -36,7 +36,7 @@ pub const fn microphone(is_on: bool) -> &'static [(&'static str, &'static str)] 
     if is_on { &MICROPHONE_ON } else { &MICROPHONE_OFF }
 }
 
-/// The card's controls, each method one call of the kernel's.
+/// The card's controls as the shell relays them: their names, a control's description and its write, and the errors `set_control` tells.
 pub trait Controls {
     type Error;
     fn names(&self) -> impl Iterator<Item = &[u8]>;
@@ -72,6 +72,10 @@ pub enum Direction {
     In,
 }
 
+/// The samples a second of either stream: the recorder's rate.
+pub const RATE: u32 = aac::RATE;
+// A call's sound passes between the card and Opus with no resampler.
+const _: () = assert!(opus::RATE == RATE);
 /// The samples of a period of either stream: a packet's frame, 21 ms.
 pub const PERIOD: usize = aac::FRAME;
 
@@ -92,7 +96,7 @@ pub(super) const fn buffer_samples(direction: Direction) -> usize {
 pub(super) const KERNEL_HZ: usize = 250;
 const HOLD_JIFFIES: usize = 3;
 const KERNEL_HOLD_US: usize = HOLD_JIFFIES * MICROS_PER_SECOND as usize / KERNEL_HZ;
-const PERIOD_US: usize = PERIOD * MICROS_PER_SECOND as usize / aac::RATE as usize;
+const PERIOD_US: usize = PERIOD * MICROS_PER_SECOND as usize / RATE as usize;
 
 /// The periods the kernel holds of a call's speaker, 64 ms.
 pub const CALL_PERIODS: usize = 3;

@@ -1,10 +1,11 @@
-//! A photo redrawn by OpenAI's image model: the request, its answer and what a picture costs.
+//! A picture of OpenAI's image model, a photo redrawn or one drawn of words: the request, its answer and what a picture costs.
 
-use super::models::image::{COMPRESSION, FORMAT, MODEL, QUALITY, SIDE};
-use super::money::dollars;
+use super::ledger::{Entry, Kind, Ledger};
+use super::models::image::{ADDRESS, COMPRESSION, DRAWING_ADDRESS, FORMAT, MODEL, QUALITY, SIDE};
 use super::refusal::{Refusal, parse_document};
+use super::tokens::Picture;
 use crate::base::code;
-use crate::base::json::number_at;
+use crate::base::json::escape;
 use crate::base::json::text_at;
 use crate::codec::form::Form;
 use crate::codec::http::OK;
@@ -17,9 +18,37 @@ const PROMPT: &str = include_str!("../../assets/magic/prompt.txt");
 const FORM_SLACK: usize = 1024;
 const MODERATION_BLOCKED: &str = "moderation_blocked";
 const JPEG_START: [u8; 2] = [0xFF, 0xD8];
-const TEXT_IN: u64 = 5;
-const IMAGE_IN: u64 = 8;
-const IMAGE_OUT: u64 = 30;
+
+/// What the image model is asked for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Subject {
+    // A photo redrawn as pixel art.
+    Photo,
+    // A picture drawn of words for the conversation.
+    Drawing,
+}
+
+impl Subject {
+    /// Where it is asked for.
+    pub const fn address(self) -> &'static str {
+        match self {
+            Subject::Photo => ADDRESS,
+            Subject::Drawing => DRAWING_ADDRESS,
+        }
+    }
+
+    /// Books a picture asked for, as its kind is booked: one made, or one paid for and not had, as far as the service counted it; true if it was booked.
+    pub fn book(self, ledger: &mut Ledger, (year, month): (u32, u8), usage: Picture, is_made: bool) -> bool {
+        let is_booked = is_made || usage.is_counted();
+        if is_booked {
+            match self {
+                Subject::Photo => ledger.add_picture(year, month, usage),
+                Subject::Drawing => ledger.add(year, month, Entry::one(Kind::Drawing), usage.micros()),
+            }
+        }
+        is_booked
+    }
+}
 
 /// The request's body: a form with the model, the prompt, the sizes and the JPEG picture.
 pub fn request_form(boundary: &str, picture: &[u8]) -> Vec<u8> {
@@ -35,6 +64,14 @@ pub fn request_form(boundary: &str, picture: &[u8]) -> Vec<u8> {
     let form = Form::new(boundary, picture.len() + PROMPT.len() + FORM_SLACK);
     let form = parts.into_iter().fold(form, |form, (name, value)| form.text(name, value));
     form.file("image[]", "photo.jpg", "image/jpeg", picture).end()
+}
+
+/// The body of the request that has a picture drawn of `prompt`: JSON, the model, the size and the JPEG the pixel cam's pictures have.
+pub fn drawing_request(prompt: &str) -> String {
+    format!(
+        "{{\"model\":\"{MODEL}\",\"prompt\":\"{}\",\"size\":\"{SIDE}x{SIDE}\",\"quality\":\"{QUALITY}\",\"output_format\":\"{FORMAT}\",\"output_compression\":{COMPRESSION}}}",
+        escape(prompt)
+    )
 }
 
 /// Why an answer holds no picture.
@@ -61,55 +98,11 @@ impl Error {
     }
 }
 
-/// The tokens the service counted for a picture: text and picture in, picture out.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct Usage {
-    pub(super) text: u64,
-    pub(super) image: u64,
-    pub(super) out: u64,
-}
-
-impl core::ops::AddAssign for Usage {
-    fn add_assign(&mut self, other: Usage) {
-        self.text = self.text.saturating_add(other.text);
-        self.image = self.image.saturating_add(other.image);
-        self.out = self.out.saturating_add(other.out);
-    }
-}
-
-impl Usage {
-    pub(super) fn is_counted(&self) -> bool {
-        *self != Usage::default()
-    }
-
-    // A count no answer could hold costs the most there is.
-    pub(super) const fn micros(&self) -> u64 {
-        self.text
-            .saturating_mul(TEXT_IN)
-            .saturating_add(self.image.saturating_mul(IMAGE_IN))
-            .saturating_add(self.out.saturating_mul(IMAGE_OUT))
-    }
-
-    /// The log text of a picture's cost.
-    pub fn to_log_line(&self) -> String {
-        let Usage { text, image, out } = self;
-        format!("{text} tokens of text and {image} of picture in, {out} out, {}", dollars(self.micros()))
-    }
-
-    /// The log text of the cost of an answer without a picture.
-    pub fn to_paid_text(&self) -> String {
-        format!("{} paid", dollars(self.micros()))
-    }
-}
-
-#[cfg(test)]
-pub(super) const MEDIUM: Usage = Usage { text: 426, image: 1024, out: 439 };
-
 /// The model's answer: the JPEG picture and its usage.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Answer {
     pub picture: Vec<u8>,
-    pub usage: Usage,
+    pub usage: Picture,
 }
 
 pub fn parse_answer(body: &[u8]) -> Result<Answer, Error> {
@@ -118,26 +111,18 @@ pub fn parse_answer(body: &[u8]) -> Result<Answer, Error> {
         .and_then(code::unbase64)
         .filter(|file| file.starts_with(&JPEG_START))
         .ok_or(Error::NoPicture)?;
-    Ok(Answer { picture, usage: parse_usage(document) })
-}
-
-fn parse_usage(document: &str) -> Usage {
-    let count = |path: &[&str]| number_at(document, path).unwrap_or(0);
-    Usage {
-        text: count(&["usage", "input_tokens_details", "text_tokens"]),
-        image: count(&["usage", "input_tokens_details", "image_tokens"]),
-        out: count(&["usage", "output_tokens"]),
-    }
+    Ok(Answer { picture, usage: Picture::parse(document) })
 }
 
 /// The usage of an answer, with or without a picture; nothing for one that counts none.
-pub fn paid_usage(body: &[u8]) -> Usage {
-    core::str::from_utf8(body).map_or_else(|_| Usage::default(), parse_usage)
+pub fn paid_usage(body: &[u8]) -> Picture {
+    core::str::from_utf8(body).map_or_else(|_| Picture::default(), Picture::parse)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::openai::tokens::tests::PICTURE;
     use alloc::string::String;
 
     #[test]
@@ -145,7 +130,7 @@ mod tests {
         let body = request_form("XYZ", &[0xFF, 0xD8, 1, 2, 0xFF, 0xD9]);
         let text = String::from_utf8_lossy(&body);
         assert!(text.starts_with(
-            "--XYZ\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpt-image-2.5-flare\r\n--XYZ\r\n"
+            "--XYZ\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpt-image-2.6-flare\r\n--XYZ\r\n"
         ));
         for part in [
             "name=\"size\"\r\n\r\n1024x1024\r\n",
@@ -172,6 +157,15 @@ mod tests {
         );
     }
 
+    #[test]
+    fn drawing_request_body() {
+        assert_eq!(
+            drawing_request("A bowline knot,\nstep by \"step\"."),
+            "{\"model\":\"gpt-image-2.6-flare\",\"prompt\":\"A bowline knot,\\nstep by \\\"step\\\".\",\"size\":\"1024x1024\",\"quality\":\"medium\",\"output_format\":\"jpeg\",\"output_compression\":90}",
+            "one JSON object, the words escaped, a JPEG asked for as the photo's redrawing asks"
+        );
+    }
+
     fn answer_text(picture: &[u8]) -> String {
         let encoded = code::base64(picture);
         format!(
@@ -184,18 +178,13 @@ mod tests {
         let file = [0xFF, 0xD8, 0xFF, 0xE0, 5, 6, 0xFF, 0xD9];
         assert_eq!(
             parse_answer(answer_text(&file).as_bytes()),
-            Ok(Answer { picture: file.to_vec(), usage: MEDIUM }),
+            Ok(Answer { picture: file.to_vec(), usage: PICTURE }),
             "the tokens that went in are told from those that came out, though both go by the same names"
-        );
-        assert_eq!(
-            (MEDIUM.micros(), dollars(MEDIUM.micros())),
-            (23_492, "$0.02".into()),
-            "a picture at this quality costs a little over two cents"
         );
         let no_usage = format!("{{\"data\":[{{\"b64_json\":\"{}\"}}]}}", code::base64(&file));
         assert_eq!(
             parse_answer(no_usage.as_bytes()),
-            Ok(Answer { picture: file.to_vec(), usage: Usage::default() }),
+            Ok(Answer { picture: file.to_vec(), usage: Picture::default() }),
             "an answer that counts nothing is still a picture"
         );
         let blocked = br#"{"error": {"message": "Your request was \"rejected\" by the safety system.", "type": "image_generation_user_error", "param": null, "code": "moderation_blocked"}}"#;
@@ -214,16 +203,16 @@ mod tests {
             Err(Error::Refused(Refusal { code: String::new(), message: "Server error".into() })),
             "a refusal without a code is still told by its words"
         );
-        assert_eq!(paid_usage(answer_text(&file).as_bytes()), MEDIUM, "what an answer that holds a picture counted");
+        assert_eq!(paid_usage(answer_text(&file).as_bytes()), PICTURE, "what an answer that holds a picture counted");
         let no_picture = br#"{"data": [], "usage": {"input_tokens": 1450, "input_tokens_details": {"image_tokens": 1024, "text_tokens": 426}, "output_tokens": 439}}"#;
         assert_eq!(
             (parse_answer(no_picture), paid_usage(no_picture)),
-            (Err(Error::NoPicture), MEDIUM),
+            (Err(Error::NoPicture), PICTURE),
             "an answer that holds no picture and counts tokens was paid for all the same"
         );
         assert_eq!(
             (paid_usage(blocked), paid_usage(b"<html>502</html>"), paid_usage(&[0xFF, 0xFE])),
-            (Usage::default(), Usage::default(), Usage::default()),
+            (Picture::default(), Picture::default(), Picture::default()),
             "a refusal counts nothing"
         );
         let png = format!("{{\"data\": [{{\"b64_json\": \"{}\"}}]}}", code::base64(&[0x89, b'P', b'N', b'G']));
@@ -241,7 +230,6 @@ mod tests {
         ] {
             assert_eq!(parse_answer(invalid), Err(Error::NoPicture), "{:?}", core::str::from_utf8(invalid));
         }
-        assert!(MEDIUM.is_counted() && !Usage::default().is_counted());
         let fault = |error: &Error, status: u16| error.to_fault(status, "$0.02 paid");
         assert!(
             matches!(fault(&refusal, 400), Fault::Refused(_)),
@@ -260,6 +248,34 @@ mod tests {
     }
 
     #[test]
+    fn subjects_booked_as_counted() {
+        assert_eq!(
+            [Subject::Photo.address(), Subject::Drawing.address()],
+            ["https://api.openai.com/v1/images/edits", "https://api.openai.com/v1/images/generations"]
+        );
+        let mut ledger = Ledger::default();
+        for subject in [Subject::Photo, Subject::Drawing] {
+            assert!(!subject.book(&mut ledger, (2026, 10), Picture::default(), false));
+        }
+        assert_eq!(ledger, Ledger::default(), "nothing made and nothing counted, nothing booked");
+        for subject in [Subject::Photo, Subject::Drawing] {
+            assert!(subject.book(&mut ledger, (2026, 10), PICTURE, false));
+            assert!(subject.book(&mut ledger, (2026, 10), Picture::default(), true));
+        }
+        let paid = |kind: Kind| ledger.months[0].paid[kind as usize];
+        assert_eq!(
+            [paid(Kind::Picture), paid(Kind::Drawing)].map(|paid| (paid.count, paid.micros)),
+            [(2, PICTURE.micros()), (2, PICTURE.micros())],
+            "a picture paid for and not had is booked as the service counted it, and one that was made whatever it counted, each as its kind"
+        );
+        assert!(
+            ledger.to_text().starts_with("2026-10 2 426 1024 439 46984 "),
+            "the line's head tells the tokens of the photos redrawn alone: {}",
+            ledger.to_text()
+        );
+    }
+
+    #[test]
     fn log_text() {
         let refusal =
             |code: &str, message: &str| Error::Refused(Refusal { code: code.into(), message: message.into() });
@@ -273,6 +289,5 @@ mod tests {
             "status 429, rate_limit_exceeded: Slow down"
         );
         assert_eq!(Error::NoPicture.to_log_line(200), "status 200, no picture in the answer");
-        assert_eq!(MEDIUM.to_log_line(), "426 tokens of text and 1024 of picture in, 439 out, $0.02");
     }
 }

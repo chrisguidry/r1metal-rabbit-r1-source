@@ -2,12 +2,13 @@ use crate::base::math::round;
 use crate::gfx::motion::{Edge, GRAIN, REST_DISTANCE, SWING, Spring, spring};
 use crate::ui::bar::{Typing, letter_count};
 use crate::ui::gauge::lit_blocks;
-use crate::ui::item::SIGNAL_BLOCKS;
+use crate::ui::item::ASIDE_BLOCKS;
 use crate::ui::layout::Motion;
 use crate::ui::robot::News;
 use crate::ui::screen::Screen;
 use crate::ui::screen::finder::ROW_BLOCKS;
 use crate::ui::screen::levels::{BRIGHTNESS_BLOCKS, VOLUME_BLOCKS};
+use crate::ui::screen::typing::KeyboardId;
 use crate::ui::screen::voice::PageId;
 use crate::ui::{CARET_NS, Ui};
 
@@ -47,7 +48,7 @@ struct Aims {
     clock_mark: f32,
     row: f32,
     row_blocks: [f32; ROW_BLOCKS],
-    microphone: [f32; SIGNAL_BLOCKS],
+    microphone: [f32; ASIDE_BLOCKS],
     talk_scroll: f32,
     reader_scroll: f32,
     chat_scroll: f32,
@@ -146,12 +147,12 @@ impl Ui {
         let does_turn = core::mem::replace(&mut self.robot_place.is_shown, does_robot_live) && does_robot_live;
         let is_finder = matches!(self.screen, Some(Screen::Finder(_)));
         let has_row = self.do_photos_show();
-        let (is_full, lit_count) = self.note_painting(has_row, does_robot_live, now_ns);
+        let (is_full, lit_count) = self.note_painting(has_row, now_ns);
         let is_painting = is_full || self.painting.drawing.is_some() || self.painting.development.is_some();
         let is_recording = self.is_hearing_note();
         let is_talk = self.screen == Some(Screen::Talk);
-        let (is_chat, is_pokedex, is_signal, is_web) =
-            (self.does_chat_show(), self.does_pokedex_show(), self.does_conversation_show(), self.does_web_show());
+        let (is_chat, is_signal) = (self.does_chat_show(), self.does_conversation_show());
+        let (is_pokedex, is_web) = (self.does_paged_show(PageId::Pokedex), self.does_paged_show(PageId::Web));
         let has_new_second = self.memos.recording.update(is_recording, now_ns);
         let has_new_second = has_new_second | self.translator.running.update(is_talk, now_ns);
         let has_new_second = has_new_second | self.count_voice_seconds(now_ns);
@@ -198,13 +199,13 @@ impl Ui {
             talk_scroll: self.push_aim(),
             reader_scroll: self.reader.room.at as f32,
             chat_scroll: self.chat_aim(),
-            chat_band: self.chat_band_aim(),
+            chat_band: self.band_aim_of(KeyboardId::Chat),
             pokedex_scroll: self.pokedex.room.at as f32,
-            pokedex_band: self.paged_band_aim(PageId::Pokedex),
+            pokedex_band: self.band_aim_of(KeyboardId::Pokedex),
             web_scroll: self.web.room.at as f32,
-            web_band: self.paged_band_aim(PageId::Web),
+            web_band: self.band_aim_of(KeyboardId::Web),
             signal_scroll: self.conversation_aim(),
-            signal_band: self.conversation_band_aim(),
+            signal_band: self.band_aim_of(KeyboardId::Signal),
             dial: dial_aim.unwrap_or(self.dial.roll.at),
             key_rise: self.keying.window.aim(self.ruler.height),
             safe_rise: self.safe.window.aim(self.ruler.height),
@@ -215,36 +216,34 @@ impl Ui {
             note_grain: REST_DISTANCE / self.ruler.note_drop().max(1.0),
             passage,
         };
-        let is_at_rest = !self.run_motions(&aims, false);
-        let due = self.pace.take_ticks(now_ns, self.is_calm);
-        self.is_calm &= is_at_rest;
-        for _ in 0..due {
-            if self.is_calm {
-                break;
-            }
-            self.is_calm = !self.run_motions(&aims, true);
+        if self.run_motions(&aims, false) {
+            self.motions.stir_at(now_ns);
         }
+        let mut motions = core::mem::take(&mut self.motions);
+        motions.run(now_ns, || self.run_motions(&aims, true));
+        self.motions = motions;
         self.end_window();
         self.end_passage(passage, now_ns);
         self.type_on(now_ns);
         let has_blinked = self.blink(now_ns);
-        self.is_calm &= !has_new_second && !has_new_rows && self.typing == Typing::Done && !has_blinked;
+        // What changes with no edge moved owes the frame that shows it.
+        if has_new_second || has_new_rows || self.typing != Typing::Done || has_blinked {
+            self.motions.stir_at(now_ns);
+        }
         let is_seated = self.robot_place.at.iter().zip(seat).all(|(edge, place)| *edge == Edge::still(place));
         self.robot_place.is_planted = does_robot_live && is_home && is_seated;
     }
 
-    fn note_painting(&mut self, has_row: bool, does_robot_live: bool, now_ns: u64) -> (bool, usize) {
+    fn note_painting(&mut self, has_row: bool, now_ns: u64) -> (bool, usize) {
         let painting = &mut self.painting;
         painting.full_until = painting.full_until.filter(|until| now_ns < *until);
         let (is_full, drawing) = (painting.full_until.is_some(), painting.drawing);
-        let lit_count = if is_full { ROW_BLOCKS } else { painting.lit_blocks(now_ns) };
-        if has_row && does_robot_live && !is_full && drawing.is_some() && lit_count > painting.stroke_count {
-            self.robot.news = Some(News::Stroke);
+        let lit_count = if is_full { ROW_BLOCKS } else { painting.lit_blocks() };
+        if has_row && !is_full && drawing.is_some() && lit_count > painting.stroke_count {
+            self.tell_robot(News::Stroke);
         }
         let painting = &mut self.painting;
         painting.stroke_count = if is_full || drawing.is_some() { lit_count } else { 0 };
-        painting.row_due =
-            if is_full { painting.full_until } else { drawing.and_then(|drawing| drawing.next_block_ns(now_ns)) };
         (is_full, lit_count)
     }
 

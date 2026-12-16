@@ -3,6 +3,7 @@ use super::{Shared, restore, safe};
 use crate::{log, sys};
 use r1_funcore::base::file_names::{self, Names};
 use r1_funcore::fs::f2fs::UUID_SIZE;
+use r1_funcore::fs::to_modified;
 use r1_funcore::storage::paths::{self, Listed, NO_DIRECTORY};
 use r1_funcore::storage::safe::{Passphrase, Refusal};
 use r1_funcore::storage::{Files, NOT_MOUNTED};
@@ -79,7 +80,7 @@ impl Data {
     #[cfg(test)]
     pub fn unusable() -> Data {
         let data = Data::new(Arc::new(Shared::new().expect("an eventfd")), None);
-        data.shared.enter(r1_funcore::storage::progress::Progress::Failed(String::new()));
+        data.shared.enter(r1_funcore::storage::state::Progress::Failed(String::new()));
         data
     }
 
@@ -88,7 +89,7 @@ impl Data {
     pub fn with_root(root: &Path) -> Data {
         let data = Data::new(Arc::new(Shared::new().expect("an eventfd")), None);
         let _ = data.shared.scratch.set(Box::leak(root.to_path_buf().into_boxed_path()));
-        data.shared.enter(r1_funcore::storage::progress::Progress::Mounted(0));
+        data.shared.enter(r1_funcore::storage::state::Progress::Mounted(0));
         data
     }
 
@@ -188,8 +189,7 @@ impl Data {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        let seconds = |time: i64| u64::try_from(time).unwrap_or(0);
-        let times = [seconds(metadata.mtime()), seconds(metadata.atime()), seconds(metadata.ctime())];
+        let times = [metadata.mtime(), metadata.atime(), metadata.ctime()].map(to_modified);
         Ok(Some((metadata.len(), times)))
     }
 
@@ -347,7 +347,7 @@ fn create_in(directory: &Path, stem: &str, extension: &str) -> io::Result<(File,
 mod tests {
     use super::super::scratch;
     use super::*;
-    use r1_funcore::storage::progress::Progress;
+    use r1_funcore::storage::state::Progress;
     use r1_funcore::storage::{NEWS, NOTES, PICTURE_EXTENSION, PICTURES, TALKS, VIDEO_EXTENSION};
     use std::thread;
 
@@ -613,13 +613,27 @@ mod tests {
             [const { Vec::<String>::new() }; 2],
             "nor does a path that leads through a file"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn file_stats() {
+        let root = scratch("stat");
+        let data = Data::with_root(&root);
+        data.put(NEWS, "edition", b"x").unwrap();
         assert_eq!(
             data.stat(NEWS, "edition").unwrap().map(|(size, _)| size),
             Some(1),
             "a file's size comes with its times"
         );
         assert_eq!(data.stat(NEWS, "nothing").unwrap(), None);
-        let result = data.trim();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn blocks_trimmed() {
+        let root = scratch("trim");
+        let result = Data::with_root(&root).trim();
         assert!(
             result.as_ref().is_ok() || result.as_ref().is_err_and(|e| e.raw_os_error().is_some()),
             "the kernel is asked to hand the free blocks back, which a filesystem may refuse: {result:?}"

@@ -60,57 +60,52 @@ mod tests {
     use super::*;
     use crate::sys::Epoll;
     use crate::wifi::radio::tests::{hold, without_networks};
-    use r1_funcore::domain::backlog::Backlog;
+    use r1_funcore::domain::scribe::Entry;
+    use r1_funcore::domain::scribe::state::{Model, State};
+    use r1_funcore::openai::ledger::SummaryKind;
     use std::cell::Cell;
     use std::sync::Arc;
     use std::thread;
     use std::time::Duration;
 
-    #[derive(Default)]
-    struct Pieces(Backlog<&'static str, u32>);
-
-    impl Holder for Pieces {
-        type Key = &'static str;
-        type Busy = u32;
-
-        fn backlog(&mut self) -> &mut Backlog<&'static str, u32> {
-            &mut self.0
-        }
+    fn note(stem: &str) -> Entry {
+        (SummaryKind::Note, stem.into())
     }
 
     #[test]
     fn piece_taken_when_due() {
-        let board = Arc::new(Board::new(Pieces::default()).unwrap());
+        let board = Arc::new(Board::new(State::default()).unwrap());
         let mut epoll = Epoll::with_fd(board.fd());
-        board.lock().0.set_wanted(true);
+        board.lock().set_wanted(true);
         let scan_count = Cell::new(0);
         let scan = || {
             scan_count.set(scan_count.get() + 1);
-            vec!["old"]
+            vec![note("old")]
         };
-        assert_eq!(Worker::new(&board).take(scan, || 7), ("old", false), "what waits on the partition goes");
+        let taken = Worker::new(&board).take(scan, || Model::Writing);
+        assert_eq!(taken, (note("old"), false), "what waits on the partition goes");
         assert_eq!(scan_count.get(), 1, "looked for once");
         assert_eq!(epoll.wait(Some(Duration::ZERO)).unwrap(), vec![7], "and the main loop is told");
         let clone = Arc::clone(&board);
-        let thread = thread::spawn(move || Worker::new(&clone).take(Vec::new, || 8));
-        board.lock().0.add_new("new");
+        let thread = thread::spawn(move || Worker::new(&clone).take(Vec::new, || Model::Writing));
+        board.lock().add_new(note("new"));
         board.notify();
-        assert_eq!(thread.join().unwrap(), ("new", true), "one handed over wakes the thread that sleeps");
-        assert_eq!(board.lock().0.busy().collect::<Vec<_>>(), [(&"old", 7), (&"new", 8)], "each as it was counted");
+        assert_eq!(thread.join().unwrap(), (note("new"), true), "one handed over wakes the thread that sleeps");
+        assert!(board.lock().backlog().is_release_due(), "each taken once");
     }
 
     #[test]
     fn hold_released_after_last_requests() {
         let radio = without_networks();
-        let board = Board::new(Pieces::default()).unwrap();
+        let board = Board::new(State::default()).unwrap();
         let mut worker = Worker::new(&board);
         worker.ask(|slot| *slot = Some(hold(&radio.online())));
-        board.lock().0.add_new("next");
+        board.lock().add_new(note("next"));
         assert!(
             worker.ask_last(|slot| slot.is_some()) && worker.hold.is_some(),
             "asked over the network held, which a piece due keeps"
         );
-        assert_eq!(worker.take(Vec::new, || 1), ("next", true));
+        assert_eq!(worker.take(Vec::new, || Model::Writing), (note("next"), true));
         assert!(
             worker.ask_last(|slot| slot.is_some()) && worker.hold.is_none(),
             "and let go of once the last askings are answered with none due"

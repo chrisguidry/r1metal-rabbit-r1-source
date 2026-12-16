@@ -21,18 +21,18 @@ pub fn prepare(account: &Account, down: &NetworkDown) {
     }
 }
 
-/// Has a recording of `seconds` written down, prompted as `prompt` tells, and books it as its subject's; `on_words` gets the words as they come, and `down` tells when the network is gone. Returns the words, empty where nothing was said.
+/// Has a recording of `seconds` written down, prompted as `prompt` tells with `keywords` written as they are written, and books it as its subject's; `on_words` gets the words as they come, and `down` tells when the network is gone. Returns the words, empty where nothing was said.
 pub fn transcribe(
     account: &Account,
     down: &NetworkDown,
     (recording, seconds): (&[u8], u64),
-    (subject, prompt): (Subject, &str),
+    (subject, prompt, keywords): (Subject, &str, &[String]),
     on_words: Option<&mut dyn FnMut(&str)>,
 ) -> Result<String, Fault> {
     let (key, target, start) = (account.paying()?, parse_target(transcriber::ADDRESS)?, Instant::now());
     let boundary = boundary()?;
     let kind = form::content_type(&boundary);
-    let body = transcript::request_form(&boundary, recording, prompt, on_words.is_some());
+    let body = transcript::request_form(&boundary, recording, (prompt, keywords), on_words.is_some());
     let transcript = match on_words {
         None => {
             let (status, answer) = key.ask((&target, down), POST, Some(&kind), &body, |_| {})?;
@@ -82,18 +82,20 @@ pub fn book_note(account: &Account) {
 mod tests {
     use super::*;
     use crate::wifi::radio::tests::up;
+    use r1_funcore::base::language::Language;
     use r1_funcore::domain::{pokedex, web};
 
     #[test]
     fn no_key_no_transcript() {
         let (account, down) = (crate::openai::tests::unusable(), up());
-        let prompt = pokedex::prompt(pokedex::Language::German);
-        let subjects = [
-            (Subject::Note, ""),
-            (Subject::PokedexName, prompt.as_str()),
-            (Subject::WebRequest, web::state::PROMPT),
-            (Subject::Message, ""),
-            (Subject::Conversation, ""),
+        let prompt = pokedex::prompt(Language::German);
+        let spellings = [String::from("Jörg")];
+        let subjects: [(Subject, &str, &[String]); 5] = [
+            (Subject::Note, "", &[]),
+            (Subject::PokedexName, prompt.as_str(), &[]),
+            (Subject::WebRequest, web::state::PROMPT, &[]),
+            (Subject::Message, "", &spellings),
+            (Subject::Conversation, "", &[]),
         ];
         for subject in subjects {
             assert!(
@@ -102,7 +104,8 @@ mod tests {
             );
         }
         let mut on_words = |_: &str| {};
-        let streamed = transcribe(&account, &down, (b"sound", 3), (Subject::Conversation, ""), Some(&mut on_words));
+        let streamed =
+            transcribe(&account, &down, (b"sound", 3), (Subject::Conversation, "", &[]), Some(&mut on_words));
         assert!(matches!(streamed, Err(Fault::Temporary(_))), "nor are its words asked for as they come");
         prepare(&account, &down);
         assert_eq!(account.0.pool.idle_count(), 0, "and no connection is made ahead for words nobody can pay for");

@@ -18,10 +18,8 @@ use core::time::Duration;
 const ORIGINAL_MARK: &str = "_original";
 const PIXEL_MARK: &str = "_pixel";
 const DRAW_TIME_NS: u64 = 11_000_000_000;
-const PARTS: u64 = 4;
-const STEPS_BEFORE: usize = 3;
-const STEPS_AFTER: usize = 2;
-pub(crate) const BLOCKS: usize = STEPS_BEFORE + PARTS as usize - 1 + STEPS_AFTER;
+// A redrawing lights a block for each thing that happens: the service reached, the photo sent, the answer begun, the picture kept.
+pub(crate) const BLOCKS: usize = 4;
 const PER_MINUTE: u64 = 20;
 /// How many redrawings run at once, which keeps the model's pace under its limit.
 pub const MAX_PARALLEL: usize = (PER_MINUTE * DRAW_TIME_NS / (SECONDS_PER_MINUTE * NANOS_PER_SECOND)) as usize;
@@ -269,23 +267,14 @@ pub struct Progress {
 }
 
 impl Progress {
-    fn elapsed_parts(&self, now_ns: u64) -> u64 {
-        (now_ns.saturating_sub(self.since_ns) / (DRAW_TIME_NS / PARTS)).min(PARTS - 1)
-    }
-
-    pub(crate) fn lit_blocks(&self, now_ns: u64) -> usize {
+    // The blocks lit while a photo is redrawn; the last lights as its picture is kept.
+    pub(crate) const fn lit_blocks(&self) -> usize {
         match self.stage {
-            Stage::Waiting => 0,
-            Stage::Joined => 1,
-            Stage::Reached => 2,
-            Stage::Sent => STEPS_BEFORE + self.elapsed_parts(now_ns) as usize,
+            Stage::Waiting | Stage::Joined => 0,
+            Stage::Reached => 1,
+            Stage::Sent => 2,
             Stage::Answered => BLOCKS - 1,
         }
-    }
-
-    pub(crate) fn next_block_ns(&self, now_ns: u64) -> Option<u64> {
-        let parts = self.elapsed_parts(now_ns);
-        (self.stage == Stage::Sent && parts < PARTS - 1).then(|| self.since_ns + (parts + 1) * (DRAW_TIME_NS / PARTS))
     }
 }
 
@@ -320,10 +309,10 @@ impl Report {
 /// What the pixel cam's threads and the main loop share.
 #[derive(Default)]
 pub struct State {
-    pub backlog: Backlog<String, Progress>,
+    backlog: Backlog<String, Progress>,
     redraws: Vec<String>,
     done_redraws: Vec<String>,
-    pub report: Report,
+    report: Report,
 }
 
 impl Holder for State {
@@ -336,6 +325,16 @@ impl Holder for State {
 }
 
 impl State {
+    /// Sets whether a photo viewfinder or the roll shows; true where one opened, which retries every photo.
+    pub fn set_wanted(&mut self, is_wanted: bool) -> bool {
+        self.backlog.set_wanted(is_wanted)
+    }
+
+    /// Notes how far the redrawing of a photo has got.
+    pub fn set_progress(&mut self, photo: &str, progress: Progress) {
+        self.backlog.set_busy(photo, progress);
+    }
+
     /// Takes how the redrawing of a photo ended.
     pub fn take_outcome(&mut self, photo: &str, outcome: &Result<Outcome, Fault>) {
         let done = is_done(outcome);
@@ -374,8 +373,7 @@ impl State {
         if !self.is_redraw(photo) {
             self.redraws.push(photo.into());
         }
-        self.backlog.is_stalled = false;
-        self.backlog.add_new(photo.into());
+        self.backlog.add_asked(photo.into());
     }
 
     fn forget(&mut self, photo: &str) {
@@ -734,47 +732,11 @@ mod tests {
     #[test]
     fn lit_blocks_by_stage() {
         let at = |stage: Stage| Progress { stage, since_ns: 5 * SECOND };
-        assert_eq!(BLOCKS, 8);
         assert_eq!(
-            [Stage::Waiting, Stage::Joined, Stage::Reached, Stage::Answered]
-                .map(|stage| at(stage).lit_blocks(60 * SECOND)),
-            [0, 1, 2, 7],
-            "a block each for the network, the service and the answer, however long any of them takes; the last is the kept picture's"
-        );
-        assert!(
-            [Stage::Waiting, Stage::Joined, Stage::Reached, Stage::Answered]
-                .iter()
-                .all(|stage| at(*stage).next_block_ns(6 * SECOND).is_none()),
-            "none of which the clock brings on"
-        );
-        let drawing = at(Stage::Sent);
-        let quarter = DRAW_TIME_NS / 4;
-        assert_eq!(
-            (drawing.lit_blocks(5 * SECOND), drawing.next_block_ns(5 * SECOND)),
-            (3, Some(5 * SECOND + quarter)),
-            "sent, the third block is lit and the next is due after a quarter of the model's time"
-        );
-        assert_eq!(
-            (
-                drawing.lit_blocks(4 * SECOND),
-                drawing.lit_blocks(5 * SECOND + quarter - 1),
-                drawing.lit_blocks(5 * SECOND + quarter)
-            ),
-            (3, 3, 4)
-        );
-        assert_eq!(
-            (drawing.lit_blocks(5 * SECOND + 2 * quarter), drawing.next_block_ns(5 * SECOND + 2 * quarter)),
-            (5, Some(5 * SECOND + 3 * quarter))
-        );
-        assert_eq!(
-            (drawing.lit_blocks(5 * SECOND + 3 * quarter), drawing.next_block_ns(5 * SECOND + 3 * quarter)),
-            (6, None),
-            "the last quarter lights nothing by itself"
-        );
-        assert_eq!(
-            (drawing.lit_blocks(500 * SECOND), drawing.next_block_ns(500 * SECOND)),
-            (6, None),
-            "and a model that takes longer leaves the row where it is until its answer comes"
+            [Stage::Waiting, Stage::Joined, Stage::Reached, Stage::Sent, Stage::Answered]
+                .map(|stage| at(stage).lit_blocks()),
+            [0, 0, 1, 2, BLOCKS - 1],
+            "a block each for the service reached, the photo sent and the answer begun, none by the clock; the last is the kept picture's"
         );
         assert!(Stage::Waiting < Stage::Joined && Stage::Sent < Stage::Answered, "the stages count in their order");
     }

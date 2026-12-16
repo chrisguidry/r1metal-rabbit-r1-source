@@ -4,14 +4,12 @@ use super::flash;
 use crate::cell;
 use crate::hw::power::battery;
 use crate::logs;
-use crate::storage::paths::{self, new_name};
-use crate::storage::{INTERFACE, PRIVATE, RESTORE};
+use crate::storage::paths::{self, staging};
+use crate::storage::{INTERFACE, PRIVATE, PUBLIC_ROOTS, RESTORE};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-/// The directories at the partition's root a backup takes whole, each under the safe's key, which a USB host is shown while the drive is switched on.
-pub const PUBLIC_ROOTS: [&str; 4] = ["camera", "audio", "news", "chat"];
 // The private directory a restore took the place of, in `RESTORE` until it is removed.
 const REPLACED: &str = "replaced";
 // What the log names where a confirmed restore brought no root.
@@ -37,11 +35,6 @@ pub fn is_backed_up(path: &str) -> bool {
         && (PUBLIC_ROOTS.contains(&root) || root == PRIVATE)
         && !paths::is_half_written(paths::split_file(path).1)
         && !device_entries().iter().any(is_own)
-}
-
-/// The directory a restore's files are staged in until a commit confirms them, from the partition's root.
-pub fn staging() -> String {
-    new_name(RESTORE)
 }
 
 /// The staged private directory and public roots, each made and encrypted under the safe's key before a file is staged in it.
@@ -166,7 +159,6 @@ impl Found {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::DIRECTORIES;
     use alloc::vec;
 
     fn found(staged: &[&str]) -> Found {
@@ -193,13 +185,6 @@ mod tests {
             [".r1metal/battery", ".r1metal/cell", ".r1metal/logs", ".r1metal/interface/flash"],
             "as docs/firmware/storage.md lists them"
         );
-        let mut roots: Vec<&str> = Vec::new();
-        for root in DIRECTORIES.iter().filter_map(|directory| directory.split('/').next()) {
-            if !roots.contains(&root) {
-                roots.push(root);
-            }
-        }
-        assert_eq!(roots, PUBLIC_ROOTS, "the roots of the directories every mount makes");
     }
 
     #[test]

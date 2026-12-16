@@ -8,7 +8,8 @@ use super::command::Command;
 use super::content::DecryptionError;
 use super::device::{Access, Device, DropReason, Event, Order};
 use super::errand::{Errand, Outcome, Step};
-use super::group::GroupFetch;
+use super::group;
+use super::hosts::basic_auth;
 use super::keys::CHECK_RETRY;
 use super::service::{self, Frame};
 use super::zk::credential::{AuthCredential, Issuer, parse_credential};
@@ -28,13 +29,10 @@ const RETRY_DELAY: u64 = 60_000;
 const STORAGE_PERIOD: u64 = SECONDS_PER_DAY * MILLIS_PER_SECOND;
 const RESEND_UNIT: u64 = 1_000;
 const RESEND_SPREAD: u8 = 5;
+// The paced time of an order a stay's end put off: the next stay takes up every order put off as it begins.
+const NEXT_STAY: u64 = 0;
 /// Why a stay ends where the socket has stopped answering.
 pub const SILENT: &str = "Silent";
-
-/// The log's line on a delivery that was dropped.
-pub fn to_dropped_line(reason: &DropReason) -> String {
-    format!("signal: a delivery dropped: {reason:?}")
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Pending {
@@ -54,10 +52,10 @@ pub enum Action {
     Frame(Vec<u8>),
     // A frame of the unauthenticated socket, which the shell opens for it, handing its answers back as the account's socket's.
     Anonymous(Vec<u8>),
-    // The storage service is to be asked under this authorization (`storage::StorageRead`).
+    // The storage service is to be asked under this authorization (`storage::Read`).
     Names(String),
-    // The groups server is to be asked (`group::GroupFetch`).
-    Groups(Box<GroupFetch>),
+    // The groups server is to be asked (`group::Fetch`).
+    Groups(Box<group::Fetch>),
 }
 
 impl core::fmt::Debug for Action {
@@ -94,6 +92,8 @@ pub struct Connection {
     checked_at: Option<u64>,
     has_check_failed: bool,
     has_asked_names: bool,
+    // A reading of the storage service the stay asked has listed nothing yet: its end has the next stay ask again.
+    is_names_owed: bool,
     issuer: Issuer,
     credential: Option<AuthCredential>,
     credential_day: Option<u64>,
@@ -250,13 +250,18 @@ impl Connection {
         core::mem::take(&mut self.events)
     }
 
-    /// Ends the stay: what it held for the call layer, every call's signal it did not send among it, every token it did not have as none had, and relays asked as none.
-    pub fn end(&mut self) -> Vec<Event> {
+    /// Ends the stay at `now`: what it held for the call layer, every call's signal it did not send among it, every token it did not have as none had, and relays asked as none. What else it had still to send, a receipt, a sync or what is sent again, is put off to the next stay; a message goes again from its conversation, the sync requests are made anew, and the storage service is read again where a reading asked listed nothing.
+    pub fn end(&mut self, device: &mut Device, crypto: &impl Crypto, now: u64) -> Vec<Event> {
+        device.is_storage_due |= self.is_names_owed;
         let is_relays_asked = self.is_relays_wanted || self.is_asked(Pending::Relays);
         let relays = is_relays_asked.then(|| Event::Relays(Vec::new()));
-        let errands = core::mem::take(&mut self.errands);
-        let unsent =
-            errands.into_iter().filter_map(|errand| errand.order.call).map(|call| Event::Unsent(Box::new(call)));
+        let owed = core::mem::take(&mut self.owed_resends);
+        self.queue_resends(device, crypto, owed, now);
+        let (calls, others): (Vec<Errand>, Vec<Errand>) =
+            core::mem::take(&mut self.errands).into_iter().partition(|errand| errand.order.call.is_some());
+        let kept = others.into_iter().filter(|errand| !errand.order.is_message && !errand.order.is_sync_request);
+        device.deferred_orders.extend(kept.filter_map(Errand::unsent).map(|order| (NEXT_STAY, order)));
+        let unsent = calls.into_iter().filter_map(|errand| errand.order.call).map(|call| Event::Unsent(Box::new(call)));
         let tokens = self.tokens.drain(..).map(|(peer, _)| Event::Token(peer, None));
         let mut events = core::mem::take(&mut self.events);
         events.extend(unsent.chain(tokens).chain(relays));
@@ -273,6 +278,25 @@ impl Connection {
 
     fn is_asked(&self, asked: Pending) -> bool {
         self.pending.values().any(|(pending, ..)| *pending == asked)
+    }
+
+    fn fail_check(&mut self, line: String) {
+        self.has_check_failed = true;
+        self.log_lines.push(line);
+    }
+
+    /// Takes in a reading of the storage service, as it ended at `now` (`Action::Names`); the log line.
+    pub fn take_names(
+        &mut self,
+        device: &mut Device,
+        crypto: &impl Crypto,
+        read: super::storage::Read,
+        now: u64,
+    ) -> String {
+        let (line, has_listed) = device.take_storage_read(crypto, read, now);
+        // An ask made since this reading's own still waits for its answer and its reading.
+        self.is_names_owed = !has_listed || self.is_asked(Pending::StorageAuth);
+        line
     }
 
     /// Takes what the transfers ended in: a message whose attachments all went up goes.
@@ -348,8 +372,8 @@ impl Connection {
                 Some((Pending::Counts(identity), ..)) => {
                     let counts = core::str::from_utf8(&body).ok().and_then(service::parse_counts);
                     match (status, counts) {
-                        (OK, Some(counts)) => {
-                            if let Some((upload, ids)) = device.renew_keys(crypto, identity, counts, now) {
+                        (OK, Some(counts)) => match device.renew_keys(crypto, identity, counts, now) {
+                            Some(Some((upload, ids))) => {
                                 let path = service::keys_path(identity.name());
                                 self.request(
                                     &mut out,
@@ -360,15 +384,17 @@ impl Connection {
                                     (paced, false),
                                 );
                             }
-                        }
-                        _ => self.has_check_failed = true,
+                            Some(None) => {}
+                            None => self.fail_check(String::from("no new pre-keys: none could be made")),
+                        },
+                        _ => self.fail_check(format!("no count of the pre-keys: the service answered {status}")),
                     }
                 }
                 Some((Pending::Upload(identity, ids), ..)) => {
                     if SUCCESSFUL.contains(&status) {
                         device.note_uploaded(identity, ids, now);
                     } else {
-                        self.has_check_failed = true;
+                        self.fail_check(format!("no upload of the pre-keys: the service answered {status}"));
                     }
                 }
                 Some((Pending::Certificate(has_number), ..)) => {
@@ -378,10 +404,12 @@ impl Connection {
                     }
                 }
                 Some((Pending::StorageAuth, ..)) => {
-                    if let (OK, Some((username, password))) =
-                        (status, core::str::from_utf8(&body).ok().and_then(super::storage::parse_credentials))
-                    {
-                        out.push(Action::Names(service::basic_auth(&username, &password)));
+                    let credentials = core::str::from_utf8(&body).ok().and_then(super::storage::parse_credentials);
+                    match (status, credentials) {
+                        (OK, Some((username, password))) => out.push(Action::Names(basic_auth(&username, &password))),
+                        _ => self
+                            .log_lines
+                            .push(format!("no authorization for the storage service: the service answered {status}")),
                     }
                 }
                 Some((Pending::GroupAuth(day), ..)) => {
@@ -477,12 +505,12 @@ impl Connection {
                 self.put_off(device, errand.order, retry);
             }
         }
-        // The storage service is read once a day, at once where no reading has listed the groups, and again whenever the phone says it holds something new (`FetchLatest`).
+        // The storage service is read once a day, at once where no reading has listed the groups, and again whenever the phone says it holds something new (`FetchLatest`) or a stay's reading listed nothing.
         let is_reading = self.is_asked(Pending::StorageAuth);
         let is_due =
             !self.has_asked_names && (device.storage_read_at + STORAGE_PERIOD <= now || !device.has_listed_groups);
         if self.is_caught_up && !is_reading && (is_due || device.is_storage_due) {
-            (self.has_asked_names, device.is_storage_due) = (true, false);
+            (self.has_asked_names, self.is_names_owed, device.is_storage_due) = (true, true, false);
             self.request(&mut out, Pending::StorageAuth, (GET, service::STORAGE_AUTH), &[], &[], (paced, false));
         }
         let (due, later): (Vec<_>, Vec<_>) = device.deferred_orders.drain(..).partition(|(at, _)| *at <= paced);
@@ -575,18 +603,23 @@ impl Connection {
         let (due, later): (Vec<_>, Vec<_>) =
             self.owed_resends.drain(..).partition(|owed| owed.due.is_some_and(|due| due <= paced));
         self.owed_resends = later;
-        for owed in due {
-            self.queue(device.request_resend(owed.sender, &owed.error, owed.group, now));
-        }
-        for (requester, error, group) in core::mem::take(&mut self.resends) {
-            self.queue(device.resend(crypto, requester, &error, group, now));
-        }
+        self.queue_resends(device, crypto, due, now);
         self.queue(device.take_delivery_receipts(now));
         self.queue(device.take_profile_key_responses(now));
         if !device.is_synced && self.sync_requests == 0 {
             let requests = device.sync_requests(crypto, now);
             self.sync_requests = requests.len();
             self.queue(requests);
+        }
+    }
+
+    // Queues the requests owed to senders whose deliveries did not open, and what others asked to be sent again.
+    fn queue_resends(&mut self, device: &mut Device, crypto: &impl Crypto, owed: Vec<ResendRequest>, now: u64) {
+        for owed in owed {
+            self.queue(device.request_resend(owed.sender, &owed.error, owed.group, now));
+        }
+        for (requester, error, group) in core::mem::take(&mut self.resends) {
+            self.queue(device.resend(crypto, requester, &error, group, now));
         }
     }
 
@@ -615,7 +648,8 @@ impl Connection {
         match &self.credential {
             Some(credential) if credential.redemption == day => {
                 let groups = due.iter().map(|(peer, master_key, ..)| (*peer, *master_key)).collect();
-                let fetch = GroupFetch::new(credential.clone(), groups).with_tokens(core::mem::take(&mut self.tokens));
+                let fetch =
+                    group::Fetch::new(credential.clone(), groups).with_tokens(core::mem::take(&mut self.tokens));
                 out.push(Action::Groups(Box::new(fetch)));
                 for (peer, _, revision, needs_refresh) in due {
                     self.fetched_revisions.extend(revision.map(|revision| (peer, revision)));
@@ -805,17 +839,7 @@ mod tests {
         let mut device = Device::keyed(&crypto, 0);
         let now = MAX_CONFIRMED_AGE;
         let mut connection = with_message(&mut device, ServiceId::Aci([4; 16]));
-        let paths = |out: Vec<Action>| -> Vec<String> {
-            out.into_iter()
-                .filter_map(|out| match out {
-                    Action::Frame(frame) => match Frame::read(&frame) {
-                        Some(Frame::Request { path, .. }) => Some(path),
-                        _ => None,
-                    },
-                    _ => None,
-                })
-                .collect()
-        };
+        let paths = |out: Vec<Action>| -> Vec<String> { requests(&out).into_iter().map(|(_, path)| path).collect() };
         let out = connection.tick(&mut device, &crypto, (now, 0), false).expect("the socket answers");
         assert_eq!(
             paths(out),
@@ -848,6 +872,30 @@ mod tests {
         );
         let out = connection.tick(&mut device, &crypto, (now, CHECK_RETRY), false).expect("the socket answers");
         assert_eq!(paths(out), [service::bundles_path(&ServiceId::Aci([4; 16]))], "taken, the message goes");
+    }
+
+    #[test]
+    fn refused_key_renewal() {
+        use super::super::keys::CHECK_PERIOD;
+        let crypto = Standin::default();
+        let mut device = Device::keyed(&crypto, 0);
+        (device.is_synced, device.storage_read_at, device.has_listed_groups) = (true, CHECK_PERIOD, true);
+        let mut connection = Connection { is_caught_up: true, ..new_unsealed(&mut device, (CHECK_PERIOD, 0)) };
+        let asks_keys = |connection: &mut Connection, device: &mut Device, paced| {
+            let out = connection.tick(device, &crypto, (CHECK_PERIOD, paced), false).expect("the socket answers");
+            requests(&out).iter().any(|(_, path)| *path == service::keys_path("aci"))
+        };
+        assert!(asks_keys(&mut connection, &mut device, 0), "the counts asked once the catch-up is done");
+        let answer = |id, body: &[u8]| Frame::Response { id, status: 200, body: body.to_vec() };
+        connection.take_frame(&mut device, &crypto, answer(0, b""), (CHECK_PERIOD, 1));
+        let counts = answer(1, br#"{"count":5,"pqCount":50}"#);
+        let (out, _, _) = connection.take_frame(&mut device, &Standin::refusing(), counts, (CHECK_PERIOD, 1));
+        assert!(out.is_empty(), "the library made no key: nothing to upload");
+        assert!(!asks_keys(&mut connection, &mut device, CHECK_RETRY - 1));
+        assert!(
+            asks_keys(&mut connection, &mut device, CHECK_RETRY),
+            "a check that could not renew is tried again five minutes on, as one the service refused"
+        );
     }
 
     fn requests(out: &[Action]) -> Vec<(u64, String)> {
@@ -1063,12 +1111,43 @@ mod tests {
         connection.tick(&mut device, &crypto, (0, 0), false).expect("the pre-keys");
         answer(&mut connection, &mut device, (2, 404), 0);
         assert_eq!(connection.take_events(), [unsent(2)], "not on Signal: not sent");
-        assert!(
-            connection.take_log_lines().iter().any(|line| line.starts_with("a call's signal not sent, Unregistered")),
-            "told in the log by its kind"
-        );
         connection.take_commands(&mut device, &crypto, vec![Command::Signal(busy(3))], 0);
-        assert_eq!(connection.end(), [unsent(3)], "one the stay ends before");
+        assert_eq!(connection.end(&mut device, &crypto, 0), [unsent(3)], "one the stay ends before");
+        assert!(device.deferred_orders.is_empty(), "and put off to no later stay");
+    }
+
+    #[test]
+    fn unsent_errand_logged() {
+        let (mut device, recipient) = (Device::unkeyed(), ServiceId::Aci([4; 16]));
+        let mut connection = with_message(&mut device, recipient);
+        connection.tick(&mut device, &Standin::default(), (0, 0), false).expect("the capabilities, then the pre-keys");
+        answer(&mut connection, &mut device, (1, 404), 0);
+        assert_eq!(
+            connection.take_log_lines(),
+            [
+                "a message not sent, Unregistered: pre-keys 404, 0 of 0 devices with a session, submission not asked, put right 0 times"
+            ],
+            "the errand's own line"
+        );
+    }
+
+    #[test]
+    fn stay_end_puts_off() {
+        let (mut device, crypto, recipient) = (Device::unkeyed(), Standin::default(), ServiceId::Aci([4; 16]));
+        let mut connection = with_message(&mut device, recipient);
+        connection.queue([Order::new(recipient, vec![1], 0, false)]);
+        connection.queue(device.sync_requests(&crypto, 0));
+        connection.tick(&mut device, &crypto, (0, 0), false).expect("the capabilities, then the pre-keys");
+        let error = DecryptionError { ratchet: None, timestamp: 7, device: 1 };
+        let sender = Address { service: recipient, device: 1 };
+        connection.owed_resends.push(ResendRequest { sender, error, group: None, due: None });
+        assert!(connection.end(&mut device, &crypto, 0).is_empty(), "nothing of the call layer's");
+        let next = Connection::new(&mut device, &crypto, (1, 1));
+        assert_eq!(
+            next.errands.iter().map(|errand| (errand.order.is_message, errand.order.is_plain)).collect::<Vec<_>>(),
+            [(true, false), (false, false), (false, true)],
+            "the message from its conversation, then the receipt and the request to send again that the stay's end put off; the sync requests are made anew"
+        );
     }
 
     #[test]
@@ -1105,7 +1184,11 @@ mod tests {
             "the log tells the service's answer"
         );
         connection.take_commands(&mut device, &crypto, vec![Command::Relays], 61_000);
-        assert_eq!(connection.end(), [Event::Relays(Vec::new())], "asked as the stay ends: none");
+        assert_eq!(
+            connection.end(&mut device, &crypto, 61_000),
+            [Event::Relays(Vec::new())],
+            "asked as the stay ends: none"
+        );
     }
 
     #[test]
@@ -1167,6 +1250,60 @@ mod tests {
     }
 
     #[test]
+    fn unlisted_reading_owed() {
+        use super::super::storage::{Read, tests::listed_read};
+        let crypto = Standin::default();
+        let mut device = Device::unkeyed();
+        (device.storage_read_at, device.has_listed_groups, device.is_storage_due) = (1_000, true, true);
+        let begin =
+            |device: &mut Device| Connection { is_caught_up: true, ..Connection::new(device, &crypto, (2_000, 0)) };
+        let ask = |connection: &mut Connection, device: &mut Device| {
+            let out = connection.tick(device, &crypto, (2_000, 0), false).expect("the socket answers");
+            requests(&out).into_iter().find(|(_, path)| path == service::STORAGE_AUTH).map(|(id, _)| id)
+        };
+        let answer = |id, status, body: &[u8]| Frame::Response { id, status, body: body.to_vec() };
+        let credentials = br#"{"username":"a","password":"b"}"#;
+        let mut refused = begin(&mut device);
+        let id = ask(&mut refused, &mut device).expect("the phone said so");
+        refused.take_frame(&mut device, &crypto, answer(id, 500, b""), (2_000, 0));
+        assert_eq!(
+            refused.take_log_lines(),
+            ["no authorization for the storage service: the service answered 500"],
+            "the log tells the service's answer"
+        );
+        assert_eq!(ask(&mut refused, &mut device), None, "the stay asks no second time");
+        refused.end(&mut device, &crypto, 2_000);
+        assert!(device.is_storage_due, "refused: the next stay asks again, a day not waited");
+        let mut unread = begin(&mut device);
+        let id = ask(&mut unread, &mut device).expect("asked again");
+        let (out, _, _) = unread.take_frame(&mut device, &crypto, answer(id, 200, credentials), (2_000, 0));
+        let Some(Action::Names(authorization)) = out.into_iter().next() else { panic!("the reading asked") };
+        let mut read = Read::new(&crypto, &device.account, authorization);
+        read.abort(String::from("timed out"));
+        assert_eq!(
+            unread.take_names(&mut device, &crypto, read, 2_000),
+            "no names from the storage service: timed out"
+        );
+        assert_eq!(ask(&mut unread, &mut device), None, "the stay asks no second time");
+        unread.end(&mut device, &crypto, 2_000);
+        assert!(device.is_storage_due, "a reading that listed nothing: the next stay asks again");
+        let mut ended = begin(&mut device);
+        ask(&mut ended, &mut device).expect("asked again");
+        ended.end(&mut device, &crypto, 2_000);
+        assert!(device.is_storage_due, "a stay that ends before the answer: the next asks again");
+        let mut listed = begin(&mut device);
+        let id = ask(&mut listed, &mut device).expect("asked again");
+        listed.take_frame(&mut device, &crypto, answer(id, 200, credentials), (2_000, 0));
+        let read = listed_read(&device.account);
+        assert_eq!(
+            listed.take_names(&mut device, &crypto, read, 2_000),
+            "0 names and 0 groups from the storage service"
+        );
+        listed.end(&mut device, &crypto, 2_000);
+        assert!(!device.is_storage_due, "a reading that listed: nothing owed");
+    }
+
+    #[test]
     fn wall_clock_steps() {
         let (mut device, wall) = (Device::unkeyed(), 1_800_000_000_000);
         let mut connection = Connection::new(&mut device, &Standin::default(), (wall, 0));
@@ -1186,9 +1323,7 @@ mod tests {
             let mut connection =
                 Connection { is_caught_up: true, ..Connection::new(device, &Standin::default(), (2_000, 0)) };
             let out = connection.tick(device, &Standin::default(), (2_000, 0), false).expect("the socket answers");
-            out.iter().any(|out| {
-                matches!(out, Action::Frame(frame) if matches!(Frame::read(frame), Some(Frame::Request { ref path, .. }) if path == service::STORAGE_AUTH))
-            })
+            requests(&out).iter().any(|(_, path)| path == service::STORAGE_AUTH)
         };
         assert!(asks(&mut device), "a moment after the last reading, which listed no groups");
         device.has_listed_groups = true;
@@ -1248,17 +1383,7 @@ mod tests {
         let hi = Outgoing { peer: group, body: "hi".into(), is_robot: false, enclosures: Vec::new() };
         connection.take_commands(&mut device, &crypto, vec![Command::Send(hi)], now);
         let out = connection.tick(&mut device, &crypto, (now, 0), false).expect("the capabilities and more");
-        let paths: Vec<String> = out
-            .iter()
-            .filter_map(|out| match out {
-                Action::Frame(frame) => match Frame::read(frame) {
-                    Some(Frame::Request { path, .. }) => Some(path),
-                    _ => None,
-                },
-                _ => None,
-            })
-            .collect();
-        assert_eq!(paths[1], service::group_credentials_path(day), "the day's credential asked");
+        assert_eq!(requests(&out)[1].1, service::group_credentials_path(day), "the day's credential asked");
         assert!(
             !connection.is_asked(Pending::Errand) && connection.errands.len() == 1,
             "the message waits for its group"

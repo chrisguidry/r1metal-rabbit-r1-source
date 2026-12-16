@@ -4,6 +4,7 @@ use super::ruler::Ruler;
 use crate::base::math::round;
 use crate::base::pixel::Color;
 use crate::gfx::Rect;
+use crate::gfx::font::Font;
 use crate::gfx::measures::PHI2;
 use crate::gfx::pen::Pen;
 
@@ -42,7 +43,7 @@ impl CaretMark {
     }
 }
 
-pub(super) fn parts(text: &str, size: usize) -> impl Iterator<Item = &str> {
+fn parts(text: &str, size: usize) -> impl Iterator<Item = &str> {
     let mut rest = text;
     core::iter::from_fn(move || {
         let end = rest.char_indices().nth(size).map_or(rest.len(), |entry| entry.0);
@@ -76,6 +77,33 @@ pub(super) fn band_aim(ruler: &Ruler, keys: &Keyboard, is_up: bool) -> f32 {
     if is_up { 0.0 } else { band_height(ruler, keys) as f32 }
 }
 
+// A keyboard's text from its line `first` on, a line each down from `(left, top)` in `font` with its cell and line, and its caret; a secret's lines are dots, or its characters where `secret` says it shows.
+pub(super) fn draw_typed_lines(
+    pen: &mut Pen<'_, '_>,
+    kit: &Kit<'_>,
+    keys: &Keyboard,
+    (font, cell, line): (&Font, i32, i32),
+    (left, top, first): (i32, i32, usize),
+    caret: CaretMark,
+    secret: Option<bool>,
+) {
+    let (row, column) = keys.caret();
+    let left = left + keys.shake();
+    let y = |row: usize| top + row.saturating_sub(first) as i32 * line;
+    caret.draw(pen, kit, Rect::new(left + round(column * cell as f32), y(row), cell, line));
+    for (index, part) in parts(keys.text(), keys.line_length()).enumerate().skip(first) {
+        match secret {
+            Some(is_shown) => {
+                let area = Rect::new(left, y(index), (kit.ruler.width - left).max(0), line);
+                draw_secret(pen, kit, (area, kit.roles.text), (part, is_shown), None);
+            }
+            None => {
+                pen.text(None, font, (left, y(index)), part, kit.roles.text, 1);
+            }
+        }
+    }
+}
+
 pub(super) fn draw_band(
     pen: &mut Pen<'_, '_>,
     kit: &Kit<'_>,
@@ -85,7 +113,7 @@ pub(super) fn draw_band(
     drop: f32,
 ) {
     let (ruler, roles) = (kit.ruler, kit.roles);
-    let (cell, line) = (ruler.small_cell(), ruler.small());
+    let line = ruler.small();
     let (draft, top, band) = (draft_area(ruler, keys), band_top(ruler, keys), round(drop));
     let status = ruler.height - ruler.status_height();
     if is_up && top + band > status {
@@ -96,15 +124,10 @@ pub(super) fn draw_band(
     }
     pen.shift(band);
     pen.fill(Rect::new(0, top, ruler.width, (ruler.height - top).max(0)), roles.background);
-    let (row, column) = keys.caret();
     let lines = (draft.h / line.max(1)).max(1) as usize;
-    let first = (row + 1).saturating_sub(lines);
-    let left = draft.x + keys.shake();
-    let y = draft.y + row.saturating_sub(first) as i32 * line;
-    caret.draw(pen, kit, Rect::new(left + round(column * cell as f32), y, cell, line));
-    for (index, part) in parts(keys.text(), keys.line_length()).enumerate().skip(first) {
-        pen.text(None, &ruler.body, (left, draft.y + (index - first) as i32 * line), part, roles.text, 1);
-    }
+    let first = (keys.caret().0 + 1).saturating_sub(lines);
+    let font = (&ruler.body, ruler.small_cell(), line);
+    draw_typed_lines(pen, kit, keys, font, (draft.x, draft.y, first), caret, None);
     draw_keys(pen, kit, keys, caps);
     pen.shift(-band);
 }
@@ -112,6 +135,11 @@ pub(super) fn draw_band(
 pub(super) fn eye_box(ruler: &Ruler) -> Rect {
     let (gap, side) = (ruler.gap, ruler.large());
     Rect::new(ruler.width - gap - side, ruler.bar() + gap, side, side)
+}
+
+// The cells of a secret's line from `x` up to the eye.
+pub(super) fn secret_cells(ruler: &Ruler, x: i32) -> usize {
+    ((eye_box(ruler).x - ruler.gap - x) / ruler.cell().max(1)).max(1) as usize
 }
 
 pub(super) fn draw_eye(pen: &mut Pen<'_, '_>, kit: &Kit<'_>, is_shown: bool) {
@@ -130,7 +158,7 @@ pub(super) fn draw_secret(
 ) {
     let ruler = kit.ruler;
     let (cell, height) = (ruler.cell(), ruler.large());
-    let room = ((eye_box(ruler).x - ruler.gap - line.x) / cell.max(1)).max(1) as usize - usize::from(caret.is_some());
+    let room = secret_cells(ruler, line.x) - usize::from(caret.is_some());
     let count = text.chars().count();
     let skip_count = count.saturating_sub(room);
     let left = line.x + caret.map_or(0, |caret| caret.0);

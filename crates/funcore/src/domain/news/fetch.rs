@@ -3,11 +3,8 @@
 use super::feed::Feed;
 use super::stories::{Story, TopicStories};
 use super::topics::{Topic, Topics};
-use crate::codec::http::CLOSE;
-use crate::codec::http::IDENTITY;
 use crate::codec::http::Target;
-use crate::codec::http::USER_AGENT;
-use crate::net::fetch::MAX_HOPS;
+use crate::net::fetch::{self, MAX_HOPS};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -16,8 +13,16 @@ use core::fmt::{self, Display};
 const ACCEPT: &str =
     "application/rss+xml, application/atom+xml, application/rdf+xml, application/xml;q=0.9, text/xml;q=0.9, */*;q=0.8";
 /// The headers of a feed request.
-pub const HEADERS: [(&str, &str); 4] =
-    [("User-Agent", USER_AGENT), ("Accept", ACCEPT), ("Accept-Encoding", IDENTITY), ("Connection", CLOSE)];
+pub const HEADERS: [(&str, &str); 4] = fetch::headers(ACCEPT);
+
+/// What feeds are read for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Reader {
+    // The day's edition, which reads a feed at its own address alone.
+    Edition,
+    // A request that adds feeds: a page that names one leads to it.
+    Request,
+}
 
 /// The reason a feed gave no story where every fetch gave an answer; why a fetch at one address gave no document is a `net::fetch::Fault`.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -42,7 +47,7 @@ impl core::error::Error for FeedError {}
 
 /// The result of a fetch at one address.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub enum FetchOutcome {
+pub enum Outcome {
     // The document's stories and length.
     Stories(Vec<Story>, usize),
     Redirect(Target),
@@ -86,19 +91,19 @@ impl<E> Rounds<E> {
     }
 
     /// Adds the outcome of this round's fetch of the feed at `index`.
-    pub fn add_outcome(&mut self, index: usize, outcome: Result<FetchOutcome, E>) {
+    pub fn add_outcome(&mut self, index: usize, outcome: Result<Outcome, E>) {
         let hops = self.round_count.saturating_sub(1);
         let (stories, bytes) = match outcome {
-            Ok(FetchOutcome::Redirect(target)) => {
+            Ok(Outcome::Redirect(target)) => {
                 self.next.push((index, target));
                 return;
             }
-            Ok(FetchOutcome::Named(address, target)) => {
+            Ok(Outcome::Named(address, target)) => {
                 self.named[index] = Some(address);
                 self.next.push((index, target));
                 return;
             }
-            Ok(FetchOutcome::Stories(stories, bytes)) => (Ok(stories), bytes),
+            Ok(Outcome::Stories(stories, bytes)) => (Ok(stories), bytes),
             Err(error) => (Err(error), 0),
         };
         self.results[index] = Some(FeedResult { stories, bytes, hops, named: self.named[index].take() });
@@ -129,7 +134,7 @@ pub fn to_found<E: Display>(lines: &[String], results: Vec<FeedResult<E>>) -> (V
     (found, left_out)
 }
 
-/// The most feeds read at once, each on a thread and a connection of its own: as many as the two rundowns of a new device read together; more are read in turns of as many.
+/// The most feeds read at once, each on a thread and a connection of its own: as many as the two rundowns of a new device read together; more are read in turns of as many, and so are the rundowns written.
 pub fn most_at_once() -> usize {
     Topics::default().all().iter().map(|topic| topic.feed_lines().len()).sum()
 }
@@ -174,12 +179,6 @@ mod tests {
 
     #[test]
     fn request_and_reasons() {
-        assert_eq!(
-            HEADERS.map(|(name, _)| name),
-            ["User-Agent", "Accept", "Accept-Encoding", "Connection"],
-            "under the firmware's own name, for a feed, not packed, and closed behind"
-        );
-        assert_eq!((HEADERS[0].1, HEADERS[2].1, HEADERS[3].1), (USER_AGENT, "identity", "close"));
         assert!(HEADERS[1].1.starts_with("application/rss+xml, application/atom+xml, "));
         assert_eq!(
             [FeedError::BadAddress, FeedError::TooManyRedirects, FeedError::NoStories(7)]
@@ -202,7 +201,6 @@ mod tests {
             [26, 21, 1],
             "each feed with its rundown's place: the firmware's lists and a rundown's own"
         );
-        assert_eq!(most_at_once(), 47, "what a new device reads at once every day bounds every reading");
         let pair = [(0, Feed::parse("a.org https://a.org/")), (1, Feed::parse("b.org https://b.org/"))];
         let results = alloc::vec![
             FeedResult { stories: Ok(alloc::vec![to_story("One")]), bytes: 120, hops: 1, named: None },
@@ -221,6 +219,11 @@ mod tests {
                 "news: the feeds read in 7 ms, the largest document 120 bytes, the asker sent elsewhere 3 times at the most"
             ]
         );
+    }
+
+    #[test]
+    fn feeds_at_once() {
+        assert_eq!(most_at_once(), 47, "what a new device reads at once every day bounds every reading");
     }
 
     fn to_story(title: &str) -> Story {
@@ -253,8 +256,8 @@ mod tests {
             [(0, "a.org"), (2, "b.org"), (3, "c.org")],
             "every feed whose address is a URL, at once"
         );
-        rounds.add_outcome(0, Ok(FetchOutcome::Stories(alloc::vec![to_story("One")], 120)));
-        rounds.add_outcome(2, Ok(FetchOutcome::Redirect(Target::parse("https://b.org/feed/").unwrap())));
+        rounds.add_outcome(0, Ok(Outcome::Stories(alloc::vec![to_story("One")], 120)));
+        rounds.add_outcome(2, Ok(Outcome::Redirect(Target::parse("https://b.org/feed/").unwrap())));
         rounds.add_outcome(3, Err(FeedError::NoStories(9)));
         let second = rounds.next_round().unwrap();
         assert_eq!(
@@ -262,7 +265,7 @@ mod tests {
             [(2, "/feed/")],
             "only the one sent elsewhere, and there"
         );
-        rounds.add_outcome(2, Ok(FetchOutcome::Stories(alloc::vec![to_story("Two"), to_story("Three")], 300)));
+        rounds.add_outcome(2, Ok(Outcome::Stories(alloc::vec![to_story("Two"), to_story("Three")], 300)));
         assert!(rounds.next_round().is_none(), "every feed is read");
         assert_eq!(
             to_rows(&rounds.finish(|error| error)),
@@ -283,9 +286,9 @@ mod tests {
         let feeds: Vec<Feed<'_>> = lines.iter().map(|line| Feed::parse(line)).collect();
         let mut rounds = Rounds::new(&feeds);
         assert_eq!(rounds.next_round().unwrap().len(), 4);
-        let named = |address: &str| FetchOutcome::Named(address.into(), Target::parse(address).unwrap());
+        let named = |address: &str| Outcome::Named(address.into(), Target::parse(address).unwrap());
         rounds.add_outcome(0, Ok(named("https://a.org/feed.xml")));
-        rounds.add_outcome(1, Ok(FetchOutcome::Stories(alloc::vec![to_story("One")], 120)));
+        rounds.add_outcome(1, Ok(Outcome::Stories(alloc::vec![to_story("One")], 120)));
         rounds.add_outcome(2, Err(FeedError::NoStories(9)));
         rounds.add_outcome(3, Ok(named("https://d.org/feed.xml")));
         let second = rounds.next_round().unwrap();
@@ -294,7 +297,7 @@ mod tests {
             [(0, "/feed.xml"), (3, "/feed.xml")],
             "a feed a page named is read in the round after, as one a redirect sends on"
         );
-        rounds.add_outcome(0, Ok(FetchOutcome::Stories(alloc::vec![to_story("Two")], 300)));
+        rounds.add_outcome(0, Ok(Outcome::Stories(alloc::vec![to_story("Two")], 300)));
         rounds.add_outcome(3, Err(FeedError::NoStories(5)));
         let results = rounds.finish(|error| error);
         assert_eq!(
@@ -323,7 +326,7 @@ mod tests {
         while let Some(round) = rounds.next_round() {
             count += 1;
             for (index, target) in round {
-                rounds.add_outcome(index, Ok(FetchOutcome::Redirect(target)));
+                rounds.add_outcome(index, Ok(Outcome::Redirect(target)));
             }
         }
         assert_eq!(count, MAX_HOPS + 1, "asked first and then where it was sent, MAX_HOPS times");

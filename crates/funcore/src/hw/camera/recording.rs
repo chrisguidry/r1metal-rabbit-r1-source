@@ -1,7 +1,7 @@
 //! A recording: its mode, the encoder's settings, its track, its bit budget, its timeline and its statistics.
 
 use crate::codec::h264::write as h264;
-use crate::codec::mp4::VideoTrack;
+use crate::codec::mp4::{self, VideoTrack};
 use crate::hw::camera::exposure::FRAMES_PER_SECOND;
 use crate::hw::camera::exposure::Pace;
 use crate::hw::camera::frame::Frame;
@@ -31,7 +31,7 @@ pub fn to_unfit_text(frame: Frame) -> String {
 
 /// Packs the encoder's stream of frame `index` into `sample`; the error text where it holds no slice.
 pub fn pack_frame(stream: &[u8], sample: &mut Vec<u8>, index: u32) -> Result<(), String> {
-    if h264::pack(stream, sample) == 0 {
+    if mp4::pack(stream, sample) == 0 {
         return Err(format!("the encoder's {} bytes of frame {index} hold no slice", stream.len()));
     }
     Ok(())
@@ -214,6 +214,10 @@ mod tests {
         let mut sample = Vec::new();
         assert_eq!(pack_frame(&[0, 0, 1, 0x65], &mut sample, 3), Ok(()));
         assert_eq!(pack_frame(&[1, 2], &mut sample, 3), Err("the encoder's 2 bytes of frame 3 hold no slice".into()));
+    }
+
+    #[test]
+    fn recording_texts() {
         assert_eq!(to_unfit_text(Frame::whole(1282, 720)), "the encoder takes no frames of 1282x720");
         assert_eq!(
             to_video_line("a.mp4", 2, 3, 4, 5),

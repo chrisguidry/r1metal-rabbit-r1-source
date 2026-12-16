@@ -4,9 +4,9 @@ pub(crate) mod data;
 pub(crate) mod frame;
 pub(crate) mod sfu;
 
-use super::Crypto;
 use super::address::Peer;
 use super::curve::Pair;
+use super::{Crypto, hkdf};
 use crate::base::proto::{Message, Writer};
 use crate::crypto::KEY_BYTES;
 use crate::net::rtp::AES256_BYTES;
@@ -64,6 +64,10 @@ const DEMUX_ID: u32 = 3;
 const LEAVING_DEMUX_ID: u32 = 1;
 const RING: u64 = 0;
 const CANCELLED: u64 = 1;
+// An era RingRTC reads as a number: sixteen hex digits (`RingId::from_era_id`).
+const ERA_DIGITS: usize = 16;
+const HEX: u32 = 16;
+const ID_BYTES: usize = 8;
 // `RingResponse.Type`'s numbers: ringing, which RingRTC passes over from the account's own devices, accepted, declined, and busy, the last.
 pub(crate) const RINGING: u64 = 0;
 pub(crate) const ACCEPTED: u64 = 1;
@@ -336,6 +340,17 @@ impl GroupSignal {
     }
 }
 
+// A group call's id by its era, as RingRTC reads one (`RingId::from_era_id`): sixteen hex digits as the number they write, nought taken as the ring of all ones, any other era the first eight bytes of its SHA-256, the lowest first.
+pub(crate) fn id_of_era(crypto: &impl Crypto, era: &str) -> u64 {
+    if era.len() == ERA_DIGITS
+        && let Ok(id) = u64::from_str_radix(era, HEX)
+    {
+        return if id == 0 { u64::MAX } else { id };
+    }
+    let hash = crypto.sha256(&[era.as_bytes()]);
+    u64::from_le_bytes(hash[..ID_BYTES].try_into().expect("eight of thirty-two"))
+}
+
 // What a device tells another of a call (`CallMessage`), by the call's id where it is of a one-to-one call.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum Signal {
@@ -456,9 +471,7 @@ pub(crate) fn negotiate(
     callee_identity: &[u8; KEY_BYTES],
 ) -> Option<(Master, Master)> {
     let secret = crypto.agree(&own.private, far)?;
-    let mut keys = [0u8; 2 * SRTP_BYTES];
-    let info = [SRTP_INFO, caller_identity, callee_identity];
-    crypto.hkdf_sha256(&[0; crate::crypto::SHA256_BYTES], &secret, &info, &mut keys).then_some(())?;
+    let keys: [u8; 2 * SRTP_BYTES] = hkdf(crypto, None, &secret, &[SRTP_INFO, caller_identity, callee_identity])?;
     let (offer, answer) = keys.split_at(SRTP_BYTES);
     let master = |half: &[u8]| Master::new(&half[..AES256_BYTES], &half[AES256_BYTES..]);
     master(offer).zip(master(answer))
@@ -489,7 +502,7 @@ pub(super) enum Outcome {
 
 // A call as another device of the account tells it for the log (`SyncMessage.CallEvent`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) struct Logged {
+pub(super) struct CallEvent {
     pub(super) peer: Peer,
     pub(super) call: u64,
     pub(super) timestamp: u64,
@@ -498,9 +511,9 @@ pub(super) struct Logged {
     pub(super) outcome: Outcome,
 }
 
-impl Logged {
+impl CallEvent {
     // A call by a link, an event the R1 does not know and a conversation that is neither a contact's nor a group's are none of the log's.
-    pub(super) fn read(event: &Message) -> Option<Logged> {
+    pub(super) fn read(event: &Message) -> Option<CallEvent> {
         let kind = event.varint(EVENT_TYPE).and_then(Kind::read)?;
         let outcome = [Outcome::Accepted, Outcome::NotAccepted, Outcome::Deleted]
             .into_iter()
@@ -514,7 +527,7 @@ impl Logged {
         if matches!(peer, Peer::Group(_)) != (kind == Kind::Group) {
             return None;
         }
-        Some(Logged {
+        Some(CallEvent {
             peer,
             call: event.varint(EVENT_CALL)?,
             timestamp: event.varint(EVENT_TIMESTAMP)?,
@@ -567,9 +580,9 @@ impl LogChange {
 }
 
 // The log's syncs a sync message carries: a call another device tells of, or a change of the log.
-pub(super) fn read_sync(sync: &Message) -> Option<Result<Logged, LogChange>> {
+pub(super) fn read_sync(sync: &Message) -> Option<Result<CallEvent, LogChange>> {
     if let Some(event) = sync.message(CALL_EVENT) {
-        return Logged::read(&event).map(Ok);
+        return CallEvent::read(&event).map(Ok);
     }
     sync.message(CALL_LOG_EVENT).and_then(|event| LogChange::read(&event)).map(Err)
 }
@@ -580,7 +593,7 @@ mod tests {
     use crate::crypto::X25519;
     use crate::crypto::keccak;
     use crate::signal::address::ServiceId;
-    use crate::signal::tests::Standin;
+    use crate::signal::tests::{Exact, Standin};
     use alloc::format;
     use alloc::vec;
 
@@ -776,7 +789,7 @@ mod tests {
 
     #[test]
     fn log_syncs() {
-        let logged = Logged {
+        let video = CallEvent {
             peer: ALICE,
             call: u64::MAX,
             timestamp: 1_800_000_000_000,
@@ -784,9 +797,9 @@ mod tests {
             is_outgoing: true,
             outcome: Outcome::Accepted,
         };
-        let content = logged.write(&[0; 3]);
+        let content = video.write(&[0; 3]);
         let sync = Message::parse(&content).unwrap().message(SYNC).unwrap();
-        assert_eq!((read_sync(&sync), sync.bytes(SYNC_PADDING)), (Some(Ok(logged)), Some(&[0u8; 3][..])));
+        assert_eq!((read_sync(&sync), sync.bytes(SYNC_PADDING)), (Some(Ok(video)), Some(&[0u8; 3][..])));
         let event = sync.message(CALL_EVENT).unwrap();
         assert_eq!(
             (
@@ -799,7 +812,7 @@ mod tests {
             "a contact by the 16 bytes of its ACI, a video call, outgoing, accepted"
         );
         let group =
-            Logged { peer: GROUP, kind: Kind::Group, is_outgoing: false, outcome: Outcome::NotAccepted, ..logged };
+            CallEvent { peer: GROUP, kind: Kind::Group, is_outgoing: false, outcome: Outcome::NotAccepted, ..video };
         let content = group.write(&[]);
         assert_eq!(read_sync(&Message::parse(&content).unwrap().message(SYNC).unwrap()), Some(Ok(group)));
         let event =
@@ -808,7 +821,7 @@ mod tests {
             || Writer::new().bytes(EVENT_CONVERSATION, &[0xA1; 16]).varint(EVENT_CALL, 1).varint(EVENT_TIMESTAMP, 2);
         assert_eq!(
             event(base().varint(EVENT_TYPE, 1).varint(EVENT_DIRECTION, 1).varint(EVENT_EVENT, 3)),
-            Some(Ok(Logged {
+            Some(Ok(CallEvent {
                 peer: ALICE,
                 call: 1,
                 timestamp: 2,
@@ -879,5 +892,19 @@ mod tests {
         };
         assert_eq!(answered(Some(3)), Some(GroupSignal::Answered { group: GROUP, ring: 6, kind: 3 }), "busy");
         assert_eq!((answered(None), answered(Some(4))), (None, None), "an answer without a type, or of one not known");
+    }
+
+    #[test]
+    fn era_ids() {
+        let crypto = Exact::default();
+        assert_eq!(id_of_era(&crypto, "1122334455667788"), 0x1122_3344_5566_7788, "sixteen hex digits as they stand");
+        assert_eq!(id_of_era(&crypto, "0000000000000000"), u64::MAX, "nought as the ring of all ones");
+        let hash = crypto.sha256(&[b"mesozoic"]);
+        assert_eq!(
+            id_of_era(&crypto, "mesozoic"),
+            u64::from_le_bytes(hash[..8].try_into().unwrap()),
+            "any other era by the first eight bytes of its SHA-256, the lowest first"
+        );
+        assert_ne!(id_of_era(&crypto, "112233445566778"), 0x0112_2334_4556_6778, "fifteen digits are no number");
     }
 }

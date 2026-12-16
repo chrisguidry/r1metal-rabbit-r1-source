@@ -8,11 +8,11 @@ use crate::storage::Data;
 use crate::sync::Board;
 use crate::sys::{self, lock};
 use crate::{clock, log};
-use items::{delete, list_items};
+use items::delete;
 use r1_funcore::base::pixel::PixelFormat;
 use r1_funcore::codec::h264::read::Sequence;
 use r1_funcore::domain::gallery::items::Item;
-use r1_funcore::domain::gallery::roll::{Batch, Grid, Roll, RollStep, RoundThumbnail};
+use r1_funcore::domain::gallery::roll::{Batch, Grid, Roll, RoundThumbnail, Step};
 use r1_funcore::domain::gallery::show::ClockReport;
 use r1_funcore::domain::gallery::state::{Job, Report, State};
 use r1_funcore::domain::gallery::{
@@ -234,7 +234,7 @@ fn run_errand(shared: &Shared, kind: Kind, (item, stamp, name): (&Item, Stamp, &
 
 fn count(shared: &Shared) {
     let data = Some(&shared.data).filter(|data| data.wait_settled());
-    let tally = count_rolls(&list_items(data, Kind::Photo), &list_items(data, Kind::Video), clock::local());
+    let tally = count_rolls(&items::list(data, Kind::Photo), &items::list(data, Kind::Video), clock::local());
     shared.board.lock().take_count(tally);
     shared.board.raise();
 }
@@ -262,7 +262,7 @@ fn deal(roll: &mut Roll, shared: &Shared, context: Context, request: RollRequest
 
 fn run_roll(shared: &Shared, kind: Kind, format: PixelFormat, decoders: &Decoders) {
     let generation = shared.board.lock().generation();
-    let mut roll = Roll::new(kind, generation, list_items(Some(&shared.data), kind));
+    let mut roll = Roll::new(kind, generation, items::list(Some(&shared.data), kind));
     let context = Context { data: &shared.data, format, refresh_ns: shared.refresh_ns, decoders };
     loop {
         let (request, generation, errands) = shared.board.lock().take_pass(kind);
@@ -276,7 +276,7 @@ fn run_roll(shared: &Shared, kind: Kind, format: PixelFormat, decoders: &Decoder
         roll.forget_redraws(&mem::take(&mut shared.board.lock().redraws));
         if roll.is_stale(generation) {
             // The roll's files have changed, or a photo's pixel art has come or is given up: the small pictures of the items that changed are made anew.
-            roll.relist(list_items(Some(&shared.data), kind), generation);
+            roll.relist(items::list(Some(&shared.data), kind), generation);
         }
         roll.set_original(request.is_original);
         let generation = roll.generation;
@@ -286,8 +286,8 @@ fn run_roll(shared: &Shared, kind: Kind, format: PixelFormat, decoders: &Decoder
             shared.set_count(kind, count, nothing);
         }
         match roll.next_step(request) {
-            RollStep::Wait => shared.board.wait(has_moved),
-            RollStep::Show => {
+            Step::Wait => shared.board.wait(has_moved),
+            Step::Show => {
                 match kind {
                     Kind::Photo => show_pictures(shared, context, &roll.items, generation, &mut roll.cache),
                     Kind::Video => show_videos(shared, context, &roll.items),
@@ -295,7 +295,7 @@ fn run_roll(shared: &Shared, kind: Kind, format: PixelFormat, decoders: &Decoder
                 // An item beyond the roll's end stays open with nothing to show.
                 shared.board.wait(has_moved);
             }
-            RollStep::Deal => {
+            Step::Deal => {
                 if !deal(&mut roll, shared, context, request, grid) {
                     shared.board.wait(has_moved);
                 }
@@ -386,10 +386,8 @@ impl Gallery {
 
     /// Once a refresh, swaps the due picture of the playing video into `picture`, and true if it is a new one.
     pub fn take_frame(&self, picture: &mut Picture, (flipped_ns, now_ns): (u64, u64)) -> bool {
-        let mut board = self.shared.board.lock();
-        let Some((_, is_new)) = board.show.take_frame(picture, self.shared.refresh_ns, (flipped_ns, now_ns)) else {
-            return false;
-        };
+        let taken = self.shared.board.lock().show.take_frame(picture, self.shared.refresh_ns, (flipped_ns, now_ns));
+        let is_new = taken.is_some_and(|(_, is_new)| is_new);
         if is_new {
             self.shared.board.notify();
         }
@@ -400,6 +398,7 @@ impl Gallery {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync::tests::wait_until;
     use r1_funcore::domain::gallery::{Label, Room};
     use std::thread;
     use std::time::Duration;
@@ -423,12 +422,16 @@ mod tests {
     }
 
     #[test]
-    fn thumbnails_made_on_crew() {
+    fn read_without_partition() {
         let mut bytes = vec![7u8; 9];
         assert!(
             stills::read(&Data::unusable(), "photo.jpg", &mut bytes).is_err() && bytes == [7; 9],
             "without a partition nothing is read, and nothing lost of what was read before"
         );
+    }
+
+    #[test]
+    fn thumbnails_made_on_crew() {
         let decoders = decoders();
         let items = ["0.jpg", "1.jpg", "2.jpg", "3.jpg", "4.jpg"].map(Item::from_file).to_vec();
         let roll = Roll::new(Kind::Photo, 0, items);
@@ -504,11 +507,11 @@ mod tests {
         thread::Builder::new().spawn(move || work(&worker, FORMAT)).unwrap();
         let next_note = |gallery: &Gallery| {
             let (mut note, mut count) = (None, None);
-            while note.is_none() || count.is_none() {
+            wait_until(|| {
                 let report = gallery.latest(None, &mut Picture::default());
                 (note, count) = (note.or(report.note), count.or(report.item_count));
-                thread::yield_now();
-            }
+                note.is_some() && count.is_some()
+            });
             (note, count)
         };
         gallery.want(Some(grid(Kind::Video)), 0);
@@ -519,9 +522,7 @@ mod tests {
         gallery.want(Some(RollRequest { round: 2, ..grid(Kind::Photo) }), 0);
         assert_eq!(next_note(&gallery).1, Some((Kind::Photo, 0)), "and so is the grid of the other roll");
         gallery.want(None, 0);
-        while !gallery.is_off() {
-            thread::yield_now();
-        }
+        wait_until(|| gallery.is_off());
         let report = gallery.latest(Some((Kind::Video, 0)), &mut Picture::default());
         assert!(!report.is_playing && report.thumbnails.is_empty());
     }

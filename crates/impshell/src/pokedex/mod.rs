@@ -5,13 +5,14 @@ use crate::openai::Account;
 use crate::sys::{self, lock};
 use crate::voiced::{Part, Shared, Worker};
 use crate::wifi::radio::{Hold, NetworkDown, Online};
+use r1_funcore::base::language::Language;
 use r1_funcore::base::pixel::PixelFormat;
 use r1_funcore::codec::http::{GET, POST, Target};
 use r1_funcore::domain::pokedex::names::Names;
 use r1_funcore::domain::pokedex::search::{Search, Step};
 use r1_funcore::domain::pokedex::state::{Article, Lookup};
-use r1_funcore::domain::pokedex::{self, ADDRESS, ArtworkFault, HEADERS, Language, QUERY_HEADERS};
-use r1_funcore::domain::voice::{Phase, Query};
+use r1_funcore::domain::pokedex::{self, ADDRESS, ArtworkFault, HEADERS, QUERY_HEADERS};
+use r1_funcore::domain::voice::{Query, Voice};
 use r1_funcore::gfx::Picture;
 use r1_funcore::gfx::palette::Roles;
 use r1_funcore::net::fetch::check_plain;
@@ -59,7 +60,9 @@ fn fetch(
 ) -> io::Result<Vec<u8>> {
     let target = Target::parse(address).ok_or_else(|| sys::invalid(pokedex::to_no_url_text(address)))?;
     let start = Instant::now();
-    web::ask_once(web::reach(&target, Purpose::Http, down)?, (method, &target), (headers, body), |answer| {
+    let mut stream = web::reach(&target, Purpose::Http, down)?;
+    stream.set_fetch_start(start);
+    web::ask_once(stream, (method, &target), (headers, body), |answer| {
         check_plain(&answer.head).map_err(io::Error::other)?;
         answer.read_document(start)
     })
@@ -81,7 +84,8 @@ impl Worker for Searcher {
         if needs_key { shared.account.hold() } else { self.online.hold() }
     }
 
-    fn turn(&self, shared: &Shared<Self>, hold: &mut Hold, queries: Vec<Query>) {
+    fn turn(&self, shared: &Shared<Self>, stay: &mut Option<Hold>, queries: Vec<Query>) {
+        let Some(hold) = stay else { return };
         queries.into_iter().for_each(|query| self.look_up(shared, query, hold.down()));
     }
 }
@@ -96,7 +100,7 @@ impl Searcher {
 
     fn look_up(&self, shared: &Shared<Self>, query: Query, down: &NetworkDown) {
         let result = self.find(shared, query, down);
-        shared.tell(|state| state.take_lookup(result));
+        shared.board.tell(|state| state.take_lookup(result));
     }
 
     fn find(&self, shared: &Shared<Self>, query: Query, down: &NetworkDown) -> Result<Option<Article>, Fault> {
@@ -104,7 +108,7 @@ impl Searcher {
         let prompt = pokedex::prompt(language);
         let subject = (Subject::PokedexName, prompt.as_str());
         let said = shared.write_down(query, down, subject, "pokedex: the name said is not written down", None)?;
-        shared.set_phase(Phase::Searching);
+        shared.board.tell(Voice::begin_search);
         self.search(&said, language, || shared.board.lock().job.roles, down)
     }
 
@@ -139,11 +143,11 @@ impl Searcher {
 mod tests {
     use super::*;
     use crate::storage::Data;
+    use crate::sync::tests::wait_until;
     use crate::sys::Epoll;
     use crate::wifi::radio::tests::{up, without_networks};
     use r1_funcore::domain::cause::Cause;
-    use r1_funcore::domain::voice::Bid;
-    use std::thread;
+    use r1_funcore::domain::voice::{Bid, Phase};
     use std::time::Duration;
 
     #[test]
@@ -154,9 +158,7 @@ mod tests {
         let mut epoll = Epoll::with_fd(pokedex.fd());
         assert!(pokedex.is_off());
         pokedex.ask(vec![Bid::Text("pikachu".into())]);
-        while !pokedex.is_off() {
-            thread::yield_now();
-        }
+        wait_until(|| pokedex.is_off());
         assert_eq!(pokedex.latest().phase, Phase::Idle, "with the screen closed nothing is looked up");
         pokedex.want(true);
         pokedex.ask(vec![Bid::Text("pikachu".into())]);
@@ -165,9 +167,7 @@ mod tests {
             assert_eq!(epoll.wait(Some(Duration::from_secs(10))).unwrap(), vec![7], "the screen is told");
             phase = pokedex.latest().phase;
         }
-        while !pokedex.is_off() {
-            thread::yield_now();
-        }
+        wait_until(|| pokedex.is_off());
         assert_eq!(
             pokedex.latest().phase,
             Phase::Failed(Cause::NoNetwork),

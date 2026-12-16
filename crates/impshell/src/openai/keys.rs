@@ -174,11 +174,12 @@ mod tests {
     use crate::storage::Data;
     use crate::sys::Epoll;
     use crate::wifi::radio::tests::without_networks;
+    use std::time::Duration;
 
     const KEY: &str = "sk-proj-Fake0Key_-9";
 
     fn next_report(keys: &Keys, epoll: &mut Epoll) -> Report {
-        assert_eq!(epoll.wait(None).unwrap(), vec![7], "the thread tells when it has done");
+        assert_eq!(epoll.wait(Some(Duration::from_secs(10))).unwrap(), vec![7], "the thread tells when it has done");
         keys.latest()
     }
 

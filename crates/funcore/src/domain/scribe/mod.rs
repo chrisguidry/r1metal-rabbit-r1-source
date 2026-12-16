@@ -9,9 +9,10 @@ use crate::domain::paper::pages::to_pages;
 use crate::domain::paper::sheet::{self, Subject};
 use crate::domain::shelf::Shelf;
 use crate::gfx::palette::Roles;
+use crate::openai::background::{self, Text};
 use crate::openai::fault::Fault;
 use crate::openai::ledger::SummaryKind;
-use crate::openai::summary::Summary;
+use crate::openai::models::Thinking;
 use crate::openai::transcript;
 use crate::storage::Files;
 use crate::storage::paths::Listed;
@@ -21,6 +22,8 @@ use alloc::vec::Vec;
 use state::Model;
 
 const PIECE_S: u64 = 1200;
+const NOTE_TASK: &str = include_str!("../../../assets/notes/summary.txt");
+const TALK_TASK: &str = include_str!("../../../assets/notes/talk.txt");
 
 /// An entry: its kind and its file stem.
 pub type Entry = (SummaryKind, String);
@@ -59,7 +62,7 @@ pub trait Desk {
     fn book_note(&mut self);
     fn note_written(&mut self);
     fn set_model(&mut self, model: Model);
-    fn summarize(&mut self, kind: SummaryKind, words: &str) -> Result<Summary, Fault>;
+    fn summarize(&mut self, kind: SummaryKind, words: &str) -> Result<Text, Fault>;
     // The pages' local time and offset, and their colours.
     fn to_page_marks(&mut self) -> ((u64, i16), Roles);
 }
@@ -190,6 +193,18 @@ pub fn write_entry<F: Files, D: Desk>(mut files: F, desk: &mut D, entry: &Entry)
     Ok(files.put_into(&place, &pages_file(stem), &to_pages(subject, &summary.text, Some(created), &roles))?)
 }
 
+const fn summary_task(kind: SummaryKind) -> &'static str {
+    match kind {
+        SummaryKind::Note => NOTE_TASK,
+        SummaryKind::Talk => TALK_TASK,
+    }
+}
+
+/// The request that has the words of an entry of that kind summarized.
+pub fn to_request(kind: SummaryKind, thinking: Thinking, words: &str) -> String {
+    background::request(thinking, summary_task(kind), words)
+}
+
 /// The log line of the end of an entry's work.
 pub fn to_log_line(stem: &str, outcome: &Result<bool, Fault>, ms: u128) -> Option<String> {
     match outcome {
@@ -257,9 +272,9 @@ mod tests {
             self.effects.push(format!("{model:?}"));
         }
 
-        fn summarize(&mut self, _: SummaryKind, words: &str) -> Result<Summary, Fault> {
+        fn summarize(&mut self, _: SummaryKind, words: &str) -> Result<Text, Fault> {
             self.effects.push(format!("summarize {words}"));
-            Ok(Summary { text: "Summed.".into(), usage: crate::openai::tokens::Usage::default() })
+            Ok(Text { text: "Summed.".into(), usage: crate::openai::tokens::Usage::default() })
         }
 
         fn to_page_marks(&mut self) -> ((u64, i16), Roles) {
@@ -272,6 +287,17 @@ mod tests {
 
     fn note() -> Entry {
         (SummaryKind::Note, "n".into())
+    }
+
+    #[test]
+    fn summary_tasks() {
+        assert!(summary_task(SummaryKind::Note).contains("concise summary"));
+        assert!(summary_task(SummaryKind::Talk).contains("once in each of the two languages"));
+        assert_eq!(
+            to_request(SummaryKind::Talk, Thinking::STANDARD, "- Hi"),
+            background::request(Thinking::STANDARD, TALK_TASK, "- Hi"),
+            "the words of a conversation under a conversation's task"
+        );
     }
 
     #[test]

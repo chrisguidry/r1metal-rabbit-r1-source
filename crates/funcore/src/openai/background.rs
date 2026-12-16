@@ -92,13 +92,13 @@ pub fn to_asked_line(topic: &str, report: &str, ms: u128, status: &WorkStatus) -
     )
 }
 
-/// A request's body: the model and its effort, the verbosity, the `task`, and the `input`; stored by the service only while it works.
-pub fn request(thinking: Thinking, task: &str, input: &str) -> String {
+// A request's body: the model and its effort, the verbosity, the `task`, and the `input`; stored by the service only while it works.
+pub(crate) fn request(thinking: Thinking, task: &str, input: &str) -> String {
     body(thinking, &with_modules(task), input, "")
 }
 
-/// A request's body as `request` writes it, the model free to search the web from the device's `location`.
-pub fn search_request(thinking: Thinking, task: &str, input: &str, location: Option<&Location>) -> String {
+// A request's body as `request` writes it, the model free to search the web from the device's `location`.
+pub(crate) fn search_request(thinking: Thinking, task: &str, input: &str, location: Option<&Location>) -> String {
     let tools = format!(",\"tools\":{}", build_tools(location, true, ""));
     body(thinking, &with_modules(task), input, &tools)
 }
@@ -121,12 +121,12 @@ pub(crate) fn poll_address(id: &str) -> Option<String> {
 
 /// What the work wrote, as Markdown, with its usage.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Summary {
+pub struct Text {
     pub text: String,
     pub usage: Usage,
 }
 
-impl Summary {
+impl Text {
     /// The log line of `work` written in `ms` milliseconds, after `polls` polls.
     pub fn to_written_line(&self, work: &str, ms: u128, polls: u32) -> String {
         format!(
@@ -171,7 +171,7 @@ impl Standing {
 pub enum WorkStatus {
     // Polled by this id.
     Pending(String, Standing),
-    Done(Summary),
+    Done(Text),
 }
 
 impl WorkStatus {
@@ -187,33 +187,36 @@ fn is_awaited(start_ns: u64, now_ns: u64) -> bool {
     now_ns.saturating_sub(start_ns) < PATIENCE_SECONDS * NANOS_PER_SECOND
 }
 
-/// A background job a stay ended before it came: the digest of its request, its id, and its start on a clock that runs through a suspend.
+/// A background job a stay ended before it came: the digest of its request, its id, its start on a clock that runs through a suspend, and what the ledger books it as.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Job {
     pub digest: String,
     pub id: String,
     pub start_ns: u64,
+    pub entry: Entry,
 }
 
-/// The account's unfinished jobs while they are waited for: asked for again, they would be paid again.
+/// The account's unfinished jobs: asked for again while they are waited for, they would be paid again.
 #[derive(Default)]
 pub struct Jobs(Vec<Job>);
 
 impl Jobs {
-    /// Adds a job in place of any for the same request; those waited for no more at `now_ns` go.
-    pub fn add(&mut self, job: Job, now_ns: u64) {
-        self.0.retain(|other| other.digest != job.digest && is_awaited(other.start_ns, now_ns));
+    /// Adds a job a stay ended before it came.
+    pub fn add(&mut self, job: Job) {
         self.0.push(job);
     }
 
-    /// Takes the job of a request, where it is waited for still at `now_ns`.
-    pub fn take(&mut self, digest: &str, now_ns: u64) -> Option<Job> {
-        let at = self.0.iter().position(|job| job.digest == digest)?;
-        Some(self.0.swap_remove(at)).filter(|job| is_awaited(job.start_ns, now_ns))
+    /// Takes the job last added for a request where it is waited for still at `now_ns`, and every job waited for no more, whose work the service is to let go of.
+    pub fn take(&mut self, digest: &str, now_ns: u64) -> (Option<Job>, Vec<Job>) {
+        let (awaited, overdue): (Vec<Job>, Vec<Job>) =
+            core::mem::take(&mut self.0).into_iter().partition(|job| is_awaited(job.start_ns, now_ns));
+        self.0 = awaited;
+        let job = self.0.iter().rposition(|job| job.digest == digest).map(|at| self.0.remove(at));
+        (job, overdue)
     }
 }
 
-/// The state of the work by an answer of that status; or why there is no summary and none is to come.
+/// The state of the work by an answer of that status; or why there is no text and none is to come.
 pub fn parse_status(status: u16, body: &[u8]) -> Result<WorkStatus, Fault> {
     let no_text = || Fault::Temporary(format!("status {status}, nothing written in the answer"));
     let document = parse_document(body)
@@ -232,13 +235,13 @@ pub fn parse_status(status: u16, body: &[u8]) -> Result<WorkStatus, Fault> {
     if text.is_empty() {
         return Err(no_text());
     }
-    Ok(WorkStatus::Done(Summary { text, usage: Usage::parse(document) }))
+    Ok(WorkStatus::Done(Text { text, usage: Usage::parse(document) }))
 }
 
 /// The outcome of a poll of the work.
 #[derive(PartialEq, Eq, Debug)]
 pub enum Poll {
-    Done(Summary),
+    Done(Text),
     Pending(Standing),
     // It never will be done, or the service has none of that id: asking again would come to the same.
     Failed(Fault),
@@ -255,10 +258,10 @@ impl Poll {
         }
     }
 
-    /// What the poll's answer, of that `body`, costs: work found done, or found failed, which is paid for though no summary books it; none for a look at work still to come.
+    /// What the poll's answer, of that `body`, costs: work found done, or found failed, which is paid for though no text books it; none for a look at work still to come.
     pub fn cost(&self, body: &[u8]) -> Option<Cost> {
         match self {
-            Poll::Done(summary) => Some(Cost::done(summary, body)),
+            Poll::Done(text) => Some(Cost::done(text, body)),
             Poll::Failed(_) => Some(Cost::failed(body)),
             Poll::Pending(_) | Poll::Retry(_) => None,
         }
@@ -275,8 +278,8 @@ pub enum Cost {
 }
 
 impl Cost {
-    fn done(summary: &Summary, body: &[u8]) -> Cost {
-        Cost::Done(summary.usage.micros().saturating_add(search_micros(body)))
+    fn done(text: &Text, body: &[u8]) -> Cost {
+        Cost::Done(text.usage.micros().saturating_add(search_micros(body)))
     }
 
     fn failed(body: &[u8]) -> Cost {
@@ -299,10 +302,20 @@ impl Cost {
 /// What the answer to a request for work, of that `body`, costs by what it was read as; none for work still to come.
 pub fn status_cost(status: &Result<WorkStatus, Fault>, body: &[u8]) -> Option<Cost> {
     match status {
-        Ok(WorkStatus::Done(summary)) => Some(Cost::done(summary, body)),
+        Ok(WorkStatus::Done(text)) => Some(Cost::done(text, body)),
         Ok(WorkStatus::Pending(..)) => None,
         Err(_) => Some(Cost::failed(body)),
     }
+}
+
+/// How the watch over background work ended.
+#[derive(PartialEq, Eq, Debug)]
+pub enum End {
+    // The text, and the polls it took.
+    Done(Text, u32),
+    Failed(Fault),
+    // Not come in the time it is waited for: the service is to let go of it, so that it is not paid for unbooked.
+    Overdue(Fault),
 }
 
 /// The watch over background work: its start and last poll on a clock that runs through a suspend, and the poll count.
@@ -329,15 +342,15 @@ impl Watch {
         }
     }
 
-    /// Notes a poll at `now_ns` and returns the watch's end: the summary and the poll count, or the fault; none where it is polled again, the work waited for still then.
-    pub fn note_poll(&mut self, poll: Poll, now_ns: u64) -> Option<Result<(Summary, u32), Fault>> {
+    /// Notes a poll at `now_ns` and returns the watch's end; none where it is polled again, the work waited for still then.
+    pub fn note_poll(&mut self, poll: Poll, now_ns: u64) -> Option<End> {
         (self.polls, self.poll_ns) = (self.polls.saturating_add(1), now_ns);
         match poll {
-            Poll::Done(summary) => Some(Ok((summary, self.polls))),
-            Poll::Failed(fault) => Some(Err(fault)),
+            Poll::Done(text) => Some(End::Done(text, self.polls)),
+            Poll::Failed(fault) => Some(End::Failed(fault)),
             Poll::Pending(_) | Poll::Retry(_) if is_awaited(self.start_ns, self.next().0) => None,
             Poll::Pending(_) | Poll::Retry(_) => {
-                Some(Err(Fault::Temporary(format!("the model's work did not come in {PATIENCE_SECONDS} s"))))
+                Some(End::Overdue(Fault::Temporary(format!("the model's work did not come in {PATIENCE_SECONDS} s"))))
             }
         }
     }
@@ -349,7 +362,7 @@ pub fn parse_poll(status: u16, body: &[u8]) -> Poll {
         return Poll::Retry(Fault::Temporary(format!("status {status}")));
     }
     match parse_status(status, body) {
-        Ok(WorkStatus::Done(summary)) => Poll::Done(summary),
+        Ok(WorkStatus::Done(text)) => Poll::Done(text),
         Ok(WorkStatus::Pending(_, standing)) => Poll::Pending(standing),
         Err(fault) => Poll::Failed(fault),
     }
@@ -368,12 +381,12 @@ pub fn cancel_target(id: &str) -> Result<Target, Fault> {
     Ok(target)
 }
 
-// The usage of an answer, with or without a summary; nothing for an answer that counts none.
+// The usage of an answer, with or without a text; nothing for an answer that counts none.
 fn parse_usage(body: &[u8]) -> Usage {
     core::str::from_utf8(body).map_or_else(|_| Usage::default(), Usage::parse)
 }
 
-// What an answer without a summary cost: its usage, and its web searches in millionths of a dollar.
+// What an answer without a text cost: its usage, and its web searches in millionths of a dollar.
 fn parse_cost(body: &[u8]) -> (Usage, u64) {
     (parse_usage(body), search_micros(body))
 }
@@ -389,6 +402,7 @@ mod tests {
     use super::*;
     use crate::base::json::unescape;
     use crate::openai::models::{Effort, Model};
+    use alloc::vec;
 
     #[test]
     fn request_body() {
@@ -399,7 +413,7 @@ mod tests {
         ));
         assert!(
             request(Thinking::new(Model::Sol, Effort::None), task, "x")
-                .starts_with("{\"model\":\"gpt-6.1-sol\",\"reasoning\":{\"effort\":\"low\"}"),
+                .starts_with("{\"model\":\"gpt-6.2-sol\",\"reasoning\":{\"effort\":\"low\"}"),
             "the use's model, at an effort it takes"
         );
         assert!(
@@ -458,7 +472,7 @@ mod tests {
             "usage": {"input_tokens": 1450, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 2439, "output_tokens_details": {"reasoning_tokens": 2300}, "total_tokens": 3889}}"###;
         assert_eq!(
             status_of(done),
-            Ok(WorkStatus::Done(Summary {
+            Ok(WorkStatus::Done(Text {
                 text: "A plan for **Friday**.\n\n## Decided\n\n- \"Go\" ahead\n- Kse".into(),
                 usage: Usage { input: 1450, output: 2439, ..Usage::default() }
             })),
@@ -483,7 +497,7 @@ mod tests {
         assert_eq!(
             parse_usage(incomplete),
             Usage { input: 1450, cache_writes: 1408, output: 16000, ..Usage::default() },
-            "work that ended without a summary is paid for as far as it went"
+            "work that ended without a text is paid for as far as it went"
         );
         assert_eq!(
             (parse_usage(br#"{"id": "resp_9", "status": "queued", "usage": null}"#), parse_usage(&[0xFF, 0xFE])),
@@ -513,7 +527,7 @@ mod tests {
         let done = br#"{"id": "resp_9", "status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": "A rundown."}]}], "usage": {"input_tokens": 103746, "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 103680}, "output_tokens": 17314}}"#;
         assert!(matches!(
             parse_poll(200, done),
-            Poll::Done(Summary {
+            Poll::Done(Text {
                 usage: Usage {
                     input: 103_746,
                     cache_reads: 0,
@@ -558,7 +572,7 @@ mod tests {
             matches!(poll_target("a/b"), Err(Fault::Temporary(_))),
             "a name that could lead elsewhere leads nowhere"
         );
-        let done = WorkStatus::Done(Summary { text: "x".into(), usage: Usage::default() });
+        let done = WorkStatus::Done(Text { text: "x".into(), usage: Usage::default() });
         assert_eq!(
             (done.to_log_line(), WorkStatus::Pending("resp_9".into(), Standing::Queued).to_log_line()),
             ("the answer was there at once", "the model works on it")
@@ -568,14 +582,14 @@ mod tests {
             Poll::from_fault(&Fault::Offline("asleep".into())),
             Poll::Retry(Fault::Temporary(reason)) if reason == "not in a network: asleep"
         ));
-        let summary = Summary { text: "x".into(), usage: Usage::default() };
+        let text = Text { text: "x".into(), usage: Usage::default() };
         let incomplete =
             br#"{"id": "resp_9", "status": "incomplete", "usage": {"input_tokens": 1450, "output_tokens": 16000}}"#;
         let usage = Usage { input: 1450, output: 16000, ..Usage::default() };
         assert_eq!(
             parse_poll(200, incomplete).cost(incomplete),
             Some(Cost::Failed(usage, 0)),
-            "work that ended without a summary is paid for"
+            "work that ended without a text is paid for"
         );
         let searched = br#"{"id": "resp_9", "status": "incomplete", "output": [{"type": "web_search_call", "action": {"type": "search", "query": "x"}}], "usage": {"input_tokens": 1450, "output_tokens": 16000}}"#;
         assert_eq!(
@@ -590,7 +604,7 @@ mod tests {
             "a look at work still to come books nothing"
         );
         assert_eq!(
-            Poll::Done(summary).cost(searched),
+            Poll::Done(text).cost(searched),
             Some(Cost::Done(10_000)),
             "work found done is booked at its usage and its searches"
         );
@@ -680,7 +694,7 @@ mod tests {
 
     #[test]
     fn log_lines() {
-        let written = Summary { text: "Gr\u{FC}\u{DF}e".into(), usage: Usage::default() };
+        let written = Text { text: "Gr\u{FC}\u{DF}e".into(), usage: Usage::default() };
         let usage = Usage::default().to_log_line();
         assert_eq!(
             written.to_written_line(&Work::Recollection.to_name(""), 900, 3),
@@ -717,21 +731,21 @@ mod tests {
 
     #[test]
     fn poll_schedule() {
-        let summary = Summary { text: "A rundown.".into(), usage: Usage::default() };
+        let text = Text { text: "A rundown.".into(), usage: Usage::default() };
         let mut watch = Watch::new(1000);
         assert!(watch.note_poll(Poll::Retry(Fault::Temporary("broken".into())), 1000).is_none(), "asked again");
         assert!(watch.note_poll(Poll::Retry(Fault::Temporary("status 429".into())), 2000).is_none());
         assert!(watch.note_poll(Poll::Pending(Standing::Queued), 3000).is_none());
         assert!(
-            matches!(watch.note_poll(Poll::Done(summary.clone()), 4000), Some(Ok((actual, 4))) if actual == summary),
+            matches!(watch.note_poll(Poll::Done(text.clone()), 4000), Some(End::Done(actual, 4)) if actual == text),
             "asked after again whatever kept it from coming, and how often is told"
         );
         let failed = Watch::new(1000).note_poll(Poll::Failed(Fault::Refused("gone".into())), 1000);
-        assert!(matches!(failed, Some(Err(Fault::Refused(_)))));
+        assert!(matches!(failed, Some(End::Failed(Fault::Refused(_)))));
         assert!(
             matches!(
-                Watch::new(0).note_poll(Poll::Done(summary), 2 * PATIENCE_SECONDS * NANOS_PER_SECOND),
-                Some(Ok((_, 1)))
+                Watch::new(0).note_poll(Poll::Done(text), 2 * PATIENCE_SECONDS * NANOS_PER_SECOND),
+                Some(End::Done(_, 1))
             ),
             "work that came is had, however late"
         );
@@ -747,8 +761,8 @@ mod tests {
         let slow: Vec<_> = (50..PATIENCE_SECONDS).step_by(30).map(|at| (at, false)).collect();
         assert_eq!(looks, [fast, slow].concat());
         assert!(
-            matches!(end, Err(Fault::Temporary(reason)) if reason == "the model's work did not come in 300 s"),
-            "the last at 290 s: no look is made past the time the work is waited for"
+            matches!(end, End::Overdue(Fault::Temporary(reason)) if reason == "the model's work did not come in 300 s"),
+            "the last at 290 s: no look is made past the time the work is waited for, and the work is to be let go of"
         );
         assert_eq!(
             Watch::new(0).next(),
@@ -762,19 +776,23 @@ mod tests {
         const PATIENCE_NS: u64 = PATIENCE_SECONDS * NANOS_PER_SECOND;
         let now = 2 * PATIENCE_NS;
         assert!(is_awaited(now, now) && is_awaited(now - PATIENCE_NS + 1, now) && !is_awaited(now - PATIENCE_NS, now));
-        let job = |digest: &str, id: &str, start_ns: u64| Job { digest: digest.into(), id: id.into(), start_ns };
+        let entry = Entry::one(Kind::Auto);
+        let job = |digest: &str, id: &str, start_ns: u64| Job { digest: digest.into(), id: id.into(), start_ns, entry };
         let mut jobs = Jobs::default();
-        jobs.add(job("a", "resp_1", now), now);
-        jobs.add(job("b", "resp_2", now), now);
-        jobs.add(job("a", "resp_3", now), now);
-        let mut take = |digest: &str, at: u64| jobs.take(digest, at).map(|job| job.id);
-        assert_eq!(take("c", now), None, "another request is owed nothing");
-        assert_eq!(take("a", now).as_deref(), Some("resp_3"), "the work asked for last");
-        assert_eq!(take("a", now), None, "once");
-        assert_eq!(take("b", now + PATIENCE_NS), None, "work waited for no more is owed nothing");
-        let mut jobs = Jobs::default();
-        jobs.add(job("d", "resp_4", 0), 0);
-        jobs.add(job("e", "resp_5", now), now);
-        assert_eq!(jobs.0.len(), 1, "what is waited for no more goes as other work is owed");
+        jobs.add(job("a", "resp_1", now));
+        jobs.add(job("b", "resp_2", now));
+        jobs.add(job("a", "resp_3", now));
+        let mut take = |digest: &str, at: u64| {
+            let (job, overdue) = jobs.take(digest, at);
+            (job.map(|job| job.id), overdue.into_iter().map(|job| job.id).collect::<Vec<_>>())
+        };
+        assert_eq!(take("c", now), (None, Vec::new()), "another request is owed nothing");
+        assert_eq!(take("a", now), (Some("resp_3".into()), Vec::new()), "the work asked for last");
+        assert_eq!(
+            take("a", now + PATIENCE_NS),
+            (None, vec![String::from("resp_1"), String::from("resp_2")]),
+            "work waited for no more is owed nothing, and every such job is handed back for the service to let go of"
+        );
+        assert_eq!(take("b", now + PATIENCE_NS), (None, Vec::new()), "once");
     }
 }

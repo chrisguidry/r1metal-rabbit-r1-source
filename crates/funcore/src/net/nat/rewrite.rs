@@ -1,18 +1,11 @@
 use crate::base::bytes::be16;
 use crate::net::{
     Address, DESTINATION, DONT_FRAGMENT, FRAGMENT_AT, FRAGMENT_BITS, FRAGMENT_UNIT, ICMP, ID_AT, LENGTH_AT,
-    MORE_FRAGMENTS, PROTOCOL_AT, SOURCE, TCP, UDP, icmp, parse_ipv4_head, set_ipv4_checksum, to_udp_sum,
-    to_updated_sum,
+    MORE_FRAGMENTS, PROTOCOL_AT, SOURCE, SOURCE_PORT_AT, TARGET_PORT_AT, TCP, TCP_CHECKSUM_AT, TCP_FLAGS_AT, TCP_HEAD,
+    TCP_WORDS_AT, UDP, UDP_CHECKSUM_AT, icmp, parse_ipv4_head, set_ipv4_checksum, to_udp_sum, to_updated_sum,
 };
 use alloc::vec::Vec;
 
-const SOURCE_PORT_AT: usize = 0;
-const TARGET_PORT_AT: usize = 2;
-const UDP_CHECKSUM_AT: usize = 6;
-const TCP_WORDS_AT: usize = 12;
-const TCP_FLAGS_AT: usize = 13;
-const TCP_CHECKSUM_AT: usize = 16;
-const TCP_HEAD: usize = 20;
 // What an error tells of the packet it is about beyond that packet's IP head (RFC 792).
 const QUOTED: usize = 8;
 pub(super) const FIN: u8 = 0x01;
@@ -25,8 +18,6 @@ const OPTION_MSS: u8 = 2;
 const MSS_BYTES: usize = 4;
 // The IPv4 and TCP heads a segment of the largest packet has (RFC 6691).
 const HEADS: usize = 40;
-const ECHO_ID_AT: usize = 4;
-const ICMP_CHECKSUM_AT: usize = 2;
 
 // What a flow's packets are told apart by beside their addresses.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -87,7 +78,7 @@ fn read_ends(packet: &[u8], head: usize, protocol: u8) -> Option<(Protocol, End,
             Some((kind, (source, ports.0), (target, ports.1), flags))
         }
         ICMP => {
-            let number = be16(transport, ECHO_ID_AT)?;
+            let number = be16(transport, icmp::IDENTIFIER.start)?;
             match transport[0] {
                 icmp::REQUEST => Some((Protocol::Echo, (source, number), (target, 0), 0)),
                 icmp::REPLY => Some((Protocol::Echo, (source, 0), (target, number), 0)),
@@ -166,7 +157,8 @@ pub(super) fn set_ends(packet: &mut [u8], parsed: &Parsed, source: End, target: 
         }
         Kind::Flow(Protocol::Echo, _) => {
             let number = if packet[head] == icmp::REQUEST { source.1 } else { target.1 };
-            replace(packet, Some(head + ICMP_CHECKSUM_AT), head + ECHO_ID_AT, &number.to_be_bytes(), false);
+            let (checksum_at, at) = (head + icmp::CHECKSUM.start, head + icmp::IDENTIFIER.start);
+            replace(packet, Some(checksum_at), at, &number.to_be_bytes(), false);
         }
         Kind::Error | Kind::Piece(_) => {}
     }
@@ -197,7 +189,7 @@ pub(super) fn set_error_ends(packet: &mut [u8], head: usize, own: (Address, Addr
         }
         _ => {
             let number = if inner[inner_head] == icmp::REQUEST { quoted.0.1 } else { quoted.1.1 };
-            inner[inner_head + ECHO_ID_AT..][..2].copy_from_slice(&number.to_be_bytes());
+            inner[inner_head..][icmp::IDENTIFIER].copy_from_slice(&number.to_be_bytes());
         }
     }
     set_ipv4_checksum(&mut inner[..inner_head]);

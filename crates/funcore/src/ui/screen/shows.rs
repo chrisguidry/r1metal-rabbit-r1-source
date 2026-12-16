@@ -1,4 +1,5 @@
 use super::input::PoseScreen;
+use super::voice::PageId;
 use super::{Screen, View};
 use crate::domain::gallery::{self, Kind};
 use crate::domain::scene::Scene;
@@ -10,7 +11,7 @@ impl Ui {
     pub(in crate::ui) fn quarters(&self) -> u8 {
         match self.screen {
             Some(Screen::Grid(kind) | Screen::Roll(kind)) => gallery::quarters(kind, self.pose),
-            Some(Screen::Key | Screen::Safe | Screen::Ring | Screen::Incoming) => 0,
+            _ if self.open_window().is_some() => 0,
             _ => self.pose.quarters(),
         }
     }
@@ -49,6 +50,7 @@ impl Ui {
             Screen::Conversation => Scene::Conversation { is_typing: self.signal.is_typing },
             Screen::Calls => Scene::Calls,
             Screen::CallChoice => Scene::CallChoice,
+            Screen::CallSearch => Scene::CallSearch,
             Screen::Call => Scene::Call { is_video: self.is_video_call() },
             Screen::Incoming => Scene::Incoming,
             Screen::Finder(kind) => Scene::Finder(kind),
@@ -64,6 +66,8 @@ impl Ui {
             Screen::Ring => Scene::Ring,
             Screen::Rundowns => Scene::Rundowns,
             Screen::Rundown => Scene::Rundown,
+            Screen::Spellings => Scene::Spellings,
+            Screen::Spelling => Scene::Spelling,
             Screen::Key => self.keying.scene(),
             Screen::Safe => Scene::Safe(self.safe.scene_step()),
         }
@@ -116,8 +120,8 @@ impl Ui {
             Screen::Networks => self.view_networks(word),
             Screen::Known => self.view_known(),
             Screen::Cost => self.view_cost(),
-            Screen::Spending => self.view_spending(),
-            Screen::Share => self.view_share(),
+            Screen::Spending => self.view_spending(word),
+            Screen::Share => self.view_share(word),
             Screen::Power => self.view_power(word),
             Screen::About => self.view_about(),
             Screen::Memos => self.view_memos(word, now_ns),
@@ -125,13 +129,14 @@ impl Ui {
             Screen::Reader => self.view_reader(),
             Screen::Talk => self.view_talk(word, now_ns),
             Screen::Chat => self.view_chat(word, now_ns),
-            Screen::Pokedex => self.view_pokedex(word, now_ns),
-            Screen::Web => self.view_web(word, now_ns),
+            Screen::Pokedex => self.view_paged(PageId::Pokedex, word, now_ns),
+            Screen::Web => self.view_paged(PageId::Web, word, now_ns),
             Screen::Link => self.view_link(),
             Screen::Signal => self.view_signal(),
             Screen::Conversation => self.view_conversation(word, now_ns),
             Screen::Calls => self.view_calls(word),
             Screen::CallChoice => self.view_call_choice(),
+            Screen::CallSearch => self.view_call_search(),
             Screen::Call => self.view_call(word, now_ns),
             Screen::Incoming => self.view_incoming(),
             Screen::Grid(kind) | Screen::Roll(kind) => self.view_gallery(kind, word),
@@ -145,6 +150,8 @@ impl Ui {
             Screen::Ring => self.view_ring(),
             Screen::Rundowns => self.view_rundowns(word, now_ns),
             Screen::Rundown => self.view_rundown(),
+            Screen::Spellings => self.view_spellings(),
+            Screen::Spelling => self.view_spelling(),
             Screen::Key => self.view_key(),
             Screen::Safe => self.view_safe(),
         }

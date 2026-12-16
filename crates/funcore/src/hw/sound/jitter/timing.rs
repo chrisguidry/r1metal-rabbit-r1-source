@@ -1,4 +1,4 @@
-use super::RATE;
+use crate::codec::opus::RATE;
 use core::time::Duration;
 
 // 500 ms: the span whose latest packet is taken (delay_manager.h, `resample_interval_ms`).

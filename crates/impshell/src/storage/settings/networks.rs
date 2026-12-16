@@ -3,7 +3,7 @@ use crate::{crypto, log};
 use r1_funcore::wifi::known::{Known, NETWORK_FILE};
 use r1_funcore::wifi::places::{PLACE_FILE, Places};
 use r1_funcore::wifi::station::{SECRET_BYTES, SECRET_FILE, SECRET_MADE_LINE, parse_secret};
-use r1_funcore::wifi::{DIRECTORY, to_wifi_line};
+use r1_funcore::wifi::{DIRECTORY, to_tagged_line};
 
 pub(super) fn read_known(partition: Option<&Data>) -> Known {
     let Some(data) = partition else {
@@ -61,7 +61,7 @@ pub(super) fn write_places(data: &Data, change: Option<&Places>) {
         return;
     };
     match data.put(DIRECTORY, PLACE_FILE, places.to_text().as_bytes()) {
-        Ok(()) => log!("{}", to_wifi_line(&places.to_log_line())),
+        Ok(()) => log!("{}", to_tagged_line(&places.to_log_line())),
         Err(e) => log!("wifi: keeping the places of the joins: {e}"),
     }
 }

@@ -6,6 +6,7 @@ pub mod memory;
 pub mod message;
 pub mod onboarding;
 mod passage;
+pub mod picture;
 pub mod read;
 pub mod recall;
 pub mod recollect;
@@ -26,8 +27,6 @@ use state::Lapse;
 const SEARCH_SOUND: &[u8] = include_bytes!("../../../assets/chat/searching.m4a");
 const RECALL_DAYS: usize = 7;
 pub(crate) const MAX_TEXT_CHARS: usize = 500;
-/// The answer of the function that ends the first conversation.
-pub const ONBOARDING_ANSWER: &str = "The first conversation is over. From now on, talk as you always will.";
 pub const CORE_FILE: &str = "core.md";
 pub const KNOWLEDGE_FILE: &str = "knowledge.md";
 pub const STATE_FILE: &str = "state";
@@ -118,8 +117,18 @@ mod tests {
         assert_eq!((start_day(&days, "20261016"), start_day(&days, "20261020")), (Some(&days[1]), Some(&days[1])));
         assert_eq!(start_day(&days, "20261015"), Some(&days[0]));
         assert_eq!(start_day(&[], "20261016"), None);
+    }
+
+    #[test]
+    fn day_before() {
+        let days = vec![String::from("20261015"), String::from("20261016")];
         assert_eq!(previous_day(days.clone(), "20261016"), Some("20261015".into()));
-        assert_eq!(previous_day(days.clone(), "20261015"), None);
+        assert_eq!(previous_day(days, "20261015"), None);
+    }
+
+    #[test]
+    fn listed_days() {
+        let days = vec![String::from("20261015"), String::from("20261016")];
         assert_eq!(to_listed_days(days), ["20261016", "20261015"], "listed, the newest first");
     }
 
@@ -135,6 +144,10 @@ mod tests {
     #[test]
     fn search_sound_parses() {
         assert!(search_sound().is_some());
+    }
+
+    #[test]
+    fn search_line() {
         assert_eq!(
             [true, false].map(to_search_line),
             ["sound: the robot's searching sounds", "sound: the robot's searching is silent"]
@@ -153,6 +166,10 @@ mod tests {
         );
         let day = to_day_entry("20261016".into(), None, " ".into());
         assert_eq!((day.summary, day.words), (None, None), "a day of no words has no conversation to read");
+    }
+
+    #[test]
+    fn forgotten_lines() {
         assert_eq!(to_forgotten_line(&Lapse::Fact("Likes tea.".into())), "chat: a fact is forgotten");
         assert_eq!(
             to_forgotten_line(&Lapse::Day("20261016".into())),

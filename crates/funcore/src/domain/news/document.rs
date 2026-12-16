@@ -1,7 +1,7 @@
 //! The stories of RSS, RDF and Atom documents, as plain lines, and the feeds a page of HTML names as its own.
 
 use super::feed::Feed;
-use super::fetch::{FeedError, FetchOutcome};
+use super::fetch::{FeedError, Outcome, Reader};
 use super::stories::{NO_DATE, NO_SUMMARY, NO_TITLE, Story};
 use crate::base::markup::Piece;
 use crate::base::markup::Pieces;
@@ -217,22 +217,17 @@ fn parse_document(document: &[u8], feed: Feed<'_>, target: &Target) -> Result<Ve
     if stories.is_empty() { Err(FeedError::NoStories(document.len())) } else { Ok(stories) }
 }
 
-/// What the document read at `target` for `feed` comes to: its stories, or, where it tells none and `follows_pages`, the first feed it names as its own at another address, to be read in its place.
-pub fn to_outcome(
-    document: &[u8],
-    feed: Feed<'_>,
-    target: &Target,
-    follows_pages: bool,
-) -> Result<FetchOutcome, FeedError> {
+/// What the document read at `target` for `feed` comes to: its stories, or, where it tells none and a request adds the feed, the first feed it names as its own at another address, to be read in its place.
+pub fn to_outcome(document: &[u8], feed: Feed<'_>, target: &Target, reader: Reader) -> Result<Outcome, FeedError> {
     let stories = parse_document(document, feed, target);
-    if follows_pages
+    if reader == Reader::Request
         && stories.is_err()
         && let Some(address) = find_feeds(document, target).into_iter().next()
         && let Some(next) = Target::parse(&address).filter(|next| next != target)
     {
-        return Ok(FetchOutcome::Named(address, next));
+        return Ok(Outcome::Named(address, next));
     }
-    Ok(FetchOutcome::Stories(stories?, document.len()))
+    Ok(Outcome::Stories(stories?, document.len()))
 }
 
 // The addresses of the feeds a page fetched at `target` names as its own, in its order, each once: every `link` that is an alternate of the page as RSS or Atom.
@@ -521,23 +516,23 @@ mod tests {
         let (feed, at_page) = (Feed::parse("x"), Target::parse("https://motor.example/f1").unwrap());
         let at_feed = Target::parse("https://motor.example/feed.xml").unwrap();
         assert_eq!(
-            to_outcome(page, feed, &at_page, true),
-            Ok(FetchOutcome::Named("https://motor.example/feed.xml".into(), at_feed.clone())),
+            to_outcome(page, feed, &at_page, Reader::Request),
+            Ok(Outcome::Named("https://motor.example/feed.xml".into(), at_feed.clone())),
             "a page that is no feed and names one sends the asker on to it"
         );
         assert_eq!(
-            [to_outcome(page, feed, &at_page, false), to_outcome(page, feed, &at_feed, true)],
+            [to_outcome(page, feed, &at_page, Reader::Edition), to_outcome(page, feed, &at_feed, Reader::Request)],
             [Err(FeedError::NoStories(page.len())), Err(FeedError::NoStories(page.len()))],
-            "where pages are not followed, and where the page names the address it was read at, it is no feed"
+            "for the day's edition, which follows no page, and where the page names the address it was read at, it is no feed"
         );
         assert_eq!(
-            to_outcome(bare, feed, &at_page, true),
+            to_outcome(bare, feed, &at_page, Reader::Request),
             Err(FeedError::NoStories(bare.len())),
             "nor one that names none"
         );
-        let stories = to_outcome(RSS.as_bytes(), feed, &at_page, true);
+        let stories = to_outcome(RSS.as_bytes(), feed, &at_page, Reader::Request);
         assert!(
-            matches!(stories, Ok(FetchOutcome::Stories(stories, bytes)) if stories.len() == 3 && bytes == RSS.len()),
+            matches!(stories, Ok(Outcome::Stories(stories, bytes)) if stories.len() == 3 && bytes == RSS.len()),
             "a feed gives its stories and its length"
         );
     }

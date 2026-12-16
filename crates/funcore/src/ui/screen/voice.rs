@@ -1,21 +1,26 @@
-use super::{Screen, Stopwatch, seconds_since, web};
+use super::bar::BarWords;
+use super::typing::KeyboardId;
+use super::{Screen, Stopwatch, View, pokedex, seconds_since, web};
 use crate::base::time::write_duration;
+use crate::domain::gallery::Kind;
+use crate::domain::scene::KEYS;
 use crate::domain::voice::{Bid, Phase};
 use crate::gfx::Picture;
 use crate::gfx::motion::Edge;
 use crate::hw::sound::loudness;
-use crate::ui::Ui;
 use crate::ui::gauge::lit_blocks;
-use crate::ui::item::SIGNAL_BLOCKS;
+use crate::ui::item::ASIDE_BLOCKS;
 use crate::ui::keys::{Keyboard, raise};
 use crate::ui::robot::Reaction;
 use crate::ui::textroom::{Plate, TextRoom, TextRows};
 use crate::ui::view::lines::List;
-use crate::ui::words::{CONNECTING, LISTENING, READING, TRANSCRIBING, cause_word};
+use crate::ui::words::{CONNECTING, HOLD_TO_TALK, LISTENING, READING, TRANSCRIBING, VOICE, cause_word};
+use crate::ui::{HOLD_TO_TALK_NS, Ui};
 use alloc::string::String;
 use alloc::vec::Vec;
 
 const SEARCHING: &str = "SEARCHING";
+const DRAWING: &str = "DRAWING";
 const THINKING: &str = "THINKING";
 const WAKING: &str = "WAKING UP";
 
@@ -23,7 +28,7 @@ const WAKING: &str = "WAKING UP";
 #[derive(Default)]
 pub(crate) struct Meter {
     peak: u32,
-    pub(in crate::ui) blocks: [Edge; SIGNAL_BLOCKS],
+    pub(in crate::ui) blocks: [Edge; ASIDE_BLOCKS],
 }
 
 // A screen of one page under the bar that a request said or typed brings: the Pokédex's or the browser's.
@@ -33,11 +38,40 @@ pub(in crate::ui) enum PageId {
     Web,
 }
 
+// What such a screen tells by itself: its name, and while no page shows its line's word, the bar's with the keys up, and what stands in the room.
+pub(super) struct PageWords {
+    pub(super) name: &'static str,
+    pub(super) line: &'static str,
+    pub(super) typing: &'static str,
+    pub(super) start: Option<&'static str>,
+}
+
 impl PageId {
+    const fn words(self) -> PageWords {
+        match self {
+            PageId::Pokedex => pokedex::WORDS,
+            PageId::Web => web::WORDS,
+        }
+    }
+
     const fn screen(self) -> Screen {
         match self {
             PageId::Pokedex => Screen::Pokedex,
             PageId::Web => Screen::Web,
+        }
+    }
+
+    const fn voice(self) -> VoiceId {
+        match self {
+            PageId::Pokedex => VoiceId::Pokedex,
+            PageId::Web => VoiceId::Web,
+        }
+    }
+
+    pub(in crate::ui) const fn keys(self) -> KeyboardId {
+        match self {
+            PageId::Pokedex => KeyboardId::Pokedex,
+            PageId::Web => KeyboardId::Web,
         }
     }
 }
@@ -65,7 +99,7 @@ pub(crate) struct PageScreen {
 impl PageScreen {
     pub(crate) fn new(keys: Keyboard) -> PageScreen {
         PageScreen {
-            voice: Voice::new(),
+            voice: Voice::default(),
             is_typing: false,
             keys,
             band: Edge::still(0.0),
@@ -80,8 +114,14 @@ impl PageScreen {
     pub(in crate::ui) fn picture(&self) -> Option<&Picture> {
         self.page.as_ref().and_then(|page| page.picture.as_ref()).filter(|picture| picture.width > 0)
     }
+
+    // Lets go of a recording that runs, as the press it began with or the screen is let go.
+    pub(in crate::ui) fn let_go(&mut self) {
+        self.voice.discard(&mut self.bids);
+    }
 }
 
+#[derive(Default)]
 pub(crate) struct Voice {
     pub(super) phase: Phase,
     pub(crate) stopwatch: Stopwatch,
@@ -89,16 +129,36 @@ pub(crate) struct Voice {
 }
 
 impl Voice {
-    pub(super) fn new() -> Voice {
-        Voice { phase: Phase::Idle, stopwatch: Stopwatch::default(), is_talking: false }
-    }
-
     pub(in crate::ui) fn is_listening(&self) -> bool {
         self.phase == Phase::Listening
     }
 
     pub(super) fn keeps_awake(&self) -> bool {
         self.is_talking || self.phase == Phase::Listening || self.phase.is_working()
+    }
+
+    // The press records for the job.
+    pub(super) fn listen<C>(&mut self, bids: &mut Vec<Bid<C>>) {
+        self.is_talking = true;
+        bids.push(Bid::Listen);
+    }
+
+    // What was said goes to the job; true where something was said.
+    pub(super) fn send<C>(&mut self, bids: &mut Vec<Bid<C>>) -> bool {
+        let was_talking = core::mem::take(&mut self.is_talking);
+        if was_talking {
+            bids.push(Bid::Send);
+        }
+        was_talking
+    }
+
+    // A recording that runs is given up; true where one ran.
+    pub(super) fn discard<C>(&mut self, bids: &mut Vec<Bid<C>>) -> bool {
+        let was_talking = core::mem::take(&mut self.is_talking);
+        if was_talking {
+            bids.push(Bid::Drop);
+        }
+        was_talking
     }
 
     pub(super) fn write_word(&self, now_ns: u64, text: &mut String) -> bool {
@@ -114,6 +174,7 @@ impl Voice {
             Phase::Writing => TRANSCRIBING,
             Phase::Thinking => THINKING,
             Phase::Searching => SEARCHING,
+            Phase::Drawing => DRAWING,
             Phase::Speaking => READING,
             Phase::Waking => WAKING,
             Phase::Connecting => CONNECTING,
@@ -131,7 +192,7 @@ pub(super) struct RequestLine<C> {
 
 impl<C> RequestLine<C> {
     pub(super) fn new() -> RequestLine<C> {
-        RequestLine { voice: Voice::new(), bids: Vec::new() }
+        RequestLine { voice: Voice::default(), bids: Vec::new() }
     }
 
     pub(super) fn take_bids(&mut self) -> Vec<Bid<C>> {
@@ -147,17 +208,13 @@ impl<C> RequestLine<C> {
 
     // The request's line takes the recording a hold or a click on it begins.
     fn press(&mut self, standing: C) {
-        self.voice.is_talking = true;
-        self.bids.extend([Bid::Job(standing), Bid::Listen]);
+        self.bids.push(Bid::Job(standing));
+        self.voice.listen(&mut self.bids);
     }
 
     // Sends what was said as the button or the request's line is let go; true where something was said.
     fn release(&mut self) -> bool {
-        let was_talking = core::mem::take(&mut self.voice.is_talking);
-        if was_talking {
-            self.bids.push(Bid::Send);
-        }
-        was_talking
+        self.voice.send(&mut self.bids)
     }
 
     // A press that was no hold recorded for nothing, unless a click on the request's line records.
@@ -169,9 +226,7 @@ impl<C> RequestLine<C> {
 
     // Lets go of a recording that runs, as the list is left.
     fn let_go(&mut self) {
-        if core::mem::take(&mut self.voice.is_talking) {
-            self.bids.push(Bid::Drop);
-        }
+        self.voice.discard(&mut self.bids);
     }
 
     // Takes a request in words.
@@ -190,14 +245,6 @@ pub(in crate::ui) enum RequestList {
 impl RequestList {
     pub(in crate::ui) const ALL: [RequestList; 2] = [RequestList::Bell, RequestList::Rundowns];
 
-    pub(super) const fn of(screen: Screen) -> Option<RequestList> {
-        match screen {
-            Screen::Bell => Some(RequestList::Bell),
-            Screen::Rundowns => Some(RequestList::Rundowns),
-            _ => None,
-        }
-    }
-
     pub(in crate::ui) const fn list(self) -> List {
         match self {
             RequestList::Bell => List::Bell,
@@ -215,7 +262,7 @@ impl RequestList {
 
 // A voice the interface keeps, by the job said that it serves.
 #[derive(Clone, Copy)]
-pub(super) enum VoiceId {
+pub(in crate::ui) enum VoiceId {
     Chat,
     Pokedex,
     Signal,
@@ -227,6 +274,27 @@ pub(super) enum VoiceId {
 impl VoiceId {
     const ALL: [VoiceId; 6] =
         [VoiceId::Chat, VoiceId::Pokedex, VoiceId::Signal, VoiceId::Web, VoiceId::Bell, VoiceId::Rundowns];
+
+    // The voice of a screen that has one.
+    const fn of(screen: Screen) -> Option<VoiceId> {
+        match screen {
+            Screen::Chat => Some(VoiceId::Chat),
+            Screen::Pokedex => Some(VoiceId::Pokedex),
+            Screen::Conversation => Some(VoiceId::Signal),
+            Screen::Web => Some(VoiceId::Web),
+            Screen::Bell => Some(VoiceId::Bell),
+            Screen::Rundowns => Some(VoiceId::Rundowns),
+            _ => None,
+        }
+    }
+
+    // A voice whose screen a press out of a sleep leaves to talk to the robot: a job's of its own, not the robot's or a list's.
+    const fn is_left_waking(self) -> bool {
+        match self {
+            VoiceId::Pokedex | VoiceId::Signal | VoiceId::Web => true,
+            VoiceId::Chat | VoiceId::Bell | VoiceId::Rundowns => false,
+        }
+    }
 }
 
 impl Ui {
@@ -256,9 +324,9 @@ impl Ui {
     fn does_voice_show(&self, id: VoiceId) -> bool {
         match id {
             VoiceId::Chat => self.does_chat_show(),
-            VoiceId::Pokedex => self.does_pokedex_show(),
+            VoiceId::Pokedex => self.does_paged_show(PageId::Pokedex),
             VoiceId::Signal => self.does_conversation_show(),
-            VoiceId::Web => self.does_web_show(),
+            VoiceId::Web => self.does_paged_show(PageId::Web),
             VoiceId::Bell => self.does_bell_list_show(),
             VoiceId::Rundowns => self.does_rundown_list_show(),
         }
@@ -281,7 +349,7 @@ impl Ui {
         self.does_voice_show(list.voice()) && self.voice(list.voice()).is_listening()
     }
 
-    pub(super) fn overhear_request(&mut self, list: RequestList) {
+    fn overhear_request(&mut self, list: RequestList) {
         match list {
             RequestList::Bell => {
                 let standing = self.bell_standing();
@@ -318,7 +386,7 @@ impl Ui {
         }
     }
 
-    pub(super) fn drop_request_press(&mut self, list: RequestList) {
+    fn drop_request_press(&mut self, list: RequestList) {
         match list {
             RequestList::Bell => self.bells.request.drop_press(),
             RequestList::Rundowns => self.rundowns.request.drop_press(),
@@ -328,6 +396,15 @@ impl Ui {
     pub(in crate::ui) fn leave_request_list(&mut self, list: RequestList) {
         if self.does_voice_show(list.voice()) {
             self.let_go_request(list);
+        }
+    }
+
+    // A request's line is let go of once its list shows no more, whatever took the list's place.
+    pub(in crate::ui) fn let_go_requests(&mut self) {
+        for list in RequestList::ALL {
+            if !self.does_voice_show(list.voice()) {
+                self.let_go_request(list);
+            }
         }
     }
 
@@ -352,9 +429,13 @@ impl Ui {
         }
     }
 
+    pub(in crate::ui) fn does_paged_show(&self, paged: PageId) -> bool {
+        self.screen == Some(paged.screen())
+    }
+
     // Stands a page's screen as it opens: where it was scrolled to, its keys up where it types.
     pub(super) fn open_paged(&mut self, paged: PageId) {
-        let (max_scroll, band_aim) = (self.paged_max_scroll(paged), self.paged_band_aim(paged));
+        let (max_scroll, band_aim) = (self.paged_max_scroll(paged), self.band_aim_of(paged.keys()));
         let size = self.ruler.room_size();
         let paging = self.paging_mut(paged);
         paging.room.at = paging.room.at.min(max_scroll);
@@ -380,9 +461,19 @@ impl Ui {
         self.hush_robot(is_typing, now_ns);
     }
 
+    // Lets go of what a page's screen holds as it is left: its keys, a recording, and a reading of its page.
+    pub(in crate::ui) fn leave_paged(&mut self, paged: PageId) {
+        if self.does_paged_show(paged) {
+            let paging = self.paging_mut(paged);
+            paging.keys.release();
+            paging.let_go();
+            self.hush();
+        }
+    }
+
     pub(in crate::ui) fn land_paged(&mut self, paged: PageId) {
         self.paging_mut(paged).keys.land();
-        let band_aim = self.paged_band_aim(paged);
+        let band_aim = self.band_aim_of(paged.keys());
         let paging = self.paging_mut(paged);
         (paging.room.scroll, paging.band) = (Edge::still(paging.room.at as f32), Edge::still(band_aim));
         paging.room.plate.land();
@@ -391,13 +482,9 @@ impl Ui {
     // Lays a page's rows anew: its page's words, or what the browser's room tells while no page shows.
     pub(in crate::ui) fn lay_paged(&mut self, paged: PageId) {
         let (cells, heights) = self.ruler.text_cells();
-        let start = match paged {
-            PageId::Pokedex => None,
-            PageId::Web => Some(web::START),
-        };
         let paging = self.paging_mut(paged);
         paging.rows.clear();
-        if let Some(text) = paging.page.as_ref().map(|page| page.text.as_str()).or(start) {
+        if let Some(text) = paging.page.as_ref().map(|page| page.text.as_str()).or(paged.words().start) {
             paging.rows.add_more(text, cells, heights, i32::MAX);
         }
         paging.room.plate.key = None;
@@ -410,7 +497,7 @@ impl Ui {
     pub(super) fn show_page(&mut self, paged: PageId, page: ScreenPage, now_ns: u64) {
         self.paging_mut(paged).page = Some(page);
         self.lay_paged(paged);
-        let (size, does_show) = (self.ruler.room_size(), self.screen == Some(paged.screen()));
+        let (size, does_show) = (self.ruler.room_size(), self.does_paged_show(paged));
         let top = -self.read_step() as f32;
         let room = self.paged_room_mut(paged);
         room.plate.renew(size, does_show);
@@ -421,11 +508,7 @@ impl Ui {
     // Takes the phase of a page's voice: the page stays where it showed as the microphone's row comes or goes over it, and the scroll then brings the row in from the top or takes it out. True if the phase is new.
     pub(super) fn take_paged_phase(&mut self, paged: PageId, phase: Phase, now_ns: u64) -> bool {
         let (meter_height, page_top) = (self.paged_meter_height(paged), self.paged_top(paged));
-        let id = match paged {
-            PageId::Pokedex => VoiceId::Pokedex,
-            PageId::Web => VoiceId::Web,
-        };
-        let has_new_phase = self.take_phase(id, phase, now_ns);
+        let has_new_phase = self.take_phase(paged.voice(), phase, now_ns);
         if self.paged_meter_height(paged) != meter_height {
             let shift = (self.paged_top(paged) - page_top) as f32;
             let room = self.paged_room_mut(paged);
@@ -436,6 +519,29 @@ impl Ui {
             room.plate.key = None;
         }
         has_new_phase
+    }
+
+    // What the line that opens a page's screen tells: its page's name, or what may be asked.
+    pub(super) fn paged_word(&self, paged: PageId) -> &str {
+        self.paging(paged).page.as_ref().map_or(paged.words().line, |page| page.title.as_str())
+    }
+
+    pub(super) fn view_paged<'a>(&'a self, paged: PageId, word: &'a mut String, now_ns: u64) -> View<'a> {
+        let (paging, words) = (self.paging(paged), paged.words());
+        let subject = paging.page.as_ref().map(|page| page.title.as_str());
+        if !paging.voice.write_word(now_ns, word) {
+            let idle = if paging.is_typing { words.typing } else { HOLD_TO_TALK };
+            word.push_str(self.aloud_word().unwrap_or(if subject.is_none() { idle } else { "" }));
+        }
+        let status: &'a str = word;
+        let bar_words = BarWords {
+            status: Some(status).filter(|status| !status.is_empty()),
+            subject,
+            state: Some(if paging.is_typing { KEYS } else { VOICE }),
+            ..BarWords::default()
+        };
+        let keys = Some((paged.keys(), paging.band.at));
+        View::Text { name: words.name, words: bar_words, room: paging.room.plate.as_room(), keys }
     }
 
     /// Takes the largest sample of the block the microphone recorded last; true if the screen changed.
@@ -453,7 +559,7 @@ impl Ui {
             || self.is_hearing_call()
     }
 
-    pub(in crate::ui) fn microphone_aims(&self) -> [f32; SIGNAL_BLOCKS] {
+    pub(in crate::ui) fn microphone_aims(&self) -> [f32; ASIDE_BLOCKS] {
         lit_blocks(if self.is_microphone_heard() { loudness(self.microphone.peak) } else { 0 })
     }
 
@@ -469,5 +575,152 @@ impl Ui {
         }
         self.used_at = Some(now_ns);
         true
+    }
+
+    // True where the held button talks to the robot, on a screen of no voice of its own: on home, the stages and menus and every screen where a hold does nothing else.
+    fn holds_to_talk(&self, screen: Option<Screen>) -> bool {
+        match screen {
+            None => true,
+            Some(
+                Screen::Finder(Kind::Video)
+                | Screen::Talk
+                | Screen::Keyboard
+                | Screen::Pin
+                | Screen::Spelling
+                | Screen::CallSearch
+                | Screen::Key
+                | Screen::Safe
+                | Screen::Ring
+                | Screen::Call
+                | Screen::Incoming,
+            ) => false,
+            Some(Screen::Memos | Screen::Memo) => {
+                self.memos.recording.start_ns.is_none() && self.memos.playing.is_none()
+            }
+            Some(_) => true,
+        }
+    }
+
+    // The voice a held press records for, none where a hold talks to nothing: the screen's own where it has one, the one of the screen the rail opened where that has one, else the robot's.
+    pub(super) fn talk_voice(&self) -> Option<VoiceId> {
+        let entered = self.entered_screen();
+        match entered.and_then(VoiceId::of) {
+            Some(own) => Some(own),
+            None if !self.holds_to_talk(entered) => None,
+            None => Some(self.screen.and_then(VoiceId::of).unwrap_or(VoiceId::Chat)),
+        }
+    }
+
+    // Whether that voice records: the robot's unmuted, the Pokédex's, the browser's and a Signal conversation's with their keys down, a list's always.
+    fn does_hear(&self, voice: VoiceId) -> bool {
+        match voice {
+            VoiceId::Chat => !self.chat.is_muted,
+            VoiceId::Pokedex => !self.pokedex.is_typing,
+            VoiceId::Signal => !self.signal.is_typing,
+            VoiceId::Web => !self.web.is_typing,
+            VoiceId::Bell | VoiceId::Rundowns => true,
+        }
+    }
+
+    pub(super) fn press_home(&mut self, voice: VoiceId, now_ns: u64) {
+        self.talk_start = Some((now_ns, voice));
+        if !self.does_hear(voice) {
+            return;
+        }
+        match voice {
+            VoiceId::Chat => self.chat.bids.push(Bid::Overhear),
+            VoiceId::Pokedex => self.pokedex.bids.push(Bid::Overhear),
+            VoiceId::Signal => self.signal.bids.push(Bid::Overhear),
+            VoiceId::Web => self.web.bids.push(Bid::Overhear),
+            VoiceId::Bell => self.overhear_request(RequestList::Bell),
+            VoiceId::Rundowns => self.overhear_request(RequestList::Rundowns),
+        }
+    }
+
+    fn hold_home(&mut self, voice: VoiceId, now_ns: u64) {
+        let press_ns = self.talk_start.map_or(now_ns, |(start_ns, _)| start_ns);
+        (self.talk_start, self.hold_start) = (None, None);
+        self.squeeze(false, now_ns);
+        let is_heard = self.does_hear(voice);
+        match voice {
+            VoiceId::Chat => {
+                self.open_chat_over(now_ns);
+                if is_heard {
+                    self.press_chat(now_ns);
+                }
+            }
+            VoiceId::Pokedex => {
+                self.enter_rail_screen();
+                if is_heard {
+                    self.press_pokedex(now_ns);
+                }
+            }
+            // A Signal conversation tells a hold from a click by the press's beginning.
+            VoiceId::Signal => {
+                if is_heard {
+                    self.press_conversation(press_ns);
+                }
+            }
+            // The browser tells a hold from a click by the press's beginning too.
+            VoiceId::Web => {
+                self.enter_rail_screen();
+                if is_heard {
+                    self.press_web(press_ns);
+                }
+            }
+            // A list that takes a request stays: its first line takes what is said.
+            VoiceId::Bell => {
+                self.enter_rail_screen();
+                self.press_request(RequestList::Bell);
+            }
+            VoiceId::Rundowns => {
+                self.enter_rail_screen();
+                self.press_request(RequestList::Rundowns);
+            }
+        }
+    }
+
+    // The press that turns the screen on, out of a sleep where `has_slept`, else out of the dark: it clicks nothing, and held as long as a hold to talk takes it talks, out of a sleep to the robot from the screen that woke, out of the dark as a hold on the screen that shows does.
+    pub(super) fn press_waking(&mut self, has_slept: bool, now_ns: u64) {
+        let is_shut = self.safe.is_shut || self.keying.window.is_open;
+        if !self.is_button_down || is_shut || matches!(self.screen, Some(Screen::Key | Screen::Safe)) {
+            return;
+        }
+        let is_left = self.entered_screen().and_then(VoiceId::of).is_some_and(VoiceId::is_left_waking);
+        if has_slept && is_left {
+            self.leave_screen();
+            self.go_back(now_ns);
+        }
+        let voice = if has_slept { Some(VoiceId::Chat) } else { self.talk_voice() };
+        if let Some(voice) = voice {
+            self.pressed_on = Some(self.screen);
+            self.press_home(voice, now_ns);
+        }
+    }
+
+    pub(crate) fn tick_home(&mut self, now_ns: u64) {
+        let Some((start_ns, voice)) = self.talk_start else {
+            return;
+        };
+        if self.pressed_on != Some(self.screen) {
+            return self.let_go(now_ns);
+        }
+        if now_ns.saturating_sub(start_ns) >= HOLD_TO_TALK_NS {
+            self.hold_home(voice, now_ns);
+        }
+    }
+
+    pub(crate) fn let_go_home(&mut self) {
+        let Some((_, voice)) = self.talk_start.take().filter(|(_, voice)| self.does_hear(*voice)) else {
+            return;
+        };
+        match voice {
+            VoiceId::Chat => self.chat.bids.push(Bid::Drop),
+            VoiceId::Pokedex => self.pokedex.bids.push(Bid::Drop),
+            VoiceId::Signal => self.signal.bids.push(Bid::Drop),
+            VoiceId::Web => self.web.bids.push(Bid::Drop),
+            VoiceId::Bell => self.drop_request_press(RequestList::Bell),
+            VoiceId::Rundowns => self.drop_request_press(RequestList::Rundowns),
+        }
     }
 }

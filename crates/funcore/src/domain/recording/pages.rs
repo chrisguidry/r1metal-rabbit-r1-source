@@ -15,7 +15,8 @@ pub struct Shot {
 pub enum Job {
     Begin(u64),
     Send(Shot),
-    End(u64),
+    // True where the endpoint is to be opened for it, as none is open: an end is sent whatever ran before it, so that a host that asked for one is never left waiting.
+    End(u64, bool),
 }
 
 /// The fate of a frame the screen showed.
@@ -34,6 +35,8 @@ pub struct Pages {
     spare: Vec<Vec<u32>>,
     pages: usize,
     is_black: bool,
+    // The sender holds the endpoint open, from a beginning until its end or until it is stopped.
+    is_open: bool,
 }
 
 impl Pages {
@@ -54,6 +57,7 @@ impl Pages {
 
     /// Ends a recording the host stopped reading: its pages to free, and whether one begun anew since, which goes on, keeps the encoder.
     pub fn stop(&mut self) -> (Vec<Vec<u32>>, bool) {
+        self.is_open = false;
         if self.begin.is_some() {
             return (Vec::new(), true);
         }
@@ -64,8 +68,14 @@ impl Pages {
 
     /// The sender's next job: a beginning, then the newest frame, then an end.
     pub fn job(&mut self) -> Option<Job> {
-        let begin = self.begin.take().map(Job::Begin);
-        begin.or_else(|| self.newest.take().map(Job::Send)).or_else(|| self.end.take().map(Job::End))
+        if let Some(at_us) = self.begin.take() {
+            self.is_open = true;
+            return Some(Job::Begin(at_us));
+        }
+        if let Some(shot) = self.newest.take() {
+            return Some(Job::Send(shot));
+        }
+        self.end.take().map(|at_us| Job::End(at_us, !core::mem::take(&mut self.is_open)))
     }
 
     /// A page for the next frame, while a recording runs.
@@ -157,7 +167,7 @@ mod tests {
         let Some(Job::Send(sent)) = pages.job() else { panic!("then the newest frame") };
         assert!(pages.job().is_none());
         pages.end(40_000 * US);
-        assert!(matches!(pages.job(), Some(Job::End(40_000))), "then the end");
+        assert!(matches!(pages.job(), Some(Job::End(40_000, false))), "then the end, over the endpoint it was sent on");
         let shed = pages.give_back(sent.pixels);
         assert_eq!(
             (pages.pages, pages.spare.len(), shed.len()),
@@ -179,6 +189,11 @@ mod tests {
             "a frame after the end sheds every page"
         );
         assert_eq!((newest(&pages), pages.pages, pages.spare.len()), (None, 0, 0));
+    }
+
+    #[test]
+    fn host_stops_reading() {
+        let mut pages = Pages::default();
         pages.begin(3_000, SIDE);
         assert!(matches!(pages.job(), Some(Job::Begin(_))));
         let shown = pages.page().unwrap();
@@ -187,6 +202,11 @@ mod tests {
         assert_eq!((shed.len(), is_kept), (PAGES, false), "a host that stopped reading: its pages and its encoder go");
         assert!(!pages.is_on && pages.newest.is_none() && pages.end.is_none() && pages.pages == 0);
         assert!(pages.job().is_none(), "and nothing more is sent");
+        pages.end(5 * US);
+        assert!(
+            matches!(pages.job(), Some(Job::End(5, true))),
+            "but the end the host asks for then, which the endpoint is opened for"
+        );
         pages.begin(5_000, SIDE);
         assert!(matches!(pages.job(), Some(Job::Begin(_))));
         pages.begin(6 * US, SIDE);
@@ -211,7 +231,7 @@ mod tests {
         );
         pages.begin(2 * US, SIDE);
         pages.end(3 * US);
-        assert!(matches!(pages.job(), Some(Job::Begin(2))) && matches!(pages.job(), Some(Job::End(3))));
+        assert!(matches!(pages.job(), Some(Job::Begin(2))) && matches!(pages.job(), Some(Job::End(3, false))));
         pages.begin(4 * US, SIDE);
         let (shed, is_kept) = pages.take_ended();
         assert!(shed.is_empty() && is_kept, "one begun anew while the end went keeps both");

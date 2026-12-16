@@ -47,6 +47,8 @@ const HALF: u16 = 1 << 15;
 const FIRST_CYCLE: u64 = 1;
 // RFC 3550, 4: the middle 32 bits of NTP's 64 that reports carry.
 const NTP_MIDDLE_SHIFT: u32 = 16;
+// The most bytes of a video packet libwebrtc sends, and so a RingRTC sender (media_constants.h:25, `kVideoMtu`).
+const VIDEO_MTU: usize = 1200;
 
 /// An AES key, whose length picks the suite: `AEAD_AES_128_GCM` or `AEAD_AES_256_GCM` (RFC 7714, 12); it has no `Debug`.
 #[derive(PartialEq, Eq)]
@@ -73,6 +75,11 @@ pub(super) fn is_version(first: u8) -> bool {
 // The extended number of a 16-bit sequence number nearest the highest extended number taken (RFC 3711, appendix A); none before the first cycle, which RFC 3711's rollover counter would take as its last.
 fn extend(sequence: u16, highest: u64) -> u64 {
     extend_bits(u64::from(sequence), u16::BITS, highest)
+}
+
+// The extended number of a 16-bit counter's value by the highest taken before it: nearest that, or where it is the first, in the counter's second cycle.
+fn extend_from(value: u16, highest: Option<u64>) -> u64 {
+    highest.map_or(FIRST_CYCLE << u16::BITS | u64::from(value), |highest| extend(value, highest))
 }
 
 // The extended number of a counter of `bits` bits nearest the highest extended number taken, as `extend` reckons a sequence number's.

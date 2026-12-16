@@ -1,32 +1,35 @@
 use super::action::Action;
 use super::bar::BarWords;
-use super::voice::{RequestList, Voice, VoiceId};
+use super::typing::KeyboardId;
+use super::voice::{Voice, VoiceId};
 use super::{BACKWARD, FORWARD, Screen, View};
 use crate::base::text::has_words;
+use crate::codec::http::Target;
 use crate::domain::camera::Shot;
 use crate::domain::chat::MAX_TEXT_CHARS;
 use crate::domain::chat::state::{Chore, Lapse, Milestone, Report};
 use crate::domain::chat::tools::{Act, Asked, Destination, Readout};
-use crate::domain::chat::transcript::{Entry, EntryKind};
+use crate::domain::chat::transcript::{Entry, EntryKind, Origin, Pictured};
 use crate::domain::gallery::Kind;
 use crate::domain::memos::Request;
-use crate::domain::paper::markdown::{self, Blocks};
+use crate::domain::paper::markdown;
 use crate::domain::paper::rows::{self, Row};
+use crate::domain::pictures::Photo;
 use crate::domain::scene::MUTED;
-use crate::domain::settings::BRIGHTNESS_SCALE;
 use crate::domain::shelf::Shelf;
 use crate::domain::signal::robot::Question;
 use crate::domain::uses::Use;
 use crate::domain::voice::{Bid, Phase};
 use crate::gfx::motion::Edge;
+use crate::hw::backlight;
 use crate::hw::sound::volume;
+use crate::ui::Ui;
 use crate::ui::keys::{Keyboard, raise, ready, take_typed};
 use crate::ui::robot::Reaction;
 use crate::ui::textroom::TextRoom;
-use crate::ui::textroom::talk::{Line, LineKind, to_speaker};
+use crate::ui::textroom::talk::{Line, LineKind, Pictures, to_speaker};
 use crate::ui::view::rail::Stand;
 use crate::ui::words::{HOLD_TO_TALK, VOICE};
-use crate::ui::{HOLD_TO_TALK_NS, Ui};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -35,6 +38,10 @@ const HOLD_THE_BUTTON: &str = "HOLD THE BUTTON TO TALK";
 const SEARCHED: &str = "searched online";
 const SHOWN: &str = "photo shown";
 const ATTACHED: &str = "photo attached";
+// What stands in a picture's place until it is decoded, and tells of one that is not drawn.
+const PICTURE: &str = "picture";
+const DRAWN: &str = "drawn";
+const FROM_THE_WEB: &str = "from the web";
 
 /// What the interface does with a readout the model asked for.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -62,7 +69,7 @@ pub(crate) struct Chat {
     pub(crate) speaker: String,
     pub(in crate::ui) keys: Keyboard,
     pub(crate) band: Edge,
-    bids: Vec<Bid<Chore>>,
+    pub(super) bids: Vec<Bid<Chore>>,
     acts: Vec<Act>,
     pub(in crate::ui) stale_row: Option<i32>,
     // The screen a hold or a photo for the robot opened the conversation over, which going back returns to.
@@ -70,6 +77,8 @@ pub(crate) struct Chat {
     // Where the rail stood as a hold or a photo for the robot opened the conversation, which going back returns it to.
     rail_from: Option<Stand>,
     has_photo: bool,
+    // The pictures of the pictures the days that show hold.
+    pub(in crate::ui) pictures: Pictures,
 }
 
 impl Chat {
@@ -85,19 +94,29 @@ impl Chat {
             height: 0,
             room: TextRoom::default(),
             is_below: false,
-            voice: Voice::new(),
+            voice: Voice::default(),
             is_muted: false,
             name: String::from(NAMELESS),
             speaker: to_speaker(NAMELESS),
             keys,
             band: Edge::still(0.0),
-            bids: Vec::new(),
+            // A home that shows the conversation's card tells the robot's name and its last reply before the conversation is opened.
+            bids: alloc::vec![Bid::Job(Chore::Home)],
             acts: Vec::new(),
             stale_row: None,
             opened_from: None,
             rail_from: None,
             has_photo: false,
+            pictures: Pictures::default(),
         }
+    }
+}
+
+// Where a picture came from, as the line under it tells: drawn, or the host of the address it was taken from.
+fn origin_word(origin: Origin, caption: &str) -> String {
+    match origin {
+        Origin::Drawn => String::from(DRAWN),
+        Origin::Web => Target::parse(caption).map_or_else(|| String::from(FROM_THE_WEB), |target| target.host),
     }
 }
 
@@ -150,7 +169,7 @@ impl Ui {
     /// Takes the conversation's report; returns if the screen changed and what the interface does with the readout asked for.
     #[must_use]
     pub fn take_chat_report(&mut self, report: Report, now_ns: u64) -> (bool, Option<Reading>) {
-        let mut does_redraw = report.phase.is_some_and(|phase| self.set_chat_phase(phase, now_ns));
+        let mut does_redraw = self.set_chat_phase(report.phase, now_ns);
         if let Some((is_muted, name)) = report.identity {
             does_redraw |= self.set_chat_identity(is_muted, name.as_deref());
         }
@@ -165,6 +184,9 @@ impl Ui {
         }
         if let Some(has_photo) = report.has_photo {
             does_redraw |= self.set_chat_photo(has_photo);
+        }
+        if let Some((drawn, wide)) = report.pictures {
+            does_redraw |= self.set_chat_pictures(drawn, wide);
         }
         for milestone in &report.milestones {
             match milestone {
@@ -209,6 +231,9 @@ impl Ui {
         match asked {
             Asked::Device(Readout::Battery) => (Reading::Told(self.battery_facts().to_text()), false),
             Asked::Device(Readout::Bell) => (Reading::Told(self.bell_for_model()), false),
+            Asked::Device(Readout::Rundowns) => (Reading::Told(self.rundowns_standing().to_told()), false),
+            Asked::Device(Readout::Spellings) => (Reading::Told(self.kept_spellings().to_told()), false),
+            Asked::Spellings(change) => (Reading::Told(self.kept_spellings().to_answer(&change)), false),
             Asked::Signal(question) => (Reading::Ask(question), false),
             Asked::Bell(change) => {
                 let (told, is_changed) = self.change_bell(change);
@@ -285,6 +310,32 @@ impl Ui {
         self.does_chat_show()
     }
 
+    /// The pictures shown whose files are wanted decoded, with the width they stand at, the room's: those of the days that show on a device awake that were not decoded at that width yet, from the foot up.
+    pub fn chat_pictures_wanted(&self) -> Option<(Vec<String>, usize)> {
+        let does_show = self.does_chat_show() && self.is_awake();
+        let wide = usize::try_from(self.chat_rest_room().w).ok().filter(|_| does_show)?;
+        self.chat.pictures.wanted(self.chat.lines.iter().rev().filter_map(Line::photo), wide)
+    }
+
+    // Takes the pictures files were decoded to for a width, none of one that could not be, which stays told by its word; those of another width than the room's are let go. True if the screen changed.
+    fn set_chat_pictures(&mut self, drawn: Vec<Photo>, wide: usize) -> bool {
+        if !self.does_chat_show() || usize::try_from(self.chat_rest_room().w).ok() != Some(wide) {
+            return false;
+        }
+        self.chat.pictures.take(drawn, wide);
+        let previous = self.chat.height;
+        self.lay_chat();
+        self.note_chat_growth(previous);
+        true
+    }
+
+    // The conversation's pictures are let go of once it shows no more, whatever took its place.
+    pub(in crate::ui) fn let_go_chat_pictures(&mut self) {
+        if !self.does_chat_show() {
+            self.chat.pictures.clear();
+        }
+    }
+
     /// Runs an act of the conversation.
     pub fn do_act(&mut self, act: Act, now_ns: u64) -> Option<Action> {
         let is_held = self.is_key_held();
@@ -296,6 +347,7 @@ impl Ui {
             | Act::Theme(_)
             | Act::Forget(_)
             | Act::Draft(..)
+            | Act::Call(_)
             | Act::Rundowns(_)
                 if is_held =>
             {
@@ -304,12 +356,17 @@ impl Ui {
             Act::Open(destination) => self.reach(&|content| content.runs(Use::Open(destination)), true, now_ns),
             Act::Enter(menu) => self.enter_menu(menu, now_ns),
             Act::Draft(peer, words) => self.open_draft(peer, words.0, now_ns),
+            Act::Call(peer) => self.open_call_for(peer, now_ns),
             Act::Rundowns(words) => {
                 let action = self.reach(&|content| content.runs(Use::Open(Destination::Rundowns)), true, now_ns);
                 self.ask_rundowns(words.0);
                 action
             }
             Act::Change(setting, value) => self.change_setting(setting, value, is_held, now_ns),
+            Act::Spellings(change) => {
+                self.change_spellings(&change);
+                None
+            }
             Act::Forget(lapse) => self.aim_forgetting(lapse, now_ns),
             Act::RecordNote => {
                 let action = self.reach(&|content| content.runs(Use::Open(Destination::Notes)), true, now_ns);
@@ -327,7 +384,7 @@ impl Ui {
                 action
             }
             Act::Brightness(percent) => {
-                self.settings.brightness = BRIGHTNESS_SCALE.nearest(u32::from(percent));
+                self.settings.brightness = backlight::SCALE.nearest(u32::from(percent));
                 self.redeal_lines(&[Use::Open(Destination::Brightness)]);
                 None
             }
@@ -362,7 +419,7 @@ impl Ui {
                         self.theme_home();
                     }
                     self.recolour();
-                    self.chat.band = Edge::still(self.chat_band_aim());
+                    self.chat.band = Edge::still(self.band_aim_of(KeyboardId::Chat));
                     self.react(Reaction::Admire, now_ns);
                 }
                 None
@@ -404,7 +461,10 @@ impl Ui {
         }
         let (speaker, talk) = (self.chat.speaker.as_str(), self.talk_form());
         let (cells, heading_cells) = talk.cells(LineKind::Robot, speaker);
-        talk.push(lines, top, LineKind::Robot, Row::gap());
+        // A picture's line brings the gap over it.
+        if !matches!(entry.kind, EntryKind::Picture(_)) {
+            talk.push(lines, top, LineKind::Robot, Row::gap());
+        }
         match entry.kind {
             EntryKind::User(_) => {
                 for line in rows::wrap_lines(&entry.text, talk.cells(LineKind::You, speaker).0, 0) {
@@ -412,16 +472,22 @@ impl Ui {
                 }
             }
             EntryKind::Robot => {
-                let mut previous = None;
-                for (block, _) in Blocks::new(&entry.text, 0) {
-                    let mut block_rows = Vec::new();
-                    rows::lay_block(&block, previous, cells, heading_cells, &mut block_rows);
-                    previous = Some(block.is_item());
-                    block_rows.into_iter().for_each(|row| talk.push(lines, top, LineKind::Robot, row));
+                for row in rows::lay_text(&entry.text, cells, heading_cells) {
+                    talk.push(lines, top, LineKind::Robot, row);
                 }
             }
             EntryKind::Searches => talk.push(lines, top, LineKind::Aside, Row::plain(String::from(SEARCHED), true)),
             EntryKind::Shown => talk.push(lines, top, LineKind::Aside, Row::plain(String::from(SHOWN), true)),
+            EntryKind::Picture(origin) => {
+                let Some(pictured) = Pictured::parse(&entry.text) else { return };
+                let file = pictured.to_path();
+                match self.chat.pictures.height_of(Some(&file), pictured.size, self.chat_rest_room().w) {
+                    Some(height) => talk.push_picture(lines, top, (&file, PICTURE), height),
+                    None => talk.lay(PICTURE, (LineKind::Aside, speaker), true, lines, top),
+                }
+                let word = origin_word(origin, &pictured.caption);
+                talk.push(lines, top, LineKind::Aside, Row::plain(word, true));
+            }
             EntryKind::Sources => {}
         }
     }
@@ -437,6 +503,10 @@ impl Ui {
     }
 
     pub(crate) fn lay_chat(&mut self) {
+        // A room of another width, as another theme's, lets go of the pictures decoded for the one before.
+        if let Ok(wide) = usize::try_from(self.chat_rest_room().w) {
+            self.chat.pictures.fit(wide);
+        }
         let (mut lines, mut top) = (core::mem::take(&mut self.chat.lines), 0);
         lines.clear();
         let days = core::mem::take(&mut self.chat.days);
@@ -511,68 +581,8 @@ impl Ui {
         self.chat.is_below &= self.chat.room.at > 0;
     }
 
-    // True where the held button talks to the robot: on home, the stages and menus and every screen where a hold does nothing else.
-    fn holds_to_talk(&self, screen: Option<Screen>) -> bool {
-        match screen {
-            None => true,
-            Some(
-                Screen::Finder(Kind::Video)
-                | Screen::Talk
-                | Screen::Keyboard
-                | Screen::Pin
-                | Screen::Key
-                | Screen::Safe
-                | Screen::Ring
-                | Screen::Call
-                | Screen::Incoming
-                | Screen::Chat
-                | Screen::Pokedex
-                | Screen::Web
-                | Screen::Conversation,
-            ) => false,
-            Some(Screen::Memos | Screen::Memo) => {
-                self.memos.recording.start_ns.is_none() && self.memos.playing.is_none()
-            }
-            Some(_) => true,
-        }
-    }
-
-    // The screen whose voice a held press records for, none where a hold talks to nothing: the screen's own where it has one, the Pokédex or the browser the rail opened, the bell or the rundowns where their list shows, else the conversation.
-    pub(super) fn talk_screen(&self) -> Option<Screen> {
-        let entered = self.entered_screen();
-        match (entered, self.screen) {
-            (Some(own @ (Screen::Chat | Screen::Pokedex | Screen::Web | Screen::Conversation)), _) => Some(own),
-            _ if !self.holds_to_talk(entered) => None,
-            (_, Some(shown @ (Screen::Pokedex | Screen::Web | Screen::Bell | Screen::Rundowns))) => Some(shown),
-            _ => Some(Screen::Chat),
-        }
-    }
-
-    // Whether that voice records: the conversation's unmuted, the Pokédex's, the browser's and a Signal conversation's with their keys down, a list's always.
-    fn does_hear(&self, screen: Screen) -> bool {
-        match screen {
-            Screen::Pokedex => !self.pokedex.is_typing,
-            Screen::Web => !self.web.is_typing,
-            Screen::Conversation => !self.signal.is_typing,
-            Screen::Bell | Screen::Rundowns => true,
-            _ => !self.chat.is_muted,
-        }
-    }
-
-    pub(super) fn press_home(&mut self, screen: Screen, now_ns: u64) {
-        self.talk_start = Some((now_ns, screen));
-        match (screen, RequestList::of(screen)) {
-            _ if !self.does_hear(screen) => {}
-            (_, Some(list)) => self.overhear_request(list),
-            (Screen::Pokedex, None) => self.pokedex.bids.push(Bid::Overhear),
-            (Screen::Web, None) => self.web.bids.push(Bid::Overhear),
-            (Screen::Conversation, None) => self.signal.bids.push(Bid::Overhear),
-            (_, None) => self.chat.bids.push(Bid::Overhear),
-        }
-    }
-
     // Opens the conversation over what shows, which going back returns to, the rail on its line; the one the rail opened is entered.
-    fn open_chat_over(&mut self, now_ns: u64) {
+    pub(super) fn open_chat_over(&mut self, now_ns: u64) {
         if self.does_chat_show() {
             return self.enter_rail_screen();
         }
@@ -581,45 +591,6 @@ impl Ui {
         self.open_chat();
         let rail_from = self.stand_rail_on_chat(now_ns);
         (self.chat.opened_from, self.chat.rail_from) = (opened_from, rail_from);
-    }
-
-    fn hold_home(&mut self, screen: Screen, now_ns: u64) {
-        let press_ns = self.talk_start.map_or(now_ns, |(start_ns, _)| start_ns);
-        (self.talk_start, self.hold_start) = (None, None);
-        self.squeeze(false, now_ns);
-        let is_heard = self.does_hear(screen);
-        match (screen, RequestList::of(screen)) {
-            // A list that takes a request stays: its first line takes what is said.
-            (_, Some(list)) => {
-                self.enter_rail_screen();
-                self.press_request(list);
-            }
-            (Screen::Pokedex, None) => {
-                self.enter_rail_screen();
-                if is_heard {
-                    self.press_pokedex(now_ns);
-                }
-            }
-            // The browser tells a hold from a click by the press's beginning.
-            (Screen::Web, None) => {
-                self.enter_rail_screen();
-                if is_heard {
-                    self.press_web(press_ns);
-                }
-            }
-            // A Signal conversation tells a hold from a click by the press's beginning too.
-            (Screen::Conversation, None) => {
-                if is_heard {
-                    self.press_conversation(press_ns);
-                }
-            }
-            (_, None) => {
-                self.open_chat_over(now_ns);
-                if is_heard {
-                    self.press_chat(now_ns);
-                }
-            }
-        }
     }
 
     /// Takes the photo taken for the robot: where the photo viewfinder waits for it, the conversation opens over it with the photo for the next message; true if the screen changed.
@@ -632,36 +603,6 @@ impl Ui {
             self.chat.bids.push(Bid::Job(Chore::Show(shot)));
         }
         is_awaited
-    }
-
-    // The press that turns the screen on, out of a sleep where `has_slept`, else out of the dark: it clicks nothing, and held as long as a hold to talk takes it talks, out of a sleep to the robot from the screen that woke, out of the dark as a hold on the screen that shows does.
-    pub(super) fn press_waking(&mut self, has_slept: bool, now_ns: u64) {
-        let is_shut = self.safe.is_shut || self.keying.window.is_open;
-        if !self.is_button_down || is_shut || matches!(self.screen, Some(Screen::Key | Screen::Safe)) {
-            return;
-        }
-        let has_own_voice = matches!(self.entered_screen(), Some(Screen::Pokedex | Screen::Web | Screen::Conversation));
-        if has_slept && has_own_voice {
-            self.leave_screen();
-            self.go_back(now_ns);
-        }
-        let voice = if has_slept { Some(Screen::Chat) } else { self.talk_screen() };
-        if let Some(voice) = voice {
-            self.pressed_on = Some(self.screen);
-            self.press_home(voice, now_ns);
-        }
-    }
-
-    pub(crate) fn tick_home(&mut self, now_ns: u64) {
-        let Some((start_ns, screen)) = self.talk_start else {
-            return;
-        };
-        if self.pressed_on != Some(self.screen) {
-            return self.let_go(now_ns);
-        }
-        if now_ns.saturating_sub(start_ns) >= HOLD_TO_TALK_NS {
-            self.hold_home(screen, now_ns);
-        }
     }
 
     // Goes back from a conversation a hold or a photo for the robot opened to what it opened over, the rail where it stood; false where none did.
@@ -681,31 +622,16 @@ impl Ui {
         true
     }
 
-    pub(crate) fn let_go_home(&mut self) {
-        let Some((_, screen)) = self.talk_start.take().filter(|(_, screen)| self.does_hear(*screen)) else {
-            return;
-        };
-        match (screen, RequestList::of(screen)) {
-            (_, Some(list)) => self.drop_request_press(list),
-            (Screen::Pokedex, None) => self.pokedex.bids.push(Bid::Drop),
-            (Screen::Web, None) => self.web.bids.push(Bid::Drop),
-            (Screen::Conversation, None) => self.signal.bids.push(Bid::Drop),
-            (_, None) => self.chat.bids.push(Bid::Drop),
-        }
-    }
-
     pub(super) fn press_chat(&mut self, now_ns: u64) {
         if self.chat.is_muted {
             self.hold_start = Some(now_ns);
             return;
         }
-        self.chat.voice.is_talking = true;
-        self.chat.bids.push(Bid::Listen);
+        self.chat.voice.listen(&mut self.chat.bids);
     }
 
     pub(super) fn release_chat(&mut self) {
-        if core::mem::take(&mut self.chat.voice.is_talking) {
-            self.chat.bids.push(Bid::Send);
+        if self.chat.voice.send(&mut self.chat.bids) {
             return;
         }
         if self.chat.is_muted && self.hold_start.take().is_some() && self.chat.keys.ask_done() {
@@ -747,9 +673,7 @@ impl Ui {
     }
 
     pub(crate) fn let_go_chat(&mut self) {
-        if core::mem::take(&mut self.chat.voice.is_talking) {
-            self.chat.bids.push(Bid::Send);
-        }
+        self.chat.voice.send(&mut self.chat.bids);
     }
 
     pub(super) fn is_chat_unwatched(&self) -> bool {
@@ -758,7 +682,8 @@ impl Ui {
 
     pub(crate) fn land_chat(&mut self) {
         self.chat.keys.land();
-        (self.chat.room.scroll, self.chat.band) = (Edge::still(self.chat_aim()), Edge::still(self.chat_band_aim()));
+        (self.chat.room.scroll, self.chat.band) =
+            (Edge::still(self.chat_aim()), Edge::still(self.band_aim_of(KeyboardId::Chat)));
         self.chat.room.plate.land();
     }
 

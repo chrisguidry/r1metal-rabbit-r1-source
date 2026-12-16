@@ -23,16 +23,18 @@ use r1_funcore::domain::magic::Order;
 use r1_funcore::gfx::bands;
 use r1_funcore::hw::camera::camsv;
 use r1_funcore::hw::camera::exposure::Auto;
+use r1_funcore::hw::camera::finder::Finder;
 use r1_funcore::hw::camera::measure::Measure;
-use r1_funcore::hw::camera::raw::Finder;
 use r1_funcore::hw::camera::seninf::{TRIM_TOO_SHORT, Trim};
 use r1_funcore::hw::camera::swivel::PARKED;
 use r1_funcore::hw::camera::tone::Tone;
-use r1_funcore::hw::{CORES, FRAME_PARTS};
+use r1_funcore::hw::camera::video::{Chroma, Planes, Scratch};
+use r1_funcore::hw::{CAMERA_LOAD, CORES, FRAME_PARTS, PARTS};
 use r1_funcore::input::pose::Pose;
 use rig::Rig;
 use std::fs;
 use std::io;
+use std::ops::Range;
 use std::os::fd::RawFd;
 use std::sync::Arc;
 use std::thread;
@@ -40,7 +42,6 @@ use std::time::Instant;
 use swivel::{Rotation, Swivel};
 
 const DEVINFO: &str = "/proc/device-tree/chosen/atag,devinfo";
-const MIN_LOAD: u32 = 262;
 
 struct Stop {
     error: io::Error,
@@ -77,8 +78,10 @@ impl Shared {
         self.board.raise();
     }
 
+    // Tells the screen, and the darkroom, whose encodes wait for a recording's end.
     fn set_recording(&self, is_recording: bool) {
         self.board.lock().set_recording(is_recording);
+        self.board.notify();
         self.board.raise();
     }
 
@@ -131,6 +134,22 @@ fn draw(crew: &Crew, finder: &Finder, raw: &[u8], tone: &Tone, picture: &mut [u3
     parts.into_iter().map(|(_, measure)| measure).reduce(Measure::merge).unwrap_or_default()
 }
 
+// Makes the planes of a raw frame on the crew, each of `parts` with a thread's scratch of its own.
+fn convert<'a>(
+    crew: &Crew,
+    (planes, scratch): (&Planes, &mut [Scratch; PARTS]),
+    raw: &[u8],
+    parts: impl Iterator<Item = (Range<usize>, &'a mut [u8], Chroma<'a>)>,
+) {
+    let mut pieces = parts.zip(scratch);
+    let mut parts: [_; PARTS] = std::array::from_fn(|_| pieces.next());
+    crew.for_each(&mut parts, |_, piece| {
+        if let Some(((lines, luma, chroma), scratch)) = piece.take() {
+            planes.convert(raw, lines, luma, chroma, scratch);
+        }
+    });
+}
+
 fn read_trim() -> Trim {
     let result = fs::read(DEVINFO)
         .map_err(|e| e.to_string())
@@ -179,7 +198,7 @@ fn run_session(
 
 fn work(shared: &Shared, screen: Screen) -> ! {
     // A part that loses its core to an ordinary thread, the kernel's gauge thread or our own for the logs, is late by all that thread has to do, and the picture with it.
-    if let Err(e) = sys::set_worker_priority(MIN_LOAD) {
+    if let Err(e) = sys::set_worker_priority(CAMERA_LOAD) {
         log!("camera: its threads stay ordinary ones: {e}");
     }
     // The crew is started here, once: its threads take over this thread's place in line and its least load, and none is started while a viewfinder shows.
@@ -246,11 +265,13 @@ impl Camera {
     /// Hands on a click in the viewfinder: a photo, or a recording's start or end.
     pub fn shoot(&self) {
         self.shared.board.lock().request.click();
+        self.shared.board.notify();
     }
 
     /// Hands on a touch on the robot in the photo viewfinder: a photo for the robot alone, kept nowhere.
     pub fn look(&self) {
         self.shared.board.lock().look();
+        self.shared.board.notify();
     }
 
     /// Sets how the device is held, which turns photos and recordings that begin from now on.
@@ -306,7 +327,6 @@ impl Camera {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use r1_funcore::hw::PARTS;
     use r1_funcore::hw::camera::swivel::Facing;
     use r1_funcore::hw::camera::swivel::viewfinder_turn;
 
@@ -350,6 +370,46 @@ mod tests {
         camera.want(Some(FRONT));
         assert_eq!(thread.join().unwrap(), Start::Run(FRONT));
         assert!(!camera.is_off(), "busy from the moment the thread takes the wish");
+    }
+
+    // A thread asleep on the board until `find` gives a value, as far as a test can tell that it sleeps.
+    fn sleeper<R: Send + 'static>(
+        camera: &Camera,
+        find: impl FnMut(&mut State<Frames>) -> Option<R> + Send + 'static,
+    ) -> thread::JoinHandle<R> {
+        let shared = Arc::clone(&camera.shared);
+        let thread = thread::spawn(move || shared.board.wait(find));
+        for _ in 0..100 {
+            thread::yield_now();
+        }
+        assert!(!thread.is_finished(), "it sleeps while nothing changes");
+        thread
+    }
+
+    #[test]
+    fn clicks_wake_resting_thread() {
+        use r1_funcore::domain::camera::View;
+        let camera = camera();
+        camera.want(Some(REAR));
+        camera.pause(true);
+        let resting = sleeper(&camera, |state| state.after_rest(REAR));
+        camera.look();
+        assert_eq!(resting.join().unwrap(), View::Show, "a photo for the robot asked during a review wakes the stream");
+        let taken = camera.shared.board.lock().next_view(REAR, PixelFormat::XRGB8888, u64::MAX);
+        assert!(matches!(taken, View::Shoot(_, None)), "the stream, long settled, takes the robot's photo");
+        let resting = sleeper(&camera, |state| state.after_rest(REAR));
+        camera.shoot();
+        assert_eq!(resting.join().unwrap(), View::Show, "and so does a click");
+    }
+
+    #[test]
+    fn recording_end_wakes_darkroom() {
+        let camera = camera();
+        camera.shared.set_recording(true);
+        let waiting = sleeper(&camera, |state| state.may_encode().then_some(()));
+        camera.shared.set_recording(false);
+        waiting.join().unwrap();
+        assert!(camera.shared.board.lock().may_encode(), "an encode that waited for a recording goes once it ended");
     }
 
     #[test]

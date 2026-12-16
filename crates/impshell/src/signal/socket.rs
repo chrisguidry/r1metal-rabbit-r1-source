@@ -8,6 +8,7 @@ use r1_funcore::net::tls::Purpose;
 use r1_funcore::net::websocket::{Kind, Message};
 use r1_funcore::signal::connection::{Action, Connection};
 use r1_funcore::signal::device::Device;
+use r1_funcore::signal::hosts;
 use r1_funcore::signal::service::{self, Frame, TIMEOUT};
 use std::io;
 use std::os::fd::RawFd;
@@ -20,7 +21,7 @@ pub(super) struct Service {
 
 impl Service {
     pub(super) fn open(path: &str, headers: &[(&str, String)], down: &NetworkDown) -> io::Result<Service> {
-        let target = Target::parse(&service::url(path)).ok_or_else(|| io::Error::other(service::NO_URL))?;
+        let target = Target::parse(&hosts::url(path)).ok_or_else(|| io::Error::other(hosts::NO_URL))?;
         let headers: Vec<(&str, &str)> = headers.iter().map(|(name, value)| (*name, value.as_str())).collect();
         Ok(Service { socket: Socket::reach(&target, Purpose::Signal, &headers, TIMEOUT, down)? })
     }

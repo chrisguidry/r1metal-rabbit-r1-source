@@ -12,10 +12,10 @@ use r1_funcore::base::time;
 use r1_funcore::domain::camera::{Outcome, Viewfinder};
 use r1_funcore::hw::camera::camsv::{self, BufferQueue, Capture, CaptureStep, NO_VSYNC_LINE, Rest, SLOTS};
 use r1_funcore::hw::camera::exposure::{Auto, Exposure, Pace};
+use r1_funcore::hw::camera::finder::{Finder, NO_FINDER};
 use r1_funcore::hw::camera::frame::Frame;
 use r1_funcore::hw::camera::measure::Measure;
 use r1_funcore::hw::camera::mode::Mode;
-use r1_funcore::hw::camera::raw::{Finder, NO_FINDER};
 use r1_funcore::hw::camera::seninf::{self, NO_CALIBRATION, Trim};
 use r1_funcore::hw::camera::stream::{self, FrameSync};
 use r1_funcore::hw::camera::swivel::{Facing, angle, viewfinder_turn};
@@ -216,7 +216,7 @@ impl<'a> Rig<'a> {
 
     pub(super) fn next_full(&mut self, stream: &mut Stream, stats: &mut Stats) -> io::Result<Option<FullSlot>> {
         let counts = camsv::counts(&mut self.isp.registers);
-        let count = counts.full(stream.queue.len());
+        let count = counts.full(stream.queue.count());
         let Some((slot, stale_slots)) = stream.queue.take(count) else {
             self.wait_frame()?;
             return Ok(None);
@@ -292,7 +292,7 @@ impl<'a> Rig<'a> {
     fn wait_frame(&mut self) -> io::Result<()> {
         match self.isp.wait(camsv::FRAME_DONE, self.timeout_ms())? {
             true => Ok(()),
-            false => Err(io::Error::other(format!("no frame for {} ms", self.timeout_ms()))),
+            false => Err(io::Error::other(stream::to_no_frame_text(self.timeout_ms()))),
         }
     }
 

@@ -20,12 +20,12 @@ use crate::domain::uses;
 use crate::gfx::palette::{Roles, STANDARD};
 use crate::gfx::theme::Theme;
 use crate::hw::power::battery;
-use crate::hw::power::usage::Usage;
+use crate::hw::power::battery::usage::{self, Usage};
 use crate::logs::{self, Crashes, Logging, lines};
 use crate::openai::chat::request::Location;
 use crate::openai::key;
 use crate::openai::ledger::{self, Ledger};
-use crate::openai::models::Model;
+use crate::openai::models::{Model, interpreter};
 use crate::signal::device::{self, Device};
 use crate::storage::safe;
 use crate::wifi::known::Known;
@@ -58,11 +58,9 @@ fn text(name: &str) -> String {
 fn settings_round_trip() {
     let file = text("settings");
     let settings = Settings::parse(&file);
-    let colours = [("stage", 0), ("dial", 2), ("deck", 3), ("terminal", 15), ("companion", 14), ("rail", 2)];
-    assert_eq!(
-        (settings.brightness, settings.volume, settings.sounds, settings.has_robot, settings.offset),
-        (70, 40, 30, false, 120)
-    );
+    let colours =
+        [("stage", 0), ("dial", 2), ("deck", 3), ("terminal", 15), ("companion", 14), ("rail", 2), ("pads", 2)];
+    assert_eq!((settings.brightness, settings.volume, settings.sounds, settings.offset), (70, 40, 30, 120));
     assert_eq!((settings.logging, settings.theme), (Logging::Debug, Theme::Terminal));
     assert_eq!(settings.colours, colours.map(|colour| colour.1));
     assert_eq!((settings.signal_wake, settings.is_signal_aloud), (15, false));
@@ -71,12 +69,13 @@ fn settings_round_trip() {
     let (rings, kept) = ("alarm 1792222200\ntimer 1792189200\n", "entry clock 1792229400\nentry span 1792189200\n");
     assert_eq!(
         settings.to_text(),
-        std::format!("{}{tail}", file.replace(rings, "")),
-        "what the earlier firmware kept, but its alarm and timer, which are the bell's now, and behind it the settings it did not have, as a new device has them"
+        std::format!("{}{tail}", file.replace(rings, "").replace("robot off\n", "")),
+        "what the earlier firmware kept, but its alarm and timer, which are the bell's now, and its robot's switch, and behind it the settings it did not have, as a new device has them"
     );
     let (bell, is_moved) = Bell::read(None, &file);
     assert!(is_moved && bell.to_text() == kept, "the alarm by the clock it was set by, two hours ahead, and the timer");
-    assert_eq!(Settings::default().to_text(), std::format!("{}{tail}", text("settings_fresh")));
+    let fresh = text("settings_fresh").replace("robot on\n", "");
+    assert_eq!(Settings::default().to_text(), std::format!("{fresh}{tail}"));
     assert_eq!(
         Topics::read(None, &file),
         (Topics::default(), false),
@@ -183,7 +182,12 @@ fn notes_round_trip() {
         Turn { source: "Straight ahead.".into(), translation: String::new() },
         Turn { source: String::new(), translation: "Geradeaus.".into() },
     ];
-    assert_eq!(sheet::to_remarks_file(STEM, 130, &turns), text("notes/remarks.md"));
+    let remarks = text("notes/remarks.md").replace("`gpt-live-1`", &std::format!("`{}`", interpreter::MODEL));
+    assert_eq!(
+        sheet::to_remarks_file(STEM, 130, &turns),
+        remarks,
+        "the earlier firmware's file, by the model that hears now"
+    );
     let summary = text("notes/note_summary.md");
     assert_eq!(sheet::to_summary_file(Subject::Note(STEM, 75), GIST, Model::Luna), summary);
     assert_eq!(sheet::body(&summary), GIST.trim());
@@ -217,11 +221,11 @@ fn news_round_trip() {
 #[test]
 fn ledger_and_key_round_trip() {
     let file = text("openai/book");
-    let with_later: String = file.lines().map(|line| std::format!("{line} 0 0 0 0 0 0\n")).collect();
+    let with_later: String = file.lines().map(|line| std::format!("{line} 0 0 0 0 0 0 0 0\n")).collect();
     assert_eq!(
         Ledger::parse(&file).to_text(),
         with_later,
-        "what the earlier firmware kept, and behind each month the browser's two kinds and the bell's, which it did not have"
+        "what the earlier firmware kept, and behind each month the browser's two kinds, the bell's and the conversation's pictures, which it did not have"
     );
     assert_eq!(Ledger::parse(&with_later).to_text(), with_later);
     let file = text("openai/key");
@@ -281,11 +285,12 @@ fn safe_salt_stable() {
 
 #[test]
 fn file_paths_stable() {
+    use crate::base::file_names::numbered_file;
+    use crate::base::time::stamp::to_stamp;
     use crate::cell;
-    use crate::domain::{chat, flash, magic, news, router, settings};
-    use crate::hw::power::usage;
+    use crate::domain::{chat, flash, hue, magic, news, router, settings, signal};
     use crate::net::wireguard;
-    use crate::storage::{CHAT, CHAT_DAYS, CHAT_PRIVATE, CHAT_TALK, INTERFACE};
+    use crate::storage::{CHAT, CHAT_DAYS, CHAT_PRIVATE, CHAT_TALK, INTERFACE, OPENAI, PICTURE_EXTENSION};
     use crate::wifi::{self, known, places, station};
     let files = [
         (cell::DIRECTORY, cell::sim::FILE, ".r1metal/cell/sim"),
@@ -297,6 +302,7 @@ fn file_paths_stable() {
         (INTERFACE, flash::STAMP_FILE, ".r1metal/interface/flash"),
         (INTERFACE, bell::FILE, ".r1metal/interface/bell"),
         (INTERFACE, news::topics::FILE, ".r1metal/interface/rundowns"),
+        (INTERFACE, signal::spellings::FILE, ".r1metal/interface/spellings"),
         (battery::DIRECTORY, battery::FILE, ".r1metal/battery/gauge"),
         (battery::DIRECTORY, usage::FILE, ".r1metal/battery/usage"),
         (wifi::DIRECTORY, known::NETWORK_FILE, ".r1metal/wifi/networks"),
@@ -304,8 +310,8 @@ fn file_paths_stable() {
         (wifi::DIRECTORY, places::PLACE_FILE, ".r1metal/wifi/place"),
         (place::DIRECTORY, place::OFFSET_FILE, ".r1metal/clock/place"),
         (place::DIRECTORY, place::LOCATION_FILE, ".r1metal/clock/where"),
-        (key::DIRECTORY, key::FILE, ".r1metal/openai/key"),
-        (key::DIRECTORY, ledger::FILE, ".r1metal/openai/ledger"),
+        (OPENAI, key::FILE, ".r1metal/openai/key"),
+        (OPENAI, ledger::FILE, ".r1metal/openai/ledger"),
         (CHAT_PRIVATE, chat::STATE_FILE, ".r1metal/chat/state"),
         (CHAT_PRIVATE, chat::THREAD_FILE, ".r1metal/chat/thread"),
         (magic::DIRECTORY, &magic::to_waiting_name("20261009_193512"), ".r1metal/magic/20261009_193512.jpg"),
@@ -322,9 +328,11 @@ fn file_paths_stable() {
         (device::CONVERSATIONS, "", ".r1metal/signal/conversations/"),
         (uses::DIRECTORY, uses::FILE, ".r1metal/analytics/uses"),
         (router::DIRECTORY, wireguard::config::FILE, ".r1metal/router/tunnel"),
+        (hue::DIRECTORY, hue::FILE, ".r1metal/hue/bridge"),
         (CHAT, chat::CORE_FILE, "chat/core.md"),
         (CHAT, chat::KNOWLEDGE_FILE, "chat/knowledge.md"),
         (CHAT_TALK, &transcript::file_name("20261016"), "chat/talk/20261016.md"),
+        (CHAT_TALK, &numbered_file(&to_stamp(NOW), PICTURE_EXTENSION, 0), "chat/talk/20261016_140200.jpg"),
         (CHAT_DAYS, &transcript::file_name("20261016"), "chat/days/20261016.md"),
     ];
     for (directory, file, path) in files {

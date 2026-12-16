@@ -1,6 +1,7 @@
 //! The conversation list, the open conversation and the call log for the screens.
 
 use super::auto::unmarked;
+use crate::base::text::to_folded;
 use crate::signal::address::{Peer, ServiceId};
 use crate::signal::call::Kind;
 use crate::signal::conversation::Entry;
@@ -22,16 +23,16 @@ pub(crate) fn entry_words(entry: &Entry) -> &str {
 
 /// A contact a new message may go to, or a contact or a group a call may go to.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Contactable {
+pub struct Recipient {
     pub peer: Peer,
     pub name: String,
     // True where its conversation holds messages already.
     pub has_talked: bool,
 }
 
-impl core::fmt::Debug for Contactable {
+impl core::fmt::Debug for Recipient {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Contactable").field("has_talked", &self.has_talked).finish_non_exhaustive()
+        f.debug_struct("Recipient").field("has_talked", &self.has_talked).finish_non_exhaustive()
     }
 }
 
@@ -134,19 +135,26 @@ pub(super) fn to_conversation_view(device: &Device, peer: &Peer) -> Conversation
     }
 }
 
-fn to_contactables(device: &Device, listed: Vec<(Peer, String)>) -> Vec<Contactable> {
+fn to_recipients(device: &Device, listed: Vec<(Peer, String)>) -> Vec<Recipient> {
     let has_talked =
         |peer: &Peer| device.conversation(peer).is_some_and(|conversation| !conversation.entries.is_empty());
-    listed.into_iter().map(|(peer, name)| Contactable { has_talked: has_talked(&peer), peer, name }).collect()
+    listed.into_iter().map(|(peer, name)| Recipient { has_talked: has_talked(&peer), peer, name }).collect()
 }
 
-pub(super) fn to_contacts(device: &Device, now_ms: u64) -> Vec<Contactable> {
-    to_contactables(device, device.contactable(now_ms))
+pub(super) fn to_contacts(device: &Device, now_ms: u64) -> Vec<Recipient> {
+    to_recipients(device, device.contactable(now_ms))
 }
 
 // The contacts and groups a call may go to.
-pub(super) fn to_callees(device: &Device, now_ms: u64) -> Vec<Contactable> {
-    to_contactables(device, device.callable(now_ms))
+pub(super) fn to_callees(device: &Device, now_ms: u64) -> Vec<Recipient> {
+    to_recipients(device, device.callable(now_ms))
+}
+
+// The places among `listed` of those whose name holds `text`, whatever the case of its letters and their accents.
+pub(crate) fn search(listed: &[Recipient], text: &str) -> Vec<usize> {
+    let wanted = to_folded(text);
+    let holds = |recipient: &Recipient| to_folded(&recipient.name).contains(&wanted);
+    listed.iter().enumerate().filter(|(_, recipient)| holds(recipient)).map(|(at, _)| at).collect()
 }
 
 /// A call of the log as the screens show it: its conversation by the name the list gives it, its kind, whether the owner began it, how it stands, when, ms, and whether the owner has seen it.
@@ -212,8 +220,8 @@ mod tests {
             [("Alice".into(), true), ("boris".into(), false), ("Note to Self".into(), false)],
             "by name whatever its letters' case, each told whether its conversation holds messages"
         );
-        let contact = Contactable { peer: PEER_ALICE, name: "Alice".into(), has_talked: false };
-        assert_eq!(alloc::format!("{contact:?}"), "Contactable { has_talked: false, .. }");
+        let contact = Recipient { peer: PEER_ALICE, name: "Alice".into(), has_talked: false };
+        assert_eq!(alloc::format!("{contact:?}"), "Recipient { has_talked: false, .. }");
     }
 
     #[test]
@@ -328,7 +336,7 @@ mod tests {
 
     #[test]
     fn call_log_rows() {
-        use crate::signal::device::{Course, Note};
+        use crate::signal::command::{Course, Note};
         let crypto = Standin::default();
         let mut device = Device::unkeyed();
         device.add_named_contact(ALICE, "Alice", false);
@@ -373,6 +381,31 @@ mod tests {
             [(PEER_ALICE, "anna".into()), (climbing, "anna".into()), (boris, "Boris".into())],
             "the contacts a message may go to but Note to Self, and a group whose messages go to anyone, the owner's alone, by name"
         );
+    }
+
+    #[test]
+    fn callees_searched() {
+        let callee = |id: u8, name: &str| Recipient {
+            peer: Peer::Contact(ServiceId::Aci([id; 16])),
+            name: name.into(),
+            has_talked: false,
+        };
+        let listed = [
+            callee(1, "Anna"),
+            callee(2, "\u{C4}nnchen Wei\u{DF}"),
+            callee(3, "Boris"),
+            callee(4, "PAULA"),
+            callee(5, "\u{C9}mile"),
+            callee(6, "\u{410}\u{43D}\u{43D}\u{430}"),
+        ];
+        let found = |text: &str| search(&listed, text);
+        assert_eq!(found("pa"), [3], "whatever the case of its letters");
+        assert_eq!(found("ANN"), [0, 1], "and whatever their accents, \u{E4} as a");
+        assert_eq!([found("weiss"), found("emi"), found("\u{E9}MI")], [[1], [4], [4]], "on either side");
+        assert_eq!(found("\u{430}\u{43D}"), [5], "letters of any script by their case");
+        assert_eq!(found("ris"), [2], "anywhere in the name");
+        assert!(found("zoe").is_empty(), "none where no name holds it");
+        assert_eq!(found(""), [0, 1, 2, 3, 4, 5], "all where nothing is searched for");
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use super::{Address, Device, File, Peer, ServiceId};
 use crate::base::proto::Message;
 use crate::base::proto::Writer;
+use crate::base::time::{MILLIS_PER_SECOND, SECONDS_PER_DAY};
 use crate::signal::Crypto;
 use crate::signal::attachment::{Attachment, Enclosure, KEYS};
 use crate::signal::command::{Outbound, Outgoing};
@@ -11,8 +12,8 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-pub(super) const SENT_AGE: u64 = 24 * 60 * 60 * 1000;
-pub(super) const RESEND_AGE: u64 = 14 * 24 * 60 * 60 * 1000;
+pub(super) const SENT_AGE: u64 = SECONDS_PER_DAY * MILLIS_PER_SECOND;
+pub(super) const RESEND_AGE: u64 = 14 * SECONDS_PER_DAY * MILLIS_PER_SECOND;
 pub(super) const RETRY_LIMIT: u32 = 5;
 // As many counts are kept as deliveries are remembered, the one begun first going first.
 pub(super) const MAX_RETRY_COUNTS: usize = super::delivery::MAX_GUIDS;
@@ -606,7 +607,7 @@ impl Device {
 mod tests {
     use super::*;
     use crate::signal::attachment::{ATTACHMENTS, Finish, Job};
-    use crate::signal::content::Placeholder;
+    use crate::signal::placeholder::Placeholder;
     use crate::signal::tests::Standin;
 
     const PEER_ALICE: Peer = Peer::Contact(ServiceId::Aci([1; 16]));

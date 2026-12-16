@@ -42,7 +42,7 @@ impl Allocation {
     }
 
     // Appends the allocation, as libwebrtc writes it (rtp_video_layers_allocation_extension.cc, `Write`); false, appending nothing, for one libwebrtc holds invalid (`AllocationIsValid`).
-    pub(crate) fn write(&self, out: &mut Vec<u8>) -> bool {
+    pub(super) fn write(&self, out: &mut Vec<u8>) -> bool {
         let is_sorted = self.layers.is_sorted_by_key(|layer| (layer.stream, layer.spatial));
         let streams = self.layers.iter().map(|layer| layer.stream).max().unwrap_or(0) + 1;
         let is_valid = is_sorted

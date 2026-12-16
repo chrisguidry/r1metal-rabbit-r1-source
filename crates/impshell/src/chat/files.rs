@@ -100,9 +100,12 @@ pub(super) fn read_recall_days(data: &Data, today: &str) -> Vec<(String, String)
     recall.iter().filter_map(|day| recollection(data, day).map(|text| (day.clone(), text))).collect()
 }
 
-// Removes a day's words and recollection.
+// Removes a day's words, the pictures shown in it and its recollection.
 pub(super) fn forget_day(data: &Data, day: &str) -> io::Result<()> {
     let name = transcript::file_name(day);
+    for picture in data.names(CHAT_TALK, Listed::AllFiles)?.iter().filter(|name| transcript::is_picture_of(name, day)) {
+        data.remove(CHAT_TALK, picture)?;
+    }
     data.remove(CHAT_TALK, &name).and(data.remove(CHAT_DAYS, &name))
 }
 

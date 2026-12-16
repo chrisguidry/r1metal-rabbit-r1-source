@@ -1,4 +1,4 @@
-//! The Pokédex's source, PokéAPI: its languages, its queries and the checks of its answers.
+//! The Pokédex's source, PokéAPI: its queries, the languages they ask for and the checks of its answers.
 
 pub mod entry;
 pub mod names;
@@ -6,8 +6,9 @@ pub mod search;
 pub mod state;
 
 use crate::base::json::escape;
-use crate::codec::http::{CLOSE, IDENTITY, USER_AGENT};
+use crate::base::language::Language;
 use crate::gfx::png::{self, Png};
+use crate::net::fetch;
 use alloc::format;
 use alloc::string::String;
 use core::fmt;
@@ -16,68 +17,23 @@ use core::fmt;
 pub const ADDRESS: &str = "https://graphql.pokeapi.co/v1beta2";
 const JSON: &str = "application/json";
 /// The headers of a query.
-pub const QUERY_HEADERS: [(&str, &str); 5] = [
-    ("User-Agent", USER_AGENT),
-    ("Accept", JSON),
-    ("Accept-Encoding", IDENTITY),
-    ("Connection", CLOSE),
-    ("Content-Type", JSON),
-];
+pub const QUERY_HEADERS: [(&str, &str); 5] = {
+    let [agent, accept, encoding, connection] = fetch::headers(JSON);
+    [agent, accept, encoding, connection, ("Content-Type", JSON)]
+};
 /// The headers of an artwork's request.
-pub const HEADERS: [(&str, &str); 4] =
-    [("User-Agent", USER_AGENT), ("Accept", "*/*"), ("Accept-Encoding", IDENTITY), ("Connection", CLOSE)];
+pub const HEADERS: [(&str, &str); 4] = fetch::headers("*/*");
 const ARTWORK_MAX_PIXELS: usize = 1024;
 const NAMES_QUERY: &str = "query names($languages: [String!]!) { pokemonspeciesname(where: {language: {name: {_in: $languages}}}, order_by: {pokemon_species_id: asc}) { name pokemon_species_id } }";
 // Every list of names comes in the language asked and in English, which fills in where the language has none.
 const ENTRY_QUERY: &str = "query entry($id: Int!, $languages: [String!]!) { pokemonspecies(where: {id: {_eq: $id}}) { id pokemonspeciesnames(where: {language: {name: {_in: $languages}}}) { name genus language { name } } pokemonspeciesflavortexts(where: {language: {name: {_in: $languages}}}, order_by: {version_id: desc}) { flavor_text language { name } } evolutionchain { pokemonspecies(order_by: {order: asc}) { pokemonspeciesnames(where: {language: {name: {_in: $languages}}}) { name language { name } } } } pokemons(where: {is_default: {_eq: true}}) { height weight pokemontypes(order_by: {slot: asc}) { type { typenames(where: {language: {name: {_in: $languages}}}) { name language { name } } } } pokemonstats(order_by: {stat_id: asc}) { base_stat stat { statnames(where: {language: {name: {_in: $languages}}}) { name language { name } } } } pokemonabilities(order_by: {slot: asc}) { is_hidden ability { abilitynames(where: {language: {name: {_in: $languages}}}) { name language { name } } } } pokemonsprites { sprites(path: \"other.official-artwork.front_default\") } pokemonmoves(distinct_on: move_id) { move { movenames(where: {language: {name: {_in: $languages}}}) { name language { name } } } } } } }";
 const NO_NAMES: &str = "PokéAPI's answer names no Pokémon";
 
-/// A language the Pokédex is written in: of those the games are written in, the European Union's.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum Language {
-    #[default]
-    English,
-    German,
-    French,
-    Spanish,
-    Italian,
-}
-
-impl Language {
-    pub(super) const ALL: [Language; 5] =
-        [Language::English, Language::German, Language::French, Language::Spanish, Language::Italian];
-
-    // Its ISO 639-1 code, by which PokéAPI and the settings' file name it.
-    pub(super) const fn code(self) -> &'static str {
-        match self {
-            Language::English => "en",
-            Language::German => "de",
-            Language::French => "fr",
-            Language::Spanish => "es",
-            Language::Italian => "it",
-        }
-    }
-
-    pub(super) fn parse(word: &str) -> Option<Language> {
-        Language::ALL.into_iter().find(|language| language.code() == word)
-    }
-
-    const fn english_name(self) -> &'static str {
-        match self {
-            Language::English => "English",
-            Language::German => "German",
-            Language::French => "French",
-            Language::Spanish => "Spanish",
-            Language::Italian => "Italian",
-        }
-    }
-
-    // The languages a query asks for, this one first.
-    fn query_codes(self) -> String {
-        match self {
-            Language::English => format!("[\"{}\"]", self.code()),
-            _ => format!("[\"{}\",\"{}\"]", self.code(), Language::English.code()),
-        }
+// The languages a query asks for, `language` first.
+fn query_codes(language: Language) -> String {
+    match language {
+        Language::English => format!("[\"{}\"]", language.code()),
+        _ => format!("[\"{}\",\"{}\"]", language.code(), Language::English.code()),
     }
 }
 
@@ -88,7 +44,7 @@ pub fn prompt(language: Language) -> String {
 
 // The body of the query of every Pokémon's names in `language`, and in English.
 fn names_body(language: Language) -> String {
-    format!("{{\"query\":\"{}\",\"variables\":{{\"languages\":{}}}}}", escape(NAMES_QUERY), language.query_codes())
+    format!("{{\"query\":\"{}\",\"variables\":{{\"languages\":{}}}}}", escape(NAMES_QUERY), query_codes(language))
 }
 
 // The body of the query of the entry of the Pokémon of number `number` in `language`, English filling in what it lacks.
@@ -96,7 +52,7 @@ fn entry_body(number: u32, language: Language) -> String {
     format!(
         "{{\"query\":\"{}\",\"variables\":{{\"id\":{number},\"languages\":{}}}}}",
         escape(ENTRY_QUERY),
-        language.query_codes()
+        query_codes(language)
     )
 }
 
@@ -106,7 +62,7 @@ pub fn to_no_url_text(address: &str) -> String {
 }
 
 fn to_names_line(count: usize, language: Language) -> String {
-    format!("pokedex: PokéAPI gave {count} names of Pokémon in {}", language.query_codes())
+    format!("pokedex: PokéAPI gave {count} names of Pokémon in {}", query_codes(language))
 }
 
 fn to_no_entry_text(number: u32) -> String {
@@ -138,8 +94,6 @@ impl fmt::Display for ArtworkFault {
         }
     }
 }
-
-impl core::error::Error for ArtworkFault {}
 
 /// Reads an artwork's file, refusing one too large before its image data is inflated.
 pub fn read_artwork(file: &[u8]) -> Result<Png, ArtworkFault> {
@@ -180,20 +134,21 @@ mod tests {
             QUERY_HEADERS.map(|(name, _)| name),
             ["User-Agent", "Accept", "Accept-Encoding", "Connection", "Content-Type"]
         );
-        assert_eq!((QUERY_HEADERS[2].1, QUERY_HEADERS[4].1), ("identity", "application/json"));
-        assert_eq!(HEADERS.map(|(name, _)| name), ["User-Agent", "Accept", "Accept-Encoding", "Connection"]);
-        assert_eq!((HEADERS[0].1, HEADERS[2].1, HEADERS[3].1), (USER_AGENT, "identity", "close"));
+        assert_eq!((QUERY_HEADERS[1].1, QUERY_HEADERS[4].1), (JSON, JSON));
     }
 
     #[test]
-    fn languages_by_code() {
-        assert_eq!(Language::ALL.map(Language::code), ["en", "de", "fr", "es", "it"]);
-        assert!(Language::ALL.into_iter().all(|language| Language::parse(language.code()) == Some(language)));
-        assert_eq!(
-            (Language::parse("nl"), Language::parse("DE"), Language::default()),
-            (None, None, Language::English)
-        );
+    fn prompt_names_the_language() {
         assert_eq!(prompt(Language::French), "The name of a Pokémon, as the Pokédex writes it in French.");
+    }
+
+    #[test]
+    fn query_languages() {
+        assert_eq!(
+            [Language::English, Language::Italian].map(query_codes),
+            [r#"["en"]"#, r#"["it","en"]"#],
+            "a query asks for the language and for English, which fills in what it lacks"
+        );
     }
 
     #[test]

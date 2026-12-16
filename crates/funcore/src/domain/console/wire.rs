@@ -52,10 +52,22 @@ impl Reply {
 }
 
 /// A line of the host's as it is taken off the port: a command's, or the place of one dropped for its length, which is answered in its turn.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Line {
     Command(String),
     TooLong,
+}
+
+// A line may hand over a key, a PIN, a passphrase or a tunnel's config: its verb alone is told.
+impl core::fmt::Debug for Line {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Line::Command(line) => {
+                f.debug_tuple("Command").field(&line.split_once(' ').map_or(line.as_str(), |(verb, _)| verb)).finish()
+            }
+            Line::TooLong => f.write_str("TooLong"),
+        }
+    }
 }
 
 impl From<&str> for Line {
@@ -178,6 +190,16 @@ mod tests {
         longest.push(b'\n');
         let taken = take_lines(&mut longest, &mut is_dropping);
         assert!(matches!(&taken[..], [Line::Command(_)]), "a line as long as the most is taken");
+    }
+
+    #[test]
+    fn verb_alone_told() {
+        assert_eq!(
+            [format!("{:?}", Line::from("key sk-proj-Fake0Key_-9")), format!("{:?}", Line::from("ping"))],
+            ["Command(\"key\")", "Command(\"ping\")"],
+            "a line tells its verb, never what it hands over"
+        );
+        assert_eq!(format!("{:?}", Line::TooLong), "TooLong");
     }
 
     #[test]

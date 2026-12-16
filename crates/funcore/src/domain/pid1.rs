@@ -1,7 +1,7 @@
 //! What process 1 decides: when it starts an app that ended again, and whether it restarts a device the bootloader started to charge.
 
 use crate::base::bytes::le32;
-use crate::domain::device::cmdline_value;
+use crate::base::text::cmdline_value;
 use alloc::format;
 use alloc::string::String;
 use core::time::Duration;

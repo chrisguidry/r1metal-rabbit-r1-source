@@ -413,23 +413,23 @@ impl Nat {
 
     // Takes a packet the host sent, on the path its packets take.
     pub(crate) fn take_host(&mut self, path: Path, packet: &[u8], now: Duration) -> Vec<Emit> {
-        self.send(Inside::Host, path, read(packet), now)
+        self.send(Inside::Host, path, read(packet.to_vec()), now)
     }
 
     // Takes a packet the device's own stack sent: what it sends the host is its relay's answer, all else leaves over the modem's connection.
     pub(crate) fn take_own(&mut self, packet: &[u8], now: Duration) -> Vec<Emit> {
-        let read = read(packet);
+        let read = read(packet.to_vec());
         let is_answer = read.as_ref().is_some_and(|(_, parsed)| parsed.target.0 == self.host);
         if is_answer { self.take(Way::Relay, read, now) } else { self.send(Inside::Own, Path::Lte, read, now) }
     }
 
-    // Takes a packet that came over the modem's connection.
-    pub(crate) fn take_lte(&mut self, packet: &[u8], now: Duration) -> Vec<Emit> {
+    // Takes a packet that came over the modem's connection, which is rewritten where it lies.
+    pub(crate) fn take_lte(&mut self, packet: Vec<u8>, now: Duration) -> Vec<Emit> {
         self.take(Way::Lte, read(packet), now)
     }
 
-    // Takes a packet that came out of the tunnel.
-    pub(crate) fn take_tunnel(&mut self, packet: &[u8], now: Duration) -> Vec<Emit> {
+    // Takes a packet that came out of the tunnel, which is rewritten where it lies.
+    pub(crate) fn take_tunnel(&mut self, packet: Vec<u8>, now: Duration) -> Vec<Emit> {
         self.take(Way::Tunnel, read(packet), now)
     }
 }
@@ -437,9 +437,11 @@ impl Nat {
 // A packet cut to its own length, and what the translation reads of it.
 type Read = (Vec<u8>, Parsed);
 
-fn read(packet: &[u8]) -> Option<Read> {
-    let packet = to_whole_ipv4(packet)?;
-    Some((packet.to_vec(), rewrite::parse(packet)?))
+fn read(mut packet: Vec<u8>) -> Option<Read> {
+    let length = to_whole_ipv4(&packet)?.len();
+    packet.truncate(length);
+    let parsed = rewrite::parse(&packet)?;
+    Some((packet, parsed))
 }
 
 #[cfg(test)]

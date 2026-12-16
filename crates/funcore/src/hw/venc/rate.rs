@@ -1,6 +1,6 @@
 //! Rate control for the hardware encoder: the next quantiser, from the sizes of the frames before.
 
-use crate::hw::venc::COARSEST;
+use super::COARSEST;
 
 const START: u32 = 30;
 const FINEST: u32 = 18;

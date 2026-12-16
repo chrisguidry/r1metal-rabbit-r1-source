@@ -212,8 +212,8 @@ impl Stats {
 pub const LOOK: &str = "for the robot";
 
 /// What the log names a burst's photo by: its name, or `LOOK` where it is the robot's alone.
-pub fn to_log_name(photo: Option<&Taken>) -> &str {
-    photo.map_or(LOOK, |taken| taken.name.as_str())
+pub fn to_log_name(photo: Option<&Photo>) -> &str {
+    photo.map_or(LOOK, |photo| photo.name.as_str())
 }
 
 /// The log text of what became of a photo for the robot.
@@ -233,7 +233,7 @@ pub fn to_taken_lines(name: &str, still: &Still, quarters: u8, captured: Duratio
 }
 
 /// A photo developed, as the log reports it.
-pub struct Developed<'a> {
+pub struct Print<'a> {
     pub name: &'a str,
     pub length: usize,
     /// Which frame the others were laid on.
@@ -244,10 +244,10 @@ pub struct Developed<'a> {
     pub times: [Duration; 5],
 }
 
-impl Developed<'_> {
+impl Print<'_> {
     /// Its log line; `fate` tells what became of it.
     pub fn to_log_line(&self, fate: &str) -> String {
-        let Developed { name, length, reference, noise: (per_code, floor), times } = self;
+        let Print { name, length, reference, noise: (per_code, floor), times } = self;
         let [begun, merged, developed, sharpened, encoded] = *times;
         format!(
             "camera: photo {name}, {length} bytes: begun after {} ms, merged on frame {reference} in {} ms (noise {per_code:.3} per code and {floor:.1}), developed in {} ms, sharpened in {} ms, encoded in {} ms, {fate}",
@@ -280,7 +280,7 @@ pub struct Job<B> {
     pub still: Still,
     pub turn: Turn,
     /// The photo it becomes; none for a photo for the robot.
-    pub photo: Option<Taken>,
+    pub photo: Option<Photo>,
     /// When it was clicked, on the monotonic clock.
     pub clicked_ns: u64,
     session: u32,
@@ -288,7 +288,7 @@ pub struct Job<B> {
 
 /// A photo taken for the roll: its name, and how its review shows its pictures.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Taken {
+pub struct Photo {
     pub name: String,
     pub sight: Sight,
 }
@@ -310,7 +310,7 @@ impl Sight {
 }
 
 impl<B> Job<B> {
-    pub const fn new(burst: B, still: Still, turn: Turn, photo: Option<Taken>, clicked_ns: u64) -> Job<B> {
+    pub const fn new(burst: B, still: Still, turn: Turn, photo: Option<Photo>, clicked_ns: u64) -> Job<B> {
         Job { burst, still, turn, photo, clicked_ns, session: 0 }
     }
 
@@ -440,15 +440,15 @@ impl<B> Darkroom<B> {
         Some(burst)
     }
 
-    // True where a photo of that name waits or is being developed.
-    fn holds(&self, photo: &str) -> bool {
-        let is_waiting = self.waiting.iter().any(|job| job.photo.as_ref().is_some_and(|taken| taken.name == photo));
-        is_waiting || self.developing.as_ref().is_some_and(|name| name.as_deref() == Some(photo))
+    // The names of the photos whose bursts wait or are being developed.
+    fn held_names(&self) -> Vec<String> {
+        let waiting = self.waiting.iter().filter_map(|job| job.photo.as_ref()).map(|photo| photo.name.clone());
+        waiting.chain(self.developing.clone().flatten()).collect()
     }
 
-    /// The names photos have taken, over the names of the pictures' files.
-    pub const fn names<N: Names>(&self, files: N) -> PhotoNames<'_, B, N> {
-        PhotoNames { darkroom: self, files }
+    /// The names photos have taken, over the names of the pictures' files; it holds nothing of the darkroom, so the files are asked without it.
+    pub fn names<N: Names>(&self, files: N) -> PhotoNames<N> {
+        PhotoNames { held: self.held_names(), files }
     }
 
     // True while a burst taken for the robot alone waits or is developed.
@@ -463,18 +463,18 @@ impl<B> Darkroom<B> {
     }
 }
 
-/// The names photos have taken: a photo's is taken while its burst waits or is developed, or while its file holds it.
-pub struct PhotoNames<'a, B, N> {
-    darkroom: &'a Darkroom<B>,
+/// The names photos have taken: a photo's is taken while its burst waited or was developed as the names were asked for, or while its file holds it.
+pub struct PhotoNames<N> {
+    held: Vec<String>,
     files: N,
 }
 
-impl<B, N: Names> Names for PhotoNames<'_, B, N> {
+impl<N: Names> Names for PhotoNames<N> {
     type Error = N::Error;
 
     fn has(&mut self, photo: &str) -> Result<bool, N::Error> {
         let file = magic::to_name(photo, Variant::Original, PICTURE_EXTENSION);
-        Ok(self.darkroom.holds(photo) || self.files.has(&file)?)
+        Ok(self.held.iter().any(|held| held == photo) || self.files.has(&file)?)
     }
 }
 
@@ -641,8 +641,14 @@ impl<B> State<B> {
         self.request.set(viewfinder)
     }
 
+    /// Sets whether a recording holds the codec block, from before its encoder takes it until it has ended.
     pub const fn set_recording(&mut self, is_recording: bool) {
         self.is_recording = is_recording;
+    }
+
+    /// True while the darkroom may begin an encode: no recording holds the codec block, behind which the kernel has an encode wait and, the recording a long one, refuses it.
+    pub const fn may_encode(&self) -> bool {
+        !self.is_recording
     }
 
     /// Sets whether the photo just taken shows in the stream's place; true where that changed.
@@ -813,11 +819,10 @@ pub struct Scan {
 }
 
 impl Scan {
-    /// Copies a picture in where the scanner waits for one; true where it does.
-    pub fn offer(&mut self, picture: &[u32], side: usize, format: PixelFormat) -> bool {
+    /// Swaps a picture in where the scanner waits for one, `picture` then holding the old one to write over; true where it does.
+    pub fn offer(&mut self, picture: &mut Vec<u32>, side: usize, format: PixelFormat) -> bool {
         if self.is_waiting {
-            self.picture.clear();
-            self.picture.extend_from_slice(picture);
+            core::mem::swap(&mut self.picture, picture);
             (self.shape, self.is_waiting, self.is_holding) = (Some((side, format)), false, true);
             return true;
         }
@@ -1045,6 +1050,19 @@ mod tests {
     }
 
     #[test]
+    fn no_encode_beside_recording() {
+        let mut state = State::<u32>::default();
+        assert!(state.may_encode(), "no recording: the darkroom's encodes go");
+        state.set_recording(true);
+        assert!(
+            !state.may_encode() && state.take_report(None, &mut Vec::new()).is_recording,
+            "a recording holds the codec block, and none begins"
+        );
+        state.set_recording(false);
+        assert!(state.may_encode(), "until it has ended");
+    }
+
+    #[test]
     fn stream_by_kind() {
         const VIDEO: Viewfinder = Viewfinder { kind: Kind::Video, size: (305, 543), ..REAR };
         assert!(
@@ -1089,7 +1107,7 @@ mod tests {
         let mut darkroom: Darkroom<u32> = Darkroom::default();
         let sight = Sight::new(480, Facing::Rear, FORMAT);
         let turn = Turn { quarters: 1, is_mirrored: false };
-        darkroom.put(Job::new(7, Auto::live().still(), turn, Some(Taken { name: "waits".into(), sight }), 0));
+        darkroom.put(Job::new(7, Auto::live().still(), turn, Some(Photo { name: "waits".into(), sight }), 0));
         let mut files = Files(alloc::vec!["kept_original.jpg"], Vec::new());
         let mut names = darkroom.names(&mut files);
         assert_eq!(
@@ -1138,7 +1156,7 @@ mod tests {
             "{taken}"
         );
         assert!(light.starts_with("camera: photo p, ") && light.contains(", matrix "), "{light}");
-        let developed = Developed {
+        let print = Print {
             name: "p",
             length: 9,
             reference: 1,
@@ -1146,7 +1164,7 @@ mod tests {
             times: [ms(300), ms(900), ms(1300), ms(1350), ms(1360)],
         };
         assert_eq!(
-            developed.to_log_line(&to_saved_text(ms(4), &to_handed_text(5, ms(2)))),
+            print.to_log_line(&to_saved_text(ms(4), &to_handed_text(5, ms(2)))),
             "camera: photo p, 9 bytes: begun after 300 ms, merged on frame 1 in 600 ms (noise 0.500 per code and 2.2), developed in 400 ms, sharpened in 50 ms, encoded in 10 ms, saved in 4 ms, handed to the pixel cam as 5 bytes in 2 ms"
         );
         assert_eq!(to_unhanded_text("full"), "not handed to the pixel cam: full");
@@ -1154,14 +1172,14 @@ mod tests {
             to_redraw_line("p", &to_handed_text(5, ms(2))),
             "camera: photo p, for a redraw: handed to the pixel cam as 5 bytes in 2 ms"
         );
-        let look = Developed { name: LOOK, ..developed };
+        let look = Print { name: LOOK, ..print };
         assert!(
             look.to_log_line(LOOKED_TEXT).starts_with("camera: photo for the robot, 9 bytes: ")
                 && look.to_log_line(LOOKED_TEXT).ends_with(", encoded in 10 ms, handed to the robot"),
             "a photo for the robot is saved nowhere"
         );
-        let taken = Taken { name: "p".into(), sight: Sight::new(480, Facing::Rear, PixelFormat::XRGB8888) };
-        assert_eq!((to_log_name(Some(&taken)), to_log_name(None)), ("p", LOOK));
+        let photo = Photo { name: "p".into(), sight: Sight::new(480, Facing::Rear, PixelFormat::XRGB8888) };
+        assert_eq!((to_log_name(Some(&photo)), to_log_name(None)), ("p", LOOK));
     }
 
     #[test]
@@ -1226,9 +1244,9 @@ mod tests {
         let still = Auto::live().still();
         let turn = Turn { quarters: 1, is_mirrored: false };
         let sight = Sight::new(480, Facing::Rear, PixelFormat::XRGB8888);
-        darkroom.put(Job::new(7, still, turn, Some(Taken { name: "a".into(), sight }), 0));
+        darkroom.put(Job::new(7, still, turn, Some(Photo { name: "a".into(), sight }), 0));
         darkroom.put(Job::new(8, still, turn, None, 0));
-        assert!(darkroom.holds("a") && !darkroom.holds("b") && !darkroom.is_idle());
+        assert!(darkroom.held_names() == ["a"] && !darkroom.is_idle(), "the robot's burst holds no name");
         darkroom.want_art("z".into(), sight);
         darkroom.want_copy("c".into());
         assert!(
@@ -1240,10 +1258,13 @@ mod tests {
             "then a redraw's copy, which is quick too"
         );
         let Some(Work::Develop(job)) = darkroom.take_work() else { panic!("a burst to develop") };
-        assert!((job.burst, job.session()) == (7, 0) && darkroom.holds("a"), "taken, and its name is still held");
+        assert!(
+            (job.burst, job.session()) == (7, 0) && darkroom.held_names() == ["a"],
+            "taken, and its name is still held"
+        );
         assert_eq!(darkroom.give_back(job.burst, job.session()), None, "the same session's buffer is kept");
         assert!(
-            !darkroom.holds("a") && matches!(darkroom.supply(2), Some(Supply::Spare(7))),
+            darkroom.held_names().is_empty() && matches!(darkroom.supply(2), Some(Supply::Spare(7))),
             "and serves the next burst"
         );
         darkroom.keep(7);
@@ -1303,11 +1324,16 @@ mod tests {
         let mut state = State::<u32>::default();
         let mut picture = Vec::new();
         assert!(state.next_scan(&mut picture).is_none() && !state.scan.is_waiting(), "no viewfinder scans");
-        assert!(!state.scan.offer(&[1; 4], 2, PixelFormat::XRGB8888), "nothing is handed over before it waits");
+        let mut offered = alloc::vec![1; 4];
+        assert!(
+            !state.scan.offer(&mut offered, 2, PixelFormat::XRGB8888) && offered == [1; 4],
+            "nothing is handed over before it waits"
+        );
         state.set_wanted(Some(SCANS));
         assert!(state.next_scan(&mut picture).is_none() && state.scan.is_waiting(), "it waits for a picture");
-        assert!(state.scan.offer(&[1; 4], 2, PixelFormat::XRGB8888) && !state.scan.is_waiting());
-        assert!(!state.scan.offer(&[2; 4], 2, PixelFormat::XRGB8888), "one at a time");
+        assert!(state.scan.offer(&mut offered, 2, PixelFormat::XRGB8888) && !state.scan.is_waiting());
+        assert!(offered.is_empty(), "swapped for the picture the slot held, to write over");
+        assert!(!state.scan.offer(&mut alloc::vec![2; 4], 2, PixelFormat::XRGB8888), "one at a time");
         assert_eq!(state.next_scan(&mut picture), Some(ScanStep::Read(2, PixelFormat::XRGB8888)));
         assert_eq!(picture, [1; 4]);
         state.set_wanted(None);
@@ -1315,7 +1341,7 @@ mod tests {
         assert!(state.next_scan(&mut picture).is_none(), "once");
         state.set_wanted(Some(SCANS));
         state.next_scan(&mut picture);
-        state.scan.offer(&[3; 4], 2, PixelFormat::XRGB8888);
+        state.scan.offer(&mut alloc::vec![3; 4], 2, PixelFormat::XRGB8888);
         state.set_wanted(None);
         assert!(
             state.next_scan(&mut picture) == Some(ScanStep::Rest) && !state.scan.has_picture(),
@@ -1379,8 +1405,8 @@ mod tests {
         let mut state = State::<u32>::default();
         state.request.set(Some(REAR));
         let (still, turn) = (Auto::live().still(), Turn { quarters: 1, is_mirrored: false });
-        let taken = Taken { name: "saved".into(), sight: Sight::new(480, Facing::Rear, FORMAT) };
-        state.darkroom.put(Job::new(6, still, turn, Some(taken), 0));
+        let photo = Photo { name: "saved".into(), sight: Sight::new(480, Facing::Rear, FORMAT) };
+        state.darkroom.put(Job::new(6, still, turn, Some(photo), 0));
         assert_eq!(state.after_rest(REAR), Some(View::Show), "a photo for the roll rests nothing by itself");
         state.darkroom.put(Job::new(7, still, turn, None, 0));
         assert_eq!(

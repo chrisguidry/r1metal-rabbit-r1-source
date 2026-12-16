@@ -8,8 +8,8 @@ mod timing;
 
 use super::level::Leveller;
 use super::pace::{FULL_PACE_LAG, Follower, MAX_PACE_CHANGE};
-use super::to_span;
-use crate::codec::opus::{self, Decoder};
+use crate::base::time::span_of;
+use crate::codec::opus::{Decoder, RATE};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -17,7 +17,6 @@ use core::time::Duration;
 use reader::{Reader, Rooms};
 use timing::{MOST_SPREAD, Timing};
 
-const RATE: u32 = opus::RATE;
 // RingRTC's most packets held, 50 (peer_connection_factory.rs, `max_packets`).
 const MOST_PACKETS: usize = 50;
 // The most bytes a packet holds: 120 ms at Opus's highest rate of 510 kbit/s (RFC 6716, 1 and 3.2.5).
@@ -155,7 +154,7 @@ impl Stream {
         self.plan = Some(plan);
         if let Some(floor) = floor {
             let delay = plan - self.reader.pending() as f64 - floor - lead as f64;
-            self.reader.stats.delay = to_span(delay.max(0.0) as u64, RATE);
+            self.reader.stats.delay = span_of(delay.max(0.0) as u64, RATE);
         }
     }
 

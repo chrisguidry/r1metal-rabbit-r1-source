@@ -211,6 +211,14 @@ impl Grid {
         self
     }
 
+    // Pins a place first on every page that takes none of the room of the places after it, for what is drawn elsewhere.
+    pub(super) fn with_place_apart(mut self) -> Grid {
+        let columns = self.bands.first().map_or(1, |band| band.columns);
+        self.bands.insert(0, Band { items: 1, columns, height: 0.0, caption: 0.0 });
+        self.area[1] -= self.gap;
+        self.with_pins()
+    }
+
     const fn width(&self) -> f32 {
         self.area[2] - self.area[0]
     }

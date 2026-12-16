@@ -2,14 +2,14 @@ use super::agent::{
     Agent, Base, Check, Far, MOST_CANDIDATES, MOST_CHECKS, MOST_PAIRS, MOST_SIDES, Pair, Purpose, Side, Status, Via,
 };
 use super::candidate::{
-    Candidate, Direction, Kind, PRIORITIES, foundation, is_ice_char, local_preference, priority, tcp_preference,
-    type_preference,
+    Candidate, Direction, IPV4_PREFERENCE, IPV6_PREFERENCE, Kind, PRIORITIES, foundation, is_ice_char,
+    local_preference, priority, tcp_preference, type_preference,
 };
-use super::gather::{IPV4_PREFERENCE, IPV6_PREFERENCE, KEEPALIVE};
+use super::gather::KEEPALIVE;
 use super::{Path, Role, Socket, State, Step, to_path_line};
 use crate::net::stun::{
-    Attribute, BAD_REQUEST, BINDING, Class, Crypto, Integrity, Message, ROLE_CONFLICT, RTO, STREAM_WAIT, TRANSMISSIONS,
-    Transport, UNAUTHENTICATED, UNKNOWN_ATTRIBUTE, Writer, new_transaction, resend_at,
+    Attribute, BAD_REQUEST, BINDING, Class, Crypto, Due, Integrity, Message, ROLE_CONFLICT, RTO, Timer, Transport,
+    UNAUTHENTICATED, UNKNOWN_ATTRIBUTE, Writer, new_transaction,
 };
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -68,6 +68,7 @@ impl Agent {
 
     // Takes a far side's user fragment and password, once: no side restarts. The checks that named its fragment before become its own.
     pub(crate) fn far_credentials(&mut self, side: u32, ufrag: &str, pwd: &str) {
+        self.is_stirred = true;
         if !is_credential(ufrag, UFRAG_LEAST) || !is_credential(pwd, PWD_LEAST) {
             return;
         }
@@ -110,6 +111,7 @@ impl Agent {
 
     // Takes a candidate's attribute line from a far side, at any time.
     pub(crate) fn far_candidate(&mut self, side: u32, line: &str) {
+        self.is_stirred = true;
         let Some(candidate) = Candidate::parse(line) else { return };
         if candidate.direction.is_some_and(|way| way != Direction::Passive) {
             return;
@@ -124,6 +126,7 @@ impl Agent {
 
     // Takes an address of a server, Signal's calling server, as a host candidate of a far side: under TLS checked by `name`.
     pub(crate) fn far_server(&mut self, side: u32, address: SocketAddr, transport: Transport, name: Option<&str>) {
+        self.is_stirred = true;
         let family = if address.is_ipv6() { IPV6_PREFERENCE } else { IPV4_PREFERENCE };
         let preference = if transport == Transport::Udp { family } else { tcp_preference(false, family) };
         let candidate = Candidate {
@@ -142,6 +145,7 @@ impl Agent {
 
     // Lets a candidate of a far side go, by its address.
     pub(crate) fn drop_far(&mut self, side: u32, address: SocketAddr) {
+        self.is_stirred = true;
         let Some(id) = self.sides.iter().find(|entry| entry.number == Some(side)).map(|entry| entry.id) else {
             return;
         };
@@ -150,6 +154,7 @@ impl Agent {
 
     // Lets a far side go with all that is its own: its pairs and their streams closed, its peers no longer wanted at the relays, its checks unanswered, and nothing told of it after.
     pub(crate) fn drop_side(&mut self, side: u32) {
+        self.is_stirred = true;
         let Some(at) = self.sides.iter().position(|entry| entry.number == Some(side)) else { return };
         let entry = self.sides.remove(at);
         if let Some(ufrag) = entry.ufrag {
@@ -357,6 +362,7 @@ impl Agent {
                     far: address,
                     frames: crate::net::stun::Frames::new(crate::net::stun::Framing::Prefixed),
                     is_open: false,
+                    open_by: None,
                 });
                 self.steps.push_back(Step::Connect { socket, local: ip, far: address, name });
                 socket
@@ -413,16 +419,15 @@ impl Agent {
         }
         writer.seal(crypto, Integrity::Sha1(far_pwd.as_bytes()));
         let bytes = writer.finish(true);
+        // A check over a stream, and a check of consent, are sent once.
+        let is_once = matches!(via, Via::Stream(_)) || is_consent;
         self.track(Check {
             transaction,
             purpose: if is_consent { Purpose::Consent(id) } else { Purpose::Pair(id) },
             bytes: bytes.clone(),
             via,
             to,
-            first: now,
-            next: now,
-            sent: 1,
-            rto: self.rto(),
+            timer: Timer::new(now, self.rto(), is_once),
             priority: reflexive,
             role: self.role,
             is_nominating,
@@ -438,7 +443,7 @@ impl Agent {
     }
 
     // Keeps a transaction to answer, making room in a full table of the oldest cancelled one or of a check of consent.
-    fn track(&mut self, mut check: Check) {
+    fn track(&mut self, check: Check) {
         if self.checks.len() >= MOST_CHECKS {
             let spare =
                 self.checks.iter().position(|check| check.is_cancelled || matches!(check.purpose, Purpose::Consent(_)));
@@ -447,9 +452,6 @@ impl Agent {
                 None => return,
             }
         }
-        // A transaction over a stream, and a check of consent, are sent once and wait out the stream's time.
-        let is_once = matches!(check.via, Via::Stream(_)) || matches!(check.purpose, Purpose::Consent(_));
-        check.next = check.first + if is_once { STREAM_WAIT } else { check.rto };
         self.checks.push(check);
     }
 
@@ -578,7 +580,7 @@ impl Agent {
             if status == Status::Progress {
                 for check in self.checks.iter_mut().filter(|check| check.purpose == Purpose::Pair(id)) {
                     check.is_cancelled = true;
-                    check.next = check.first + STREAM_WAIT;
+                    check.timer.stop();
                 }
             }
             if let Some(entry) = self.side_mut(side)
@@ -808,8 +810,8 @@ impl Agent {
         }
     }
 
-    /// Sends a datagram of media to a far side over its selected pair while it has consent; nothing goes otherwise.
-    pub fn send(&mut self, crypto: &impl Crypto, side: u32, packet: Vec<u8>, now: Duration) {
+    // Sends a datagram of media to a far side over its selected pair while it has consent; nothing goes otherwise.
+    pub(crate) fn send(&mut self, crypto: &impl Crypto, side: u32, packet: Vec<u8>, now: Duration) {
         let selected = self.sides.iter().find(|entry| entry.number == Some(side)).and_then(|entry| entry.selected);
         let Some(pair) = selected.and_then(|id| self.pair(id)) else { return };
         if self.is_closed || pair.consent.is_none_or(|consent| now >= consent + CONSENT) {
@@ -830,8 +832,9 @@ impl Agent {
         numbered.peek().is_none() || numbered.any(|side| side.selected.is_none())
     }
 
-    // Does what is due at `now`: the relays' upkeep, retransmissions and timeouts, consent, keepalives of reflexive bindings, nomination, the next paced transaction, and failure.
+    // Does what is due at `now`: the end of what did not open, the relays' upkeep, retransmissions and timeouts, consent, keepalives of reflexive bindings, nomination, the next paced transaction, and failure.
     pub(super) fn tick(&mut self, crypto: &impl Crypto, now: Duration) {
+        self.keep_opening(now);
         self.keep_relays(crypto, now);
         self.retransmit(crypto, now);
         self.keep_consent(crypto, now);
@@ -851,6 +854,8 @@ impl Agent {
             self.paced = now + TA;
         }
         self.judge(now);
+        // A pass that had something done passes again once that is done, as what it changed may ask for more.
+        (self.is_stirred, self.due) = (!self.steps.is_empty(), self.due_at(now));
     }
 
     // The relays' timers, the permissions the pairs of all far sides want (RFC 8445, 7.2.1), and a channel for each pair a side selected through it (RFC 8445, 12.1).
@@ -920,25 +925,21 @@ impl Agent {
         let mut at = 0;
         while at < self.checks.len() {
             let check = &mut self.checks[at];
-            let is_resent = !check.is_cancelled
-                && !matches!(check.via, Via::Stream(_))
-                && !matches!(check.purpose, Purpose::Consent(_))
-                && check.sent < TRANSMISSIONS;
-            if now < check.next {
-                at += 1;
-            } else if is_resent {
-                check.sent += 1;
-                check.next = check.first + resend_at(check.rto, check.sent);
-                let (via, to, bytes) = (check.via, check.to, check.bytes.clone());
-                self.emit(crypto, via, to, bytes, now);
-                at += 1;
-            } else {
-                let check = self.checks.remove(at);
-                // A nomination that times out leaves its pair failed (RFC 8445, 7.2.5.3.4).
-                if let (Purpose::Pair(id), false) = (check.purpose, check.is_cancelled)
-                    && (check.is_nominating || self.pair(id).is_some_and(|pair| pair.status == Status::Progress))
-                {
-                    self.fail_pair(id);
+            match check.timer.take(now) {
+                Due::Wait => at += 1,
+                Due::Resend => {
+                    let (via, to, bytes) = (check.via, check.to, check.bytes.clone());
+                    self.emit(crypto, via, to, bytes, now);
+                    at += 1;
+                }
+                Due::End => {
+                    let check = self.checks.remove(at);
+                    // A nomination that times out leaves its pair failed (RFC 8445, 7.2.5.3.4).
+                    if let (Purpose::Pair(id), false) = (check.purpose, check.is_cancelled)
+                        && (check.is_nominating || self.pair(id).is_some_and(|pair| pair.status == Status::Progress))
+                    {
+                        self.fail_pair(id);
+                    }
                 }
             }
         }
@@ -1121,11 +1122,8 @@ impl Agent {
             bytes: bytes.clone(),
             via: Via::Udp(socket),
             to: server,
-            first: now,
-            next: now,
-            sent: 1,
             // RFC 8445, 14.3, while gathering.
-            rto: RTO.max(TA * candidates as u32),
+            timer: Timer::new(now, RTO.max(TA * candidates as u32), false),
             priority: 0,
             role: self.role,
             is_nominating: false,
@@ -1167,8 +1165,16 @@ impl Agent {
         if self.is_closed {
             return None;
         }
+        if self.is_stirred {
+            return Some(Duration::ZERO);
+        }
+        self.due.map(|due| due.saturating_sub(now))
+    }
+
+    // When something is next due after a pass at `now`; none while nothing is.
+    fn due_at(&self, now: Duration) -> Option<Duration> {
         let pacing = self.has_paced_work().then_some(self.paced);
-        let checks = self.checks.iter().map(|check| check.next);
+        let checks = self.checks.iter().map(|check| check.timer.next);
         let relays = self
             .relays
             .iter()
@@ -1188,8 +1194,12 @@ impl Agent {
             .filter_map(|side| side.first_valid.map(|first| first + NOMINATION_WAIT))
             .filter(|due| *due > now);
         let failure = self.sides.iter().filter_map(|side| side.idle_since.map(|idle| idle + FAIL_WAIT));
+        let streams = self.streams.iter().filter(|stream| !stream.is_open).filter_map(|stream| stream.open_by);
+        let sockets = self.relays.iter().filter(|relay| !relay.is_open).filter_map(|relay| relay.open_by);
         pacing
             .into_iter()
+            .chain(streams)
+            .chain(sockets)
             .chain(checks)
             .chain(relays)
             .chain(consent)
@@ -1197,6 +1207,5 @@ impl Agent {
             .chain(nomination)
             .chain(failure)
             .min()
-            .map(|due| due.saturating_sub(now))
     }
 }

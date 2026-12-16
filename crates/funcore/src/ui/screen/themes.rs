@@ -19,8 +19,6 @@ use alloc::string::String;
 use core::fmt::Write;
 
 pub(crate) const IN_USE: &str = "IN USE";
-pub(crate) const COLUMNS: usize = 3;
-pub(crate) const ROWS: usize = 2;
 
 pub(crate) struct Themes {
     pub(crate) cards_grid: Grid,
@@ -31,8 +29,14 @@ pub(crate) struct Themes {
 }
 
 impl Themes {
-    pub(crate) fn new(cards_grid: Grid) -> Themes {
-        Themes { cards_grid, cards: Store::default(), dealt_round: 0, cards_due: 0, palettes: Grid::empty() }
+    pub(crate) fn new() -> Themes {
+        Themes {
+            cards_grid: Grid::empty(),
+            cards: Store::default(),
+            dealt_round: 0,
+            cards_due: 0,
+            palettes: Grid::empty(),
+        }
     }
 }
 
@@ -50,7 +54,7 @@ fn write_theme_speech(ui: &Ui, text: &mut String) {
 
 impl Ui {
     pub(in crate::ui) fn open_themes(&mut self) {
-        self.themes.cards_grid = self.board_grid(COLUMNS, ROWS);
+        self.themes.cards_grid = self.cards_grid();
         self.themes.cards_grid.begin();
         self.themes.cards_grid.set_items_at(THEMES.len(), self.settings.theme as usize);
         self.deal_themes();
@@ -82,16 +86,7 @@ impl Ui {
         if let Some(places) = self.route_to(&|content| content.runs(Use::Open(Destination::Themes))) {
             self.stand_at(places, now_ns);
         }
-        let grid = self.board_grid(COLUMNS, ROWS);
-        let current = &self.themes.cards_grid;
-        if grid.rest_area(0) == current.rest_area(0) && grid.place_size() == current.place_size() {
-            self.themes.cards_grid.renew();
-        } else {
-            let selection = self.themes.cards_grid.selection;
-            self.themes.cards_grid = grid;
-            self.themes.cards_grid.set_items_at(THEMES.len(), selection);
-            self.themes.cards_grid.land();
-        }
+        self.relay_cards();
         if !self.recolour() {
             self.deal_themes();
         }

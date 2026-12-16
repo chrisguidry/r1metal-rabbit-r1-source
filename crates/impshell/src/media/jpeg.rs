@@ -1,9 +1,8 @@
 use crate::media::codec::{Driver, Lock, Owner};
 use crate::media::ion::{Buffer, Ion};
 use crate::sys;
-use r1_funcore::codec::jpeg::{
-    JOB_TIMEOUT_MS, QUALITY, blocks, check_size, file_bytes, file_end, picture_bytes, restart_interval, to_unended_text,
-};
+use r1_funcore::codec::jpeg::{blocks, file_end, restart_interval};
+use r1_funcore::hw::jpeg::{JOB_TIMEOUT_MS, QUALITY, check_size, file_bytes, picture_bytes, to_unended_text};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};

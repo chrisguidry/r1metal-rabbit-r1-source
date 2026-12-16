@@ -4,7 +4,7 @@ use crate::base::time::write_duration;
 use crate::domain::dialogue::Turn;
 use crate::domain::paper::rows::wrap_lines;
 use crate::domain::scene::TRANSLATOR;
-use crate::domain::translator::state::Report;
+use crate::domain::translator::state::{Remarks, Report};
 use crate::domain::voice::Phase;
 use crate::gfx::motion::Edge;
 use crate::ui::Ui;
@@ -18,6 +18,7 @@ use alloc::vec::Vec;
 const SPEAKING: &str = "SPEAKING";
 const TRANSLATION_INDENT: usize = 2;
 
+#[derive(Default)]
 pub(crate) struct Translator {
     round: Round,
     pub(super) session: Phase,
@@ -30,19 +31,6 @@ pub(crate) struct Translator {
 }
 
 impl Translator {
-    pub(crate) fn new() -> Translator {
-        Translator {
-            round: Round::default(),
-            session: Phase::Idle,
-            running: Stopwatch::default(),
-            last_seconds: None,
-            turns: Vec::new(),
-            turn_lines: Vec::new(),
-            remarks: Vec::new(),
-            room: TextRoom::default(),
-        }
-    }
-
     // The rows the microphone's level takes under the remarks: one while a session stands, whether it listens or speaks, so that the remarks keep their place between the two.
     pub(in crate::ui) fn meter_rows(&self) -> usize {
         usize::from(self.session.is_session_up())
@@ -110,20 +98,19 @@ impl Ui {
         self.screen == Some(Screen::Talk)
     }
 
-    /// Takes the turns of the session of that number; true if the screen changed.
+    /// Takes the turns of a session that changed; true if the screen changed.
     #[must_use]
-    pub fn set_remarks(&mut self, round: u32, turns: &[Turn], now_ns: u64) -> bool {
-        let cells = self.ruler.text_cells().0.0;
+    pub fn set_remarks(&mut self, changed: &Remarks, now_ns: u64) -> bool {
+        let (cells, first, turns) = (self.ruler.text_cells().0.0, changed.first, &changed.turns[..]);
         let translator = &mut self.translator;
-        let same_count = translator.turns.iter().zip(turns).take_while(|entry| entry.0 == entry.1).count();
-        if round != translator.round.number || (same_count == turns.len() && same_count == translator.turns.len()) {
+        if changed.round != translator.round.number || translator.turns.get(first..) == Some(turns) {
             return false;
         }
         let remarks = &mut translator.remarks;
-        remarks.truncate(translator.turn_lines.get(same_count).copied().unwrap_or(remarks.len()));
-        translator.turns.truncate(same_count);
-        translator.turn_lines.truncate(same_count);
-        for turn in &turns[same_count..] {
+        remarks.truncate(translator.turn_lines.get(first).copied().unwrap_or(remarks.len()));
+        translator.turns.truncate(first);
+        translator.turn_lines.truncate(first);
+        for turn in turns {
             translator.turn_lines.push(remarks.len());
             remarks.extend(wrap_lines(&turn.source, cells, 0).into_iter().map(|line| (line, false)));
             remarks
@@ -137,7 +124,7 @@ impl Ui {
     /// Takes the translator's report; true if the screen changed.
     #[must_use]
     pub fn take_talk_report(&mut self, report: &Report, now_ns: u64) -> bool {
-        let has_remarks = report.remarks.as_ref().is_some_and(|(round, turns)| self.set_remarks(*round, turns, now_ns));
+        let has_remarks = report.remarks.as_ref().is_some_and(|remarks| self.set_remarks(remarks, now_ns));
         let has_session = report.session.is_some_and(|(round, session)| self.set_session(round, session, now_ns));
         let is_kept = report.kept_count > 0;
         self.memos.file_changes = self.memos.file_changes.wrapping_add(report.kept_count);

@@ -14,8 +14,10 @@ pub const NANOS_PER_SECOND: u64 = 1_000_000_000;
 pub const NANOS_PER_MS: u64 = 1_000_000;
 pub const NANOS_PER_MICRO: u64 = 1_000;
 pub(crate) const MICROS_PER_SECOND: u64 = 1_000_000;
+pub(crate) const MICROS_PER_MILLI: u64 = 1000;
 pub(crate) const MILLIS_PER_SECOND: u64 = 1000;
 pub(crate) const SECONDS_PER_MINUTE: u64 = 60;
+pub(crate) const MILLIS_PER_MINUTE: u64 = MILLIS_PER_SECOND * SECONDS_PER_MINUTE;
 pub(crate) const MINUTES_PER_HOUR: u64 = 60;
 const HOURS_PER_DAY: u64 = 24;
 pub(crate) const SECONDS_PER_HOUR: u64 = SECONDS_PER_MINUTE * MINUTES_PER_HOUR;
@@ -199,6 +201,13 @@ pub(crate) fn to_duration_text(seconds: u64) -> String {
     text
 }
 
+// The span a count takes at a rate a second, rounded down to the nanosecond; a rate of nought counts as one.
+pub(crate) fn span_of(count: u64, rate: impl Into<u64>) -> Duration {
+    let rate = rate.into().max(1);
+    let nanos = u128::from(count % rate) * u128::from(NANOS_PER_SECOND) / u128::from(rate);
+    Duration::from_secs(count / rate) + Duration::from_nanos(nanos as u64)
+}
+
 /// Nanoseconds suspended between two readings of (the monotonic clock, the boot clock).
 pub const fn suspended_ns(before: (u64, u64), after: (u64, u64)) -> u64 {
     let awake = after.0.saturating_sub(before.0);
@@ -280,12 +289,20 @@ mod tests {
             assert_eq!((now.year, now.month, now.day), next, "the day after {before:?}");
             before = now;
         }
+        assert_eq!(moment(1969, 12, 31, 0, 23, 0, 0).to_seconds(), moment(1970, 12, 31, 0, 23, 0, 0).to_seconds());
+    }
+
+    #[test]
+    fn month_lengths() {
         assert_eq!(
             [(2024, 2), (2025, 2), (2000, 2), (2100, 2), (2026, 4), (2026, 12)]
                 .map(|(year, month)| days_in_month(year, month)),
             [29, 28, 29, 28, 30, 31]
         );
-        assert_eq!(moment(1969, 12, 31, 0, 23, 0, 0).to_seconds(), moment(1970, 12, 31, 0, 23, 0, 0).to_seconds());
+    }
+
+    #[test]
+    fn month_names() {
         assert_eq!(
             (Moment::from_seconds(1_747_392_631).month_name(), Moment::from_seconds(0).month_name()),
             ("may", "january")
@@ -330,6 +347,23 @@ mod tests {
         assert_eq!(
             [Duration::ZERO, Duration::from_micros(20_500), Duration::from_millis(3), Duration::MAX].map(timeout_ms),
             [0, 21, 3, i32::MAX]
+        );
+    }
+
+    #[test]
+    fn spans_of_counts() {
+        assert_eq!(span_of(4800, 48_000u32), Duration::from_millis(100));
+        assert_eq!(
+            span_of(1, 48_000u32),
+            Duration::from_nanos(20_833),
+            "a sample is the part of a second its rate says"
+        );
+        assert_eq!(span_of(172_800_000, 48_000u32), Duration::from_secs(3600), "an hour does not run over");
+        assert_eq!((span_of(0, 48_000u32), span_of(7, 0u32)), (Duration::ZERO, Duration::from_secs(7)));
+        assert_eq!(
+            (span_of(9600, 110_000u64), span_of(u64::MAX, u64::MAX)),
+            (Duration::from_nanos(87_272_727), Duration::from_secs(1)),
+            "bits at a rate, and a rate as large as a count"
         );
     }
 

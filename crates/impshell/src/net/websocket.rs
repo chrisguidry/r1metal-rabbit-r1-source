@@ -1,6 +1,7 @@
 use crate::crypto;
+use crate::net::http::{bad_header_error, read_body, read_head, read_more, truncated_error};
 use crate::net::tls::Stream;
-use crate::net::web::{bad_header_error, reach, read_body, read_head, read_more, truncated_error};
+use crate::net::web::reach;
 use crate::sys::invalid;
 use crate::wifi::radio::NetworkDown;
 use r1_funcore::codec::http::{self, Target};
@@ -267,12 +268,23 @@ mod tests {
             (Some((401, &b"{\"no\":1}\n"[..])), "the server answers 401 and opens no WebSocket"),
             "a server that opens nothing says so by its status, and why in its body"
         );
+        server.join().unwrap();
+        assert_eq!(open_error(&io::Error::other("gone")), None, "any other error has no status");
+    }
+
+    #[test]
+    fn open_error_told_without_body() {
+        let (target, server) = serve("/", |mut connection| {
+            head(&mut connection);
+            connection.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 9\r\n\r\n{\"no\":1}\n").unwrap();
+        });
+        let stream = reach(&target, Purpose::Http, &up()).unwrap();
+        let error = Socket::open(stream, &target, &[]).map(|_| ()).unwrap_err();
         assert_eq!(
             error.get_ref().map(|inner| format!("{inner:?}")).as_deref(),
             Some("OpenError { status: 401, body_bytes: 9 }"),
             "formatted, it tells the body's size alone"
         );
         server.join().unwrap();
-        assert_eq!(open_error(&io::Error::other("gone")), None, "any other error has no status");
     }
 }

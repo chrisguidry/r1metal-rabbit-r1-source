@@ -217,6 +217,10 @@ pub(crate) mod tests {
             let outside: Ipv6Addr = "2001:db9::c000:221".parse().unwrap();
             assert_eq!(prefix.extract(outside), None, "none of an address outside {network}/{length}");
         }
+    }
+
+    #[test]
+    fn prefix_text() {
         assert_eq!(format!("{}", prefix("64:ff9b::", 96)), "64:ff9b::/96");
     }
 

@@ -6,6 +6,7 @@ use super::message::{encode_key, encode_kyber};
 use crate::base::code::base64;
 use crate::base::proto::Message;
 use crate::base::proto::Writer;
+use crate::base::time::{MILLIS_PER_MINUTE, MILLIS_PER_SECOND, SECONDS_PER_DAY, SECONDS_PER_HOUR};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -14,13 +15,13 @@ const ID_MASK: u32 = 0x00FF_FFFF;
 const BATCH: usize = 100;
 pub(super) const MIN_COUNT: u32 = 10;
 pub(super) const MAX_COUNT: u32 = 200;
-pub(super) const CHECK_PERIOD: u64 = 2 * 24 * 60 * 60 * 1000;
-pub(super) const RENEW_AGE: u64 = 36 * 60 * 60 * 1000;
-pub(super) const CHECK_RETRY: u64 = 5 * 60 * 1000;
-pub(super) const MAX_CONFIRMED_AGE: u64 = 14 * 24 * 60 * 60 * 1000;
+pub(super) const CHECK_PERIOD: u64 = 2 * SECONDS_PER_DAY * MILLIS_PER_SECOND;
+pub(super) const RENEW_AGE: u64 = 36 * SECONDS_PER_HOUR * MILLIS_PER_SECOND;
+pub(super) const CHECK_RETRY: u64 = 5 * MILLIS_PER_MINUTE;
+pub(super) const MAX_CONFIRMED_AGE: u64 = 14 * SECONDS_PER_DAY * MILLIS_PER_SECOND;
 const NEWEST_KEYS: usize = 5;
-pub(super) const QUEUE_TIME: u64 = 30 * 24 * 60 * 60 * 1000;
-const UNUSED_AGE: u64 = 90 * 24 * 60 * 60 * 1000;
+pub(super) const QUEUE_TIME: u64 = 30 * SECONDS_PER_DAY * MILLIS_PER_SECOND;
+const UNUSED_AGE: u64 = 90 * SECONDS_PER_DAY * MILLIS_PER_SECOND;
 
 fn next_id(id: u32) -> u32 {
     ((id + 1) & ID_MASK).max(1)

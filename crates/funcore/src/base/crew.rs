@@ -27,9 +27,9 @@ pub trait Rows: Sync {
 }
 
 // Rows run one after another on one thread, where a row never waits: the row above has ended before it begins.
-struct InOrder;
+struct Sequence;
 
-impl Rows for InOrder {
+impl Rows for Sequence {
     fn note(&self, _: usize, _: usize) {}
 
     fn wait(&self, _: usize, _: usize) {}
@@ -56,7 +56,7 @@ impl Work<'_> {
             Work::Parts(parts) => in_order(parts),
             Work::Wave(wave) => {
                 in_order(wave.beside);
-                wave.rows.into_iter().for_each(|row| row(&InOrder));
+                wave.rows.into_iter().for_each(|row| row(&Sequence));
             }
         }
     }
@@ -66,8 +66,8 @@ impl Work<'_> {
 #[cfg(test)]
 pub(crate) fn on_threads(work: Work<'_>) {
     extern crate std;
-    struct Threaded(Progress);
-    impl Rows for Threaded {
+    struct Spinner(Progress);
+    impl Rows for Spinner {
         fn note(&self, row: usize, places: usize) {
             self.0.note(row, places);
         }
@@ -82,11 +82,11 @@ pub(crate) fn on_threads(work: Work<'_>) {
         Work::Parts(parts) => (parts, Wave { rows: Vec::new(), places: 0, lead: 0, beside: Vec::new() }),
         Work::Wave(Wave { rows, places, lead, beside }) => (beside, Wave { rows, places, lead, beside: Vec::new() }),
     };
-    let threaded = Threaded(Progress::new(rows.len(), places, lead));
+    let spinner = Spinner(Progress::new(rows.len(), places, lead));
     std::thread::scope(|scope| {
         for row in rows.into_iter().rev() {
-            let threaded = &threaded;
-            scope.spawn(move || row(threaded));
+            let spinner = &spinner;
+            scope.spawn(move || row(spinner));
         }
         for part in parts.into_iter().rev() {
             scope.spawn(part);
@@ -108,11 +108,11 @@ const SPIN: Duration = Duration::from_micros(50);
 // A row's count of places done, alone in a line of the A53's data cache (64 bytes, Cortex-A53 TRM), so that a row noting its own moves no line the rows beside it read.
 #[derive(Default)]
 #[repr(align(64))]
-struct Done(AtomicUsize);
+struct Count(AtomicUsize);
 
 /// How far each row of a wave has come, which its rows note and read at once without a lock: when a place may be taken.
 pub struct Progress {
-    done: Vec<Done>,
+    done: Vec<Count>,
     places: usize,
     lead: usize,
     is_broken: AtomicBool,
@@ -121,7 +121,7 @@ pub struct Progress {
 impl Progress {
     /// The progress of a wave of `rows` rows of `places` places, each `lead` places behind the row above.
     pub fn new(rows: usize, places: usize, lead: usize) -> Progress {
-        let done = (0..rows).map(|_| Done::default()).collect();
+        let done = (0..rows).map(|_| Count::default()).collect();
         Progress { done, places, lead, is_broken: AtomicBool::new(false) }
     }
 
@@ -268,7 +268,6 @@ impl<P: Copy> Roster<P> {
         self.job = None;
     }
 
-    /// True while a part runs.
     pub const fn is_running(&self) -> bool {
         self.running > 0
     }
@@ -312,7 +311,6 @@ impl<J> Queue<J> {
         self.jobs.pop_back()
     }
 
-    /// The next job.
     pub fn take(&mut self) -> Option<J> {
         self.jobs.pop_front()
     }

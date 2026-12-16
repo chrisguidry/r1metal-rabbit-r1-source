@@ -22,6 +22,21 @@ pub(super) struct SensorArea {
     pub(super) scale: u32,
 }
 
+impl SensorArea {
+    // The sensor's place of a frame's place `place` along `axis`.
+    pub(super) const fn at(&self, axis: Axis, place: u32) -> u32 {
+        match axis {
+            Axis::Horizontal => self.left + self.scale * place,
+            Axis::Vertical => self.top + self.scale * place,
+        }
+    }
+
+    // The span along `axis` of `places` places spread over the frame's `length` from `first` on, run the other way where `is_backward`.
+    pub(super) fn span(&self, axis: Axis, (first, length): (u32, u32), places: usize, is_backward: bool) -> Span {
+        Span::evenly(axis, self.at(axis, first), self.scale * length, places, is_backward)
+    }
+}
+
 pub(super) type Profile = [[i32; POINTS]; 3];
 
 pub(super) struct Shading {
@@ -59,6 +74,20 @@ pub(super) struct Correction {
     pub(super) lines: Vec<u32>,
 }
 
+impl Lens {
+    // The correction of rows of quads, `places` of them along the `width` pixels from `left`, each row told by its first line on the frame: a quad counts by the sensor's row through its middle.
+    pub(super) fn quad_rows(
+        &self,
+        (left, width): (u32, u32),
+        places: usize,
+        rows: impl Iterator<Item = u32>,
+    ) -> Correction {
+        let span = self.area.span(Axis::Horizontal, (left, width), places, false);
+        let lines = rows.map(|row| self.area.at(Axis::Vertical, row + 1)).collect();
+        Correction { shading: self.shading, axis: Axis::Horizontal, span, lines }
+    }
+}
+
 pub(super) struct Span {
     stretches: Vec<(usize, usize, i32)>,
     step: i32,
@@ -66,7 +95,7 @@ pub(super) struct Span {
 }
 
 impl Span {
-    pub(super) fn evenly(axis: Axis, first: u32, length: u32, places: usize, is_backward: bool) -> Span {
+    fn evenly(axis: Axis, first: u32, length: u32, places: usize, is_backward: bool) -> Span {
         let step = (i64::from(length) << PLACE_BITS) / places.max(1) as i64;
         let (start, end) = (i64::from(first) << PLACE_BITS, i64::from(first + length) << PLACE_BITS);
         if is_backward {

@@ -18,6 +18,8 @@ pub(crate) const MAX_BYTES: u64 = 25_000_000;
 const MIN_SAMPLES: usize = aac::RATE as usize / 10;
 const FILE_NAME: &str = "note.m4a";
 const FILE_KIND: &str = "audio/mp4";
+// The form's name of a word to write as it is written, a part each.
+const KEYWORD: &str = "keywords[]";
 const FORM_SLACK: usize = 512;
 const DURATION: &str = "duration";
 const DELTA: &str = "transcript.text.delta";
@@ -76,11 +78,18 @@ pub fn recording_seconds(packets: usize) -> Option<u64> {
         .then(|| aac::seconds(packets, aac::DELAY, aac::RATE))
 }
 
-/// The request's body: a form with the model, the prompt where there is one, and the recording, an MP4 file of AAC sound; for an answer that streams where `is_streamed`.
-pub fn request_form(boundary: &str, recording: &[u8], prompt: &str, is_streamed: bool) -> Vec<u8> {
-    let form = Form::new(boundary, recording.len() + prompt.len() + FORM_SLACK).text("model", MODEL);
+/// The request's body: a form with the model, the prompt where there is one, the keywords, each a word to write as it is written, and the recording, an MP4 file of AAC sound; for an answer that streams where `is_streamed`.
+pub fn request_form(
+    boundary: &str,
+    recording: &[u8],
+    (prompt, keywords): (&str, &[String]),
+    is_streamed: bool,
+) -> Vec<u8> {
+    let told = prompt.len() + keywords.iter().map(String::len).sum::<usize>();
+    let form = Form::new(boundary, recording.len() + told + FORM_SLACK).text("model", MODEL);
     let form = if is_streamed { form.text("stream", "true") } else { form };
     let form = if prompt.trim().is_empty() { form } else { form.text("prompt", prompt.trim()) };
+    let form = keywords.iter().fold(form, |form, keyword| form.text(KEYWORD, keyword));
     form.file("file", FILE_NAME, FILE_KIND, recording).end()
 }
 
@@ -177,17 +186,27 @@ mod tests {
 
     #[test]
     fn request_form_parts() {
-        let body = request_form("XYZ", &[0, 0, 0, 28, b'f', b't', b'y', b'p'], "", false);
+        let body = request_form("XYZ", &[0, 0, 0, 28, b'f', b't', b'y', b'p'], ("", &[]), false);
         assert!(body.starts_with(
             b"--XYZ\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpt-transcribe\r\n--XYZ\r\n"
         ));
         assert!(body.ends_with(
             b"name=\"file\"; filename=\"note.m4a\"\r\nContent-Type: audio/mp4\r\n\r\n\x00\x00\x00\x1Cftyp\r\n--XYZ--\r\n"
         ));
-        let text = String::from_utf8_lossy(&request_form("XYZ", b"m4a", " Pikachu ", false)).into_owned();
+        let text = String::from_utf8_lossy(&request_form("XYZ", b"m4a", (" Pikachu ", &[]), false)).into_owned();
         assert!(
-            text.contains("name=\"prompt\"\r\n\r\nPikachu\r\n") && !text.contains("stream"),
+            text.contains("name=\"prompt\"\r\n\r\nPikachu\r\n")
+                && !text.contains("stream")
+                && !text.contains("keywords"),
             "what the model is told, without the words streamed: {text}"
+        );
+        let keywords = [String::from("man"), String::from("Jörg")];
+        let text = String::from_utf8_lossy(&request_form("XYZ", b"m4a", ("", &keywords), false)).into_owned();
+        assert!(
+            text.contains(
+                "name=\"keywords[]\"\r\n\r\nman\r\n--XYZ\r\nContent-Disposition: form-data; name=\"keywords[]\"\r\n\r\nJörg\r\n--XYZ\r\nContent-Disposition: form-data; name=\"file\""
+            ) && !text.contains("prompt"),
+            "a part for each word to write as it is written, in its order, before the recording: {text}"
         );
         assert_eq!(
             [recording_seconds(0), recording_seconds(5), recording_seconds(6)],
@@ -249,7 +268,7 @@ mod tests {
 
     #[test]
     fn streamed_words() {
-        let body = request_form("XYZ", b"m4a", " Anna, Pixel ", true);
+        let body = request_form("XYZ", b"m4a", (" Anna, Pixel ", &[]), true);
         let text = String::from_utf8_lossy(&body);
         assert!(
             text.contains("name=\"stream\"\r\n\r\ntrue\r\n")
@@ -257,7 +276,10 @@ mod tests {
                 && text.ends_with("filename=\"note.m4a\"\r\nContent-Type: audio/mp4\r\n\r\nm4a\r\n--XYZ--\r\n"),
             "{text}"
         );
-        assert!(!String::from_utf8_lossy(&request_form("XYZ", b"x", "  ", true)).contains("prompt"), "nothing to tell");
+        assert!(
+            !String::from_utf8_lossy(&request_form("XYZ", b"x", ("  ", &[]), true)).contains("prompt"),
+            "nothing to tell"
+        );
         let mut stream = Stream::default();
         assert_eq!(
             stream.take(r#"{"type":"transcript.text.delta","delta":"Wie \"wird\""}"#).as_deref(),

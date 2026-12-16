@@ -4,9 +4,9 @@ use crate::sync::Board;
 use crate::sys;
 use crate::{log, usb};
 use r1_funcore::hw::power::battery::{
-    self, Charger, Reading, Recall, Record, Report, Sample, State, Step, Switch, UNSAVED_LINE,
+    self, Charger, Reading, Recall, Record, Report, Sample, State, Step, Switch, UNSAVED_LINE, usage,
 };
-use r1_funcore::hw::power::{Power, SHUTDOWN_TIMEOUT, usage};
+use r1_funcore::hw::power::{Power, SHUTDOWN_TIMEOUT};
 use r1_funcore::hw::uevent::HostState;
 use r1_funcore::logs::LineFile;
 use std::fs;

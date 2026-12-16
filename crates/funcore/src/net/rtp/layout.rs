@@ -29,6 +29,11 @@ const GROUP_DATA: u32 = 0xD;
 const RTX_STEP: u32 = 1;
 pub(super) const SERVER: u32 = 1;
 
+// The demux id of a group call's SSRC: its bits above a layer's.
+pub(super) const fn demux_of(ssrc: u32) -> u32 {
+    ssrc & !LAYER_BITS
+}
+
 // The kind of a call, which lays out its SSRCs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Kind {
@@ -101,7 +106,7 @@ impl Kind {
                 if ssrc == SERVER && payload_type == DATA {
                     return Some(Route::Server);
                 }
-                let from = ssrc & !LAYER_BITS;
+                let from = demux_of(ssrc);
                 if from == demux {
                     return None;
                 }

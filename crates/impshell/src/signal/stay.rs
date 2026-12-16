@@ -8,8 +8,8 @@ use crate::sys::{self, Epoll};
 use crate::wifi::radio::{Hold, NetworkDown};
 use r1_funcore::domain::signal::state::{State, UNLINKED_LINE};
 use r1_funcore::signal::command::Command;
-use r1_funcore::signal::connection::{self, Action, Connection, SILENT};
-use r1_funcore::signal::device::Device;
+use r1_funcore::signal::connection::{Action, Connection, SILENT};
+use r1_funcore::signal::device::{Device, to_dropped_line};
 use r1_funcore::signal::{service, to_tagged_line};
 use std::io;
 use std::time::Duration;
@@ -47,11 +47,14 @@ pub(super) fn run_stay(shared: &Shared, resources: &Resources, traces: &Traces, 
             log!("{UNLINKED_LINE}");
             shared.board.lock().note_unlinked();
             shared.board.raise();
+            drop(hold);
+            shared.board.wait(|state| state.to_transfers_end());
             files::forget(&resources.data, traces);
             return true;
         }
         Err(e) => {
             log!("signal: the socket: {e}");
+            drop(hold);
             shared.fail_and_wait(|state| state.fail(&e.into()));
             return false;
         }
@@ -60,9 +63,10 @@ pub(super) fn run_stay(shared: &Shared, resources: &Resources, traces: &Traces, 
     shared.board.raise();
     let result = run_connection(shared, resources, device, &mut service, hold.down());
     service.close();
+    drop(hold);
     shared.board.lock().set_connected(false);
     shared.board.raise();
-    // A stay that broke, the service's close among the ways, is not followed by the next at once.
+    // A stay that broke, the service's close among the ways, is not followed by the next at once, and waits holding no network.
     match result {
         Ok(()) => {}
         Err(StayError::Socket(e)) => {
@@ -92,7 +96,7 @@ fn run_connection(
     let result =
         serve_connection(shared, resources, (device, &mut connection), (service, &mut anonymous), (&mut epoll, down));
     anonymous.close(&mut epoll);
-    shared.take_events(connection.end());
+    shared.take_events(connection.end(device, &Library, sys::realtime_ms()));
     result
 }
 
@@ -112,7 +116,7 @@ fn serve_connection(
                 connection.take_frame(device, &Library, frame, (sys::realtime_ms(), sys::boottime_ms()));
             actions.extend(frame_actions);
             if let Some(reason) = drop_reason {
-                log!("{}", connection::to_dropped_line(&reason));
+                log!("{}", to_dropped_line(&reason));
             }
             shared.take_events(events);
         }
@@ -143,7 +147,7 @@ fn serve_connection(
                 Action::Frame(frame) => service.send(&frame)?,
                 Action::Anonymous(frame) => anonymous.send(&frame, epoll, (&mut *connection, &mut *device), down),
                 Action::Names(authorization) => {
-                    names::read(device, authorization, down);
+                    names::read(device, connection, authorization, down);
                     resources.write(device);
                     connection.note_changed();
                 }
@@ -162,7 +166,8 @@ fn serve_connection(
             shared.publish(device);
         }
         let at = sys::boottime_ms();
-        let round = shared.board.lock().take_round(connection.status(device, (sys::realtime_ms(), at)), device, at);
+        let status = connection.status(device, (sys::realtime_ms(), at));
+        let round = shared.board.lock().take_round(status, device, at);
         if round.is_turn_due {
             shared.board.notify();
         }

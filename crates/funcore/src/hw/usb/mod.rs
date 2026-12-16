@@ -6,6 +6,7 @@ mod function;
 pub use drive::{HostChanges, Medium, MediumStep, OpenFile, inquiry, serial, to_snapshot_line};
 pub use function::{EVENT_BYTES, MAX_EVENTS, Stall, descriptors, stall, strings};
 
+use crate::base::bytes::to_local_address;
 use crate::base::text::has_words;
 use crate::crypto::blake2s;
 use alloc::format;
@@ -26,9 +27,6 @@ const US_ENGLISH: u16 = 0x0409;
 /// The string a host reads for the one configuration.
 pub const CONFIGURATION_NAME: &str = "console, drive, frames and network";
 const HARDWARE_FILES: [&str; 2] = ["dev_addr", "host_addr"];
-// The bits of an address's first byte that tell a group's from a station's, and one a maker gave from one set locally.
-const GROUP: u8 = 0x01;
-const LOCAL: u8 = 0x02;
 // Five unit loads, which a device that charges asks for whole.
 const MAX_POWER_MA: u32 = 500;
 /// The value that sets a switch of the gadget's files.
@@ -95,9 +93,7 @@ impl Spared {
 /// The network function's files of its two hardware addresses, the device's end and the host's, with their texts: each of the gadget's serial number, so that a host meets the same adapter at every start, a station's and set locally.
 pub fn to_hardware_fields(serial: &str) -> [(&'static str, String); 2] {
     HARDWARE_FILES.map(|file| {
-        let hash = blake2s::hash(&[serial.as_bytes(), file.as_bytes()]);
-        let mut address: [u8; 6] = *hash.first_chunk().expect("a hash of thirty-two bytes");
-        address[0] = address[0] & !GROUP | LOCAL;
+        let address = to_local_address(&blake2s::hash(&[serial.as_bytes(), file.as_bytes()]));
         (file, address.map(|byte| format!("{byte:02x}")).join(":"))
     })
 }

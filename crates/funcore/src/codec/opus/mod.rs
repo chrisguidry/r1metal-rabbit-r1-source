@@ -19,19 +19,16 @@ use crate::codec::Flaw;
 use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
-use packet::{Mode, Packet, Toc};
+use celt::OVERLAP;
+use packet::{CELT_SHORTEST, Mode, Packet, SILK_FRAMES, Toc};
 use range::RangeDecoder;
 
 pub(crate) const RATE: u32 = packet::RATE;
-// 2.5 ms: the samples one sound fades into another over, by the CELT layer's window (4.5.1.4).
-const FADE: usize = 120;
 // 5 ms: a redundant CELT frame (4.5.1), and what a change of mode without one is bridged by.
-const BRIDGE: usize = 2 * FADE;
+const BRIDGE: usize = 2 * OVERLAP;
 // 20 ms: the most that is concealed at a time; and 10 ms, the least the SILK layer conceals.
 const MOST_CONCEALED: usize = 960;
-const LEAST_SILK: usize = 480;
-// A frame's SILK layer at its longest: 60 ms at 16 kHz.
-const MOST_SILK: usize = 960;
+const LEAST_SILK: usize = SILK_FRAMES[0];
 // The bits a frame has left behind its SILK layer where a redundant CELT frame may follow, the more a hybrid frame's flag and size take, the flag's logp, the values of the size and the least size (4.5.1).
 const REDUNDANCY_ROOM: u32 = 17;
 const HYBRID_ROOM: u32 = 20;
@@ -40,11 +37,12 @@ const REDUNDANCY_SIZES: u32 = 256;
 const LEAST_REDUNDANCY: usize = 2;
 // A CELT frame of silence, which fades the CELT layer out where a hybrid frame is followed by one of SILK alone (4.5.2).
 const SILENCE: [u8; 2] = [0xFF, 0xFF];
-// The SILK layer's rates by its bandwidth (4.2), and the samples at 48 kHz its sound lies behind the CELT layer's: Table 54's delays of 0.538, 0.692 and 0.706 ms, which count from the SILK decoder's samples, as libopus's sound against this decoder's shows (27, 34 and 34 samples measured).
-const SILK_RATES: [u32; 3] = [8000, 12_000, 16_000];
+// The samples at 48 kHz the SILK layer's sound lies behind the CELT layer's, by its bandwidth: Table 54's delays of 0.538, 0.692 and 0.706 ms, which count from the SILK decoder's samples, as libopus's sound against this decoder's shows (27, 34 and 34 samples measured).
 const SILK_LATE: [u64; 3] = [26, 33, 34];
+// Hertz in a kilohertz, which the SILK layer counts its rates in.
+const HZ_PER_KHZ: u32 = 1000;
 
-// A stretch of the decoded sound that another sound is spliced into: `lead` samples of the first sound alone, then a fade into the second. The first is `other` and the second the decoded sound, or the other way round where it ends in `other`.
+// A stretch of the decoded sound that another sound is spliced into: `lead` samples of the first sound alone, then a fade into the second over the CELT layer's overlap, by its window (4.5.1.4). The first is `other` and the second the decoded sound, or the other way round where it ends in `other`.
 struct Splice {
     at: u64,
     lead: usize,
@@ -52,7 +50,7 @@ struct Splice {
     ends_in_other: bool,
 }
 
-// The SILK layer's sound on its way to 48 kHz: its bandwidth's place in `SILK_RATES`, and the time of the next sample that comes of it.
+// The SILK layer's sound on its way to 48 kHz: its bandwidth's place in `silk::KHZ`, and the time of the next sample that comes of it.
 struct Stream {
     band: usize,
     at: u64,
@@ -77,6 +75,8 @@ pub(crate) struct Decoder {
     low: Vec<i16>,
     risen: Vec<i16>,
     high: Vec<f32>,
+    // The range the last frame's coder ended in, a redundant frame's folded in; nought for a frame concealed (6).
+    #[cfg(test)]
     final_range: u32,
 }
 
@@ -92,7 +92,7 @@ const fn concealed(left: usize, mode: Mode) -> usize {
 
 impl Decoder {
     pub(crate) fn new() -> Decoder {
-        let upsamplers = SILK_RATES.map(|rate| Resampler::new(rate, RATE));
+        let upsamplers = silk::KHZ.map(|khz| Resampler::new(khz as u32 * HZ_PER_KHZ, RATE));
         let late = upsamplers.iter().zip(SILK_LATE).map(|(filter, late)| filter.held().saturating_sub(late)).max();
         Decoder {
             silk: silk::Decoder::new(),
@@ -107,9 +107,10 @@ impl Decoder {
             line: VecDeque::new(),
             stream: None,
             splices: Vec::new(),
-            low: vec![0; MOST_SILK],
+            low: vec![0; silk::MOST_SAMPLES],
             risen: Vec::new(),
             high: vec![0.0; MOST_CONCEALED],
+            #[cfg(test)]
             final_range: 0,
         }
     }
@@ -120,7 +121,7 @@ impl Decoder {
         self.celt.reset();
         self.upsamplers.iter_mut().for_each(|filter| _ = filter.seek(0));
         (self.last, self.is_bridged, self.packet_mode, self.stream) = (None, false, None, None);
-        (self.now, self.given, self.final_range) = (0, 0, 0);
+        (self.now, self.given) = (0, 0);
         self.line.clear();
         self.splices.clear();
     }
@@ -138,11 +139,6 @@ impl Decoder {
             && first.len() > 1
             && silk::has_lbrr(&mut RangeDecoder::new(first), toc.frame, toc.is_stereo);
         is_copied.then_some(toc.frame)
-    }
-
-    #[cfg(test)]
-    const fn final_range(&self) -> u32 {
-        self.final_range
     }
 
     // Decodes a packet into `out` and gives the samples written; one that does not parse changes nothing and is for the caller to conceal.
@@ -181,7 +177,7 @@ impl Decoder {
     }
 
     fn conceal_span(&mut self, samples: usize) -> Result<(), Flaw> {
-        if !samples.is_multiple_of(FADE) {
+        if !samples.is_multiple_of(CELT_SHORTEST) {
             return Err(Flaw::Invalid("a time to conceal that is no count of 2.5 ms"));
         }
         self.conceal_parts(samples);
@@ -206,7 +202,10 @@ impl Decoder {
     fn conceal_frame(&mut self, samples: usize) {
         let start = self.now;
         self.now += samples as u64;
-        self.final_range = 0;
+        #[cfg(test)]
+        {
+            self.final_range = 0;
+        }
         let Some(mode) = self.concealing() else {
             return;
         };
@@ -262,31 +261,26 @@ impl Decoder {
             };
             self.feed(inner as usize, start, decoded.unwrap_or(0));
         }
-        let mut length = bytes.len();
         let mut redundant: Option<(&[u8], bool)> = None;
         let room = REDUNDANCY_ROOM + if mode == Mode::Hybrid { HYBRID_ROOM } else { 0 };
         if !is_copy
             && mode != Mode::Celt
-            && range.tell() + room <= length as u32 * u8::BITS
+            && range.tell() + room <= range.len() as u32 * u8::BITS
             && (mode != Mode::Hybrid || range.bit(REDUNDANCY_LOGP))
         {
             let is_first = range.bit(1);
             let size = if mode == Mode::Hybrid {
                 range.uint(REDUNDANCY_SIZES) as usize + LEAST_REDUNDANCY
             } else {
-                length - range.tell().div_ceil(u8::BITS) as usize
+                range.len() - range.tell().div_ceil(u8::BITS) as usize
             };
-            match length.checked_sub(size).filter(|left| *left as u32 * u8::BITS >= range.tell()) {
+            match range.len().checked_sub(size).filter(|left| *left as u32 * u8::BITS >= range.tell()) {
                 Some(left) => {
                     range.shorten(size);
                     redundant = Some((&bytes[left..], is_first));
-                    length = left;
                 }
                 // A size past the frame leaves no frame at all (opus_decode_frame).
-                None => {
-                    range.shorten(length);
-                    length = 0;
-                }
+                None => range.shorten(range.len()),
             }
         }
         let is_bridged_first = redundant.is_some_and(|(_, is_first)| is_first);
@@ -295,14 +289,19 @@ impl Decoder {
             // The CELT layer conceals the frame's beginning, which then fades into it.
             let mut other = [0.0; BRIDGE];
             if self.celt.conceal(&mut other[..bridge]).is_ok() {
-                self.splices.push(Splice { at: start, lead: bridge - FADE, other, ends_in_other: false });
+                self.splices.push(Splice { at: start, lead: bridge - OVERLAP, other, ends_in_other: false });
             }
         }
-        let (mut sound, mut redundant_range) = ([0.0; BRIDGE], 0);
+        let mut sound = [0.0; BRIDGE];
+        #[cfg(test)]
+        let mut redundant_range = 0;
         if let Some((frame, true)) = redundant {
             let mut coder = RangeDecoder::new(frame);
             let _ = self.celt.decode(&mut coder, bandwidth, false, is_stereo, &mut sound);
-            redundant_range = coder.range();
+            #[cfg(test)]
+            {
+                redundant_range = coder.range();
+            }
         }
         let mut high = core::mem::take(&mut self.high);
         let mut high_samples = 0;
@@ -319,13 +318,14 @@ impl Decoder {
                 self.celt.decode(&mut range, bandwidth, mode == Mode::Hybrid, is_stereo, part)
             };
         } else if before == Some(Mode::Hybrid) && !(is_bridged_first && self.is_bridged) {
-            high_samples = FADE;
-            let _ = self.celt.decode(&mut RangeDecoder::new(&SILENCE), bandwidth, false, is_stereo, &mut high[..FADE]);
+            high_samples = OVERLAP;
+            let _ =
+                self.celt.decode(&mut RangeDecoder::new(&SILENCE), bandwidth, false, is_stereo, &mut high[..OVERLAP]);
         }
         if is_unbridged && mode == Mode::Celt {
             let mut other = [0.0; BRIDGE];
             other[..bridge].copy_from_slice(&high[..bridge]);
-            self.splices.push(Splice { at: start, lead: bridge - FADE, other, ends_in_other: true });
+            self.splices.push(Splice { at: start, lead: bridge - OVERLAP, other, ends_in_other: true });
             self.lay(start + bridge as u64, &high[bridge..high_samples]);
         } else {
             self.lay(start, &high[..high_samples]);
@@ -336,19 +336,25 @@ impl Decoder {
                 self.celt.reset();
                 let mut coder = RangeDecoder::new(frame);
                 let _ = self.celt.decode(&mut coder, bandwidth, false, is_stereo, &mut sound);
-                redundant_range = coder.range();
+                #[cfg(test)]
+                {
+                    redundant_range = coder.range();
+                }
                 let mut other = [0.0; BRIDGE];
-                other[..FADE].copy_from_slice(&sound[FADE..]);
-                let at = start + (samples - FADE) as u64;
+                other[..OVERLAP].copy_from_slice(&sound[OVERLAP..]);
+                let at = start + (samples - OVERLAP) as u64;
                 self.splices.push(Splice { at, lead: 0, other, ends_in_other: true });
             }
             // A redundant frame that follows no CELT frame, the one before it lost, is of no use (opus_decode_frame).
             Some((_, true)) if before != Some(Mode::Silk) || self.is_bridged => {
-                self.splices.push(Splice { at: start, lead: FADE, other: sound, ends_in_other: false });
+                self.splices.push(Splice { at: start, lead: OVERLAP, other: sound, ends_in_other: false });
             }
             _ => {}
         }
-        self.final_range = if length <= 1 { 0 } else { range.range() ^ redundant_range };
+        #[cfg(test)]
+        {
+            self.final_range = if range.len() <= 1 { 0 } else { range.range() ^ redundant_range };
+        }
         (self.last, self.is_bridged) = (Some(mode), redundant.is_some_and(|(_, is_first)| !is_first));
         self.now = start + samples as u64;
     }
@@ -417,7 +423,7 @@ impl Decoder {
         }
         let window = self.celt.window();
         for splice in &self.splices {
-            for step in 0..splice.lead + FADE {
+            for step in 0..splice.lead + OVERLAP {
                 let place = (splice.at + step as u64 + self.late).checked_sub(self.given);
                 let Some(slot) =
                     place.filter(|at| *at < out.len() as u64).and_then(|at| self.line.get_mut(at as usize))
@@ -441,6 +447,6 @@ impl Decoder {
         }
         self.given += count as u64;
         let (given, late) = (self.given, self.late);
-        self.splices.retain(|splice| splice.at + (splice.lead + FADE) as u64 + late > given);
+        self.splices.retain(|splice| splice.at + (splice.lead + OVERLAP) as u64 + late > given);
     }
 }

@@ -2,7 +2,7 @@ use crate::gfx::Rect;
 use crate::gfx::icon::{Icon, Point};
 use crate::gfx::mask::Mask;
 use crate::gfx::measures::PHI2;
-use crate::gfx::motion::{EXIT_BOXES, Edge, GIVE, PULL, Pace, RELEASE_SHARE, Spring, Swing, spring};
+use crate::gfx::motion::{Clock, EXIT_BOXES, Edge, GIVE, PULL, RELEASE_SHARE, Spring, Swing, spring};
 use crate::gfx::palette::Roles;
 use crate::gfx::pen::Pen;
 use crate::ui::field::draw_field;
@@ -95,8 +95,7 @@ pub(in crate::ui) struct Stage {
     is_pressed: bool,
     is_docked: bool,
     lift_places: usize,
-    pub(in crate::ui) is_resting: bool,
-    pace: Pace,
+    clock: Clock,
 }
 
 impl Stage {
@@ -115,21 +114,20 @@ impl Stage {
             is_pressed: false,
             is_docked: false,
             lift_places: 0,
-            is_resting: true,
-            pace: Pace::default(),
+            clock: Clock::new(),
         }
+    }
+
+    pub(in crate::ui) const fn is_resting(&self) -> bool {
+        self.clock.is_resting()
     }
 
     pub(in crate::ui) fn lift(&mut self, places: usize, now_ns: u64) {
         self.advance(now_ns);
-        self.is_resting &= self.lift_places == places;
-        self.lift_places = places;
-    }
-
-    pub(in crate::ui) fn replace(&mut self, index: usize, icon: Icon) {
-        if let Some(existing) = self.icons.get_mut(index) {
-            *existing = icon;
+        if self.lift_places != places {
+            self.clock.stir_at(now_ns);
         }
+        self.lift_places = places;
     }
 
     // Takes the icons of the nodes that show as they change, each icon that stays where it stands now; where the one shown goes, the next comes in its place.
@@ -145,7 +143,7 @@ impl Stage {
             None => false,
         });
         if is_gone {
-            self.is_resting = false;
+            self.clock.stir();
             self.bring_in();
         }
     }
@@ -180,7 +178,8 @@ impl Stage {
     pub(in crate::ui) fn rewind(&mut self, now_ns: u64) {
         self.advance(now_ns);
         let is_home = self.selection == 0 && !self.is_docked && self.lead().is_some();
-        self.loosen(false, false);
+        self.loosen(false);
+        self.clock.stir_at(now_ns);
         if is_home {
             return;
         }
@@ -194,7 +193,8 @@ impl Stage {
     }
 
     pub(in crate::ui) fn stand(&mut self, index: usize, is_docked: bool) {
-        self.loosen(is_docked, true);
+        self.loosen(is_docked);
+        self.clock.halt();
         self.selection = index.min(self.icons.len().saturating_sub(1));
         self.flyers.clear();
         self.flyers.push(Flyer::at_rest(self.selection, self.seat()));
@@ -202,15 +202,15 @@ impl Stage {
 
     // Takes every icon off the screen at once, where `leave` lets them fall.
     pub(in crate::ui) fn clear(&mut self) {
-        self.loosen(false, true);
+        self.loosen(false);
+        self.clock.halt();
         self.flyers.clear();
     }
 
-    const fn loosen(&mut self, is_docked: bool, is_resting: bool) {
+    const fn loosen(&mut self, is_docked: bool) {
         self.is_docked = is_docked;
         self.is_pressed = false;
         self.pull = None;
-        self.is_resting = is_resting;
         self.lift_places = 0;
         self.done_way = None;
         self.pending_way = None;
@@ -271,7 +271,7 @@ impl Stage {
             return;
         }
         self.pull = if self.pull.is_some_and(|pull| pull != way) { None } else { Some(way) };
-        self.is_resting = false;
+        self.clock.stir_at(now_ns);
         if let Some(pull) = self.pull
             && let Some(flyer) = self.lead_mut()
         {
@@ -281,7 +281,9 @@ impl Stage {
 
     pub(in crate::ui) fn press(&mut self, is_down: bool, now_ns: u64) {
         self.advance(now_ns);
-        self.is_resting &= self.is_pressed == is_down;
+        if self.is_pressed != is_down {
+            self.clock.stir_at(now_ns);
+        }
         self.is_pressed = is_down;
     }
 
@@ -290,7 +292,7 @@ impl Stage {
         self.is_docked = is_docked;
         self.is_pressed = false;
         self.pull = None;
-        self.is_resting = false;
+        self.clock.stir_at(now_ns);
         self.lift_places = 0;
         self.pending_way = None;
         if let Some(flyer) = self.lead_mut() {
@@ -299,9 +301,10 @@ impl Stage {
     }
 
     pub(in crate::ui) fn enter(&mut self, now_ns: u64) {
-        self.loosen(false, false);
+        self.loosen(false);
         self.selection = 0;
-        self.pace.begin(now_ns);
+        self.clock.halt();
+        self.clock.stir_at(now_ns);
         self.flyers.clear();
         self.bring_in();
     }
@@ -319,7 +322,8 @@ impl Stage {
         if index >= self.icons.len() || (index == self.selection && !self.is_docked && self.lead().is_some()) {
             return;
         }
-        self.loosen(false, false);
+        self.loosen(false);
+        self.clock.stir_at(now_ns);
         self.selection = index;
         for flyer in &mut self.flyers {
             flyer.is_leaving = true;
@@ -340,17 +344,14 @@ impl Stage {
         self.is_pressed = false;
         self.pull = None;
         self.pending_way = None;
-        self.is_resting = false;
+        self.clock.stir_at(now_ns);
         self.fall_off();
     }
 
     pub(in crate::ui) fn advance(&mut self, now_ns: u64) {
-        for _ in 0..self.pace.take_ticks(now_ns, self.is_resting) {
-            if self.is_resting {
-                break;
-            }
-            self.step();
-        }
+        let mut clock = core::mem::take(&mut self.clock);
+        clock.run(now_ns, || self.step());
+        self.clock = clock;
     }
 
     fn step_leaver(flyer: &mut Flyer, side: f32, height: f32) {
@@ -379,7 +380,7 @@ impl Stage {
         (release, is_still)
     }
 
-    fn step(&mut self) {
+    fn step(&mut self) -> bool {
         let (side, height) = (self.side, self.height);
         if let Some(pending) = self.pending_way
             && let Some(flyer) = self.lead_mut().filter(|flyer| flyer.swing.has_landed)
@@ -410,7 +411,7 @@ impl Stage {
             self.let_go(way, speed);
         }
         self.flyers.retain(|flyer| !flyer.is_leaving || (flyer.swing.far.at > 0.0 && flyer.swing.near.at < height));
-        self.is_resting = !is_moving && release.is_none() && self.pending_way.is_none();
+        is_moving || release.is_some() || self.pending_way.is_some()
     }
 
     fn let_go(&mut self, way: Way, speed: f32) {
@@ -432,8 +433,8 @@ impl Stage {
         self.flyers.push(flyer);
     }
 
-    fn trace(&self, mask: &mut Mask, is_traced: impl Fn(usize) -> bool) {
-        for flyer in self.flyers.iter().filter(|flyer| is_traced(flyer.icon)) {
+    fn trace(&self, mask: &mut Mask) {
+        for flyer in &self.flyers {
             let breadth = flyer.breadth.at;
             let Some(icon) = self.icons.get(flyer.icon).filter(|_| breadth > 0.0) else {
                 continue;
@@ -452,13 +453,9 @@ impl Stage {
         }
     }
 
-    pub(in crate::ui) fn draw(&self, pen: &mut Pen<'_, '_>, roles: &Roles, robot: Option<usize>) {
-        if self.is_empty() {
-            return;
-        }
-        pen.cover(roles.text, roles.background, |mask| self.trace(mask, |icon| Some(icon) != robot));
-        if robot.is_some() {
-            pen.cover(roles.robot, roles.background, |mask| self.trace(mask, |icon| Some(icon) == robot));
+    pub(in crate::ui) fn draw(&self, pen: &mut Pen<'_, '_>, roles: &Roles) {
+        if !self.is_empty() {
+            pen.cover(roles.text, roles.background, |mask| self.trace(mask));
         }
     }
 

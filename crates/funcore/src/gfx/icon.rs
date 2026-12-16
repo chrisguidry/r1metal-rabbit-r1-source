@@ -12,6 +12,7 @@ const PATH_DATA: &str = " d=\"";
 const PATH_NAME: &str = " id=\"";
 const QUOTE: char = '"';
 const FEWEST_POINTS: usize = 3;
+pub(crate) const ROBOT: &str = include_str!("../../assets/icons/robot.svg");
 
 /// An outline point in the icon's box, 0 to 1 from the top left.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -281,10 +282,6 @@ impl Icon {
         Icon::read(svg, |tag| attribute(tag, PATH_NAME) == Some(name))
     }
 
-    pub(crate) fn with_contours(contours: Vec<Vec<Point>>) -> Icon {
-        Icon { contours }
-    }
-
     /// Every outline as a closed run of points.
     pub fn contours(&self) -> &[Vec<Point>] {
         &self.contours
@@ -296,18 +293,6 @@ impl Icon {
 
     pub(crate) fn extent(&self) -> Option<(Point, Point)> {
         self.contours.iter().any(|contour| !contour.is_empty()).then(|| extent(self.contours.iter().flatten()))
-    }
-
-    pub(crate) fn fit(&self, around: (Point, Point), share: f32) -> Icon {
-        let (low, high) = around;
-        let longer = (high.x - low.x).max(high.y - low.y);
-        if longer <= 0.0 {
-            return Icon { contours: self.contours.clone() };
-        }
-        let (scale, middle) = (share / longer, Point { x: (low.x + high.x) / 2.0, y: (low.y + high.y) / 2.0 });
-        let place =
-            |point: &Point| Point { x: 0.5 + (point.x - middle.x) * scale, y: 0.5 + (point.y - middle.y) * scale };
-        Icon { contours: self.contours.iter().map(|contour| contour.iter().map(place).collect()).collect() }
     }
 }
 
@@ -423,33 +408,6 @@ mod tests {
         assert!(close(low.x, 0.25) && close(low.y, 0.25));
         assert!(close(high.x, 0.75) && close(high.y, 0.875));
         assert_eq!(Icon::from_svg(&svg("M480-651Z")).unwrap().extent(), None);
-    }
-
-    #[test]
-    fn fit_centres_at_share() {
-        let icon = Icon::from_svg(&svg("M0-960h960v240H0ZM100-900h100v100H100Z")).unwrap();
-        let own = icon.extent().unwrap();
-        let fitted = icon.fit(own, 0.5);
-        let (low, high) = fitted.extent().unwrap();
-        assert!(
-            close(low.x, 0.25) && close(high.x, 0.75) && close(low.y, 0.4375) && close(high.y, 0.5625),
-            "a wide one: half the box across, and as much lower as it was"
-        );
-        assert_eq!(fitted.contours().len(), 2, "holes and all");
-        assert!(close(doubled_area(&fitted) / doubled_area(&icon), 0.25), "every outline by the same measure");
-        let tall = Icon::from_svg(&svg("M600-600h60v360h-60Z")).unwrap();
-        let (low, high) = tall.fit(tall.extent().unwrap(), 0.75).extent().unwrap();
-        assert!(
-            close(low.y, 0.125) && close(high.y, 0.875) && close(low.x, 0.4375) && close(high.x, 0.5625),
-            "a small tall one grows, and comes to the middle"
-        );
-        let (low, high) = tall.fit(own, 0.5).extent().unwrap();
-        assert!(
-            close(high.y - low.y, 0.1875) && close((low.x + high.x) / 2.0, 0.578_125),
-            "fitted as another icon is, it keeps its size and place beside that one"
-        );
-        let nothing = Icon::with_contours(Vec::new());
-        assert_eq!(nothing.fit((Point { x: 0.0, y: 0.0 }, Point { x: 0.0, y: 0.0 }), 0.5).extent(), None);
     }
 
     #[test]

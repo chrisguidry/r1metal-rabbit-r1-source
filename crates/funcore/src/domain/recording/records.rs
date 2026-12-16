@@ -8,7 +8,6 @@ pub struct Records {
 }
 
 impl Records {
-    /// Adds bytes of the stream.
     pub fn push(&mut self, bytes: &[u8]) {
         self.pending.extend_from_slice(bytes);
     }

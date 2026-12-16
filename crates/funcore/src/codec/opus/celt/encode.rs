@@ -1,6 +1,6 @@
 // An encoder of the CELT layer's frames of 20 ms from one channel at 48 kHz, at the size it is given, as libopus's float encoder codes them at its default complexity (celt_encoder.c).
 
-use super::allocation::{Choice, allocate, caps};
+use super::allocation::{allocate, caps};
 use super::analysis::{self, Spreading, Tone};
 use super::bands;
 use super::energy::{self, Energies};
@@ -10,7 +10,8 @@ use super::postfilter::{self, MAX_PERIOD, MIN_PERIOD, Pitch};
 use super::tables::E_BANDS;
 use super::{
     BANDS, BIT, FLAG_ROOM, FRAME, Frame, MAX_LM, OVERLAP, POSTFILTER_ROOM, PREEMPHASIS, QUIET, SPREAD_NORMAL,
-    SPREAD_ROOM, code_boosts, code_pitch, code_silence, code_spread, code_transient, code_trim, end_of, fits, shares,
+    SPREAD_ROOM, code_boosts, code_pitch, code_silence, code_spread, code_transient, code_trim, end_of, fits, gain_of,
+    shares, step_of,
 };
 use crate::base::math::floor;
 use crate::codec::Flaw;
@@ -40,8 +41,6 @@ const PITCH_SMALL_STEP: f32 = 0.1;
 const PITCH_SMALL_BYTES: [usize; 2] = [25, 35];
 const PITCH_STRONG: [f32; 2] = [0.4, 0.55];
 const PITCH_KEEP: f32 = 0.1;
-const PITCH_GAIN_STEPS: f32 = 32.0 / 3.0;
-const PITCH_MOST_STEP: i32 = 7;
 // A frame found transient by its energies rather than its samples has this tf estimate (celt_encode_with_ec).
 const PATCHED_TF_ESTIMATE: f32 = 0.2;
 // The tf analysis runs in frames of 15 bytes or more that hold no pure tone, its cost of a change in tf being at least 80 (celt_encode_with_ec).
@@ -123,8 +122,14 @@ impl Encoder {
         }
     }
 
-    // Encodes a frame of 960 samples, at the scale of 16 bits, into `out`, all of whose bytes it is coded in; the final range.
-    pub(in crate::codec::opus) fn encode(&mut self, pcm: &[f32], out: &mut [u8]) -> Result<u32, Flaw> {
+    // The range the last frame's coder ended in (6).
+    #[cfg(test)]
+    pub(in crate::codec::opus) const fn final_range(&self) -> u32 {
+        self.coder.range()
+    }
+
+    // Encodes a frame of 960 samples, at the scale of 16 bits, into `out`, all of whose bytes it is coded in.
+    pub(in crate::codec::opus) fn encode(&mut self, pcm: &[f32], out: &mut [u8]) -> Result<(), Flaw> {
         let (lm, end) = (MAX_LM, self.end);
         let m = 1 << lm;
         let bytes = out.len();
@@ -207,8 +212,7 @@ impl Encoder {
         let (offsets, total) = code_boosts(&mut coder, &frame, &cap, &boosts.offsets, total_bits);
         let trim = code_trim(&mut coder, analysis::trim(&targets, end, tf_estimate, rate), total);
         let (bits, reserved) = shares(&coder, &frame, total_bits);
-        let choice = Choice { last_coded: self.last_coded, signal_end: end - 1 };
-        let allocation = allocate(&mut coder, &frame, &offsets, &cap, trim, bits, &choice);
+        let allocation = allocate(&mut coder, &frame, &offsets, &cap, trim, bits, self.last_coded);
         self.last_coded = if self.last_coded > 0 {
             (self.last_coded + 1).min((self.last_coded - 1).max(allocation.coded_bands))
         } else {
@@ -231,11 +235,9 @@ impl Encoder {
         self.old_e[0][end..].fill(0.0);
         self.pitch = next;
         self.transients = if is_transient || !has_room { self.transients + 1 } else { 0 };
-        let range = coder.range();
         let finished = coder.finish().map(|frame| out.copy_from_slice(frame));
         self.coder = coder;
-        finished.ok_or(Flaw::Broken)?;
-        Ok(range)
+        finished.ok_or(Flaw::Broken)
     }
 
     // The coarse energy coded intra and predicted, as the one that comes nearer what was wanted, or the shorter where they tie, has it; the errors of what was coded (quant_coarse_energy).
@@ -337,8 +339,7 @@ impl Encoder {
             if (gain - last.gain).abs() < PITCH_KEEP {
                 gain = last.gain;
             }
-            let step = (floor(0.5 + gain * PITCH_GAIN_STEPS) as i32 - 1).clamp(0, PITCH_MOST_STEP);
-            gain = super::GAIN_STEP * (step + 1) as f32;
+            gain = gain_of(step_of(gain));
             wanted = Some(Pitch { period, gain, tapset });
         }
         let from = Pitch { period: last.period.max(MIN_PERIOD), ..last };

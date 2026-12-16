@@ -2,6 +2,7 @@
 
 use super::Language;
 use crate::base::json::{items, number_at, text_at, unescape};
+use crate::base::text::to_folded;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -11,31 +12,12 @@ pub struct Names {
     keys: Vec<(String, u32)>,
 }
 
-// The plain letters a lowercase accented letter is written over.
-const fn plain(letter: char) -> Option<&'static str> {
-    Some(match letter {
-        'à'..='å' => "a",
-        'ç' => "c",
-        'è'..='ë' => "e",
-        'ì'..='ï' => "i",
-        'ñ' => "n",
-        'ò'..='ö' | 'ø' => "o",
-        'ù'..='ü' => "u",
-        'ý' | 'ÿ' => "y",
-        'ß' => "ss",
-        'æ' => "ae",
-        'œ' => "oe",
-        _ => return None,
-    })
-}
-
 // A name as names are compared: lowercase plain letters and digits, its words joined by a dash, its other signs left out.
 pub(super) fn to_key(text: &str) -> String {
     let mut key = String::with_capacity(text.len());
     let mut has_gap = false;
-    for letter in text.chars().flat_map(char::to_lowercase) {
-        let accented = plain(letter);
-        if accented.is_none() && !letter.is_ascii_alphanumeric() {
+    for letter in to_folded(text).chars() {
+        if !letter.is_ascii_alphanumeric() {
             has_gap |= letter.is_whitespace() || letter == '-';
             continue;
         }
@@ -43,10 +25,7 @@ pub(super) fn to_key(text: &str) -> String {
             key.push('-');
         }
         has_gap = false;
-        match accented {
-            Some(letters) => key.push_str(letters),
-            None => key.push(letter),
-        }
+        key.push(letter);
     }
     key
 }

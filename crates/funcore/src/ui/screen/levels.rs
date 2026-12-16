@@ -1,21 +1,20 @@
 use super::View;
 use super::bar::BarWords;
 use crate::domain::scene::{BRIGHTNESS, VOLUME};
-use crate::domain::settings::{self, BRIGHTEST, DIMMEST};
-use crate::gfx::icon::Icon;
 use crate::gfx::motion::{Edge, NUDGE_SPEED};
+use crate::hw::backlight::{self, BRIGHTEST, DIMMEST};
 use crate::hw::sound::volume::{self, LOUDEST, QUIETEST};
 use crate::ui::Ui;
 use crate::ui::gauge::{Gauge, lit_blocks};
 use crate::ui::grid::Grid;
 use crate::ui::item::Item;
-use crate::ui::kit::read_icon;
+use crate::ui::kit::find_glyph;
 use crate::ui::screen::Screen;
 use alloc::format;
 use alloc::string::String;
 use core::fmt::Write;
 
-pub(crate) const BRIGHTNESS_BLOCKS: usize = ((BRIGHTEST - DIMMEST) / settings::BRIGHTNESS_STEP) as usize + 1;
+pub(crate) const BRIGHTNESS_BLOCKS: usize = ((BRIGHTEST - DIMMEST) / backlight::STEP) as usize + 1;
 pub(crate) const VOLUME_BLOCKS: usize = ((LOUDEST - QUIETEST) / volume::STEP) as usize;
 pub(super) const SOUNDS: &str = "SOUNDS";
 pub(super) const SUN_ICON: &str = icon!("brightness_6");
@@ -31,9 +30,6 @@ enum Channel {
 
 pub(crate) struct Gauges {
     pub(crate) lines: Grid,
-    sun: Icon,
-    speaker: Icon,
-    chime: Icon,
     pub(crate) level: [Edge; BRIGHTNESS_BLOCKS],
     pub(crate) volume: [Edge; VOLUME_BLOCKS],
     pub(crate) sounds: [Edge; VOLUME_BLOCKS],
@@ -45,9 +41,6 @@ impl Gauges {
     pub(crate) fn new() -> Gauges {
         Gauges {
             lines: Grid::empty(),
-            sun: read_icon(SUN_ICON),
-            speaker: read_icon(SPEAKER_ICON),
-            chime: read_icon(CHIME_ICON),
             level: [Edge::still(0.0); BRIGHTNESS_BLOCKS],
             volume: [Edge::still(0.0); VOLUME_BLOCKS],
             sounds: [Edge::still(0.0); VOLUME_BLOCKS],
@@ -129,17 +122,18 @@ impl Ui {
 
     pub(crate) fn setting_gauge(&self, index: usize) -> Option<Gauge<'_>> {
         let gauges = &self.gauges;
-        let gauge = |blocks, icon| Gauge { icon, name: "", value: "", blocks, is_set: true, sway: gauges.sway.at };
-        match (self.screen?, index) {
-            (Screen::Brightness, 0) => Some(gauge(&gauges.level[..], &gauges.sun)),
-            (Screen::Volume, 0) => Some(gauge(&gauges.volume[..], &gauges.speaker)),
-            (Screen::Volume, 1) => Some(gauge(&gauges.sounds[..], &gauges.chime)),
-            _ => None,
-        }
+        let (blocks, svg) = match (self.screen?, index) {
+            (Screen::Brightness, 0) => (&gauges.level[..], SUN_ICON),
+            (Screen::Volume, 0) => (&gauges.volume[..], SPEAKER_ICON),
+            (Screen::Volume, 1) => (&gauges.sounds[..], CHIME_ICON),
+            _ => return None,
+        };
+        let icon = find_glyph(&self.glyphs, svg)?;
+        Some(Gauge { icon, name: "", value: "", blocks, is_set: true, sway: gauges.sway.at })
     }
 
     pub(crate) fn block_aims(&self) -> [f32; BRIGHTNESS_BLOCKS] {
-        lit_blocks(usize::from(self.settings.brightness.saturating_sub(DIMMEST) / settings::BRIGHTNESS_STEP) + 1)
+        lit_blocks(usize::from(self.settings.brightness.saturating_sub(DIMMEST) / backlight::STEP) + 1)
     }
 
     pub(crate) fn step_aims(&self) -> [f32; VOLUME_BLOCKS] {
@@ -154,16 +148,16 @@ impl Ui {
         let _ = write!(word, "{}%", self.settings.brightness);
         let value: &'a str = word;
         let gauges = &self.gauges;
-        let gauge = Gauge {
-            icon: &gauges.sun,
+        let gauge = find_glyph(&self.glyphs, SUN_ICON).map(|icon| Gauge {
+            icon,
             name: BRIGHTNESS,
             value,
             blocks: &gauges.level,
             is_set: !self.does_rail_lead(),
             sway: gauges.sway.at,
-        };
+        });
         let words = BarWords { subject: Some(value), speech: Some(write_speech), ..BarWords::default() };
-        View::Gauges { name: BRIGHTNESS, words, gauges: [Some(gauge), None] }
+        View::Gauges { name: BRIGHTNESS, words, gauges: [gauge, None] }
     }
 
     pub(super) fn view_volume<'a>(&'a self, text: &'a mut String) -> View<'a> {
@@ -179,23 +173,23 @@ impl Ui {
         let text: &'a str = text;
         let gauges = &self.gauges;
         let (sway, is_set) = (gauges.sway.at, |set: Channel| channel == set && !self.does_rail_lead());
-        let volume = Gauge {
-            icon: &gauges.speaker,
+        let volume = find_glyph(&self.glyphs, SPEAKER_ICON).map(|icon| Gauge {
+            icon,
             name: VOLUME,
             value: &text[..volume_end],
             blocks: &gauges.volume,
             is_set: is_set(Channel::Volume),
             sway: if channel == Channel::Volume { sway } else { 0.0 },
-        };
-        let sounds = Gauge {
-            icon: &gauges.chime,
+        });
+        let sounds = find_glyph(&self.glyphs, CHIME_ICON).map(|icon| Gauge {
+            icon,
             name: SOUNDS,
             value: &text[volume_end..sounds_end],
             blocks: &gauges.sounds,
             is_set: is_set(Channel::Sounds),
             sway: if channel == Channel::Sounds { sway } else { 0.0 },
-        };
+        });
         let words = BarWords { subject: Some(&text[sounds_end..]), speech: Some(write_speech), ..BarWords::default() };
-        View::Gauges { name: VOLUME, words, gauges: [Some(volume), Some(sounds)] }
+        View::Gauges { name: VOLUME, words, gauges: [volume, sounds] }
     }
 }

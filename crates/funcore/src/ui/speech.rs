@@ -34,7 +34,22 @@ fn write_status(word: &str, text: &mut String) {
 }
 
 pub(super) fn write_place(text: &mut String, at: usize, count: usize) {
-    let _ = write!(text, "{at} of {count}");
+    let _ = write!(text, "{at} ");
+    write_of_count(text, count);
+}
+
+// What follows a place's figure: of how many.
+pub(super) fn write_of_count(text: &mut String, count: usize) {
+    let _ = write!(text, "of {count}");
+}
+
+// Writes how many entries a list holds, by the words for none, for one and for more.
+pub(super) fn write_count(text: &mut String, count: usize, (none, one, many): (&str, &str, &str)) {
+    let _ = match count {
+        0 => text.write_str(none),
+        1 => write!(text, "1 {one}"),
+        _ => write!(text, "{count} {many}"),
+    };
 }
 
 pub(super) fn write_screen_word(

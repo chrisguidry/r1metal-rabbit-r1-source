@@ -20,7 +20,7 @@ The viewfinders, the pixel cam and the two rolls. The camera pipeline is in [Cam
 
 ## Pixel cam
 
-Every saved photo is sent to `gpt-image-2.5-flare`, which redraws it as pixel art. The result is saved next to the photo as `STAMP_pixel.jpg`, 1024x1024, unchanged from the model's output. Sending starts when the photo is saved, whatever screen shows. A second photo taken in the same second is named `STAMP_1`.
+Every saved photo is sent to `gpt-image-2.6-flare`, which redraws it as pixel art. The result is saved next to the photo as `STAMP_pixel.jpg`, 1024x1024, unchanged from the model's output. Sending starts when the photo is saved, whatever screen shows. A second photo taken in the same second is named `STAMP_1`.
 
 **Request** (`r1_funcore::openai::image`, sent by `crates/impshell/src/openai/image.rs`): a multipart form posted to `/v1/images/edits` with the key as bearer token. Fields: `model`, `prompt` (`crates/funcore/assets/magic/prompt.txt`), `size` `1024x1024`, `quality` `medium`, `output_format` `jpeg`, `output_compression` `90`, and `image[]`, the photo at 1024x1024 ([Camera](../firmware/camera.md#photo)).
 
@@ -52,18 +52,15 @@ At most three photos are with the model at once (`magic::MAX_PARALLEL`): the ser
 
 Opening a photo screen retries every copy in `.r1metal/magic`, which also picks up photos taken before a restart. Sleep ends the stay and any redraw in it; that photo waits. The log has one line per redraw: file and size, tokens and cost, and the milliseconds until the network, the service, the form sent, the response header, the response read and the file saved. What turning the radio on adds is in [Network](../firmware/network.md#typical-timings).
 
-**Progress row.** While a burst is developed or a photo is redrawn, a row of ten blocks shows in the bar of the photo viewfinder, its review and the rolls. It ends one gap left of the robot's seat, at the height of a screen title. The blocks are the brightness screen's blocks, dim until lit, growing from their centre. The main loop wakes only for the three timed blocks and draws only while a block animates; on other screens nothing is drawn or woken. With several photos in progress, the progress row shows the redrawing furthest along, or the development where none is redrawn. A result message shows for a second where the camera's messages show, if a photo screen is open.
+**Progress row.** While a burst is developed or a photo is redrawn, a row of five blocks shows in the bar of the photo viewfinder, its review and the rolls (`ROW_BLOCKS`), one for each thing that happens to a photo. It ends one gap left of the robot's seat, at the height of a screen title. The blocks are the brightness screen's blocks, dim until lit, growing from their centre. Each block is lit by something that happened, none by the clock: while the model draws, the row stands and the robot's beats alone move. The main loop wakes for the row only to take the full one away, and draws only while a block animates; on other screens nothing is drawn or woken. With several photos in progress, the progress row shows the redrawing furthest along, or the development where none is redrawn. A result message shows for a second where the camera's messages show, if a photo screen is open.
 
 | Block | Lit when |
 |---|---|
-| 1 | the burst is merged |
-| 2 | the photo is saved |
-| 3 | joined a network |
-| 4 | the service is reached |
-| 5 | the photo is sent |
-| 6, 7, 8 | a quarter, half and three quarters of 11 s later |
-| 9 | the response begins |
-| 10 | the art is saved; the full row stays for a second, then disappears |
+| 1 | the burst is merged; lit from the start where a photo already saved is redrawn |
+| 2 | the service is reached, in a network |
+| 3 | the photo is sent |
+| 4 | the response begins |
+| 5 | the art is saved; the full row stays for a second, then disappears |
 
 ## Rolls
 

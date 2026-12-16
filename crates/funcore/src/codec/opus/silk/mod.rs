@@ -18,11 +18,13 @@ const SUBFRAME_MS: usize = 5;
 const MOST_SUBFRAMES: usize = 4;
 const MOST_FRAMES: usize = 3;
 // The internal rates of NB, MB and WB in kHz (4.2).
-const KHZ: [usize; 3] = [8, 12, 16];
+pub(super) const KHZ: [usize; 3] = [8, 12, 16];
 const NARROW: usize = 0;
 const WIDE: usize = 2;
 const MOST_SUBFRAME: usize = SUBFRAME_MS * KHZ[WIDE];
 const MOST_FRAME: usize = MOST_SUBFRAMES * MOST_SUBFRAME;
+// The most samples the SILK frames of an Opus frame come to: 60 ms at 16 kHz.
+pub(super) const MOST_SAMPLES: usize = MOST_FRAMES * MOST_FRAME;
 const MOST_ORDER: usize = 16;
 const NARROW_ORDER: usize = 10;
 // The output of the frames before that rewhitening reads (4.2.7.9.1), and the room it is kept in.

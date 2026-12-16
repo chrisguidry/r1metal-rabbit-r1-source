@@ -1,4 +1,4 @@
-use super::frame::{CHROMA_ACROSS, CHROMA_SUBBLOCKS, SUBBLOCK, SUBBLOCKS, SUBBLOCKS_ACROSS, side};
+use super::frame::{CHROMA_ACROSS, CHROMA_SUBBLOCKS, SUBBLOCK, SUBBLOCKS, SUBBLOCKS_ACROSS, side, subblock_at};
 use super::reconstruct::Residual;
 use super::tables::{DCT_CAT_BASE, PCAT6, ZIGZAG};
 use super::tokens::{COEFFICIENTS, Factors, Levels, Residue, U_FIRST, V_FIRST, Y2_BLOCK};
@@ -129,7 +129,7 @@ impl Residual for Coder<'_> {
         let steps = self.steps;
         let mut dcs = [0; SUBBLOCKS];
         for (index, dc) in dcs.iter_mut().enumerate() {
-            let (x, y) = (index % SUBBLOCKS_ACROSS * SUBBLOCK, index / SUBBLOCKS_ACROSS * SUBBLOCK);
+            let (x, y) = subblock_at(index, SUBBLOCKS_ACROSS);
             let predicted = (plane, at + y * stride + x, stride);
             *dc = self.code((0, (x, y)), predicted, (&steps.y1, usize::from(has_y2)), index)[0];
         }
@@ -140,7 +140,7 @@ impl Residual for Coder<'_> {
     }
 
     fn subblock(&mut self, index: usize, plane: &[u8], at: usize, stride: usize) -> &mut Residue {
-        let (x, y) = (index % SUBBLOCKS_ACROSS * SUBBLOCK, index / SUBBLOCKS_ACROSS * SUBBLOCK);
+        let (x, y) = subblock_at(index, SUBBLOCKS_ACROSS);
         let steps = self.steps;
         self.code((0, (x, y)), (plane, at, stride), (&steps.y1, 0), index);
         self.residue
@@ -150,7 +150,7 @@ impl Residual for Coder<'_> {
         let steps = self.steps;
         for (index, (plane, first)) in planes.into_iter().zip([U_FIRST, V_FIRST]).enumerate() {
             for block in 0..CHROMA_SUBBLOCKS {
-                let (x, y) = (block % CHROMA_ACROSS * SUBBLOCK, block / CHROMA_ACROSS * SUBBLOCK);
+                let (x, y) = subblock_at(block, CHROMA_ACROSS);
                 let predicted = (plane, at + y * stride + x, stride);
                 self.code((1 + index, (x, y)), predicted, (&steps.uv, 0), first + block);
             }

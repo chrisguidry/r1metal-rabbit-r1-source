@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/funcore", "crates/image", "crates/impshell", "crates/flasher"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.2"
 edition = "2024"
 rust-version = "1.99"
 license = "GPL-2.0-or-later"
@@ -23,7 +23,8 @@ opt-level = 1
 
 [profile.release]
 opt-level = 3
-lto = true
+# The linker optimizes the firmware's Rust and C as one program (.cargo/config.toml). Under fat LTO rustc runs the LTO pipeline before the linker runs it again, and with a profile in use the two leave the call graph's profile in the module twice, which LLVM refuses.
+lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = true

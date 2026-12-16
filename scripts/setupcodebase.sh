@@ -50,7 +50,7 @@ if [[ $(uname -s) == Darwin ]]; then
         echo "the VM $VM builds $workspace; limactl delete $VM makes way for one that builds here" >&2
         exit 1
     fi
-    exec limactl shell --start --workdir "$here" "$VM" scripts/setupcodebase.sh
+    exec limactl shell --start --workdir "$here" "$VM" scripts/vmdisk.sh scripts/setupcodebase.sh
 fi
 
 missing=()
@@ -90,12 +90,17 @@ take() {
 
 if [[ ! -f $UNPACKED || $(< "$UNPACKED") != "$STOCK_SHA256" ]]; then
     take "$STOCK_DIR/$ZIP"
-    if [[ ! -f $STOCK_DIR/$ZIP ]]; then
+    archive=$STOCK_DIR/$ZIP
+    if [[ ! -f $archive ]]; then
         mkdir -p "$STOCK_DIR"
-        curl -fL -o "$STOCK_DIR/$ZIP.part" "$RELEASE_URL"
-        mv "$STOCK_DIR/$ZIP.part" "$STOCK_DIR/$ZIP"
+        archive=$archive.part
+        curl -fL -o "$archive" "$RELEASE_URL"
     fi
-    echo "$STOCK_SHA256  $STOCK_DIR/$ZIP" | sha256sum --check --quiet --strict -
+    echo "$STOCK_SHA256  $archive" | sha256sum --check --quiet --strict -
+    # A fetched archive is put in place once its checksum holds.
+    if [[ $archive == *.part ]]; then
+        mv "$archive" "$STOCK_DIR/$ZIP"
+    fi
     unzip -q -o "$STOCK_DIR/$ZIP" -x '__MACOSX/*' -d "$STOCK_DIR"
     echo "$STOCK_SHA256" > "$UNPACKED"
 fi

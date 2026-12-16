@@ -16,7 +16,6 @@ pub fn to_level_line(brightness: u8, level: u32) -> String {
     format!("backlight: {brightness} %, level {level}")
 }
 
-/// The screen's light.
 #[derive(Default)]
 pub struct Light {
     is_waiting_for_picture: bool,

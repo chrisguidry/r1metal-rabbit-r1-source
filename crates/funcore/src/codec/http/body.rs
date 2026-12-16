@@ -1,5 +1,5 @@
 use super::Malformed;
-use super::head::{Head, INFORMATIONAL};
+use super::head::{HEAD_BYTES, Head, INFORMATIONAL};
 use super::request::HEAD;
 use alloc::vec::Vec;
 
@@ -22,36 +22,45 @@ enum ChunkState {
 
 /// Decoder of a chunked body.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Chunks(ChunkState);
+pub struct Chunks {
+    state: ChunkState,
+    // Bytes of sizes, extensions, line ends and trailers since the last of the data, held to a head's bound.
+    framing: usize,
+}
 
 impl Default for Chunks {
     fn default() -> Self {
-        Chunks(ChunkState::Length(0, false))
+        Chunks { state: ChunkState::Length(0, false), framing: 0 }
     }
 }
 
 impl Chunks {
     pub(crate) fn take(&mut self, input: &[u8], body: &mut Vec<u8>) -> Result<(usize, bool), Malformed> {
         let mut at = 0;
-        while at < input.len() && self.0 != ChunkState::End {
+        while at < input.len() && self.state != ChunkState::End {
             let byte = input[at];
-            if let ChunkState::Data(remaining) = self.0 {
+            if let ChunkState::Data(remaining) = self.state {
                 let count = usize::try_from(remaining).unwrap_or(usize::MAX).min(input.len() - at);
                 body.extend(&input[at..at + count]);
                 at += count;
-                self.0 = if remaining == count as u64 {
+                self.state = if remaining == count as u64 {
                     ChunkState::DataEnd(false)
                 } else {
                     ChunkState::Data(remaining - count as u64)
                 };
+                self.framing = 0;
                 continue;
             }
-            if let (ChunkState::Length(length, _), Some(digit)) = (self.0, (byte as char).to_digit(16)) {
+            self.framing += 1;
+            if self.framing > HEAD_BYTES {
+                return Err(Malformed);
+            }
+            if let (ChunkState::Length(length, _), Some(digit)) = (self.state, (byte as char).to_digit(16)) {
                 let length = length.checked_mul(16).and_then(|length| length.checked_add(digit.into()));
-                (self.0, at) = (ChunkState::Length(length.ok_or(Malformed)?, true), at + 1);
+                (self.state, at) = (ChunkState::Length(length.ok_or(Malformed)?, true), at + 1);
                 continue;
             }
-            self.0 = match (self.0, byte) {
+            self.state = match (self.state, byte) {
                 (ChunkState::Length(length, true), b';' | b' ' | b'\t') => ChunkState::Extension(length),
                 (ChunkState::Length(length, true) | ChunkState::Extension(length), b'\r') => {
                     ChunkState::LengthEnd(length)
@@ -69,7 +78,7 @@ impl Chunks {
             };
             at += 1;
         }
-        Ok((at, self.0 == ChunkState::End))
+        Ok((at, self.state == ChunkState::End))
     }
 }
 
@@ -259,6 +268,23 @@ mod tests {
             b"0\r\n\rX",
         ] {
             assert_eq!(Chunks::default().take(bad, &mut vec![]), Err(Malformed), "{:?}", core::str::from_utf8(bad));
+        }
+        for (start, what) in
+            [(&b"4;"[..], "an extension"), (b"0", "a size's zeros"), (b"0\r\nX-Trailer: ", "a trailer")]
+        {
+            let mut framing = start.to_vec();
+            framing.resize(HEAD_BYTES, b'0');
+            assert_eq!(
+                Chunks::default().take(&framing, &mut vec![]),
+                Ok((HEAD_BYTES, false)),
+                "{what} as long as a head may be"
+            );
+            framing.push(b'0');
+            assert_eq!(
+                Chunks::default().take(&framing, &mut vec![]),
+                Err(Malformed),
+                "{what} longer, which no data ends"
+            );
         }
     }
 

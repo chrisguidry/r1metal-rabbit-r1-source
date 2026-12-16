@@ -4,7 +4,7 @@ use crate::{crypto, log};
 use r1_funcore::base::code::{UUID_RANDOM, to_uuid};
 use r1_funcore::domain::partition::PRIVATE_DIRECTORIES;
 use r1_funcore::fs::f2fs::{self, BLOCK_SIZE, BLOCKS_PER_SEGMENT, Identity, Request, UUID_SIZE};
-use r1_funcore::storage::progress::{
+use r1_funcore::storage::state::{
     ENCRYPTING_LINE, LOST_LABEL, NAMELESS_NODE, Progress, UNREADABLE_NODE, identify, to_foreign_line, to_formatted_line,
 };
 use r1_funcore::storage::{DIRECTORIES, FILESYSTEM, LABEL, MOUNT_POINT, PARTITION, paths};

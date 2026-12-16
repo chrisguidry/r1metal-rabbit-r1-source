@@ -2,7 +2,7 @@ use super::bar::BarWords;
 use super::tree::{COST_ICON, Content, Node, setting};
 use super::{FORWARD, View};
 use crate::domain::chat::tools::Destination;
-use crate::domain::cost::{Figure, Page};
+use crate::domain::cost::{Figure, MONTH, Page};
 use crate::domain::scene::{COST, LIMIT};
 use crate::domain::settings::Setting;
 use crate::domain::uses::Use;
@@ -14,6 +14,7 @@ use crate::ui::speech::write_robot_words;
 use crate::ui::view::lines::List;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write;
 
 const COUNTING: &str = "COUNTING";
 const SPEECH_START: &str = "I cost ";
@@ -54,6 +55,11 @@ fn figure_item(figure: &Figure) -> Item {
 
 fn page_item(page: Option<&Page>, index: usize) -> Option<Item> {
     page?.lines.get(index).map(figure_item)
+}
+
+fn view_page<'a>(list: List, page: Option<&Page>, subject: &'a str) -> View<'a> {
+    let words = BarWords { subject: Some(subject), ..BarWords::default() };
+    View::Lines { list, name: page.map_or("", |page| page.name), words }
 }
 
 fn write_speech(ui: &Ui, text: &mut String) {
@@ -104,15 +110,15 @@ impl Ui {
 
     fn pending_cost(&self) -> Option<u32> {
         let is_on_screen = self.screen == Some(Screen::Cost) && self.cost.is_counting;
-        (is_on_screen || self.does_cost_line_show() && !self.cost.is_total_known).then_some(self.cost.gathering)
+        (is_on_screen || self.is_cost_on_level() && !self.cost.is_total_known).then_some(self.cost.gathering)
     }
 
     pub(crate) fn cost_tick(&mut self) {
         self.cost.is_total_known &=
-            self.does_cost_line_show() || matches!(self.screen, Some(Screen::Cost | Screen::Spending | Screen::Share));
+            self.is_cost_on_level() || matches!(self.screen, Some(Screen::Cost | Screen::Spending | Screen::Share));
     }
 
-    fn does_cost_line_show(&self) -> bool {
+    fn is_cost_on_level(&self) -> bool {
         let nodes = self.tree.level().nodes;
         let is_cost = |node: &Node| matches!(node.content, Content::Action(Use::Open(Destination::Cost)));
         self.screen.is_none() && nodes.iter().any(is_cost)
@@ -184,12 +190,20 @@ impl Ui {
         index + self.primary_gap()
     }
 
+    fn chosen_figure(&self) -> Option<&Figure> {
+        self.cost.figures.get(self.figure_at(self.cost.grid.selection))
+    }
+
     pub(super) fn spending(&self) -> Option<&Page> {
-        self.cost.figures.get(self.figure_at(self.cost.grid.selection))?.page.as_ref()
+        self.chosen_figure()?.page.as_ref()
+    }
+
+    fn chosen_share(&self) -> Option<&Figure> {
+        self.spending()?.lines.get(self.cost.spending.selection)
     }
 
     pub(super) fn share(&self) -> Option<&Page> {
-        self.spending()?.lines.get(self.cost.spending.selection)?.page.as_ref()
+        self.chosen_share()?.page.as_ref()
     }
 
     pub(super) fn view_cost(&self) -> View<'_> {
@@ -204,16 +218,18 @@ impl Ui {
         View::Lines { list: List::Cost, name: COST, words }
     }
 
-    fn view_page<'a>(&'a self, list: List, page: Option<&'a Page>) -> View<'a> {
-        let words = BarWords { subject: Some(page.map_or("", |page| page.subject.as_str())), ..BarWords::default() };
-        View::Lines { list, name: page.map_or("", |page| page.name), words }
+    pub(super) fn view_spending<'a>(&self, word: &'a mut String) -> View<'a> {
+        let page = self.spending();
+        if let Some((Figure { name, value, .. }, page)) = self.chosen_figure().zip(page) {
+            let _ = if page.name == MONTH { write!(word, "{name}, {value}") } else { write!(word, "{value} IN ALL") };
+        }
+        view_page(List::Spending, page, word)
     }
 
-    pub(super) fn view_spending(&self) -> View<'_> {
-        self.view_page(List::Spending, self.spending())
-    }
-
-    pub(super) fn view_share(&self) -> View<'_> {
-        self.view_page(List::Share, self.share())
+    pub(super) fn view_share<'a>(&self, word: &'a mut String) -> View<'a> {
+        if let Some((month, app)) = self.chosen_figure().zip(self.chosen_share()) {
+            let _ = write!(word, "{}, {}", month.name, app.value);
+        }
+        view_page(List::Share, self.share(), word)
     }
 }

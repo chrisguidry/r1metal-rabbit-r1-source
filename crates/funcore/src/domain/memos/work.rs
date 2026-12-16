@@ -6,7 +6,7 @@ use super::state::{Report, Round};
 use crate::domain::cause::Cause;
 use crate::domain::scribe::Entry;
 use crate::domain::shelf::Shelf;
-use crate::domain::tally::Tally;
+use crate::domain::tally::Shelves;
 use crate::openai::ledger::SummaryKind;
 use crate::storage::SaveFault;
 use alloc::string::String;
@@ -125,13 +125,11 @@ impl Work {
         }
     }
 
-    /// Notes a note that could not be played.
     pub fn fail_playing(&mut self) {
         self.playing = None;
         self.cause = Some(Cause::NotPlayed);
     }
 
-    /// Notes an entry that could not be deleted.
     pub fn fail_deleting(&mut self) {
         self.cause = Some(Cause::NotDeleted);
     }
@@ -150,7 +148,7 @@ impl Work {
         count.is_some()
     }
 
-    pub fn take_report(&mut self, listing: Option<(Shelf, Vec<Memo>)>, tally: Option<Tally>) -> Report {
+    pub fn take_report(&mut self, listing: Option<(Shelf, Vec<Memo>)>, tally: Option<Shelves>) -> Report {
         Report {
             listing,
             tally,

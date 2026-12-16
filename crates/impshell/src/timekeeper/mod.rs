@@ -79,8 +79,8 @@ impl Timing {
                 HoldStep::Await => await_turn(state, State::add_waiter, hold.down())?,
                 HoldStep::Check => {
                     drop(state);
-                    let is_set = ask_clocks(hold.down()).is_ok();
-                    let waiters = self.board.lock().end_hold_check(&mut check, is_set, sys::boottime_seconds());
+                    let is_answered = ask_clocks(hold.down()).is_ok();
+                    let waiters = self.board.lock().end_hold_check(&mut check, is_answered, sys::boottime_seconds());
                     waiters.iter().for_each(|waiter| waiter.raise());
                 }
                 HoldStep::Order(StayCheck::Locate) => break Order::Locate(hold.share()),
@@ -183,6 +183,7 @@ mod tests {
     use crate::sys::Epoll;
     use crate::wifi::radio::tests::{hold, without_networks};
     use r1_funcore::domain::cause::Cause;
+    use std::time::Duration;
 
     #[test]
     fn no_network_told_once() {
@@ -191,7 +192,7 @@ mod tests {
         assert_eq!(timing.latest(), Report::default());
         // The thread finds no network here, without the driver's nodes.
         timing.ask(radio.online(), true);
-        assert_eq!(epoll.wait(None).unwrap(), vec![7], "the main loop is woken for it");
+        assert_eq!(epoll.wait(Some(Duration::from_secs(10))).unwrap(), vec![7], "the main loop is woken for it");
         assert_eq!(
             (timing.latest(), timing.latest()),
             (Report { answer: Some(TimeAnswer::Failed(Cause::NoNetwork)), offset: None }, Report::default())

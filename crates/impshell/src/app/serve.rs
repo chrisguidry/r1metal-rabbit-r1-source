@@ -47,12 +47,8 @@ impl App {
         };
         match source {
             #[cfg(feature = "debug-shell")]
-            Source::Shell => {
-                pass.add_power(self.host.answer_shell(&mut self.ui, self.parts.modem.is_usable()));
-            }
-            Source::Console => {
-                pass.add_power(self.host.serve(&mut self.epoll, &mut self.ui, self.parts.modem.is_usable()));
-            }
+            Source::Shell => self.host.answer_shell(&mut self.ui, self.parts.modem.is_usable(), pass),
+            Source::Console => self.host.serve(&mut self.epoll, &mut self.ui, self.parts.modem.is_usable(), pass),
             Source::Uevent => self.serve_uevents(),
             Source::Battery => self.serve_battery(now),
             Source::Storage => self.serve_storage(now, pass),
@@ -63,6 +59,8 @@ impl App {
                     self.cycle.note_change(self.ui.recall_bell(stored.bell));
                     self.cycle.note_change(self.ui.recall_rundowns(stored.topics));
                     self.parts.editor.set_topics(self.ui.kept_rundowns().clone());
+                    self.cycle.note_change(self.ui.recall_spellings(stored.spellings));
+                    self.parts.drafts.set_spellings(self.ui.kept_spellings().clone());
                     self.parts.keys.begin(stored.key);
                 }
             }
@@ -253,7 +251,7 @@ impl App {
             self.parts.keeper.keep_flash_stamp();
         }
         if let Some(result) = report.store {
-            pass.add_power(self.host.answer_keep(result, &mut self.ui, self.parts.modem.is_usable()));
+            self.host.answer_keep(result, &mut self.ui, self.parts.modem.is_usable(), pass);
         }
     }
 
@@ -261,8 +259,10 @@ impl App {
         let report = self.parts.router.latest();
         self.cycle.note_change(self.ui.take_router_report(&report, now));
         // What the console handed over is answered there; what the window read, the interface took above.
-        if let Some((Asker::Console, result)) = report.store {
-            pass.add_power(self.host.answer_keep(result, &mut self.ui, self.parts.modem.is_usable()));
+        for (asker, result) in report.store {
+            if asker == Asker::Console {
+                self.host.answer_keep(result, &mut self.ui, self.parts.modem.is_usable(), pass);
+            }
         }
     }
 
@@ -336,10 +336,9 @@ impl App {
                 report.copies.into_iter().for_each(|photo| camera.copy(photo));
             }
             if let Some(shown) = report.picture {
-                self.ui.take_roll_picture(shown, &mut picture);
-                self.cycle.note_change(true);
+                self.cycle.note_change(self.ui.take_roll_picture(shown, &mut picture));
             }
-            self.ui.set_playing(report.is_playing);
+            self.cycle.note_change(self.ui.set_playing(report.is_playing));
             if let Some((kind, count)) = report.item_count {
                 self.cycle.note_change(self.ui.set_items(kind, count));
             }
@@ -394,7 +393,7 @@ impl App {
         let (is_changed, readout) = self.ui.take_chat_report(report, now);
         self.cycle.note_change(is_changed);
         match readout {
-            Some(Reading::Told(told)) => self.parts.chat.answer_readout(Reply { told, draft: None }),
+            Some(Reading::Told(told)) => self.parts.chat.answer_readout(Reply { told, found: None }),
             Some(Reading::Ask(question)) => self.parts.signal.ask_question(question),
             None => {}
         }

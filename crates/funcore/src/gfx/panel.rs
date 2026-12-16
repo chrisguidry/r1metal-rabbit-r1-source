@@ -213,6 +213,10 @@ mod tests {
             [pages(1920 * 640 * 2 + 100), pages(1920 * 640 + 100), pages(100)],
             [Ok(2), Ok(1), Err(Unsupported::NoPage)]
         );
+    }
+
+    #[test]
+    fn refused_layouts() {
         assert_eq!(Geometry::from_info(&ScreenInfo { bits_per_pixel: 16, ..panel_info() }), Err(Unsupported::Layout));
         assert_eq!(
             Geometry::from_info(&ScreenInfo { channels: [(0, 5), (5, 6), (11, 5)], ..panel_info() }),

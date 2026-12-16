@@ -1,10 +1,11 @@
 //! A file's sound read back as r1metal records it or as a phone does, at the card's rate and in one channel, from any sample or looped.
 
+use super::card::RATE;
 use super::fill;
 use super::pace::Source;
 use crate::base::resample::Resampler;
 use crate::codec::Flaw;
-use crate::codec::aac::{Config, Decoder, FRAME, RATE, read_track, track_samples};
+use crate::codec::aac::{Config, Decoder, FRAME, read_track, track_samples};
 use crate::codec::mp4::Soundtrack;
 use alloc::borrow::Cow;
 use alloc::collections::VecDeque;
@@ -206,7 +207,7 @@ pub(super) mod support {
 mod tests {
     use super::super::record::Recorder;
     use super::*;
-    use crate::codec::aac::{CONFIGURATION, DELAY};
+    use crate::codec::aac::{self, CONFIGURATION, DELAY};
     use crate::codec::mp4::Content;
     use crate::codec::mp4::Sample;
     use crate::codec::mp4::Sound;
@@ -242,7 +243,7 @@ mod tests {
         recorder.finish(|packet| packets.push(packet.to_vec()));
         let index = packets.iter().map(|packet| Sample { at: 0, bytes: packet.len() as u32, time: 0, is_key: true });
         let sound = Sound {
-            rate: RATE,
+            rate: aac::RATE,
             frame: FRAME as u32,
             channels: 1,
             configuration: CONFIGURATION.to_vec(),
@@ -307,7 +308,7 @@ mod tests {
     #[test]
     fn memory_file() {
         let stub = record(10 * FRAME);
-        let (mut writer, mut file) = Content::Sound(stub.track.sound.clone(), 0).begin();
+        let (mut writer, mut file) = Content::Sound { sound: stub.track.sound.clone(), creation_time: 0 }.begin();
         for packet in &stub.packets {
             writer.add_packet(packet.len() as u32);
             file.extend_from_slice(packet);

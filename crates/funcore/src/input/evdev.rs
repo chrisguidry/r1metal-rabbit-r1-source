@@ -10,6 +10,8 @@ pub const RECORD_SIZE: usize = 24;
 pub const TYPE_OFFSET: usize = 16;
 pub const CODE_OFFSET: usize = 18;
 pub const VALUE_OFFSET: usize = 20;
+/// Records taken from a device's queue at once: the fewest a queue holds (the kernel's `EVDEV_MIN_BUFFER_SIZE`).
+pub const RECORDS_PER_READ: usize = 64;
 
 const EV_SYN: u16 = 0x00;
 const EV_KEY: u16 = 0x01;
@@ -44,6 +46,25 @@ impl Contact {
     }
 }
 
+// The frame being read: its contact under way, those its list has ended, and what it told of a place, a list's end and a lift.
+#[derive(Default)]
+struct Frame {
+    current: Contact,
+    contacts: Vec<Contact>,
+    has_position: bool,
+    has_contact_end: bool,
+    is_lifted: bool,
+}
+
+impl Frame {
+    // Forgets what the frame told, keeping its list's room.
+    fn clear(&mut self) {
+        let mut contacts = core::mem::take(&mut self.contacts);
+        contacts.clear();
+        *self = Frame { contacts, ..Frame::default() };
+    }
+}
+
 /// What the devices hold down, as each tells its keys, for a decoder whose queue dropped records.
 #[derive(Default)]
 pub struct Held {
@@ -70,16 +91,12 @@ pub struct Decoder {
     is_touching: bool,
     position: Option<(i32, i32)>,
     has_rested: bool,
-    current: Contact,
-    contacts: Vec<Contact>,
+    frame: Frame,
     tracked_id: Option<i32>,
     frame_ids: Vec<i32>,
     other_ids: Vec<i32>,
     x: Option<i32>,
     y: Option<i32>,
-    frame_has_position: bool,
-    frame_has_contact_end: bool,
-    is_frame_lifted: bool,
 }
 
 impl Decoder {
@@ -87,9 +104,7 @@ impl Decoder {
         if self.is_dropping {
             if (kind, code) == (EV_SYN, SYN_REPORT) {
                 (self.is_dropping, self.has_dropped) = (false, true);
-                (self.current, self.frame_has_position) = (Contact::default(), false);
-                (self.frame_has_contact_end, self.is_frame_lifted) = (false, false);
-                self.contacts.clear();
+                self.frame.clear();
             }
             return None;
         }
@@ -107,28 +122,28 @@ impl Decoder {
             }
             (EV_KEY, KEY_UP) if value == KEY_PRESS => return Some(Event::Wheel(-1)),
             (EV_KEY, KEY_DOWN) if value == KEY_PRESS => return Some(Event::Wheel(1)),
-            (EV_KEY, BTN_TOUCH) if value == KEY_RELEASE => self.is_frame_lifted = true,
-            (EV_ABS, ABS_MT_TRACKING_ID) if value == NO_TRACKING_ID => self.is_frame_lifted = true,
-            (EV_ABS, ABS_MT_TRACKING_ID) if value > NO_TRACKING_ID => self.current.id = Some(value),
+            (EV_KEY, BTN_TOUCH) if value == KEY_RELEASE => self.frame.is_lifted = true,
+            (EV_ABS, ABS_MT_TRACKING_ID) if value == NO_TRACKING_ID => self.frame.is_lifted = true,
+            (EV_ABS, ABS_MT_TRACKING_ID) if value > NO_TRACKING_ID => self.frame.current.id = Some(value),
             (EV_ABS, ABS_MT_POSITION_X) => {
-                self.current.x = Some(value);
-                if !self.frame_has_contact_end {
+                self.frame.current.x = Some(value);
+                if !self.frame.has_contact_end {
                     self.x = Some(value);
-                    self.frame_has_position = true;
+                    self.frame.has_position = true;
                 }
             }
             (EV_ABS, ABS_MT_POSITION_Y) => {
-                self.current.y = Some(value);
-                if !self.frame_has_contact_end {
+                self.frame.current.y = Some(value);
+                if !self.frame.has_contact_end {
                     self.y = Some(value);
-                    self.frame_has_position = true;
+                    self.frame.has_position = true;
                 }
             }
             (EV_SYN, SYN_MT_REPORT) => {
-                self.frame_has_contact_end = true;
-                let contact = core::mem::take(&mut self.current);
+                self.frame.has_contact_end = true;
+                let contact = core::mem::take(&mut self.frame.current);
                 if contact.is_reported() {
-                    self.contacts.push(contact);
+                    self.frame.contacts.push(contact);
                 }
             }
             (EV_SYN, SYN_REPORT) => return self.end_frame(),
@@ -138,18 +153,16 @@ impl Decoder {
     }
 
     fn end_frame(&mut self) -> Option<Event> {
-        let has_position = core::mem::take(&mut self.frame_has_position);
-        let is_list_empty = core::mem::take(&mut self.frame_has_contact_end) && !has_position;
-        let is_lifted = core::mem::take(&mut self.is_frame_lifted) || is_list_empty;
-        let mut contacts = core::mem::take(&mut self.contacts);
+        let Frame { current, mut contacts, has_position, has_contact_end, is_lifted } =
+            core::mem::take(&mut self.frame);
+        let is_lifted = is_lifted || (has_contact_end && !has_position);
         // A panel that reports no lists ends its one contact with the frame.
-        let last = core::mem::take(&mut self.current);
-        if contacts.is_empty() && last.is_reported() {
-            contacts.push(last);
+        if contacts.is_empty() && current.is_reported() {
+            contacts.push(current);
         }
         let event = self.decode_frame(&contacts, has_position, is_lifted);
         contacts.clear();
-        self.contacts = contacts;
+        self.frame.contacts = contacts;
         event
     }
 

@@ -207,6 +207,11 @@ impl Inbound {
         (place.is_some() || self.streams.len() < self.most).then_some(place)
     }
 
+    // Lets go of the streams of the SSRCs `is_gone` holds for, as their sender left the call: one a later packet opens begins anew.
+    pub(super) fn forget(&mut self, is_gone: impl Fn(u32) -> bool) {
+        self.streams.retain(|stream| !is_gone(stream.ssrc));
+    }
+
     // The state of a stream, made for a packet that opened.
     fn stream(&mut self, place: Option<usize>, ssrc: u32) -> &mut Stream {
         let at = place.unwrap_or_else(|| {
@@ -544,6 +549,10 @@ mod tests {
                 "the far side's stream {ssrc} of three"
             );
         }
+        receiver.forget(|ssrc| ssrc == 0);
+        let mut sealed = rtp(3, 2, b"");
+        assert!(sender.protect(&crypto, &mut sealed));
+        assert!(receiver.unprotect(&crypto, &mut sealed).is_some(), "a stream let go of leaves room for another");
         sender.highest[0].1 = INDICES - 1;
         assert!(!sender.protect(&crypto, &mut rtp(0, 0, b"")), "the 48-bit index spent");
         assert!(!sender.protect(&crypto, &mut vec![0x80, 0, 0]), "no packet");

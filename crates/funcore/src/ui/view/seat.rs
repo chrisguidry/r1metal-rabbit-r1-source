@@ -1,14 +1,10 @@
 use crate::base::math::round;
-use crate::domain::settings;
 use crate::gfx::Rect;
-use crate::gfx::icon::Icon;
+use crate::hw::backlight;
 use crate::ui::Ui;
 use crate::ui::grid::Grid;
-use crate::ui::kit::read_icon;
 use crate::ui::robot::{Activity, Scene, Seat};
-use crate::ui::ruler::HOME_SCALE;
 use crate::ui::screen::Screen;
-use crate::ui::screen::tree::{HOME, NOTHING, Shape};
 use crate::ui::screen::voice::PageId;
 
 fn sight_of(area: Rect) -> (f32, f32) {
@@ -17,25 +13,17 @@ fn sight_of(area: Rect) -> (f32, f32) {
 }
 
 impl Ui {
-    pub(in crate::ui) fn show_robot_place(&mut self) {
-        let home = if self.settings.has_robot { read_icon(NOTHING) } else { self.sleeper(HOME_SCALE) };
-        if let Some(Shape::Stage(main)) = self.tree.levels.first_mut().map(|main| &mut main.shape) {
-            main.replace(HOME, home);
-        }
-    }
-
-    fn sleeper(&self, boxes: f32) -> Icon {
-        self.robot.asleep_icon().fit(self.robot.extent(), boxes * self.robot.shape().0)
-    }
-
     pub(in crate::ui) fn bar_seat(&self) -> Seat {
         let (margin, width) = (self.ruler.gap as f32, self.ruler.bar_robot_width());
         let x = self.ruler.width as f32 - margin - width;
         Seat { x, y: margin, width, height: self.ruler.visible(), quarters: 0, turn: 0.0 }
     }
 
-    pub(in crate::ui) fn seat_in_square(&self, left: i32, top: i32) -> Seat {
-        let ((width, height), side) = (self.ruler.home_box(), self.ruler.home_side() as f32);
+    // The robot's seat in the square it turns in: its home box where the square is a home's, smaller in a smaller one.
+    pub(in crate::ui) fn seat_in_square(&self, left: i32, top: i32, side: i32) -> Seat {
+        let (scale, side) = (side as f32 / self.ruler.home_side() as f32, side as f32);
+        let (width, height) = self.ruler.home_box();
+        let (width, height) = (width * scale, height * scale);
         let (x, y) = (left as f32 + (side - width) / 2.0, top as f32 + (side - height) / 2.0);
         Seat { x, y, width, height, quarters: 0, turn: 0.0 }
     }
@@ -45,7 +33,7 @@ impl Ui {
         match self.screen {
             None if self.is_at_home() => self.home_seat(),
             Some(Screen::Chat) if self.is_chat_robot_large() => self.chat_seat(),
-            Some(Screen::Key | Screen::Safe | Screen::Ring | Screen::Incoming) => self.window_seat(),
+            _ if self.open_window().is_some() => self.window_seat(),
             Some(Screen::Roll(_)) => {
                 let (margin, width, height) =
                     (self.ruler.gap as f32, self.ruler.bar_robot_width(), self.ruler.visible());
@@ -73,7 +61,7 @@ impl Ui {
                 Seat { x: self.ruler.width as f32 - self.ruler.gap as f32 - width, width, quarters, ..self.bar_seat() }
             }
             Some(Screen::Finder(_)) => Seat { quarters, ..self.bar_seat() },
-            _ => self.bar_seat(),
+            _ => self.top_seat(),
         }
     }
 
@@ -82,22 +70,23 @@ impl Ui {
         Seat { x, y, width, height, quarters: self.robot_place.quarters, turn: self.robot_place.upright.at }
     }
 
+    // The newest row of a transcript whose rows end `foot` under the top of its room.
+    fn newest_sight(&self, room: Rect, foot: i32) -> (f32, f32) {
+        let newest = room.y + foot.clamp(0, room.h) - self.ruler.small() / 2;
+        (self.ruler.centre_left(0) as f32, newest.max(room.y) as f32)
+    }
+
     fn chat_sight(&self) -> (f32, f32) {
         let room = self.chat_rest_room();
-        let middle = self.ruler.centre_left(0) as f32;
         if self.chat.is_below {
-            return (middle, room.bottom() as f32);
+            return (self.ruler.centre_left(0) as f32, room.bottom() as f32);
         }
-        let visible = self.chat.height - self.chat_offset();
-        let newest = room.y + visible.clamp(0, room.h) - self.ruler.small() / 2;
-        (middle, newest.max(room.y) as f32)
+        self.newest_sight(room, self.chat.height - self.chat_offset())
     }
 
     fn conversation_sight(&self) -> (f32, f32) {
-        let room = self.conversation_visible_room();
-        let offset = round(self.signal.room.scroll.at);
-        let newest = room.y + (self.signal.height - offset).clamp(0, room.h) - self.ruler.small() / 2;
-        (self.ruler.centre_left(0) as f32, newest.max(room.y) as f32)
+        let foot = self.signal.height - round(self.signal.room.scroll.at);
+        self.newest_sight(self.conversation_visible_room(), foot)
     }
 
     fn talk_sight(&self) -> (f32, f32) {
@@ -122,8 +111,8 @@ impl Ui {
             Some(Screen::Conversation) => (Scene::Calm, Some(self.conversation_sight())),
             Some(Screen::Talk) => (Scene::Calm, Some(self.talk_sight())),
             Some(Screen::Grid(_)) => (Scene::Calm, selection(&self.rolls.grid)),
-            Some(Screen::Keyboard | Screen::Pin) => {
-                let top = self.keys_up().map_or(self.ruler.height, |id| self.keyboard(id).top());
+            Some(screen) if let Some(id) = screen.keys() => {
+                let top = self.keyboard(id).top();
                 (Scene::Calm, Some((pane_centre.0, (self.ruler.bar() + top) as f32 / 2.0)))
             }
             Some(Screen::Networks) => {
@@ -152,7 +141,7 @@ impl Ui {
     pub(in crate::ui) fn brief_robot(&mut self, seat: &Seat, now_ns: u64) {
         let middle = (seat.x + seat.width / 2.0, seat.y + seat.height / 2.0);
         let (scene, sight) = self.scene_and_sight(middle);
-        let (dimmest, brightest) = (f32::from(settings::DIMMEST), f32::from(settings::BRIGHTEST));
+        let (dimmest, brightest) = (f32::from(backlight::DIMMEST), f32::from(backlight::BRIGHTEST));
         let glare = match self.screen {
             Some(Screen::Brightness) => {
                 (2.0 * f32::from(self.settings.brightness) - dimmest - brightest) / (brightest - dimmest)
@@ -191,6 +180,7 @@ impl Ui {
         let previous = core::mem::replace(&mut self.robot_place.beckon, beckon);
         let is_new = beckon.is_some() && previous != beckon;
         self.robot.beckon(beckon.is_some(), is_new, self.input_at.unwrap_or(now_ns), now_ns);
+        self.robot.choose(self.is_robot_chosen(), now_ns);
         if scene == Scene::Rapt || activity != Activity::Idle {
             self.robot.stir(now_ns);
         }

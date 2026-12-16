@@ -80,11 +80,15 @@ pub fn unbase64(text: &str) -> Option<Vec<u8>> {
     unbase64_onto(text, &mut bytes).then_some(bytes)
 }
 
-/// Base64 without its padding.
 pub fn base64_unpadded(bytes: &[u8]) -> String {
     let mut text = base64(bytes);
     text.truncate(text.trim_end_matches(char::from(PAD)).len());
     text
+}
+
+// Base64 in the alphabet of URLs, without its padding (RFC 4648, 5).
+pub(crate) fn base64url(bytes: &[u8]) -> String {
+    base64_unpadded(bytes).replace('+', "-").replace('/', "_")
 }
 
 /// The bytes a base64 text stands for, with its padding or without.
@@ -176,6 +180,11 @@ mod tests {
         assert_eq!(
             ["Z", "Zm9vZ", "Zm9!", "Zg=="].map(|text| unbase64_unpadded(text).is_none()),
             [true, true, true, false]
+        );
+        assert_eq!(
+            (base64(&[0xfb, 0xff, 0xfe]), base64url(&[0xfb, 0xff, 0xfe]), base64url(b"fo")),
+            ("+//+".into(), "-__-".into(), "Zm8".into()),
+            "the two signs a URL keeps for itself are written otherwise, and nothing fills the end"
         );
     }
 

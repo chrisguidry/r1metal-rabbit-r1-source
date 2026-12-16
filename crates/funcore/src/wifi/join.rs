@@ -39,7 +39,7 @@ const NO_ACTION: [u8; 4] = [127, 0, 0, 0];
 
 pub const NO_TRIAL_LINE: &str = "wifi: nothing to prove: the change names no network to join";
 const LOST: &str = "wifi: out of the network";
-// What a network gets for its association and for a resolver's answer where the modem stands in for it: the lower end of the 1 to 2 s the owner gives WiFi to serve, which with the core's power-up and power-down ends WiFi's turn within 2 s of the ask.
+// What a network gets for its association, and again for a resolver's answer, where the modem stands in for it: the lower end of the 1 to 2 s the owner gives WiFi to serve; the address between the two has its own time (`Limits::BACKED`), so a turn that waits for one lasts longer.
 const BACKED_LIMIT: Duration = Duration::from_secs(1);
 
 /// The time each step of a join gets, counted from the step's beginning.
@@ -74,7 +74,7 @@ pub fn to_joining_line(
 }
 
 /// The log line of a link that ended.
-pub fn to_lost_line(error: JoinError) -> String {
+pub fn to_lost_line(error: Error) -> String {
     format!("{LOST}: {error:?}")
 }
 
@@ -137,7 +137,7 @@ impl Purpose {
 
 /// Why a station is not in a network, or no longer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum JoinError {
+pub enum Error {
     // A new request for the radio came first.
     GaveWay,
     // The network or the driver refused the station, with this status.
@@ -153,15 +153,15 @@ pub enum JoinError {
     Sae(sae::Error),
 }
 
-impl JoinError {
+impl Error {
     /// True if the network is told that the station leaves; one that sent the station away has nothing to be told.
     pub const fn should_disconnect(self) -> bool {
-        matches!(self, JoinError::GaveWay | JoinError::Sae(_) | JoinError::Late)
+        matches!(self, Error::GaveWay | Error::Sae(_) | Error::Late)
     }
 
     const fn to_trial_error(self, is_locked: bool) -> TrialError {
         match self {
-            JoinError::Sae(_) | JoinError::Lost(_) | JoinError::Late if is_locked => TrialError::WrongPassword,
+            Error::Sae(_) | Error::Lost(_) | Error::Late if is_locked => TrialError::WrongPassword,
             _ => TrialError::NotLetIn,
         }
     }
@@ -181,41 +181,37 @@ pub enum StayEnd {
 pub enum LinkError {
     // A new request for the radio came first.
     GaveWay,
-    NotJoined(JoinError),
+    NotJoined(Error),
     // The network took the station in and lent it no address.
-    NoAddress(JoinError),
+    NoAddress(Error),
     // The network lent an address and no resolver answered through it, or the link was lost meanwhile.
-    Unreached(JoinError),
+    Unreached(Error),
     // The firmware could not do its own part, in its words.
     Failed(String),
 }
 
 impl LinkError {
-    /// The error of a join.
-    pub const fn from_join(error: JoinError) -> LinkError {
+    pub const fn from_join(error: Error) -> LinkError {
         match error {
-            JoinError::GaveWay => LinkError::GaveWay,
+            Error::GaveWay => LinkError::GaveWay,
             error => LinkError::NotJoined(error),
         }
     }
 
-    /// The error of an address request.
-    pub const fn from_address(error: JoinError) -> LinkError {
+    pub const fn from_address(error: Error) -> LinkError {
         match error {
-            JoinError::GaveWay => LinkError::GaveWay,
+            Error::GaveWay => LinkError::GaveWay,
             error => LinkError::NoAddress(error),
         }
     }
 
-    /// The error of a proof of reach.
-    pub const fn from_reach(error: JoinError) -> LinkError {
+    pub const fn from_reach(error: Error) -> LinkError {
         match error {
-            JoinError::GaveWay => LinkError::GaveWay,
+            Error::GaveWay => LinkError::GaveWay,
             error => LinkError::Unreached(error),
         }
     }
 
-    /// The log text of the error.
     pub fn to_log_line(&self) -> String {
         match self {
             LinkError::GaveWay => String::from("gave way to a new wish"),
@@ -263,7 +259,7 @@ pub enum Action {
     Joined(Option<Vec<u8>>),
     // A frame of SAE was skipped, for this reason.
     Skipped(sae::Error),
-    Failed(JoinError),
+    Failed(Error),
 }
 
 /// What a join does next.
@@ -272,7 +268,7 @@ pub enum Next {
     Wait(Duration),
     // Through, with the log's line.
     Done(String),
-    Failed(JoinError),
+    Failed(Error),
 }
 
 /// A station's join of a network.
@@ -297,7 +293,7 @@ impl Attempt {
         credential: Option<Credential>,
         station: [u8; 6],
         access_point: [u8; 6],
-    ) -> Result<Attempt, JoinError> {
+    ) -> Result<Attempt, Error> {
         let mut attempt = Attempt {
             station,
             access_point,
@@ -314,14 +310,14 @@ impl Attempt {
         if rsn.is_empty() {
             return Ok(attempt);
         }
-        let choice = rsn::choose(rsn).ok_or(JoinError::NotSpoken)?;
+        let choice = rsn::choose(rsn).ok_or(Error::NotSpoken)?;
         // The PMK goes with the handshake and the PWE with SAE; a network that asks for a password is not joined with what the other takes, nor with nothing.
         match (choice.akm, credential) {
             (Akm::Sae { .. }, Some(Credential::Pwe(pwe))) => attempt.pwe = Some(pwe),
             (Akm::Psk | Akm::PskSha256, Some(Credential::Pmk(pmk))) => {
                 attempt.supplicant = Some(Supplicant::new(pmk, choice, station, access_point, rsn));
             }
-            _ => return Err(JoinError::NotSpoken),
+            _ => return Err(Error::NotSpoken),
         }
         (attempt.choice, attempt.elements) = (Some(choice), choice.elements());
         Ok(attempt)
@@ -347,7 +343,7 @@ impl Attempt {
         {
             return Next::Done(format!("wifi: {}", self.to_log_line(self.proof_ms, join_ms, elapsed.as_millis())));
         }
-        time_left(elapsed, limit).map_or(Next::Failed(JoinError::Late), Next::Wait)
+        time_left(elapsed, limit).map_or(Next::Failed(Error::Late), Next::Wait)
     }
 
     /// Notes the network taking the station in, `elapsed` after the join began.
@@ -406,11 +402,11 @@ impl Attempt {
         match message.command() {
             Some((CONNECT, attributes)) => alloc::vec![match netlink::parse_connect_status(attributes) {
                 Some(SUCCESS) => Action::Joined(self.note_connected(netlink::parse_req_ie(attributes))),
-                Some(status) => Action::Failed(JoinError::Refused(status)),
-                None => Action::Failed(JoinError::Silent),
+                Some(status) => Action::Failed(Error::Refused(status)),
+                None => Action::Failed(Error::Silent),
             }],
             Some((DISCONNECT, attributes)) => {
-                alloc::vec![Action::Failed(JoinError::Lost(netlink::parse_reason(attributes)))]
+                alloc::vec![Action::Failed(Error::Lost(netlink::parse_reason(attributes)))]
             }
             Some((EXTERNAL_AUTH, attributes)) => self.commit(curve, netlink::parse_external_auth(attributes)),
             Some((FRAME, attributes)) => netlink::parse_frame(attributes)
@@ -473,7 +469,7 @@ impl Attempt {
 
     fn fail_sae(&mut self, error: sae::Error) -> Vec<Action> {
         self.exchange = None;
-        alloc::vec![Action::Report(false), Action::Failed(JoinError::Sae(error))]
+        alloc::vec![Action::Report(false), Action::Failed(Error::Sae(error))]
     }
 
     /// Takes a frame of the handshake from the access point: its steps, or why it was not taken; nothing before there is a handshake.
@@ -600,7 +596,7 @@ mod tests {
                 refusal(&WPA3, None),
                 refusal(&PLAIN[..10], Some(key))
             ],
-            [Some(JoinError::NotSpoken); 5],
+            [Some(Error::NotSpoken); 5],
             "the handshake takes no point, SAE no key, neither nothing, and an offer cut short is none"
         );
     }
@@ -619,22 +615,22 @@ mod tests {
             [Action::Joined(Some(other.to_vec()))],
             "the driver wrote others, which the log is told of"
         );
-        assert_eq!(handle(&mut plain, None, &connect_event(17, &[])), [Action::Failed(JoinError::Refused(17))]);
+        assert_eq!(handle(&mut plain, None, &connect_event(17, &[])), [Action::Failed(Error::Refused(17))]);
         let mut late = Vec::new();
         add_attribute(&mut late, STATUS_CODE, &SUCCESS.to_le_bytes());
         add_attribute(&mut late, TIMED_OUT, &[]);
         assert_eq!(
             handle(&mut plain, None, &event(CONNECT, &late)),
-            [Action::Failed(JoinError::Silent)],
+            [Action::Failed(Error::Silent)],
             "a join that timed out"
         );
         let mut lost = Vec::new();
         add_attribute(&mut lost, REASON_CODE, &15u16.to_le_bytes());
-        assert_eq!(handle(&mut plain, None, &event(DISCONNECT, &lost)), [Action::Failed(JoinError::Lost(15))]);
+        assert_eq!(handle(&mut plain, None, &event(DISCONNECT, &lost)), [Action::Failed(Error::Lost(15))]);
         assert!(handle(&mut plain, None, &event(netlink::NEW_KEY, &[])).is_empty(), "anything else asks nothing");
         assert_eq!(
             handle(&mut plain, None, &auth_event(NETWORK)),
-            [Action::Report(false), Action::Failed(JoinError::Sae(sae::Error::Arithmetic))],
+            [Action::Report(false), Action::Failed(Error::Sae(sae::Error::Arithmetic))],
             "SAE that is due without a point to prove with fails"
         );
     }
@@ -729,7 +725,7 @@ mod tests {
         let ap_confirm = send_body(&ap.take(&Sums, &wrong, body_of(&commit)).unwrap());
         assert_eq!(
             handle(&mut attempt, Some(&curve), &frame_event(&frame_from(&NETWORK, &STATION, &ap_confirm))),
-            [Action::Report(false), Action::Failed(JoinError::Sae(sae::Error::Proof))],
+            [Action::Report(false), Action::Failed(Error::Sae(sae::Error::Proof))],
             "an access point of another password: the driver is told, and the join is over"
         );
         assert!(!attempt.is_sae_done() && !attempt.try_finish());
@@ -748,14 +744,14 @@ mod tests {
 
     #[test]
     fn trial_error_of_join_error() {
-        let ends = [JoinError::Sae(sae::Error::Arithmetic), JoinError::Lost(15), JoinError::Late];
+        let ends = [Error::Sae(sae::Error::Arithmetic), Error::Lost(15), Error::Late];
         assert_eq!(ends.map(|error| error.to_trial_error(true)), [TrialError::WrongPassword; 3]);
         assert_eq!(
             ends.map(|error| error.to_trial_error(false)),
             [TrialError::NotLetIn; 3],
             "a network that asks for none has no password to be wrong"
         );
-        for error in [JoinError::Refused(17), JoinError::Silent, JoinError::NotSpoken] {
+        for error in [Error::Refused(17), Error::Silent, Error::NotSpoken] {
             assert_eq!(
                 (error.to_trial_error(true), error.to_trial_error(false)),
                 (TrialError::NotLetIn, TrialError::NotLetIn),
@@ -770,12 +766,12 @@ mod tests {
         let mut open = Attempt::new(&[], None, STATION, NETWORK).unwrap();
         assert_eq!(
             [open.next(TIMEOUT - milli, TIMEOUT), open.next(TIMEOUT, TIMEOUT)],
-            [Next::Wait(milli), Next::Failed(JoinError::Late)],
+            [Next::Wait(milli), Next::Failed(Error::Late)],
             "the network's word is waited for as long as the patience left, and at the limit the join is late"
         );
         assert_eq!(
             open.next(BACKED_LIMIT, Limits::BACKED.link),
-            Next::Failed(JoinError::Late),
+            Next::Failed(Error::Late),
             "where the modem stands in, a join is late far sooner"
         );
         assert_eq!(handle(&mut open, None, &connect_event(SUCCESS, &[])), [Action::Joined(None)]);
@@ -810,16 +806,16 @@ mod tests {
         let entry = Entry { name: "home".into(), is_locked: true };
         assert_eq!(
             [
-                LinkError::NotJoined(JoinError::Late).to_culprit(&home),
-                LinkError::NoAddress(JoinError::Silent).to_culprit(&home),
-                LinkError::Unreached(JoinError::Silent).to_culprit(&home),
+                LinkError::NotJoined(Error::Late).to_culprit(&home),
+                LinkError::NoAddress(Error::Silent).to_culprit(&home),
+                LinkError::Unreached(Error::Silent).to_culprit(&home),
                 LinkError::GaveWay.to_culprit(&home),
                 LinkError::Failed("joining: no driver".into()).to_culprit(&home)
             ],
             [Some(entry.clone()), Some(entry.clone()), Some(entry.clone()), None, None],
             "a network that did not serve is passed over, not one the firmware never got to"
         );
-        let unreached = LinkError::Unreached(JoinError::Silent);
+        let unreached = LinkError::Unreached(Error::Silent);
         assert_eq!(
             [
                 unreached.to_stay_end(Some(&home)),
@@ -837,7 +833,7 @@ mod tests {
 
     #[test]
     fn link_error_text_and_trial() {
-        let gave_way = JoinError::GaveWay;
+        let gave_way = Error::GaveWay;
         assert_eq!(
             [LinkError::from_join(gave_way), LinkError::from_address(gave_way), LinkError::from_reach(gave_way)],
             [LinkError::GaveWay, LinkError::GaveWay, LinkError::GaveWay],
@@ -845,11 +841,11 @@ mod tests {
         );
         let errors = [
             LinkError::GaveWay,
-            LinkError::from_join(JoinError::Lost(15)),
-            LinkError::from_join(JoinError::Refused(17)),
-            LinkError::from_address(JoinError::Silent),
-            LinkError::from_reach(JoinError::Silent),
-            LinkError::from_reach(JoinError::Lost(3)),
+            LinkError::from_join(Error::Lost(15)),
+            LinkError::from_join(Error::Refused(17)),
+            LinkError::from_address(Error::Silent),
+            LinkError::from_reach(Error::Silent),
+            LinkError::from_reach(Error::Lost(3)),
             LinkError::Failed("joining: no driver".into()),
         ];
         assert_eq!(
@@ -888,7 +884,7 @@ mod tests {
     #[test]
     fn link_lines() {
         assert_eq!(
-            [to_lost_line(JoinError::Lost(15)), to_unread_line("Network is down (os error 100)")],
+            [to_lost_line(Error::Lost(15)), to_unread_line("Network is down (os error 100)")],
             ["wifi: out of the network: Lost(15)", "wifi: out of the network: Network is down (os error 100)"],
             "a loss the network told and one a read told"
         );
@@ -931,8 +927,8 @@ mod tests {
 
     #[test]
     fn disconnect_errors() {
-        let disconnects = [JoinError::GaveWay, JoinError::Sae(sae::Error::Proof), JoinError::Late];
-        let others = [JoinError::Refused(17), JoinError::Silent, JoinError::Lost(3), JoinError::NotSpoken];
+        let disconnects = [Error::GaveWay, Error::Sae(sae::Error::Proof), Error::Late];
+        let others = [Error::Refused(17), Error::Silent, Error::Lost(3), Error::NotSpoken];
         assert!(
             disconnects.iter().all(|error| error.should_disconnect())
                 && !others.iter().any(|error| error.should_disconnect())

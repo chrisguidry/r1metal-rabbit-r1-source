@@ -1,7 +1,7 @@
 use super::paint_row;
 use crate::domain::paper::dates::to_edition_name;
 use crate::domain::paper::rows::{self, Kind, Row};
-use crate::domain::signal::pictures::Photo;
+use crate::domain::pictures::{Photo, standing_height};
 use crate::gfx::font::Font;
 use crate::gfx::glyph;
 use crate::gfx::{Lettering, Rect, Surface};
@@ -46,6 +46,83 @@ pub(in crate::ui) struct Line {
     picture: Option<(String, i32)>,
 }
 
+// The pictures a conversation's room holds of its photos' files, each decoded to stand as wide as the room, and that width.
+#[derive(Default)]
+pub(in crate::ui) struct Pictures {
+    held: Vec<Photo>,
+    wide: usize,
+}
+
+impl Pictures {
+    pub(in crate::ui) fn as_photos(&self) -> &[Photo] {
+        &self.held
+    }
+
+    pub(in crate::ui) fn clear(&mut self) {
+        self.held.clear();
+    }
+
+    // The files among `photos`, each once and in their order, whose pictures are not decoded at the width `wide` yet; none where all are.
+    pub(in crate::ui) fn wanted<'a>(
+        &self,
+        photos: impl Iterator<Item = &'a str>,
+        wide: usize,
+    ) -> Option<(Vec<String>, usize)> {
+        let is_decoded = |file: &str| wide == self.wide && self.held.iter().any(|(held, _)| held == file);
+        let mut files: Vec<String> = Vec::new();
+        for file in photos.filter(|file| !is_decoded(file)) {
+            if !files.iter().any(|held| held == file) {
+                files.push(String::from(file));
+            }
+        }
+        (!files.is_empty()).then_some((files, wide))
+    }
+
+    // Lets go of the pictures decoded for another width than `wide`, the width they are held for from then on.
+    pub(in crate::ui) fn fit(&mut self, wide: usize) {
+        if self.wide != wide {
+            (self.held, self.wide) = (Vec::new(), wide);
+        }
+    }
+
+    // Takes the pictures files were decoded to for a width, none of one that could not be; those of another width are let go.
+    pub(in crate::ui) fn take(&mut self, drawn: Vec<Photo>, wide: usize) {
+        self.fit(wide);
+        self.held.extend(drawn);
+    }
+
+    // How tall a photo stands in a room `wide` across: as its picture once decoded, none where it could not be, which leaves it told by its word, and until then as its told size has it, so that its picture moves no row as it comes.
+    pub(in crate::ui) fn height_of(&self, file: Option<&str>, size: (usize, usize), wide: i32) -> Option<i32> {
+        let decoded = file.and_then(|file| self.held.iter().find(|(held, _)| held == file));
+        let height = match decoded {
+            Some((_, picture)) => picture.as_ref()?.height(),
+            None => standing_height(size, usize::try_from(wide).ok()?)?,
+        };
+        i32::try_from(height).ok()
+    }
+
+    // A photo's file moved: its picture goes by the new name, and stays by the old one too where that still shows.
+    pub(in crate::ui) fn follow(&mut self, from: &str, to: String, is_shown: bool) {
+        let Some(at) = self.held.iter().position(|(file, _)| file == from) else { return };
+        if self.held.iter().any(|(file, _)| *file == to) {
+            return;
+        }
+        if is_shown {
+            let picture = self.held[at].1.clone();
+            self.held.push((to, picture));
+        } else {
+            self.held[at].0 = to;
+        }
+    }
+}
+
+impl Line {
+    // The file of the photo the line stands for.
+    pub(in crate::ui) fn photo(&self) -> Option<&str> {
+        self.picture.as_ref().map(|(file, _)| file.as_str())
+    }
+}
+
 pub(in crate::ui) fn to_speaker(name: &str) -> String {
     [name.to_lowercase().as_str(), SPEAKER_MARK].concat()
 }
@@ -76,7 +153,7 @@ impl TalkForm<'_> {
             TalkStyle::Cards => self.card().1 - 2 * self.card().0,
             TalkStyle::Named => ruler.under_bar().w - self.speaker_width(kind, speaker),
         };
-        let cells = |font: &Font| (room / (font.width as i32).max(1)).max(1) as usize;
+        let cells = |font: &Font| font.cells(room).max(1);
         (cells(&ruler.body), cells(&ruler.heading))
     }
 

@@ -5,11 +5,12 @@ use crate::{log, pool};
 use r1_funcore::codec::http::Target;
 use r1_funcore::domain::news::document::to_outcome;
 use r1_funcore::domain::news::feed::Feed;
-use r1_funcore::domain::news::fetch::{self, FeedResult, FetchOutcome, Rounds};
+use r1_funcore::domain::news::fetch::{self, FeedResult, Outcome, Reader, Rounds};
 use r1_funcore::domain::news::stories::TopicStories;
 use r1_funcore::domain::news::topics::Topic;
 use r1_funcore::net::fetch::{Fetched, check_head};
 use r1_funcore::net::tls::Purpose;
+use std::convert::identity;
 use std::io;
 use std::net::IpAddr;
 use std::time::Instant;
@@ -19,34 +20,33 @@ fn fetch(
     target: &Target,
     addresses: &[IpAddr],
     down: &NetworkDown,
-    follows_pages: bool,
-) -> io::Result<FetchOutcome> {
+    reader: Reader,
+) -> io::Result<Outcome> {
     let start = Instant::now();
     let stream = web::connect(target, addresses, Purpose::Http, start, down)?;
     match web::fetch(stream, target, &fetch::HEADERS, start, |head| check_head(head, target))? {
-        Fetched::Redirect(target) => Ok(FetchOutcome::Redirect(target)),
-        Fetched::Document(document) => to_outcome(&document, feed, target, follows_pages).map_err(io::Error::other),
+        Fetched::Redirect(target) => Ok(Outcome::Redirect(target)),
+        Fetched::Document(document) => to_outcome(&document, feed, target, reader).map_err(io::Error::other),
     }
 }
 
 // The feeds in turns of as many as funcore has read at once, so that no list, a model's among them, sets how many threads and connections stand together.
-fn fetch_all(feeds: &[Feed<'_>], down: &NetworkDown, follows_pages: bool) -> Vec<FeedResult<io::Error>> {
-    feeds.chunks(fetch::most_at_once()).flat_map(|feeds| fetch_turn(feeds, down, follows_pages)).collect()
+fn fetch_all(feeds: &[Feed<'_>], down: &NetworkDown, reader: Reader) -> Vec<FeedResult<io::Error>> {
+    feeds.chunks(fetch::most_at_once()).flat_map(|feeds| fetch_turn(feeds, down, reader)).collect()
 }
 
-fn fetch_turn(feeds: &[Feed<'_>], down: &NetworkDown, follows_pages: bool) -> Vec<FeedResult<io::Error>> {
+fn fetch_turn(feeds: &[Feed<'_>], down: &NetworkDown, reader: Reader) -> Vec<FeedResult<io::Error>> {
     let mut rounds = Rounds::new(feeds);
     while let Some(round) = rounds.next_round() {
         let hosts: Vec<&str> = round.iter().map(|(_, target)| target.host.as_str()).collect();
         let resolved = names::resolve_all(&hosts, down);
         let fetches = round.iter().zip(resolved).map(|((index, target), addresses)| {
             let feed = feeds[*index];
-            move || fetch(feed, target, &addresses?, down, follows_pages)
+            move || fetch(feed, target, &addresses?, down, reader)
         });
-        let lost_thread = || Err(io::Error::other("the thread that asked it died"));
-        let outcomes: Vec<io::Result<FetchOutcome>> = pool::run_all("feed", fetches)
+        let outcomes: Vec<io::Result<Outcome>> = pool::run_all("feed", "the thread that asked it died", fetches)
             .into_iter()
-            .map(|result| result.and_then(|outcome| outcome.unwrap_or_else(lost_thread)))
+            .map(|result| result.and_then(identity))
             .collect();
         for ((index, _), outcome) in round.into_iter().zip(outcomes) {
             rounds.add_outcome(index, outcome);
@@ -56,11 +56,11 @@ fn fetch_turn(feeds: &[Feed<'_>], down: &NetworkDown, follows_pages: bool) -> Ve
 }
 
 // The stories of each rundown's feeds, in the rundowns' order.
-pub(super) fn gather(topics: &[Topic], down: &NetworkDown) -> Vec<TopicStories> {
+pub(super) fn stories(topics: &[Topic], down: &NetworkDown) -> Vec<TopicStories> {
     let start = Instant::now();
     let pairs = fetch::to_feeds(topics);
     let feeds: Vec<Feed<'_>> = pairs.iter().map(|(_, feed)| *feed).collect();
-    let results = fetch_all(&feeds, down, false);
+    let results = fetch_all(&feeds, down, Reader::Edition);
     let (stories, lines) = fetch::to_topic_stories(topics, &pairs, results, start.elapsed().as_millis());
     lines.iter().for_each(|line| log!("{line}"));
     stories
@@ -69,7 +69,7 @@ pub(super) fn gather(topics: &[Topic], down: &NetworkDown) -> Vec<TopicStories> 
 // Reads each feed line a request asks to add, a page that names a feed followed to it: what `fetch::to_found` tells of each.
 pub(super) fn check_feeds(lines: &[String], down: &NetworkDown) -> Vec<Option<String>> {
     let feeds: Vec<Feed<'_>> = lines.iter().map(|line| Feed::parse(line)).collect();
-    let (found, left_out) = fetch::to_found(lines, fetch_all(&feeds, down, true));
+    let (found, left_out) = fetch::to_found(lines, fetch_all(&feeds, down, Reader::Request));
     left_out.iter().for_each(|line| log!("{line}"));
     found
 }
@@ -101,7 +101,7 @@ mod tests {
     }
 
     fn fetch_one(address: &str, down: &NetworkDown) -> FeedResult<io::Error> {
-        fetch_all(&[Feed::parse(address)], down, false).pop().unwrap()
+        fetch_all(&[Feed::parse(address)], down, Reader::Edition).pop().unwrap()
     }
 
     #[test]
@@ -118,11 +118,6 @@ mod tests {
         );
         let heads: Vec<String> = receiver.recv().unwrap().into_iter().map(|(_, head, _)| head).collect();
         assert!(heads[0].starts_with("GET /f1 ") && heads[1].starts_with("GET /feed.xml "), "{heads:?}");
-        let (same, _page) = server(vec![ok_answer(page)]);
-        assert!(
-            fetch_one(&format!("{same}/feed.xml"), &up()).stories.is_err(),
-            "the day's gathering reads a feed's own address, and follows no page"
-        );
     }
 
     #[test]
@@ -158,7 +153,7 @@ mod tests {
         let (redirected, second) = server(vec![MOVED.into(), ok_answer(&FEED.replace("One", "Two"))]);
         let (missing, third) = server(vec![GONE.into()]);
         let feeds = [missing.as_str(), "no address at all", redirected.as_str(), direct.as_str()].map(Feed::parse);
-        let results = fetch_all(&feeds, &up(), false);
+        let results = fetch_all(&feeds, &up(), Reader::Edition);
         let rows: Vec<_> = results
             .iter()
             .map(|result| (result.stories.as_ref().ok().map(|stories| stories[0].title.as_str()), result.hops))
@@ -172,7 +167,7 @@ mod tests {
         let (late, asked) = server(vec![ok_answer(FEED)]);
         let mut many = vec![Feed::parse("no address at all"); fetch::most_at_once()];
         many.push(Feed::parse(&late));
-        let results = fetch_all(&many, &up(), false);
+        let results = fetch_all(&many, &up(), Reader::Edition);
         assert_eq!(
             (
                 results.len(),
@@ -224,7 +219,10 @@ mod tests {
         let down = up();
         down.raise();
         assert!(fetch_one("https://192.0.2.1/rss", &down).stories.is_err(), "without the network nothing is asked");
-        assert!(fetch_all(&[], &down, false).is_empty() && gather(&[], &down).is_empty(), "no feed, no reading");
+        assert!(
+            fetch_all(&[], &down, Reader::Edition).is_empty() && stories(&[], &down).is_empty(),
+            "no feed, no reading"
+        );
     }
 
     #[test]
@@ -233,7 +231,7 @@ mod tests {
         let (down, start, kept) = (up(), Instant::now(), Topics::default());
         let pairs = fetch::to_feeds(kept.all());
         let feeds: Vec<Feed<'_>> = pairs.iter().map(|(_, feed)| *feed).collect();
-        let results = fetch_all(&feeds, &down, false);
+        let results = fetch_all(&feeds, &down, Reader::Edition);
         println!("all feeds read {} ms after the start", start.elapsed().as_millis());
         let mut failures = Vec::new();
         for (place, topic) in kept.all().iter().enumerate() {

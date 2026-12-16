@@ -15,7 +15,7 @@ use r1_funcore::domain::memos::work::{Action, Work};
 use r1_funcore::domain::memos::{self, FULL_LINE, Lengths, Request};
 use r1_funcore::domain::paper::names::{self, directory, folder};
 use r1_funcore::domain::shelf::Shelf;
-use r1_funcore::domain::tally::Tally;
+use r1_funcore::domain::tally::Shelves;
 use r1_funcore::openai::ledger::SummaryKind;
 use r1_funcore::storage::paths::Listed;
 use r1_funcore::storage::{NOTES, SaveFault, has_room};
@@ -77,9 +77,9 @@ fn note_seconds(data: &Data, stem: &str) -> Option<u64> {
         .ok()
 }
 
-fn count(data: &Data, lengths: &mut Lengths) -> Tally {
+fn count(data: &Data, lengths: &mut Lengths) -> Shelves {
     if !data.wait_settled() {
-        return Tally::default();
+        return Shelves::default();
     }
     let notes = data.names(directory(SummaryKind::Note), Listed::Folders);
     let notes = notes.inspect_err(|e| log!("notes: counting them: {e}"));

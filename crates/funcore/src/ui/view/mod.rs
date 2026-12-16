@@ -1,3 +1,4 @@
+mod display;
 mod home;
 pub(super) mod lines;
 pub(super) mod passage;
@@ -12,10 +13,10 @@ pub(super) mod window;
 use super::Ui;
 use super::bar::{Bar, BarStyle, BarText, Status, Typing, WordPlace, letter_count};
 use super::corner::CornerFacts;
-use super::edit::{CaretMark, draw_band, draw_eye, draw_secret, eye_box, parts};
-use super::field::{cells, cut};
+use super::edit::{CaretMark, draw_band, draw_eye, draw_secret, draw_typed_lines, eye_box};
+use super::field::cut;
 use super::gauge::{BlockRow, ClockPlace, Gauge, Scale, Sweep};
-use super::item::{line_blocks, row_sweep, typed_sweep};
+use super::item::{cap_sweep, line_blocks, row_sweep, typed_sweep};
 use super::keys::{KeyCaps, draw_keys};
 use super::list::ListForm;
 use super::list::dial::figure_band;
@@ -77,7 +78,11 @@ impl Ui {
             let area = grid.selection_area().filter(|_| grid.selection == 0 && !self.is_dial(list))?;
             let (width, height) = grid.place_size();
             let Rect { x: left, y: top, .. } = area.centre(width as i32, height as i32);
-            let inset = if self.does_cut() { self.ruler.typed_left() } else { self.ruler.framed_inset() };
+            let inset = match self.look().list.form {
+                ListForm::Typed => self.ruler.typed_left(),
+                ListForm::Caps => self.ruler.cap_edge() + self.ruler.gap,
+                _ => self.ruler.framed_inset(),
+            };
             let row = line_blocks(&self.kit(), (width, height), inset);
             let first = Rect { x: left + row.first.x, y: top + row.first.y, ..row.first };
             return Some((BlockRow { first, ..row }, None));
@@ -169,7 +174,7 @@ impl Ui {
 
     pub(in crate::ui) fn cut_title<'a>(&self, name: &'a str) -> &'a str {
         let (share, of) = TITLE_SHARE;
-        cut(name, cells(self.ruler.pane_width() * share / of, &self.ruler.heading))
+        cut(name, self.ruler.heading.cells(self.ruler.pane_width() * share / of))
     }
 
     fn beside_robot_width(&self) -> i32 {
@@ -177,7 +182,7 @@ impl Ui {
     }
 
     pub(super) fn beside_robot_room(&self) -> usize {
-        cells(self.beside_robot_width(), &self.ruler.body)
+        self.ruler.body.cells(self.beside_robot_width())
     }
 
     fn write_bar_text(&self, style: BarStyle, words: &BarWords<'_>, text: &mut String) {
@@ -222,7 +227,8 @@ impl Ui {
 
     pub(super) fn does_status_show(&self) -> bool {
         self.look().has_status
-            && !matches!(self.screen, Some(Screen::Finder(_) | Screen::Roll(_) | Screen::Keyboard | Screen::Pin))
+            && !matches!(self.screen, Some(Screen::Finder(_) | Screen::Roll(_)))
+            && self.screen.and_then(Screen::keys).is_none()
             && !self.is_typing_text()
     }
 
@@ -248,25 +254,21 @@ impl Ui {
         status.draw(pen, &self.kit());
     }
 
-    fn draw_password(
+    fn draw_typed(
         &self,
         pen: &mut Pen<'_, '_>,
         (name, words): (&str, &BarWords<'_>),
         keys: KeyboardId,
-        is_shown: bool,
+        secret: Option<bool>,
     ) {
-        let (ruler, roles, keyboard) = (&self.ruler, self.roles, self.keyboard(keys));
-        pen.fill(pen.bounds(), roles.background);
-        let (cell, line) = (ruler.cell(), ruler.large());
-        let (left, top) = (ruler.under_bar().x + keyboard.shake(), ruler.bar() + ruler.gap);
-        let (row, column, kit) = (keyboard.caret().0, keyboard.caret().1, self.kit());
-        let caret = Rect::new(left + round(column * cell as f32), top + row as i32 * line, cell, line);
-        self.caret_mark().draw(pen, &kit, caret);
-        for (index, part) in parts(keyboard.text(), keyboard.line_length()).enumerate() {
-            let area = Rect::new(left, top + index as i32 * line, (ruler.width - left).max(0), line);
-            draw_secret(pen, &kit, (area, roles.text), (part, is_shown), None);
+        let (ruler, keyboard, kit) = (&self.ruler, self.keyboard(keys), self.kit());
+        pen.fill(pen.bounds(), self.roles.background);
+        let (font, at) =
+            ((&ruler.heading, ruler.cell(), ruler.large()), (ruler.under_bar().x, ruler.bar() + ruler.gap, 0));
+        draw_typed_lines(pen, &kit, keyboard, font, at, self.caret_mark(), secret);
+        if let Some(is_shown) = secret {
+            draw_eye(pen, &kit, is_shown);
         }
-        draw_eye(pen, &kit, is_shown);
         self.draw_bar(pen, name, words);
         draw_keys(pen, &kit, keyboard, self.key_caps());
     }
@@ -279,6 +281,9 @@ impl Ui {
         let count = gauges.iter().flatten().count();
         for (at, gauge) in gauges.iter().flatten().enumerate() {
             gauge.draw(pen, &self.kit(), &self.layout().place_gauge(&self.ruler, gauge, at, count));
+        }
+        if self.does_display_show() {
+            return self.draw_level_display(pen, name, &gauges);
         }
         self.draw_bar(pen, name, words);
     }
@@ -347,7 +352,7 @@ impl Ui {
 
     fn draw_view(&self, pen: &mut Pen<'_, '_>, view: View<'_>, now_ns: u64) {
         match view {
-            View::Home { sentence } => self.draw_home(pen, sentence),
+            View::Home { greeting } => self.draw_home(pen, greeting),
             View::Lines { list, name, words } => {
                 self.draw_lines(pen, list, name, &words);
                 self.draw_meter(pen);
@@ -384,7 +389,7 @@ impl Ui {
                 self.draw_meter(pen);
             }
             View::Chat { name, words, caption, hint } => self.draw_chat(pen, (name, &words), (caption, hint)),
-            View::Password { name, words, keys, is_shown } => self.draw_password(pen, (name, &words), keys, is_shown),
+            View::Typed { name, words, keys, secret } => self.draw_typed(pen, (name, &words), keys, secret),
             View::Window { words, content } => {
                 self.draw_window(pen, &words, |ui, pen| ui.draw_window_content(pen, content));
             }
@@ -402,7 +407,7 @@ impl Ui {
             return;
         }
         let (ruler, kit) = (&self.ruler, self.kit());
-        let is_typed = self.does_cut();
+        let (is_typed, is_capped) = (self.does_cut(), self.look().list.form == ListForm::Caps);
         let sweep = if self.dial_list().is_some() {
             let room = ruler.room();
             let foot = room.y + room.h / 2 + figure_band(ruler) / 2;
@@ -415,11 +420,17 @@ impl Ui {
             };
             let size = grid.size_at(PACING_LINE);
             let Rect { x: left, y: top, .. } = area.centre(size.0 as i32, size.1 as i32);
-            let line =
-                if is_typed { typed_sweep(&kit, (PACING_NAME, RUNNING), size) } else { row_sweep(&kit, RUNNING, size) };
+            let line = if is_typed {
+                typed_sweep(&kit, (PACING_NAME, RUNNING), size)
+            } else if is_capped {
+                cap_sweep(&kit, (PACING_NAME, RUNNING), size)
+            } else {
+                row_sweep(&kit, RUNNING, size)
+            };
             Sweep { start: left + line.start, end: left + line.end, top: top + line.top }
         };
-        let is_reversed = is_typed && self.debug.grid.selection == PACING_LINE;
+        // A cap's legend is dark on its fill, as a reversed line's is.
+        let is_reversed = is_capped || is_typed && self.debug.grid.selection == PACING_LINE;
         let colour = if is_reversed { self.roles.background } else { self.roles.text };
         sweep.draw(pen, &kit, now_ns, colour);
     }

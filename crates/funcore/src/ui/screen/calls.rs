@@ -3,6 +3,7 @@ use super::bar::BarWords;
 use super::finder::turned;
 use super::memos::cut_short;
 use super::signal::{PERSON_ICON, contact_item, name_of};
+use super::typing::KeyboardId;
 use super::{BACKWARD, FORWARD, Screen, Stopwatch, View, WindowContent, seconds_since};
 use crate::base::time::offset::to_local;
 use crate::base::time::{MILLIS_PER_SECOND, Moment, write_duration};
@@ -11,7 +12,7 @@ use crate::domain::camera::Viewfinder;
 use crate::domain::chat::tools::Destination;
 use crate::domain::gallery;
 use crate::domain::scene::{CALLS, MUTED};
-use crate::domain::signal::list::{CallRow, Contactable};
+use crate::domain::signal::list::{CallRow, Recipient, search};
 use crate::domain::uses::Use;
 use crate::gfx::Picture;
 use crate::gfx::key::Ids;
@@ -22,7 +23,9 @@ use crate::signal::command::Command;
 use crate::signal::device::Status;
 use crate::ui::grid::Grid;
 use crate::ui::item::{Aside, Item};
+use crate::ui::keys::{Keyboard, take_typed};
 use crate::ui::robot::Reaction;
+use crate::ui::speech::write_count;
 use crate::ui::view::lines::List;
 use crate::ui::view::window::Window;
 use crate::ui::words::{CONNECTING, ENDED, ENDING, NEW_MARK, NO_CONTACTS, RINGING, cause_word};
@@ -34,6 +37,10 @@ use core::fmt::Write;
 
 const NEW_CALL: &str = "NEW CALL";
 const TO_ANYONE: &str = "TO A CONTACT OR A GROUP";
+const SEARCH: &str = "SEARCH";
+const PART_OF_A_NAME: &str = "TYPE PART OF A NAME";
+const NONE_FOUND: &str = "NONE FOUND";
+const SEARCH_SPEECH: &str = "Part of a name?";
 const NO_CALLS: &str = "NO CALLS YET";
 const CALL: &str = "CALL";
 const MISSED: &str = "MISSED";
@@ -65,6 +72,7 @@ const THE_AUDIO_CALL: &str = "THE AUDIO CALL";
 const THE_VIDEO_CALL: &str = "THE VIDEO CALL";
 pub(super) const CALL_ICON: &str = icon!("call");
 const NEW_ICON: &str = icon!("add_call");
+const SEARCH_ICON: &str = icon!("search");
 const VIDEO_ICON: &str = icon!("videocam");
 const END_ICON: &str = icon!("call_end");
 const MADE_ICON: &str = icon!("call_made");
@@ -73,9 +81,10 @@ const MISSED_ICON: &str = icon!("call_missed");
 const UNANSWERED_ICON: &str = icon!("call_missed_outgoing");
 const MIC_ICON: &str = icon!("mic");
 const MUTED_ICON: &str = icon!("mic_off");
-pub(super) const ICONS: [&str; 10] = [
+pub(super) const ICONS: [&str; 11] = [
     CALL_ICON,
     NEW_ICON,
+    SEARCH_ICON,
     VIDEO_ICON,
     END_ICON,
     MADE_ICON,
@@ -87,6 +96,8 @@ pub(super) const ICONS: [&str; 10] = [
 ];
 // The log's first line opens whom a new call may go to; the calls follow it.
 const FIRST_CALL: usize = 1;
+// The first line of whom a new call may go to raises the keys of their search; those found follow it.
+const FIRST_CALLEE: usize = 1;
 // A call's first line is the owner's; the others in a group's call follow it.
 const FIRST_MEMBER: usize = 1;
 // The choice's lines: a name, the word under it, its icon, and whether the call sends this side's picture.
@@ -168,10 +179,30 @@ const fn member_word(member: &Member) -> &'static str {
     }
 }
 
+fn write_callees_speech(ui: &Ui, text: &mut String) {
+    let calls = &ui.calls;
+    let _ = match (calls.callees.is_empty(), calls.search.as_deref(), calls.found.len()) {
+        (true, ..) => text.write_str("No one can be called."),
+        (false, None, 1) => text.write_str("One can be called."),
+        (false, None, count) => write!(text, "{count} can be called."),
+        (false, Some(search), 0) => write!(text, "No name holds \"{search}\"."),
+        (false, Some(search), 1) => write!(text, "One name holds \"{search}\"."),
+        (false, Some(search), count) => write!(text, "{count} names hold \"{search}\"."),
+    };
+}
+
+fn write_search_speech(_: &Ui, text: &mut String) {
+    text.push_str(SEARCH_SPEECH);
+}
+
 pub(crate) struct Calls {
     // The log, the newest first, and whom a call may go to, as Signal's thread last told them.
     log: Vec<CallRow>,
-    callees: Vec<Contactable>,
+    callees: Vec<Recipient>,
+    // The text searched for among whom a call may go to, and the places of those whose name holds it, all where none is.
+    search: Option<String>,
+    found: Vec<usize>,
+    pub(in crate::ui) keys: Keyboard,
     // The list shows whom a new call may go to, in place of the log.
     pub(super) is_choosing: bool,
     // Whom the choice between a call with sound alone and one with this side's picture is for, by the name its line showed.
@@ -205,10 +236,13 @@ pub(crate) struct Calls {
 }
 
 impl Calls {
-    pub(crate) fn new(ids: &Ids) -> Calls {
+    pub(crate) fn new(ids: &Ids, keys: Keyboard) -> Calls {
         Calls {
             log: Vec::new(),
             callees: Vec::new(),
+            search: None,
+            found: Vec::new(),
+            keys,
             is_choosing: false,
             chosen: None,
             choice_title: String::new(),
@@ -240,12 +274,21 @@ impl Calls {
         (self.ended_ns, self.is_answered, self.is_ending, self.has_shown) = (None, false, false, false);
         self.facing = Facing::Front;
     }
+
+    fn find(&mut self) {
+        self.found = search(&self.callees, self.search.as_deref().unwrap_or_default());
+    }
+
+    fn forget_search(&mut self) {
+        self.search = None;
+        self.find();
+    }
 }
 
 impl Ui {
     /// Takes the call log, the newest first, and whom a call may go to, each where it changed; true if the screen changed.
     #[must_use]
-    pub fn take_call_log(&mut self, log: Option<Vec<CallRow>>, callees: Option<Vec<Contactable>>) -> bool {
+    pub fn take_call_log(&mut self, log: Option<Vec<CallRow>>, callees: Option<Vec<Recipient>>) -> bool {
         let does_list_show = self.screen == Some(Screen::Calls);
         let (is_log_new, are_callees_new) = (log.is_some(), callees.is_some());
         if let Some(log) = log {
@@ -253,6 +296,7 @@ impl Ui {
         }
         if let Some(callees) = callees {
             self.calls.callees = callees;
+            self.calls.find();
         }
         let is_shown = does_list_show && if self.calls.is_choosing { are_callees_new } else { is_log_new };
         if is_shown {
@@ -314,9 +358,10 @@ impl Ui {
         core::mem::take(&mut self.calls.orders)
     }
 
-    /// True while Signal's socket is held for the calls: their list or its choice shows on a device awake, or a call stands, on its screen or, as `is_standing` tells, in the call layer before its screen has heard of it.
+    /// True while Signal's socket is held for the calls: their list, its search or its choice shows on a device awake, or a call stands, on its screen or, as `is_standing` tells, in the call layer before its screen has heard of it.
     pub fn are_calls_wanted(&self, is_standing: bool) -> bool {
-        let is_listed = self.is_awake() && matches!(self.screen, Some(Screen::Calls | Screen::CallChoice));
+        let is_listed =
+            self.is_awake() && matches!(self.screen, Some(Screen::Calls | Screen::CallChoice | Screen::CallSearch));
         is_listed || self.does_call_stand() || is_standing
     }
 
@@ -443,6 +488,7 @@ impl Ui {
 
     pub(super) fn calls_list_at(&mut self, line: Option<usize>) {
         self.calls.is_choosing = false;
+        self.calls.forget_search();
         self.screen = Some(Screen::Calls);
         let count = self.calls_count();
         self.show_lines(List::Calls, count, Some(line.unwrap_or(if count > FIRST_CALL { FIRST_CALL } else { 0 })));
@@ -450,7 +496,11 @@ impl Ui {
     }
 
     fn calls_count(&self) -> usize {
-        if self.calls.is_choosing { self.calls.callees.len() } else { FIRST_CALL + self.calls.log.len() }
+        if self.calls.is_choosing { FIRST_CALLEE + self.calls.found.len() } else { FIRST_CALL + self.calls.log.len() }
+    }
+
+    fn callee(&self, at: usize) -> Option<&Recipient> {
+        self.calls.callees.get(*self.calls.found.get(at)?)
     }
 
     pub(super) fn lay_calls(&mut self) {
@@ -469,7 +519,14 @@ impl Ui {
 
     pub(in crate::ui) fn calls_item(&self, index: usize) -> Option<Item> {
         if self.calls.is_choosing {
-            return self.calls.callees.get(index).map(contact_item);
+            let Some(at) = index.checked_sub(FIRST_CALLEE) else {
+                let word = match &self.calls.search {
+                    Some(text) => format!("\"{}\"", text.to_uppercase()),
+                    None => String::from(PART_OF_A_NAME),
+                };
+                return Some(Item::lead(SEARCH, word).with_icon(SEARCH_ICON));
+            };
+            return self.callee(at).map(contact_item);
         }
         let Some(at) = index.checked_sub(FIRST_CALL) else {
             return Some(Item::lead(NEW_CALL, TO_ANYONE).with_icon(NEW_ICON));
@@ -480,11 +537,14 @@ impl Ui {
         Some(Item::lead(name_of(row.name.as_deref()), word).with_icon(call_icon(row)))
     }
 
-    // A click on the log's first line lists whom a call may go to; one on a call or on whom it may go to asks with what.
+    // A click on the log's first line lists whom a call may go to, and one on their first line raises the keys of their search; one on a call or on whom it may go to asks with what.
     pub(super) fn pick_call(&mut self) {
         let at = self.calls.grid.selection;
         let chosen = if self.calls.is_choosing {
-            self.calls.callees.get(at).map(|callee| (callee.peer, Some(callee.name.clone())))
+            match at.checked_sub(FIRST_CALLEE) {
+                None => return self.open_call_search(),
+                Some(at) => self.callee(at).map(|callee| (callee.peer, Some(callee.name.clone()))),
+            }
         } else {
             match at.checked_sub(FIRST_CALL) {
                 None => return self.choose_callee(),
@@ -502,12 +562,39 @@ impl Ui {
         self.show_lines(List::Calls, count, None);
     }
 
+    fn open_call_search(&mut self) {
+        self.depart(FORWARD);
+        let line = self.calls.keys.line_length();
+        self.calls.keys.begin(0, line);
+        self.calls.keys.set_text(self.calls.search.as_deref().unwrap_or_default());
+        self.screen = Some(Screen::CallSearch);
+    }
+
+    pub(super) fn enter_call_search(&mut self) {
+        self.calls.search = take_typed(&mut self.calls.keys).map(|text| String::from(text.trim()));
+        self.calls.find();
+        self.depart(BACKWARD);
+        self.screen = Some(Screen::Calls);
+        let count = self.calls_count();
+        self.show_lines(List::Calls, count, Some(if count > FIRST_CALLEE { FIRST_CALLEE } else { 0 }));
+    }
+
     fn open_call_choice(&mut self, peer: Peer, name: Option<String>) {
         self.depart(FORWARD);
         self.calls.choice_title = name_of(name.as_deref()).to_uppercase();
         self.calls.chosen = Some((peer, name));
         self.show_lines(List::CallChoice, CHOICES.len(), None);
         self.screen = Some(Screen::CallChoice);
+    }
+
+    // Opens the choice for one a call may go to as a hand would, from the calls' log and by the name their line shows; for one no call may go to the log alone opens, and nothing while the R1 is not linked.
+    pub(super) fn open_call_for(&mut self, peer: Peer, now_ns: u64) -> Option<Action> {
+        let action = self.reach(&|content| content.runs(Use::Open(Destination::Calls)), true, now_ns);
+        let name = self.calls.callees.iter().find(|callee| callee.peer == peer).map(|callee| callee.name.clone());
+        if let (Some(Screen::Calls), Some(name)) = (self.screen, name) {
+            self.open_call_choice(peer, Some(name));
+        }
+        action
     }
 
     pub(in crate::ui) fn choice_item(&self, index: usize) -> Option<Item> {
@@ -536,11 +623,23 @@ impl Ui {
             members: Vec::new(),
         };
         self.depart(FORWARD);
+        self.forget_call_search();
         self.calls.begin();
         (self.calls.has_shown, self.calls.beneath) = (true, Some(Screen::Calls));
         self.take_call_view(view);
         (self.screen, self.note) = (Some(Screen::Call), None);
         self.show_call_lines();
+    }
+
+    // The list the call's screen goes back to stands on whom the call went to among all.
+    fn forget_call_search(&mut self) {
+        let place =
+            self.calls.grid.selection.checked_sub(FIRST_CALLEE).and_then(|at| self.calls.found.get(at).copied());
+        self.calls.forget_search();
+        if let Some(place) = place.filter(|_| self.calls.is_choosing) {
+            let count = self.calls_count();
+            self.calls.grid.set_items_at(count, FIRST_CALLEE + place);
+        }
     }
 
     fn call_line_count(&self) -> usize {
@@ -626,8 +725,7 @@ impl Ui {
 
     // Raises the window of a call that rings over what shows, once neither the passphrase's nor the key's window stands, the bell's giving way to it.
     pub(in crate::ui) fn show_incoming(&mut self, now_ns: u64) {
-        let is_barred = self.safe.is_shut || self.safe.window.is_open || self.keying.window.is_open;
-        if !self.does_call_ring() || self.calls.has_shown || is_barred {
+        if !self.does_call_ring() || self.calls.has_shown || self.is_rise_barred() {
             return;
         }
         self.leave_screen();
@@ -651,11 +749,7 @@ impl Ui {
     }
 
     pub(in crate::ui) fn lay_answers(&mut self) {
-        let grid = &mut self.calls.answers;
-        grid.begin();
-        grid.set_items_at(ANSWERS, ANSWER_LINE);
-        grid.land();
-        self.deal_lines(List::Incoming, |_| true);
+        self.lay_window(List::Incoming, ANSWERS);
     }
 
     pub(in crate::ui) fn answer_item(&self, index: usize) -> Option<Item> {
@@ -742,27 +836,28 @@ impl Ui {
     }
 
     pub(super) fn view_calls<'a>(&'a self, word: &'a mut String) -> View<'a> {
-        let count = self.calls_count();
         let (name, place) = if self.calls.is_choosing {
-            if count == 0 {
-                word.push_str(NO_CONTACTS);
+            let found = self.calls.found.len();
+            match (self.calls.callees.is_empty(), found) {
+                (true, _) => word.push_str(NO_CONTACTS),
+                (false, 0) => word.push_str(NONE_FOUND),
+                (false, _) => {}
             }
-            (NEW_CALL, (count > 0).then(|| (self.calls.grid.selection + 1, count)))
+            (NEW_CALL, self.entry_place(List::Calls, FIRST_CALLEE, found))
         } else {
-            let (calls, at) = (self.calls.log.len(), self.calls.grid.selection.checked_sub(FIRST_CALL));
-            let _ = match (calls, at) {
-                (0, _) => word.write_str(NO_CALLS),
-                (1, None) => write!(word, "1 {CALL}"),
-                (_, None) => write!(word, "{calls} {CALLS}"),
-                (_, Some(_)) => Ok(()),
-            };
-            (CALLS, at.map(|at| (at + 1, calls)))
+            let place = self.entry_place(List::Calls, FIRST_CALL, self.calls.log.len());
+            if place.is_none() {
+                write_count(word, self.calls.log.len(), (NO_CALLS, CALL, CALLS));
+            }
+            (CALLS, place)
         };
         let subject: &'a str = word;
+        let speech: Option<fn(&Ui, &mut String)> = self.calls.is_choosing.then_some(write_callees_speech);
         let words = BarWords {
             status: self.signal_status(),
             subject: Some(subject).filter(|subject| !subject.is_empty()),
             place,
+            speech,
             ..BarWords::default()
         };
         View::Lines { list: List::Calls, name, words }
@@ -771,6 +866,12 @@ impl Ui {
     pub(super) fn view_call_choice(&self) -> View<'_> {
         let words = BarWords { place: self.place_in(List::CallChoice), ..BarWords::default() };
         View::Lines { list: List::CallChoice, name: self.cut_title(&self.calls.choice_title), words }
+    }
+
+    pub(super) fn view_call_search(&self) -> View<'_> {
+        let words =
+            BarWords { subject: Some(PART_OF_A_NAME), speech: Some(write_search_speech), ..BarWords::default() };
+        View::Typed { name: SEARCH, words, keys: KeyboardId::CallSearch, secret: None }
     }
 
     fn write_call_status(&self, now_ns: u64, text: &mut String) {

@@ -106,7 +106,7 @@ fn host_flow_out_and_back() {
     let out = one(nat.take_host(Path::Lte, &udp((HOST, 5000), (FAR, 443), b"question"), second(0)), Sink::Lte);
     assert_eq!(ends(&out), ((LTE, 5000), (FAR, 443)), "from the connection's address, the port kept");
     assert!(is_sound(&out) && out.ends_with(b"question"));
-    let back = one(nat.take_lte(&udp((FAR, 443), (LTE, 5000), b"answer"), second(1)), Sink::Host);
+    let back = one(nat.take_lte(udp((FAR, 443), (LTE, 5000), b"answer"), second(1)), Sink::Host);
     assert_eq!(ends(&back), ((FAR, 443), (HOST, 5000)));
     assert!(is_sound(&back) && back.ends_with(b"answer"));
     for (stranger, reason) in [
@@ -116,9 +116,9 @@ fn host_flow_out_and_back() {
         (udp((FAR, 443), (TUNNEL, 5000), b"x"), "an address that is not this way's"),
         (tcp((FAR, 443), (LTE, 5000), rewrite::SYN, &[], &[]), "another protocol"),
     ] {
-        assert_eq!(nat.take_lte(&stranger, second(1)), [], "{reason}");
+        assert_eq!(nat.take_lte(stranger, second(1)), [], "{reason}");
     }
-    assert_eq!(nat.take_tunnel(&udp((FAR, 443), (TUNNEL, 5000), b"x"), second(1)), [], "nor by the other way");
+    assert_eq!(nat.take_tunnel(udp((FAR, 443), (TUNNEL, 5000), b"x"), second(1)), [], "nor by the other way");
     let mut padded = udp((HOST, 5000), (FAR, 443), b"again");
     padded.extend([0; 9]);
     assert_eq!(
@@ -161,12 +161,12 @@ fn own_and_host_flows() {
     );
     let elsewhere = one(nat.take_own(&udp((OWN, 5000), (FAR, 444), b"o"), second(0)), Sink::Lte);
     assert_eq!(ends(&elsewhere).0, (LTE, 5000), "to another far end the port is kept");
-    let to_own = one(nat.take_lte(&udp((FAR, 443), (LTE, 5001), b"a"), second(1)), Sink::Own);
+    let to_own = one(nat.take_lte(udp((FAR, 443), (LTE, 5001), b"a"), second(1)), Sink::Own);
     assert_eq!(ends(&to_own), ((FAR, 443), (OWN, 5000)));
-    assert_eq!(one(nat.take_lte(&udp((FAR, 443), (LTE, 5000), b"a"), second(1)), Sink::Host).len(), 29);
+    assert_eq!(one(nat.take_lte(udp((FAR, 443), (LTE, 5000), b"a"), second(1)), Sink::Host).len(), 29);
     nat.forget_host();
-    assert_eq!(nat.take_lte(&udp((FAR, 443), (LTE, 5000), b"a"), second(1)), [], "the host's flows forgotten");
-    assert_eq!(nat.take_lte(&udp((FAR, 443), (LTE, 5001), b"a"), second(1)).len(), 1, "the device's own stand");
+    assert_eq!(nat.take_lte(udp((FAR, 443), (LTE, 5000), b"a"), second(1)), [], "the host's flows forgotten");
+    assert_eq!(nat.take_lte(udp((FAR, 443), (LTE, 5001), b"a"), second(1)).len(), 1, "the device's own stand");
     nat.set_lte(Some(Outside { address: [10, 64, 3, 8].into(), mtu: 1500 }));
     assert_eq!(nat.flow_count(), 0, "another address: the way's flows are gone");
     nat.set_lte(None);
@@ -191,17 +191,17 @@ fn tcp_flow_ages_and_mss() {
         "the largest segment asked for, lowered to what the tunnel carries"
     );
     assert_eq!(
-        nat.take_tunnel(&tcp((FAR, 443), (TUNNEL, 40000), rewrite::ACK, &[], b""), second(4 * 60)),
+        nat.take_tunnel(tcp((FAR, 443), (TUNNEL, 40000), rewrite::ACK, &[], b""), second(4 * 60)),
         [],
         "four minutes unopened"
     );
     one(nat.take_host(tunnel_path(), &syn, second(300)), Sink::Tunnel);
     let answer = tcp((FAR, 443), (TUNNEL, 40000), rewrite::SYN | rewrite::ACK, &[2, 4, 0x05, 0xB4], b"");
-    let back = one(nat.take_tunnel(&answer, second(301)), Sink::Host);
+    let back = one(nat.take_tunnel(answer.clone(), second(301)), Sink::Host);
     assert_eq!((be16(&back, IP_HEAD + 22), is_sound(&back)), (Some(1344), true), "and the one the far end asks for");
     let small = tcp((FAR, 443), (TUNNEL, 40000), rewrite::SYN | rewrite::ACK, &[2, 4, 0x02, 0x18], b"");
     assert_eq!(
-        be16(&one(nat.take_tunnel(&small, second(301)), Sink::Host), IP_HEAD + 22),
+        be16(&one(nat.take_tunnel(small, second(301)), Sink::Host), IP_HEAD + 22),
         Some(536),
         "a smaller one stands"
     );
@@ -217,10 +217,10 @@ fn tcp_flow_ages_and_mss() {
         "and four minutes"
     );
     one(nat.take_host(tunnel_path(), &syn, second(20_000)), Sink::Tunnel);
-    one(nat.take_tunnel(&answer, second(20_000)), Sink::Host);
+    one(nat.take_tunnel(answer.clone(), second(20_000)), Sink::Host);
     one(nat.take_host(tunnel_path(), &segment(rewrite::FIN | rewrite::ACK), second(20_001)), Sink::Tunnel);
-    assert_eq!(nat.take_tunnel(&answer, second(20_001 + 239)).len(), 1);
-    assert_eq!(nat.take_tunnel(&answer, second(20_001 + 239 + 240)), [], "closing, four minutes again");
+    assert_eq!(nat.take_tunnel(answer.clone(), second(20_001 + 239)).len(), 1);
+    assert_eq!(nat.take_tunnel(answer, second(20_001 + 239 + 240)), [], "closing, four minutes again");
 }
 
 #[test]
@@ -243,7 +243,7 @@ fn lookups_by_path() {
     nat.forget_host();
     let tunnelled = one(nat.take_host(tunnel_path(), &question, second(1)), Sink::Tunnel);
     assert_eq!(ends(&tunnelled), ((TUNNEL, 5353), (RESOLVER, 53)), "in the tunnel, to the config's resolver");
-    let answer = one(nat.take_tunnel(&udp((RESOLVER, 53), (TUNNEL, 5353), b"this"), second(1)), Sink::Host);
+    let answer = one(nat.take_tunnel(udp((RESOLVER, 53), (TUNNEL, 5353), b"this"), second(1)), Sink::Host);
     assert_eq!(ends(&answer), ((GATEWAY, 53), (HOST, 5353)));
     let elsewhere =
         one(nat.take_host(tunnel_path(), &udp((HOST, 5353), ([8, 8, 8, 8], 53), b"x"), second(1)), Sink::Tunnel);
@@ -285,7 +285,7 @@ fn tunnel_path_isolation() {
         [],
         "nor does a connection opened there: its next segment is dropped"
     );
-    assert_eq!(nat.take_lte(&tcp((FAR, 443), (LTE, 41000), rewrite::ACK, &[], b""), second(4)), []);
+    assert_eq!(nat.take_lte(tcp((FAR, 443), (LTE, 41000), rewrite::ACK, &[], b""), second(4)), []);
 }
 
 #[test]
@@ -299,23 +299,23 @@ fn echoes_by_their_number() {
         "the number kept, or the first free one"
     );
     assert!(is_sound(&host) && is_sound(&own));
-    let to_own = one(nat.take_lte(&echo(FAR, LTE, icmp::REPLY, 1024), second(1)), Sink::Own);
+    let to_own = one(nat.take_lte(echo(FAR, LTE, icmp::REPLY, 1024), second(1)), Sink::Own);
     assert_eq!((ends(&to_own), is_sound(&to_own)), (((FAR, 0), (OWN, 7)), true));
-    assert_eq!(ends(&one(nat.take_lte(&echo(FAR, LTE, icmp::REPLY, 7), second(1)), Sink::Host)).1, (HOST, 7));
-    assert_eq!(nat.take_lte(&echo(FAR, LTE, icmp::REQUEST, 7), second(1)), [], "a question from outside is no flow's");
+    assert_eq!(ends(&one(nat.take_lte(echo(FAR, LTE, icmp::REPLY, 7), second(1)), Sink::Host)).1, (HOST, 7));
+    assert_eq!(nat.take_lte(echo(FAR, LTE, icmp::REQUEST, 7), second(1)), [], "a question from outside is no flow's");
     assert_eq!(
         nat.take_host(Path::Lte, &echo(HOST, FAR, icmp::REPLY, 9), second(1)),
         [],
         "nor an answer nobody asked for"
     );
-    assert_eq!(nat.take_lte(&echo(FAR, LTE, icmp::REPLY, 7), second(61)), [], "kept a minute");
+    assert_eq!(nat.take_lte(echo(FAR, LTE, icmp::REPLY, 7), second(61)), [], "kept a minute");
 }
 
 #[test]
 fn errors_name_both_ends_anew() {
     let mut nat = nat();
     let sent = one(nat.take_host(Path::Lte, &udp((HOST, 5000), (FAR, 443), b"question"), second(0)), Sink::Lte);
-    let told = one(nat.take_lte(&error([10, 0, 0, 1], &sent), second(1)), Sink::Host);
+    let told = one(nat.take_lte(error([10, 0, 0, 1], &sent), second(1)), Sink::Host);
     assert_eq!(
         (&told[SOURCE], &told[DESTINATION], ends(&told[IP_HEAD + 8..])),
         (&[10, 0, 0, 1][..], &HOST[..], ((HOST, 5000), (FAR, 443))),
@@ -324,8 +324,8 @@ fn errors_name_both_ends_anew() {
     assert!(sum(&[&told[..IP_HEAD]]) == u16::MAX && sum(&[&told[IP_HEAD..]]) == u16::MAX);
     assert_eq!(sum(&[&told[IP_HEAD + 8..IP_HEAD + 8 + IP_HEAD]]), u16::MAX, "the quoted head's own checksum too");
     let stray = udp((LTE, 5007), (FAR, 443), b"question");
-    assert_eq!(nat.take_lte(&error([10, 0, 0, 1], &stray), second(1)), [], "about a packet no flow sent");
-    let came = one(nat.take_lte(&udp((FAR, 443), (LTE, 5000), b"answer"), second(1)), Sink::Host);
+    assert_eq!(nat.take_lte(error([10, 0, 0, 1], &stray), second(1)), [], "about a packet no flow sent");
+    let came = one(nat.take_lte(udp((FAR, 443), (LTE, 5000), b"answer"), second(1)), Sink::Host);
     let refused = one(nat.take_host(Path::Lte, &error(HOST, &came), second(1)), Sink::Lte);
     assert_eq!(
         (&refused[SOURCE], &refused[DESTINATION], ends(&refused[IP_HEAD + 8..])),
@@ -333,7 +333,7 @@ fn errors_name_both_ends_anew() {
         "the host's own word on a packet that came, as the far end sent it"
     );
     let ping = one(nat.take_own(&echo(OWN, FAR, icmp::REQUEST, 7), second(1)), Sink::Lte);
-    let lost = one(nat.take_lte(&error([10, 0, 0, 1], &ping), second(1)), Sink::Own);
+    let lost = one(nat.take_lte(error([10, 0, 0, 1], &ping), second(1)), Sink::Own);
     assert_eq!(ends(&lost[IP_HEAD + 8..]), ((OWN, 7), (FAR, 0)), "an echo's error by its number");
 }
 
@@ -386,19 +386,31 @@ fn pieces_follow_their_first() {
         set_ipv4_checksum(&mut piece[..IP_HEAD]);
         piece
     };
-    assert_eq!(nat.take_lte(&piece(40..72, 5, 77), second(1)), [], "a later piece before its first names no flow");
-    let first = one(nat.take_lte(&piece(0..40, MORE_FRAGMENTS, 77), second(1)), Sink::Host);
-    let later = one(nat.take_lte(&piece(40..72, 5, 77), second(1)), Sink::Host);
+    assert_eq!(nat.take_lte(piece(40..72, 5, 77), second(1)), [], "a later piece before its first names no flow");
+    let first = one(nat.take_lte(piece(0..40, MORE_FRAGMENTS, 77), second(1)), Sink::Host);
+    let later = one(nat.take_lte(piece(40..72, 5, 77), second(1)), Sink::Host);
     assert_eq!((ends(&first), &later[SOURCE], &later[DESTINATION]), (((FAR, 443), (HOST, 5000)), &FAR[..], &HOST[..]));
     let joined = [&first[IP_HEAD..], &later[IP_HEAD..]].concat();
     assert!(
         is_sound(&[&ipv4_head(UDP, FAR, HOST, joined.len())[..], &joined].concat()),
         "the first piece's checksum holds for all"
     );
-    assert_eq!(nat.take_lte(&piece(40..72, 5, 78), second(1)), [], "a piece of another packet");
-    one(nat.take_lte(&piece(0..40, MORE_FRAGMENTS, 79), second(1)), Sink::Host);
-    assert_eq!(nat.take_lte(&piece(40..72, 5, 77), second(1)), [], "a flow keeps the pieces of one packet at a time");
-    assert_eq!(nat.take_lte(&piece(40..72, 5, 79), second(1)).len(), 1);
+    assert_eq!(nat.take_lte(piece(40..72, 5, 78), second(1)), [], "a piece of another packet");
+    one(nat.take_lte(piece(0..40, MORE_FRAGMENTS, 79), second(1)), Sink::Host);
+    assert_eq!(nat.take_lte(piece(40..72, 5, 77), second(1)), [], "a flow keeps the pieces of one packet at a time");
+    assert_eq!(nat.take_lte(piece(40..72, 5, 79), second(1)).len(), 1);
+}
+
+#[test]
+fn handed_packet_not_copied() {
+    use crate::base::alloc_count::allocations;
+    let mut nat = nat();
+    one(nat.take_host(tunnel_path(), &udp((HOST, 5000), (FAR, 443), b"question"), second(0)), Sink::Tunnel);
+    let answer = udp((FAR, 443), (TUNNEL, 5000), b"answer");
+    let before = allocations();
+    let emits = nat.take_tunnel(answer, second(1));
+    assert_eq!(allocations() - before, 1, "the list of what goes on is made, and no copy of the packet handed over");
+    assert_eq!(ends(&one(emits, Sink::Host)), ((FAR, 443), (HOST, 5000)), "rewritten where it lies");
 }
 
 #[test]

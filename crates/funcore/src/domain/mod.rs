@@ -1,4 +1,4 @@
-//! Layer 4: what the device does for its owner.
+//! Layer 7: what the device does for its owner.
 
 pub mod aloud;
 pub mod app;
@@ -17,12 +17,14 @@ pub mod device;
 pub mod dialogue;
 pub mod flash;
 pub mod gallery;
+pub mod hue;
 pub mod keeper;
 pub mod magic;
 pub mod memos;
 pub mod news;
 pub mod paper;
 pub mod partition;
+pub mod pictures;
 pub mod pid1;
 pub mod place;
 pub mod pokedex;

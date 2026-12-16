@@ -377,6 +377,10 @@ mod tests {
         assert_eq!(ask(RELEASEDIR, ROOT, &[0; 24]), Answer::Data(Vec::new()));
         assert_eq!(ask(FORGET, FILE, &[0; 8]), Answer::Nothing);
         assert_eq!(ask(BATCH_FORGET, 0, &[0; 8]), Answer::Nothing);
+    }
+
+    #[test]
+    fn statfs_size() {
         assert_eq!(data(ask(STATFS, ROOT, &[])).len(), STATFS_OUT);
     }
 

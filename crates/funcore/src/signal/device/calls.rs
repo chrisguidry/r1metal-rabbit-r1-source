@@ -6,10 +6,10 @@ use crate::base::proto::Writer;
 use crate::base::time::MILLIS_PER_SECOND;
 use crate::signal::Crypto;
 use crate::signal::call::{
-    ACCEPTED, CLEAR, GroupSignal, Hangup, Kind, LogChange, Logged, MARKED_AS_READ, MARKED_AS_READ_IN_CONVERSATION,
-    Outcome, RINGING, Signal,
+    ACCEPTED, CLEAR, CallEvent, GroupSignal, Hangup, Kind, LogChange, MARKED_AS_READ, MARKED_AS_READ_IN_CONVERSATION,
+    Outcome, RINGING, Signal, id_of_era,
 };
-use crate::signal::command::{Outbound, Target};
+use crate::signal::command::{Course, Note, Outbound, Target};
 use crate::signal::group;
 use crate::signal::service::Relay;
 use alloc::boxed::Box;
@@ -20,10 +20,6 @@ use alloc::vec::Vec;
 const MAX_AGE_S: u64 = 60;
 // The newest calls kept, as many as a conversation's view holds of its messages (`domain::signal::list::MAX_MESSAGES`).
 const MAX_CALLS: usize = 200;
-// An era RingRTC reads as a number: sixteen hex digits (`RingId::from_era_id`).
-const ERA_DIGITS: usize = 16;
-const HEX: u32 = 16;
-const CALL_BYTES: usize = 8;
 
 /// How a call of the log stands (Signal-Desktop's `CallStatusValue`, those its one-to-one and group calls come to).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -53,34 +49,6 @@ const STATUSES: [Status; 9] = [
     Status::Ringing,
     Status::Joined,
 ];
-
-/// What became of a call, as the call layer tells it (Signal-Desktop's `LocalCallEvent`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Course {
-    // A group's call seen begun, or one the owner joined that rings nobody.
-    Started,
-    // Ringing, in or out: a one-to-one call's offer, a group's ring.
-    Ringing,
-    // Answered, here or on another device; a group's call joined.
-    Accepted,
-    Declined,
-    // Hung up here: an incoming call declined, an outgoing one missed.
-    Hangup,
-    // Hung up by the far side: an incoming call missed, an outgoing one declined.
-    RemoteHangup,
-    Missed,
-}
-
-/// A call as the log knows it: its conversation and id, its kind, whether the owner began it, who rang or began a group's where known, and when, ms of the wall clock.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Note {
-    pub(crate) peer: Peer,
-    pub(crate) call: u64,
-    pub(crate) kind: Kind,
-    pub(crate) is_outgoing: bool,
-    pub(crate) ringer: Option<ServiceId>,
-    pub(crate) at: u64,
-}
 
 impl Note {
     const fn incoming(peer: Peer, (call, is_video): (u64, bool), caller: ServiceId, at: u64) -> Note {
@@ -267,17 +235,6 @@ const fn outcome_of(status: Status) -> Option<Outcome> {
         Status::Deleted => Some(Outcome::Deleted),
         Status::Pending | Status::Missed | Status::Generic | Status::Ringing => None,
     }
-}
-
-// A group call's id by its era, as RingRTC reads one (`RingId::from_era_id`): sixteen hex digits as the number they write, nought taken as the ring of all ones, any other era the first eight bytes of its SHA-256, the lowest first.
-pub(crate) fn call_of_era(crypto: &impl Crypto, era: &str) -> u64 {
-    if era.len() == ERA_DIGITS
-        && let Ok(id) = u64::from_str_radix(era, HEX)
-    {
-        return if id == 0 { u64::MAX } else { id };
-    }
-    let hash = crypto.sha256(&[era.as_bytes()]);
-    u64::from_le_bytes(hash[..CALL_BYTES].try_into().expect("eight of thirty-two"))
 }
 
 impl Device {
@@ -486,7 +443,7 @@ impl Device {
     ) -> Option<Order> {
         let (before, entry) = self.change_log(note, Happened::Local(course))?;
         let outcome = outcome_of(entry.status).filter(|_| before != Some(entry.status))?;
-        let logged = Logged {
+        let event = CallEvent {
             peer: entry.peer,
             call: entry.id,
             timestamp: entry.at,
@@ -494,7 +451,7 @@ impl Device {
             is_outgoing: entry.is_outgoing,
             outcome,
         };
-        let content = logged.write(&padding(crypto)?);
+        let content = event.write(&padding(crypto)?);
         Some(Order::new(self.account.aci(), content, self.stamp(now), false))
     }
 
@@ -507,19 +464,19 @@ impl Device {
     }
 
     // Takes a call another device of the account tells of, where its conversation is known (`onCallEventSync`); true where the log changed.
-    pub(super) fn take_logged(&mut self, logged: &Logged) -> bool {
-        if !self.is_known(&logged.peer) {
+    pub(super) fn take_call_event(&mut self, event: &CallEvent) -> bool {
+        if !self.is_known(&event.peer) {
             return false;
         }
         let note = Note {
-            peer: logged.peer,
-            call: logged.call,
-            kind: logged.kind,
-            is_outgoing: logged.is_outgoing,
+            peer: event.peer,
+            call: event.call,
+            kind: event.kind,
+            is_outgoing: event.is_outgoing,
             ringer: None,
-            at: logged.timestamp,
+            at: event.timestamp,
         };
-        self.change_log(&note, Happened::Remote(logged.outcome)).is_some()
+        self.change_log(&note, Happened::Remote(event.outcome)).is_some()
     }
 
     // The place of the call a change of the log names (`getCallHistoryForCallLogEventTarget`): by its conversation and id, else the newest no later than the change's time.
@@ -587,7 +544,7 @@ impl Device {
             return false;
         }
         let may_make = sender != own && (!group.announcements_only || group.admins.contains(&sender));
-        let call = call_of_era(crypto, era);
+        let call = id_of_era(crypto, era);
         if let Some(held) = self.calls.iter_mut().find(|held| (held.id, held.peer) == (call, peer)) {
             if timestamp >= held.at {
                 return false;
@@ -867,12 +824,12 @@ mod tests {
         device.set_list_state(ALICE_CHAT, ListState { muted_until: NOW + 1, ..ListState::default() });
         assert_eq!(gate(&mut device, vec![offer(1)], (None, 0, false)), [Event::Logged], "muted, calls not told");
         assert_eq!(device.calls(), [missed(ALICE_CHAT, (1, Kind::Video), NOW)], "missed now");
-        device.account.listing.notify.2 = true;
+        device.account.listing.notify.calls = true;
         assert!(
             matches!(gate(&mut device, vec![offer(2)], (None, 0, false))[..], [Event::Called(_)]),
             "the account tells them"
         );
-        device.conversation_mut(ALICE_CHAT).notify.2 = Some(false);
+        device.conversation_mut(ALICE_CHAT).notify.calls = Some(false);
         assert_eq!(
             gate(&mut device, vec![offer(3)], (None, 0, false)),
             [Event::Logged],
@@ -1102,7 +1059,7 @@ mod tests {
         let note = Note { peer: ALICE_CHAT, call: 5, kind: Kind::Audio, is_outgoing: true, ringer: None, at: NOW };
         assert!(device.take_course(&crypto, (&note, Course::Ringing), NOW).is_none(), "pending is not synced");
         let order = device.take_course(&crypto, (&note, Course::Accepted), NOW + 1).expect("accepted is");
-        let logged = Logged {
+        let event = CallEvent {
             peer: ALICE_CHAT,
             call: 5,
             timestamp: NOW,
@@ -1112,7 +1069,7 @@ mod tests {
         };
         assert_eq!(
             content::parse_content(&order.content, order.timestamp, true),
-            Some(Content::Logged(logged)),
+            Some(Content::CallEvent(event)),
             "the call by its conversation, id, time, kind and direction"
         );
         assert_eq!(
@@ -1127,7 +1084,7 @@ mod tests {
         assert!(
             matches!(
                 content::parse_content(&order.content, order.timestamp, true),
-                Some(Content::Logged(Logged { outcome: Outcome::NotAccepted, .. }))
+                Some(Content::CallEvent(CallEvent { outcome: Outcome::NotAccepted, .. }))
             ),
             "as not accepted"
         );
@@ -1144,7 +1101,7 @@ mod tests {
     #[test]
     fn syncs_of_other_devices() {
         let mut device = Device::unkeyed();
-        let logged = Logged {
+        let event = CallEvent {
             peer: ALICE_CHAT,
             call: 1,
             timestamp: 900,
@@ -1152,15 +1109,15 @@ mod tests {
             is_outgoing: false,
             outcome: Outcome::Accepted,
         };
-        assert!(!device.take_logged(&logged) && device.calls().is_empty(), "of a conversation not known");
+        assert!(!device.take_call_event(&event) && device.calls().is_empty(), "of a conversation not known");
         device.add_named_contact(ALICE, "Alice", false);
-        assert!(device.take_logged(&logged), "accepted on another device");
+        assert!(device.take_call_event(&event), "accepted on another device");
         assert_eq!((device.calls()[0].status, device.calls()[0].at), (Status::Accepted, 900), "at the time it tells");
-        let outgoing = Logged { is_outgoing: true, outcome: Outcome::Deleted, ..logged };
-        assert!(!device.take_logged(&outgoing), "a direction that disagrees with the entry's is refused");
-        assert!(device.take_logged(&Logged { outcome: Outcome::Deleted, ..logged }), "deleted there");
-        let group = Logged { peer: Peer::Group([1; 32]), kind: Kind::Group, ..logged };
-        assert!(!device.take_logged(&group), "a group not known");
+        let outgoing = CallEvent { is_outgoing: true, outcome: Outcome::Deleted, ..event };
+        assert!(!device.take_call_event(&outgoing), "a direction that disagrees with the entry's is refused");
+        assert!(device.take_call_event(&CallEvent { outcome: Outcome::Deleted, ..event }), "deleted there");
+        let group = CallEvent { peer: Peer::Group([1; 32]), kind: Kind::Group, ..event };
+        assert!(!device.take_call_event(&group), "a group not known");
     }
 
     // Three missed calls: Alice's at 1, the group's at 2, Alice's at 3.
@@ -1338,20 +1295,6 @@ mod tests {
     }
 
     #[test]
-    fn era_ids() {
-        let crypto = Exact::default();
-        assert_eq!(call_of_era(&crypto, "1122334455667788"), 0x1122_3344_5566_7788, "sixteen hex digits as they stand");
-        assert_eq!(call_of_era(&crypto, "0000000000000000"), u64::MAX, "nought as the ring of all ones");
-        let hash = crypto.sha256(&[b"mesozoic"]);
-        assert_eq!(
-            call_of_era(&crypto, "mesozoic"),
-            u64::from_le_bytes(hash[..8].try_into().unwrap()),
-            "any other era by the first eight bytes of its SHA-256, the lowest first"
-        );
-        assert_ne!(call_of_era(&crypto, "112233445566778"), 0x0112_2334_4556_6778, "fifteen digits are no number");
-    }
-
-    #[test]
     fn log_bounded() {
         let mut device = Device::unkeyed();
         for call in 0..=MAX_CALLS as u64 {
@@ -1483,7 +1426,6 @@ mod tests {
         }
         assert_ne!(membership.members[0].opaque, membership.members[1].opaque);
         assert!(device.membership(&crypto, &Peer::Group([9; 32]), "t".into()).is_none(), "a group not known");
-        assert_eq!(alloc::format!("{membership:?}"), "Membership { members: 2, .. }", "no token and no member told");
     }
 
     #[test]

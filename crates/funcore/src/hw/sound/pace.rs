@@ -1,13 +1,13 @@
 //! Sound kept to a clock that is not its own: paced to a video's, or to the plan of a call's sound.
 
+use super::card;
 use crate::base::math::to_sample;
-use crate::codec::aac;
 
 pub(super) const MAX_PACE_CHANGE: f32 = 0.002;
 const SEEK_SECONDS: f32 = 0.06;
 const CATCH_UP_RATE: f32 = 0.25;
 const SMOOTHING_SECONDS: f32 = 1.0;
-const RATE: f32 = aac::RATE as f32;
+const RATE: f32 = card::RATE as f32;
 // The samples the sound lies off the clock's place while it follows at its fastest.
 pub(super) const FULL_PACE_LAG: f32 = MAX_PACE_CHANGE * RATE / CATCH_UP_RATE;
 

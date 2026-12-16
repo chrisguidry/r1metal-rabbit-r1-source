@@ -1,10 +1,18 @@
 use super::frame::{CHROMA_BLOCK, MACROBLOCK, SUBBLOCK};
+use super::header::{Header, State};
+use super::modes::{INTRA_FRAME, Macroblock};
+use super::tables::{B_PRED, SPLITMV, ZEROMV};
 use crate::base::crew::{Handoff, Rows};
 use crate::codec::edge::{self, Lanes, each, mask, moved, signed, zip};
-use crate::codec::picture::Geometry;
+use crate::codec::picture::{Frame, Geometry};
 
 // The largest loop filter level, of six bits (RFC 6386, 9.4).
-pub(super) const MAX_LEVEL: i32 = 63;
+const MAX_LEVEL: i32 = 63;
+// The loop filter's mode deltas: B_PRED, ZEROMV, the other whole-macroblock vectors, SPLITMV (RFC 6386, 9.4).
+const B_PRED_DELTA: usize = 0;
+const ZEROMV_DELTA: usize = 1;
+const MV_DELTA: usize = 2;
+const SPLITMV_DELTA: usize = 3;
 // A macroblock edge's limit is that of a subblock edge with two more levels (RFC 6386, 15.4).
 const MACROBLOCK_EXTRA: i32 = 2;
 // The sharpness past which the interior limit is shifted by two places, and the ceiling it is held to (RFC 6386, 15.4).
@@ -26,6 +34,28 @@ const MACROBLOCK_EDGE: u8 = 0;
 const SUBBLOCK_EDGE: u8 = 1;
 const SIMPLE_EDGE: u8 = 2;
 
+// A macroblock's filter level: the frame's, the segment's, then its reference's and mode's deltas (15.4, dixie).
+fn level(header: &Header, state: &State, mb: &Macroblock) -> i32 {
+    let (segmentation, deltas) = (&state.segmentation, &state.deltas);
+    let mut level = header.level;
+    if segmentation.is_enabled {
+        let value = segmentation.level[usize::from(mb.segment)];
+        level = if segmentation.is_absolute { value } else { level + value }.clamp(0, MAX_LEVEL);
+    }
+    if deltas.is_enabled {
+        level += deltas.reference[usize::from(mb.reference)];
+        let mode = match (mb.reference, mb.y_mode) {
+            (INTRA_FRAME, B_PRED) => Some(B_PRED_DELTA),
+            (INTRA_FRAME, _) => None,
+            (_, ZEROMV) => Some(ZEROMV_DELTA),
+            (_, SPLITMV) => Some(SPLITMV_DELTA),
+            _ => Some(MV_DELTA),
+        };
+        level += mode.map_or(0, |mode| deltas.mode[mode]);
+    }
+    level
+}
+
 // How a macroblock's edges are filtered, from its level after the segment's and the deltas' adjustments.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(super) struct Strength {
@@ -37,8 +67,13 @@ pub(super) struct Strength {
 }
 
 impl Strength {
+    // How the edges of a macroblock are filtered that has coefficients or none.
+    pub(super) fn of(header: &Header, state: &State, mb: &Macroblock, is_coded: bool) -> Strength {
+        Strength::new(level(header, state, mb), header.sharpness, header.is_key, is_coded || !mb.has_y2())
+    }
+
     // RFC 6386, 15.4 and the reference's calculate_filter_parameters.
-    pub(super) fn new(level: i32, sharpness: u8, is_key: bool, inner: bool) -> Strength {
+    fn new(level: i32, sharpness: u8, is_key: bool, inner: bool) -> Strength {
         let level = level.clamp(0, MAX_LEVEL);
         let mut interior = level;
         if sharpness > 0 {
@@ -79,7 +114,7 @@ pub(super) enum Kind {
 
 // Filters N segments across an edge of the kind `EDGE` at once, each a lane's eight pixels from p3 to q3 (RFC 6386, 15.2 and 15.3).
 #[inline(always)]
-fn filter_lanes<const EDGE: u8, const N: usize>(lanes: &mut [Lanes<N>; SEGMENT], limits: Limits) {
+fn lanes<const EDGE: u8, const N: usize>(lanes: &mut [Lanes<N>; SEGMENT], limits: Limits) {
     let [_, p2, p1, p0, q0, q1, q2, _] = *lanes;
     // A limit is at most (MAX_LEVEL + MACROBLOCK_EXTRA) * 2 + MAX_LEVEL, which 16 bits hold.
     let [edge, interior, hev] = [limits.edge, limits.interior, limits.hev].map(|limit| limit as i16);
@@ -115,10 +150,10 @@ fn filter_lanes<const EDGE: u8, const N: usize>(lanes: &mut [Lanes<N>; SEGMENT],
 
 // Filters one segment across an edge of the kind `EDGE`, in place.
 #[cfg(test)]
-fn filter_segment<const EDGE: u8>(segment: &mut [u8; SEGMENT], limits: Limits) {
-    let mut lanes = segment.map(|pixel| [i16::from(pixel)]);
-    filter_lanes::<EDGE, 1>(&mut lanes, limits);
-    *segment = lanes.map(|[pixel]| pixel.clamp(0, 255) as u8);
+fn segment<const EDGE: u8>(segment: &mut [u8; SEGMENT], limits: Limits) {
+    let mut one = segment.map(|pixel| [i16::from(pixel)]);
+    lanes::<EDGE, 1>(&mut one, limits);
+    *segment = one.map(|[pixel]| pixel.clamp(0, 255) as u8);
 }
 
 // The segments a group takes at once: a vector's lanes, as the compiler fills them.
@@ -126,28 +161,28 @@ const LANES: usize = 8;
 
 // Filters `length` segments of `region` group by group: segment `lane`'s pixel `index` lies at `index * stride + lane` down columns, at `lane * stride + index` along lines.
 #[inline(always)]
-fn filter_groups<const EDGE: u8>(region: &mut [u8], length: usize, stride: usize, is_down: bool, limits: Limits) {
+fn groups<const EDGE: u8>(region: &mut [u8], length: usize, stride: usize, is_down: bool, limits: Limits) {
     let whole = length - length % LANES;
     for first in (0..whole).step_by(LANES) {
-        filter_group::<EDGE, LANES>(region, first, (stride, is_down), limits);
+        group::<EDGE, LANES>(region, first, (stride, is_down), limits);
     }
     for first in whole..length {
-        filter_group::<EDGE, 1>(region, first, (stride, is_down), limits);
+        group::<EDGE, 1>(region, first, (stride, is_down), limits);
     }
 }
 
 #[inline(always)]
-fn filter_group<const EDGE: u8, const N: usize>(
+fn group<const EDGE: u8, const N: usize>(
     region: &mut [u8],
     first: usize,
     (stride, is_down): (usize, bool),
     limits: Limits,
 ) {
     let start = if is_down { first } else { first * stride };
-    let mut lanes: [Lanes<N>; SEGMENT] = edge::gather(region, start, (stride, is_down));
-    filter_lanes::<EDGE, N>(&mut lanes, limits);
+    let mut segments: [Lanes<N>; SEGMENT] = edge::gather(region, start, (stride, is_down));
+    lanes::<EDGE, N>(&mut segments, limits);
     // The outer pixel on either side is never moved.
-    edge::scatter(region, start, (stride, is_down), (&lanes, 1..SEGMENT - 1));
+    edge::scatter(region, start, (stride, is_down), (&segments, 1..SEGMENT - 1));
 }
 
 // Filters each of `length` segments across the edge left of column `x`, lines `y` on: each lies along a line.
@@ -159,19 +194,15 @@ fn across<const EDGE: u8>(
     limits: Limits,
 ) {
     let start = geometry.at(x - BEFORE, y);
-    let Some(region) = pixels.get_mut(start..start + (length - 1) * geometry.stride + SEGMENT) else {
-        return;
-    };
-    filter_groups::<EDGE>(region, length, geometry.stride, false, limits);
+    let region = &mut pixels[start..start + (length - 1) * geometry.stride + SEGMENT];
+    groups::<EDGE>(region, length, geometry.stride, false, limits);
 }
 
 // Filters each of `length` segments across the edge above line `y`, columns `x` on: each lies down a column.
 fn down<const EDGE: u8>(pixels: &mut [u8], geometry: Geometry, (x, y): (usize, usize), length: usize, limits: Limits) {
     let start = geometry.at(x, y - BEFORE);
-    let Some(region) = pixels.get_mut(start..start + (SEGMENT - 1) * geometry.stride + length) else {
-        return;
-    };
-    filter_groups::<EDGE>(region, length, geometry.stride, true, limits);
+    let region = &mut pixels[start..start + (SEGMENT - 1) * geometry.stride + length];
+    groups::<EDGE>(region, length, geometry.stride, true, limits);
 }
 
 // Where a macroblock's top edge is filtered: in its plane, or beside the lines above handed over by the row above.
@@ -203,8 +234,8 @@ impl Top for InPlace {
     }
 }
 
-// The top edge of a luma row filtered at the same time as the row above: the row above hands over its last BEFORE lines a macroblock's columns at a time, from `above` on in `lines`, and takes back those the edge changed; nothing above the first row.
-struct Handed<'a> {
+// The top edge of a luma row filtered at the same time as the row above, the seam between them: the row above hands over its last BEFORE lines a macroblock's columns at a time, from `above` on in `lines`, and takes back those the edge changed; nothing above the first row.
+struct Seam<'a> {
     lines: &'a Handoff,
     above: Option<usize>,
     width: usize,
@@ -214,7 +245,7 @@ struct Handed<'a> {
 // The lines of a scratch that holds a macroblock's top edge: BEFORE above it and as many of its own.
 const SCRATCH: Geometry = Geometry { width: MACROBLOCK, height: SEGMENT, border: 0, stride: MACROBLOCK };
 
-impl Top for Handed<'_> {
+impl Top for Seam<'_> {
     fn filter<const EDGE: u8>(
         &mut self,
         (pixels, geometry): &mut (&mut [u8], Geometry),
@@ -248,7 +279,7 @@ impl Top for Handed<'_> {
 }
 
 // The edges of one plane of a macroblock in their order: left, between subblocks down, top by `top`, between subblocks across.
-fn filter_block<const OUTER: u8, const INNER: u8>(
+fn block<const OUTER: u8, const INNER: u8>(
     plane: &mut (&mut [u8], Geometry),
     (x, y): (usize, usize),
     size: usize,
@@ -274,7 +305,7 @@ fn filter_block<const OUTER: u8, const INNER: u8>(
 }
 
 // Filters the edges of a macroblock of `strength` in one plane, the block of `size` at `place`, its top edge by `top`.
-fn filter_macroblock(
+fn macroblock(
     plane: &mut (&mut [u8], Geometry),
     place: (usize, usize),
     size: usize,
@@ -284,20 +315,20 @@ fn filter_macroblock(
     let edges = (has_left, strength.inner);
     let limits = (strength.macroblock_limits(), strength.subblock_limits());
     match kind {
-        Kind::Normal => filter_block::<MACROBLOCK_EDGE, SUBBLOCK_EDGE>(plane, place, size, edges, limits, top),
-        Kind::Simple => filter_block::<SIMPLE_EDGE, SIMPLE_EDGE>(plane, place, size, edges, limits, top),
+        Kind::Normal => block::<MACROBLOCK_EDGE, SUBBLOCK_EDGE>(plane, place, size, edges, limits, top),
+        Kind::Simple => block::<SIMPLE_EDGE, SIMPLE_EDGE>(plane, place, size, edges, limits, top),
     }
 }
 
-// Filters a row's edges (RFC 6386, 15.1); it touches no line below the row, so the row under it may be decoded first.
-pub(super) fn filter_row(planes: [(&mut [u8], Geometry); 3], row: usize, strengths: &[Strength], kind: Kind) {
-    for (index, plane) in planes.into_iter().enumerate() {
-        filter_plane_row(plane, index > 0, row, strengths, kind);
+// Filters a row's edges in a frame's planes (RFC 6386, 15.1); it touches no line below the row, so the row under it may be decoded first.
+pub(super) fn row(frame: &mut Frame, geometries: &[Geometry; 3], row: usize, strengths: &[Strength], kind: Kind) {
+    for (index, (plane, &geometry)) in frame.planes.iter_mut().zip(geometries).enumerate() {
+        plane_row((&mut plane[..], geometry), index > 0, row, strengths, kind);
     }
 }
 
 // Filters one plane's edges of a row; the edges of one plane touch no pixel of another.
-pub(super) fn filter_plane_row(
+pub(super) fn plane_row(
     mut plane: (&mut [u8], Geometry),
     is_chroma: bool,
     row: usize,
@@ -312,7 +343,7 @@ pub(super) fn filter_plane_row(
     for (column, &strength) in strengths.iter().enumerate() {
         if strength.level > 0 {
             let place = (column * size, row * size);
-            filter_macroblock(&mut plane, place, size, (strength, kind, column > 0), &mut InPlace(row > 0));
+            macroblock(&mut plane, place, size, (strength, kind, column > 0), &mut InPlace(row > 0));
         }
     }
 }
@@ -331,7 +362,7 @@ pub(super) const fn handed_bytes(rows: usize, width: usize) -> usize {
 }
 
 // Filters luma row `row` of a plane whose lines from the row's first `pixels` holds, at the same time as the rows above and below it: its top edges beside the last lines of the row above, which `lines` hands over as that row notes them to `rows` and takes back changed, and its own last lines handed to the row below a macroblock's columns at a time, those of each macroblock once the one after it is filtered, which reaches back into them.
-pub(super) fn filter_luma_row(
+pub(super) fn luma_row(
     (pixels, geometry): (&mut [u8], Geometry),
     row: usize,
     (strengths, kind): (&[Strength], Kind),
@@ -339,7 +370,7 @@ pub(super) fn filter_luma_row(
 ) {
     let (width, border) = (geometry.width, geometry.border);
     let lines_of_row = Geometry { width, height: MACROBLOCK, border: 0, stride: geometry.stride };
-    let mut top = Handed { lines, above: row.checked_sub(1).map(|above| handed_at(above, width)), width, border };
+    let mut top = Seam { lines, above: row.checked_sub(1).map(|above| handed_at(above, width)), width, border };
     let mut plane = (pixels, lines_of_row);
     let hand = |pixels: &[u8], column: usize| {
         for line in 0..BEFORE {
@@ -351,7 +382,7 @@ pub(super) fn filter_luma_row(
         rows.wait(row, column);
         if strength.level > 0 {
             let place = (border + column * MACROBLOCK, 0);
-            filter_macroblock(&mut plane, place, MACROBLOCK, (strength, kind, column > 0), &mut top);
+            macroblock(&mut plane, place, MACROBLOCK, (strength, kind, column > 0), &mut top);
         }
         if let Some(before) = column.checked_sub(1) {
             hand(&*plane.0, before);
@@ -378,6 +409,9 @@ pub(super) fn put_back(plane: &mut [u8], geometry: Geometry, rows: usize, lines:
 
 #[cfg(test)]
 mod tests {
+    use super::super::header::{Deltas, Segmentation};
+    use super::super::modes::{GOLDEN_FRAME, LAST_FRAME};
+    use super::super::tables::NEWMV;
     use super::*;
     use alloc::vec;
 
@@ -404,18 +438,18 @@ mod tests {
     fn segment_filters() {
         let strength = Strength::new(20, 0, true, true);
         let mut step = [60, 60, 60, 60, 70, 70, 70, 70];
-        filter_segment::<MACROBLOCK_EDGE>(&mut step, strength.macroblock_limits());
+        segment::<MACROBLOCK_EDGE>(&mut step, strength.macroblock_limits());
         // w = (60 - 70) + 3 * 10 = 20 moves them by (27 * 20 + 63) >> 7, (18 * 20 + 63) >> 7, (9 * 20 + 63) >> 7.
         assert_eq!(step, [60, 61, 63, 64, 66, 67, 69, 70], "a low step is smoothed over six pixels: by 4, 3 and 1");
         let mut subblock = [60, 60, 60, 60, 70, 70, 70, 70];
-        filter_segment::<SUBBLOCK_EDGE>(&mut subblock, strength.subblock_limits());
+        segment::<SUBBLOCK_EDGE>(&mut subblock, strength.subblock_limits());
         // a = 30: f1 = 34 >> 3 = 4 and f2 = 33 >> 3 = 4; the inner pixels move by (4 + 1) >> 1 = 2.
         assert_eq!(subblock, [60, 60, 62, 64, 66, 68, 70, 70], "a subblock edge moves two pixels on either side");
         let mut cliff = [0, 0, 0, 0, 200, 200, 200, 200];
-        filter_segment::<MACROBLOCK_EDGE>(&mut cliff, strength.macroblock_limits());
+        segment::<MACROBLOCK_EDGE>(&mut cliff, strength.macroblock_limits());
         assert_eq!(cliff, [0, 0, 0, 0, 200, 200, 200, 200], "an edge past the limit is a picture's own and left alone");
         let mut varied = [60, 60, 40, 60, 70, 90, 70, 70];
-        filter_segment::<MACROBLOCK_EDGE>(&mut varied, Strength::new(40, 0, true, true).macroblock_limits());
+        segment::<MACROBLOCK_EDGE>(&mut varied, Strength::new(40, 0, true, true).macroblock_limits());
         // High variance: a = clamp(40 - 90 + 3 * 10) = -20, f1 = -16 >> 3 = -2, f2 = -17 >> 3 = -3.
         assert_eq!(
             varied,
@@ -423,9 +457,9 @@ mod tests {
             "high variance moves the edge pixels alone, outer taps used"
         );
         let mut rough = [60, 90, 60, 60, 70, 70, 70, 70];
-        filter_segment::<MACROBLOCK_EDGE>(&mut rough, strength.macroblock_limits());
+        segment::<MACROBLOCK_EDGE>(&mut rough, strength.macroblock_limits());
         assert_eq!(rough, [60, 90, 60, 60, 70, 70, 70, 70], "an interior difference past the interior limit");
-        filter_segment::<SIMPLE_EDGE>(&mut rough, strength.macroblock_limits());
+        segment::<SIMPLE_EDGE>(&mut rough, strength.macroblock_limits());
         assert_eq!(rough[3..5], [62, 67], "which the simple filter does not ask: a = 3 * 10 - 10, by 2 and 3");
     }
 
@@ -461,12 +495,12 @@ mod tests {
             let steps = (stride, is_down);
             let limits = [strength.macroblock_limits(), strength.subblock_limits(), strength.macroblock_limits()][kind];
             type Group = fn(&mut [u8], usize, (usize, bool), Limits);
-            let (group, one): (Group, Group) = match kind {
-                0 => (filter_group::<MACROBLOCK_EDGE, LANES>, filter_group::<MACROBLOCK_EDGE, 1>),
-                1 => (filter_group::<SUBBLOCK_EDGE, LANES>, filter_group::<SUBBLOCK_EDGE, 1>),
-                _ => (filter_group::<SIMPLE_EDGE, LANES>, filter_group::<SIMPLE_EDGE, 1>),
+            let (many, one): (Group, Group) = match kind {
+                0 => (group::<MACROBLOCK_EDGE, LANES>, group::<MACROBLOCK_EDGE, 1>),
+                1 => (group::<SUBBLOCK_EDGE, LANES>, group::<SUBBLOCK_EDGE, 1>),
+                _ => (group::<SIMPLE_EDGE, LANES>, group::<SIMPLE_EDGE, 1>),
             };
-            group(&mut together, 0, steps, limits);
+            many(&mut together, 0, steps, limits);
             for lane in 0..LANES {
                 one(&mut apart, lane, steps, limits);
             }
@@ -480,26 +514,34 @@ mod tests {
     fn simple_row_luma_alone() {
         let (width, stride, lines) = (32, 40, 16);
         let mut luma = vec![0u8; stride * lines];
-        let mut chroma = vec![0u8; 2 * 16 * 8];
         for line in 0..lines {
             for x in 0..width {
                 luma[line * stride + x] = if x < 16 { 100 } else { 104 };
             }
         }
-        chroma.iter_mut().enumerate().for_each(|(at, pixel)| *pixel = if at % 16 < 8 { 10 } else { 20 });
-        let before = chroma.clone();
+        let chroma: alloc::vec::Vec<u8> = (0..16 * 8).map(|at| if at % 16 < 8 { 10 } else { 20 }).collect();
+        let mut frame = Frame { planes: [luma, chroma.clone(), chroma.clone()] };
         let strengths = [Strength::new(10, 0, true, false); 2];
-        let (u, v) = chroma.split_at_mut(16 * 8);
         let chroma_geometry = Geometry { width: 16, height: 8, border: 0, stride: 16 };
-        let planes = [
-            (&mut luma[..], Geometry { width, height: lines, border: 0, stride }),
-            (u, chroma_geometry),
-            (v, chroma_geometry),
-        ];
-        filter_row(planes, 0, &strengths, Kind::Simple);
+        let geometries = [Geometry { width, height: lines, border: 0, stride }, chroma_geometry, chroma_geometry];
+        row(&mut frame, &geometries, 0, &strengths, Kind::Simple);
         // a = clamp(100 - 104 + 3 * 4) = 8: f1 = 12 >> 3 = 1 and f2 = 11 >> 3 = 1.
-        assert_eq!(luma[14..18], [100, 101, 103, 104], "the edge between the two macroblocks");
-        assert_eq!(chroma, before, "the simple filter leaves chroma alone");
+        assert_eq!(frame.planes[0][14..18], [100, 101, 103, 104], "the edge between the two macroblocks");
+        assert_eq!(frame.planes[1..], [chroma.clone(), chroma], "the simple filter leaves chroma alone");
+    }
+
+    #[test]
+    fn levels_by_segment_and_deltas() {
+        let mut state = State::default();
+        let header = Header { level: 60, ..Header::default() };
+        state.segmentation = Segmentation { is_enabled: true, level: [10, 0, 0, 0], ..Segmentation::default() };
+        state.deltas = Deltas { is_enabled: true, reference: [0, -10, 0, 0], mode: [4, -2, 2, 4] };
+        let zero = Macroblock { reference: LAST_FRAME, y_mode: ZEROMV, ..Macroblock::default() };
+        assert_eq!(level(&header, &state, &zero), 51, "60 + 10 held at 63, then -10 and -2");
+        let bpred = Macroblock { reference: INTRA_FRAME, y_mode: B_PRED, ..Macroblock::default() };
+        assert_eq!(level(&header, &state, &bpred), 67, "63 + 4: the strength holds it to 63 in its turn");
+        let golden = Macroblock { reference: GOLDEN_FRAME, y_mode: NEWMV, segment: 1, ..zero };
+        assert_eq!(level(&header, &state, &golden), 62, "60, no reference delta for golden, + 2");
     }
 
     #[test]

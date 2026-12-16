@@ -44,6 +44,8 @@ pub(super) enum CornerStyle {
     Foot,
     Top,
     Rail,
+    // At the right end of the display's small line.
+    Display,
     Hidden,
 }
 
@@ -59,6 +61,10 @@ impl CornerStyle {
                 Some(Rect::new(ruler.width - side, 0, side, side))
             }
             CornerStyle::Rail => Some(Rect::new(0, ruler.height - ruler.rail_foot(), ruler.left, ruler.rail_foot())),
+            CornerStyle::Display => {
+                let side = ruler.figure_top();
+                Some(Rect::new(ruler.width - side, 0, side, side))
+            }
             CornerStyle::Hidden => None,
         }
     }
@@ -168,6 +174,11 @@ impl Corner {
                 self.draw_battery(pen, kit, facts, (ruler.width - gap, gap as f32), ruler.large() as f32);
             }
             CornerStyle::Rail => self.draw_rail_foot(pen, kit, facts),
+            CornerStyle::Display => {
+                let side = ruler.large();
+                let top = ruler.display_top() + (ruler.small() - side) / 2;
+                self.draw_battery(pen, kit, facts, (ruler.width - ruler.display_inset(), top as f32), side as f32);
+            }
             CornerStyle::Hidden => {}
         }
     }

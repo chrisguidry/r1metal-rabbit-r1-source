@@ -3,7 +3,7 @@ use crate::wifi::radio::NetworkDown;
 use crate::{crypto, log};
 use r1_funcore::net::dns::nat64::{self, ID_BYTES, Prefix, Reach, Search};
 use r1_funcore::net::race::{NOTHING_TO_ASK, NOTHING_TO_CONNECT, Race, Step, TIMEOUT};
-use r1_funcore::net::{MTU, ipv6};
+use r1_funcore::net::{MTU, fetch, ipv6};
 use std::ffi::CString;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
@@ -41,6 +41,8 @@ pub(super) struct Wire {
     tcp: TcpStream,
     pub(super) down: NetworkDown,
     pub(super) timeout: Duration,
+    // When the document fetched over it began, whose time ends every wait; none where no document is fetched.
+    pub(super) fetch_start: Option<Instant>,
 }
 
 impl Wire {
@@ -48,13 +50,27 @@ impl Wire {
         self.tcp.peer_addr().map_or_else(|e| format!("an address unknown ({e})"), |peer| peer.ip().to_string())
     }
 
+    pub(super) fn port(&self) -> io::Result<u16> {
+        self.tcp.peer_addr().map(|peer| peer.port())
+    }
+
     pub(super) fn fd(&self) -> RawFd {
         self.tcp.as_raw_fd()
     }
 
+    // How long the next wait may take; a document whose time is spent fails it.
+    fn wait_limit(&self) -> io::Result<Duration> {
+        fetch::to_wait(self.timeout, self.fetch_start.map(|start| start.elapsed()))
+            .map_err(|fault| io::Error::new(io::ErrorKind::TimedOut, fault))
+    }
+
     fn wait(&self, events: libc::c_short) -> io::Result<()> {
         let mut socket = vec![libc::pollfd { fd: self.tcp.as_raw_fd(), events, revents: 0 }];
-        if wait(&mut socket, &self.down, Some(Instant::now() + self.timeout))? { Ok(()) } else { Err(silence_error()) }
+        if wait(&mut socket, &self.down, Some(Instant::now() + self.wait_limit()?))? {
+            return Ok(());
+        }
+        self.wait_limit()?;
+        Err(silence_error())
     }
 
     pub(super) fn is_readable(&self) -> io::Result<bool> {
@@ -92,7 +108,7 @@ fn to_wire(socket: OwnedFd, down: &NetworkDown) -> io::Result<Wire> {
     let tcp = TcpStream::from(socket);
     // What the device sends is short and waits for an answer: it goes out at once.
     tcp.set_nodelay(true)?;
-    Ok(Wire { tcp, down: down.clone(), timeout: TIMEOUT })
+    Ok(Wire { tcp, down: down.clone(), timeout: TIMEOUT, fetch_start: None })
 }
 
 // A question sent to one address over UDP, and when.
@@ -135,13 +151,15 @@ pub fn local_addresses(down: &NetworkDown) -> Vec<IpAddr> {
     ipv4.map(IpAddr::from).into_iter().chain(ipv6.map(IpAddr::from)).collect()
 }
 
-// Waits until the stay's interface has a global IPv6 address, or until `deadline`: the address once it has one.
-fn await_routes(down: &NetworkDown, deadline: Option<Instant>) -> io::Result<Option<Ipv6Addr>> {
+// Waits until the stay's interface has a global IPv6 address, until `deadline`, or until `stop` is raised: the address once it has one.
+fn await_routes(down: &NetworkDown, deadline: Option<Instant>, stop: Option<&Wake>) -> io::Result<Option<Ipv6Addr>> {
     // The news is asked for before the look so that no change between the two is missed; an announcement brings the way first, the address after.
     let events = iface::route_events(libc::RTMGRP_IPV6_IFADDR | libc::RTMGRP_IPV6_ROUTE)?;
     loop {
         let address = global_address(down.interface());
-        if address.is_some() || !wait(&mut vec![sys::readable(events.as_raw_fd())], down, deadline)? {
+        let mut sockets = vec![sys::readable(events.as_raw_fd())];
+        sockets.extend(stop.map(|stop| sys::readable(stop.fd())));
+        if address.is_some() || !wait(&mut sockets, down, deadline)? || stop.is_some_and(Wake::is_raised) {
             return Ok(address);
         }
         iface::drain(&events);
@@ -177,7 +195,7 @@ fn race<A: AsRawFd, T>(
                 continue;
             }
             Step::AwaitRoutes(limit) => {
-                if await_routes(down, Some(start + limit))?.is_none() {
+                if await_routes(down, Some(start + limit), None)?.is_none() {
                     return Err(last_error);
                 }
                 race.note_rerouted();
@@ -211,8 +229,8 @@ fn race<A: AsRawFd, T>(
 
 pub(super) fn connect(addresses: &[SocketAddr], down: &NetworkDown) -> io::Result<Wire> {
     let take = |socket: &OwnedFd| Some(sys::connect_result(socket.as_raw_fd()));
-    let (socket, ()) =
-        race(&reachable(addresses, down)?, libc::POLLOUT, NOTHING_TO_CONNECT, down, sys::begin_connect, take)?;
+    let begin = |address: &SocketAddr| sys::begin_connect(None, address);
+    let (socket, ()) = race(&reachable(addresses, down)?, libc::POLLOUT, NOTHING_TO_CONNECT, down, begin, take)?;
     to_wire(socket, down)
 }
 
@@ -281,14 +299,15 @@ fn find_prefix(search: &Mutex<Search<Arc<Wake>>>, down: &NetworkDown) -> io::Res
     }
 }
 
-/// What a routed stay in a network of IPv6 alone translates the host's packets by: the global address the kernel holds on the stay's interface, waited for until the stay ends, and the NAT64's prefix; none in a network that tells no NAT64, or one of IPv4.
-pub fn find_translation(down: &NetworkDown) -> io::Result<Option<(Ipv6Addr, Prefix)>> {
+/// What a routed stay in a network of IPv6 alone translates the host's packets by: the global address the kernel holds on the stay's interface, waited for until the stay ends or `stop` is raised, and the NAT64's prefix; none in a network that tells no NAT64, or one of IPv4.
+pub fn find_translation(down: &NetworkDown, stop: &Wake) -> io::Result<Option<(Ipv6Addr, Prefix)>> {
     let Some(search) = down.nat64() else {
         return Ok(None);
     };
-    let address = await_routes(down, None)?;
-    let prefix = find_prefix(search, down)?;
-    Ok(address.zip(prefix))
+    let Some(address) = await_routes(down, None, Some(stop))? else {
+        return Err(io::ErrorKind::Interrupted.into());
+    };
+    Ok(find_prefix(search, down)?.map(|prefix| (address, prefix)))
 }
 
 // The addresses the stay reaches of those given, an IPv4 one through the NAT64 of a network of IPv6 alone.
@@ -323,13 +342,19 @@ mod tests {
             "the refusal is news at once, and the next address is tried at once: {:?}",
             start.elapsed()
         );
-        assert!(wire.tcp.nodelay().unwrap());
         assert_eq!(
             connect(&[open, closed], &up()).unwrap().tcp.peer_addr().unwrap(),
             open,
             "an address that answers first is taken whatever follows"
         );
         assert!(connect(&[closed], &up()).is_err() && connect(&[], &up()).is_err());
+    }
+
+    #[test]
+    fn wire_without_delay() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let wire = connect(&[listener.local_addr().unwrap()], &up()).unwrap();
+        assert!(wire.tcp.nodelay().unwrap(), "what the device sends goes out at once");
     }
 
     #[test]
@@ -362,6 +387,22 @@ mod tests {
     }
 
     #[test]
+    fn translation_wait_stopped() {
+        let (down, stop) = (up_ipv6_alone(Vec::new()), Arc::new(Wake::new().unwrap()));
+        let waiting = std::thread::spawn({
+            let (down, stop) = (down.clone(), Arc::clone(&stop));
+            move || find_translation(&down, &stop).map(drop).map_err(|e| e.kind())
+        });
+        stop.raise();
+        assert_eq!(
+            waiting.join().unwrap(),
+            Err(io::ErrorKind::Interrupted),
+            "a wait for a global address the loopback never gets ends once it is stopped"
+        );
+        assert!(!down.is_raised(), "the stay standing");
+    }
+
+    #[test]
     fn wait_ends_on_silence_or_down() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let down = up();
@@ -381,6 +422,29 @@ mod tests {
             "without the network no wait is begun"
         );
         drop(peer);
+    }
+
+    #[test]
+    fn wait_ends_with_fetch_time() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut wire = connect(&[listener.local_addr().unwrap()], &up()).unwrap();
+        let _peer = listener.accept().unwrap();
+        // The whole of a document's time: the longest wait of a fetch just begun.
+        let given = fetch::to_wait(Duration::MAX, Some(Duration::ZERO)).unwrap();
+        let begun = Instant::now().checked_sub(given - Duration::from_millis(20));
+        wire.fetch_start = Some(begun.expect("a clock that has run longer than a document is given"));
+        let start = Instant::now();
+        let error = wire.read(&mut [0u8; 8]).unwrap_err();
+        assert_eq!(
+            (error.kind(), error.to_string()),
+            (io::ErrorKind::TimedOut, fetch::Fault::TooSlow.to_string()),
+            "a document whose time runs out while its server is silent takes too long"
+        );
+        assert!(
+            start.elapsed() >= Duration::from_millis(20) && start.elapsed() < TIMEOUT,
+            "the wait ends with the document's time, before the silence that ends any wait: {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]

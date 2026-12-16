@@ -1,7 +1,9 @@
 //! Picture turns, resampling positions and the mixes of samples about them, rows filtered by taps, and places past a picture's edges mirrored back into it.
 
+use super::math::pow2_f64;
 use super::simd::Sample;
 use alloc::vec::Vec;
+use core::f64::consts::LOG2_E;
 
 pub(crate) const PLACE_BITS: u32 = 6;
 pub(crate) const PLACE_UNIT: u32 = 1 << PLACE_BITS;
@@ -70,6 +72,15 @@ impl Weigh for f32 {
     fn weigh(self, weight: f32, sum: f32) -> f32 {
         sum + weight * self
     }
+}
+
+// The taps of a Gaussian of `deviation` samples, reaching `reach` deviations to either side of the middle, each a share of their sum.
+pub(crate) fn gaussian(deviation: f64, reach: f64) -> Vec<f64> {
+    let span = (reach * deviation + 0.5) as i64;
+    let raw: Vec<f64> =
+        (-span..=span).map(|at| pow2_f64(-((at * at) as f64) / (2.0 * deviation * deviation) * LOG2_E)).collect();
+    let total: f64 = raw.iter().sum();
+    raw.iter().map(|weight| weight / total).collect()
 }
 
 // Fills `out` with each place's sum of the samples of `rows` there, one row to each of `weights`, added in their order: a weight at a time over the whole of `out`, which the compiler makes a vector loop of.
@@ -291,6 +302,16 @@ mod tests {
     }
 
     #[test]
+    fn gaussian_taps() {
+        let taps = gaussian(2.0, 4.0);
+        assert_eq!(taps.len(), 17, "four deviations of two samples to either side of the middle");
+        assert!((taps.iter().sum::<f64>() - 1.0).abs() < 1.0e-12, "shares of their sum");
+        assert!(taps.iter().zip(taps.iter().rev()).all(|(a, b)| a == b), "the same on either side");
+        assert!(taps.windows(2).take(8).all(|pair| pair[0] < pair[1]), "rising to the middle");
+        assert_eq!(gaussian(1.0, 3.0).len(), 7);
+    }
+
+    #[test]
     fn filtered_rows_mirrored() {
         let mut state = 1u32;
         let mut next = || {
@@ -410,6 +431,10 @@ mod tests {
             (2, 3, -1),
             "the top left goes to the top right"
         );
+    }
+
+    #[test]
+    fn middle_and_straddle() {
         assert_eq!(
             (middle(0, 3, (4, 1), 64), middle(2, 3, (4, 1), 64), middle(0, 4, (2, 1), 64)),
             (10, 181, -16),

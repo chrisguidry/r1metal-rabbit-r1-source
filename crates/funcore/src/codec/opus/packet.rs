@@ -19,7 +19,7 @@ const TWO_BYTE_LENGTH: usize = 252;
 const PADDING_MORE: u8 = 255;
 pub(super) const SILK_FRAMES: [usize; 4] = [480, 960, 1920, 2880];
 const HYBRID_FRAMES: [usize; 2] = [480, 960];
-const CELT_SHORTEST: usize = 120;
+pub(super) const CELT_SHORTEST: usize = 120;
 // The configurations a first byte tells (3.1), and the bytes before the frames of a packet of code 3, its first and the count (3.2.5).
 const CONFIGS: u8 = 32;
 const COUNTED_HEAD: usize = 2;

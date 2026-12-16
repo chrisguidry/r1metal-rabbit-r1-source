@@ -5,15 +5,15 @@ mod transfer;
 
 #[cfg(test)]
 pub(crate) use transfer::samples;
-pub use transfer::{Download, Finish, Job, Step, Took, Transfer, Upload, Uploaded, to_finished_line};
+pub use transfer::{Download, Finish, Job, Outcome, Placement, Step, Transfer, Upload, to_finished_line};
 
 use super::Crypto;
-use super::content::{Placeholder, placeholder_of};
-use super::service::CDNS;
+use super::hosts::CDNS;
+use super::placeholder::{Placeholder, placeholder_of};
 use crate::base::code::{hex, percent_encoded};
 use crate::base::proto::{Message, Writer};
-use crate::storage::paths::new_name;
-use crate::storage::{PICTURE_EXTENSION, VIDEO_EXTENSION};
+use crate::storage::paths::whole_name;
+use crate::storage::{PICTURE_EXTENSION, PNG_EXTENSION, VIDEO_EXTENSION};
 use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
@@ -31,10 +31,11 @@ const PNG_KIND: &str = "image/png";
 const VIDEO_KIND: &str = "video/mp4";
 // The most an attachment's ciphertext holds for Signal's apps to send it (Signal Desktop's default of `global.attachments.maxBytes` and of `global.videoAttachments.transcodeTargetBytes`).
 const MOST_SEALED: u64 = 100 << 20;
+// The most an attachment's ciphertext holds for Signal Desktop to fetch it, a quarter over what it sends (its default of `getMaximumIncomingAttachmentSize`).
+const MOST_FETCHED: u64 = MOST_SEALED / 4 * 5;
 // The kind of a voice note the R1 says, as Signal's apps send theirs, and the ending of the recorder's files.
 const VOICE_KIND: &str = "audio/aac";
 const SOUND_ENDING: &str = "m4a";
-const PNG_ENDING: &str = "png";
 const UNKNOWN_ENDING: &str = "bin";
 // The bytes `encodeURIComponent` leaves as they are beside letters and digits.
 const URI_COMPONENT_KEPT: &[u8] = b"-_.!~*'()";
@@ -167,7 +168,7 @@ pub(crate) fn fits(bytes: u64) -> bool {
 fn ending(kind: &str) -> &'static str {
     match kind {
         PHOTO_KIND => PICTURE_EXTENSION,
-        PNG_KIND => PNG_ENDING,
+        PNG_KIND => PNG_EXTENSION,
         VIDEO_KIND => VIDEO_EXTENSION,
         kind if kind.starts_with("audio/") => SOUND_ENDING,
         _ => UNKNOWN_ENDING,
@@ -191,7 +192,7 @@ pub(in crate::signal) fn sent_as(file: &str, (timestamp, index): (u64, usize), k
 
 /// The files of the attachments' directory, as its listing names them, that nothing holds: not among `held`, the names from the data partition's root, nor half written to take the place of one that is.
 pub fn unheld(listed: Vec<String>, held: &BTreeSet<String>) -> Vec<String> {
-    let holds = |path: &str| held.contains(path) || held.iter().any(|kept| new_name(kept) == path);
+    let holds = |path: &str| held.contains(path) || whole_name(path).is_some_and(|kept| held.contains(kept));
     listed.into_iter().filter(|name| !holds(&format!("{ATTACHMENTS}/{name}"))).collect()
 }
 
@@ -303,6 +304,11 @@ impl Attachment {
         self.locator.is_some()
     }
 
+    // True where its ciphertext is no larger than Signal Desktop fetches one (`isAttachmentTooLarge` in `runDownloadAttachmentJobInner`).
+    pub(in crate::signal) fn is_fetchable(&self) -> bool {
+        sealed_size(u64::from(self.size)) <= MOST_FETCHED
+    }
+
     // It went up to a CDN of that number under that key at `at`, ms, encrypted to that digest.
     pub(in crate::signal) fn note_uploaded(&mut self, cdn: u32, key: String, digest: [u8; DIGEST], at: u64) {
         (self.cdn, self.locator, self.digest, self.uploaded_at) = (cdn, Some(Locator::Key(key)), digest, at);
@@ -326,6 +332,25 @@ impl Attachment {
     // Its size in pixels as its pointer tells it, noughts where the pointer tells none.
     pub(crate) const fn size(&self) -> (usize, usize) {
         (self.width as usize, self.height as usize)
+    }
+}
+
+#[cfg(test)]
+pub(in crate::signal) mod support {
+    use super::Attachment;
+    use crate::base::proto::{Message, Writer};
+
+    // An attachment as a pointer of that kind, flags, size and digest names it, which the CDN holds under the key `k`.
+    pub(in crate::signal) fn pointed(kind: &str, flags: u64, size: u64, digest: u8) -> Attachment {
+        let pointer = Writer::new()
+            .text(2, kind)
+            .bytes(3, &[3; 64])
+            .varint(4, size)
+            .varint(8, flags)
+            .bytes(6, &[digest; 32])
+            .text(15, "k")
+            .finish();
+        Attachment::read(&Message::parse(&pointer).expect("a pointer")).expect("an attachment")
     }
 }
 
@@ -466,5 +491,12 @@ mod tests {
         const LARGEST: u64 = 102_224_512;
         assert!(fits(0) && fits(LARGEST), "as Desktop pads and encrypts it, 102,224,576 bytes of the 104,857,600");
         assert!(!fits(LARGEST + 1) && !fits(u64::from(u32::MAX)));
+        let of_size =
+            |size: u64| Attachment { size: size as u32, ..Enclosure::video("a.mp4".into()).attach([3; KEYS]) };
+        assert!(of_size(LARGEST + 1).is_fetchable(), "a byte more than is sent is fetched, as Desktop fetches it");
+        assert!(
+            !of_size(MOST_FETCHED).is_fetchable() && !of_size(u64::from(u32::MAX)).is_fetchable(),
+            "one whose plaintext alone is 125 MiB is not, nor the largest a pointer tells"
+        );
     }
 }

@@ -127,12 +127,8 @@ impl Ui {
         if let Some(grid) = self.screen_grid_mut() {
             grid.land();
         }
-        match (self.screen, self.shown_room()) {
-            (Some(Screen::Keyboard | Screen::Pin), _) => {
-                if let Some(id) = self.keys_up() {
-                    self.keyboard_mut(id).land();
-                }
-            }
+        match (self.screen.and_then(Screen::keys), self.shown_room()) {
+            (Some(id), _) => self.keyboard_mut(id).land(),
             (_, Some(TextRoomId::Reader)) => self.land_reader(),
             (_, Some(TextRoomId::Talk)) => self.land_talk(),
             (_, Some(TextRoomId::Chat)) => self.land_chat(),

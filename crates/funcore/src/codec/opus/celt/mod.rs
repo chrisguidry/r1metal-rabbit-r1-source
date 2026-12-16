@@ -13,25 +13,25 @@ mod tests;
 
 pub(super) use encode::Encoder;
 
-use super::packet::Bandwidth;
+use super::packet::{Bandwidth, CELT_SHORTEST};
 use super::range::{RangeCoder, RangeDecoder, ilog};
+use crate::base::math::floor;
 use crate::codec::Flaw;
 use alloc::vec;
 use alloc::vec::Vec;
-use allocation::{BIT, Choice, allocate, caps};
+use allocation::{BIT, allocate, caps};
 use energy::Energies;
 use mdct::Mdct;
 use postfilter::Pitch;
 use pvq::renormalise;
 use tables::{E_BANDS, SPREAD_ICDF, TAPSET_ICDF, TRIM_ICDF};
 
-// The bands of the CELT layer, the bins of its shortest transform, the samples its windows overlap by, and the LM of a 20 ms frame (4.3, Table 55).
+// The bands of the CELT layer, the samples its windows overlap by, and the LM of a 20 ms frame (4.3, Table 55).
 const BANDS: usize = 21;
-const SHORT: usize = 120;
-const OVERLAP: usize = 120;
+pub(super) const OVERLAP: usize = 120;
 const MAX_LM: usize = 3;
 // The frame the encoder codes: 20 ms.
-pub(super) const FRAME: usize = SHORT << MAX_LM;
+pub(super) const FRAME: usize = CELT_SHORTEST << MAX_LM;
 // The first band of a hybrid frame, above SILK's 8 kHz, and the band each narrower bandwidth ends before (4.3, Table 55).
 const HYBRID_START: usize = 17;
 const NARROW_END: usize = 13;
@@ -93,7 +93,7 @@ struct Frame {
 
 // The LM of a frame of that many samples, 2.5 ms to 20 ms.
 fn lm_of(samples: usize) -> Result<usize, Flaw> {
-    (0..=MAX_LM).find(|&lm| SHORT << lm == samples).ok_or(Flaw::Invalid("a frame size CELT does not have"))
+    (0..=MAX_LM).find(|&lm| CELT_SHORTEST << lm == samples).ok_or(Flaw::Invalid("a frame size CELT does not have"))
 }
 
 // The band a frame of that bandwidth ends before (Table 55).
@@ -121,6 +121,16 @@ fn code_silence<C: RangeCoder>(coder: &mut C, is_silent: bool, total_bits: i32) 
     is_silent
 }
 
+// The step of the post-filter's gains nearest `gain`, 0 to 7 (run_prefilter).
+fn step_of(gain: f32) -> u32 {
+    (floor(0.5 + gain * (1.0 / GAIN_STEP)) as i32 - 1).clamp(0, (1 << GAIN_BITS) - 1) as u32
+}
+
+// The post-filter's gain a step codes (4.3.7.1).
+fn gain_of(step: u32) -> f32 {
+    GAIN_STEP * (step + 1) as f32
+}
+
 // The post-filter's period, gain and tapset where the frame has room for them, an encoder's `wanted` or none (4.3.7.1).
 fn code_pitch<C: RangeCoder>(coder: &mut C, wanted: Option<Pitch>, total_bits: i32) -> Pitch {
     let mut pitch = Pitch::default();
@@ -132,11 +142,11 @@ fn code_pitch<C: RangeCoder>(coder: &mut C, wanted: Option<Pitch>, total_bits: i
     let octave = coder.uint(ilog(index).saturating_sub(ilog(PERIOD_BASE)), OCTAVES);
     let fine = coder.bits(index.saturating_sub(PERIOD_BASE << octave), PERIOD_BITS + octave);
     pitch.period = ((PERIOD_BASE << octave) + fine - 1) as usize;
-    let gain = coder.bits(((wanted.gain / GAIN_STEP) as u32).saturating_sub(1), GAIN_BITS);
+    let step = coder.bits(step_of(wanted.gain), GAIN_BITS);
     if fits(coder, TAPSET_ROOM, total_bits) {
         pitch.tapset = coder.icdf(wanted.tapset, &TAPSET_ICDF, TAPSET_BITS);
     }
-    pitch.gain = GAIN_STEP * (gain + 1) as f32;
+    pitch.gain = gain_of(step);
     pitch
 }
 
@@ -228,13 +238,12 @@ pub(super) struct Decoder {
 
 impl Decoder {
     pub(super) fn new() -> Decoder {
-        let longest = SHORT << MAX_LM;
         let mut decoder = Decoder {
             mdct: Mdct::new(),
             history: vec![0.0; HISTORY],
             overlap: vec![0.0; OVERLAP],
-            spectrum: vec![0.0; 2 * longest],
-            shapes: vec![0.0; 2 * longest],
+            spectrum: vec![0.0; 2 * FRAME],
+            shapes: vec![0.0; 2 * FRAME],
             norm: vec![0.0; 2 * (E_BANDS[BANDS] << MAX_LM)],
             old_e: [[0.0; BANDS]; 2],
             old_log_e: [[0.0; BANDS]; 2],
@@ -311,7 +320,7 @@ impl Decoder {
         let (offsets, total) = code_boosts(range, &frame, &cap, &[0; BANDS], total_bits);
         let alloc_trim = code_trim(range, TRIM_NONE, total);
         let (bits, anti_collapse_rsv) = shares(range, &frame, total_bits);
-        let allocation = allocate(range, &frame, &offsets, &cap, alloc_trim, bits, &Choice::default());
+        let allocation = allocate(range, &frame, &offsets, &cap, alloc_trim, bits, 0);
         let mut errors = [[0.0; BANDS]; 2];
         energy::code_fine(range, &frame, &allocation, &mut self.old_e, &mut errors);
         let n = out.len();
@@ -352,9 +361,16 @@ impl Decoder {
         self.synthesize(n, if is_transient { m } else { 1 });
         let at = HISTORY - n;
         let window = self.mdct.window();
-        postfilter::filter(&mut self.history, at, SHORT, [self.postfilter_old, self.postfilter], window, false);
+        postfilter::filter(&mut self.history, at, CELT_SHORTEST, [self.postfilter_old, self.postfilter], window, false);
         if lm != 0 {
-            postfilter::filter(&mut self.history, at + SHORT, n - SHORT, [self.postfilter, pitch], window, false);
+            postfilter::filter(
+                &mut self.history,
+                at + CELT_SHORTEST,
+                n - CELT_SHORTEST,
+                [self.postfilter, pitch],
+                window,
+                false,
+            );
         }
         self.postfilter_old = if lm != 0 { pitch } else { self.postfilter };
         self.postfilter = pitch;

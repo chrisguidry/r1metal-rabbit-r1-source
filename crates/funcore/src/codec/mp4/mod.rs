@@ -7,6 +7,7 @@ mod write;
 
 pub(crate) use read::find_index;
 pub use read::{IndexSeek, Movie, NO_SOUND_TRACK, Sample, Soundtrack, seek_index, units};
+pub(crate) use write::pack;
 pub use write::{Content, Tail, VideoTrack, Writer};
 
 use alloc::format;

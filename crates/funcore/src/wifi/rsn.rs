@@ -42,7 +42,6 @@ impl Akm {
     }
 }
 
-/// The group cipher.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Group {
     Tkip,

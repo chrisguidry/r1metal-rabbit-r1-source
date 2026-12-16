@@ -94,7 +94,16 @@ mod tests {
         assert_ne!(base.word(1), base.word(3), "one bit counts");
         assert_ne!(base.bytes(b"ab"), base.bytes(b"ab\0"), "and how many bytes there are");
         assert_ne!(base.bytes(b""), base, "even none");
+    }
+
+    #[test]
+    fn rect_as_numbers() {
+        let base = Key::default();
         assert_eq!(base.rect(Rect::new(1, 2, 3, 4)), base.number(1).number(2).number(3).number(4));
+    }
+
+    #[test]
+    fn ids_ascend() {
         let ids = Ids::default();
         let (one, other) = (ids.next(), ids.next());
         assert!(other > one, "every content has a name of its own");

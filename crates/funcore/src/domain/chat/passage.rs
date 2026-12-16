@@ -11,37 +11,39 @@ fn is_address(word: &str) -> bool {
     SCHEMES.iter().any(|scheme| text.starts_with(scheme))
 }
 
-fn split_link(text: &str) -> Option<(&str, &str)> {
-    let (words, tail) = text.strip_prefix('[')?.split_once(']')?;
-    let (_, rest) = tail.strip_prefix('(')?.split_once(')')?;
-    Some((words, rest))
-}
-
-fn skip_citation(text: &str) -> Option<&str> {
-    let mut rest = text.trim_start();
-    let mut has_link = false;
-    loop {
-        if let Some(tail) = rest.strip_prefix(')') {
-            return has_link.then_some(tail);
+// Where the words go on behind a citation, brackets about links alone, whose first link stands at `at` or behind blanks.
+fn citation_end(characters: &[char], at: usize) -> Option<usize> {
+    let skip = |at: usize, is_skipped: fn(char) -> bool| {
+        at + characters[at..].iter().take_while(|character| is_skipped(**character)).count()
+    };
+    let (mut at, mut has_link) = (skip(at, char::is_whitespace), false);
+    while characters.get(at)? != &')' {
+        if characters[at] != '[' {
+            return None;
         }
-        rest = split_link(rest)?.1.trim_start().trim_start_matches([',', ';']).trim_start();
+        let (_, end) = markdown::link_ends(characters, at + 1)?;
+        let mark = skip(end + 1, char::is_whitespace);
+        at = skip(skip(mark, |character| matches!(character, ',' | ';')), char::is_whitespace);
         has_link = true;
     }
+    has_link.then_some(at + 1)
 }
 
 fn to_unlinked(line: &str) -> String {
-    let mut text = String::with_capacity(line.len());
-    let mut rest = line;
-    while let Some(character) = rest.chars().next() {
-        if let Some(tail) = rest.strip_prefix('(').and_then(skip_citation) {
-            text.truncate(text.trim_end_matches(' ').len());
-            rest = tail;
-        } else if let Some((words, tail)) = split_link(rest) {
-            text.push_str(words);
-            rest = tail;
-        } else {
-            text.push(character);
-            rest = &rest[character.len_utf8()..];
+    let characters: Vec<char> = line.chars().collect();
+    let (mut text, mut at) = (String::with_capacity(line.len()), 0);
+    while let Some(&character) = characters.get(at) {
+        at += 1;
+        match character {
+            '(' if let Some(end) = citation_end(&characters, at) => {
+                text.truncate(text.trim_end_matches(' ').len());
+                at = end;
+            }
+            '[' if let Some((close, end)) = markdown::link_ends(&characters, at) => {
+                text.extend(&characters[at..close]);
+                at = end + 1;
+            }
+            _ => text.push(character),
         }
     }
     text
@@ -134,5 +136,19 @@ mod tests {
         );
         assert_eq!(all("Siehe https://a.at dort.\n"), vec![String::from("Siehe dort.")]);
         assert_eq!(all("---\n\n"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn lists_said_tables_not() {
+        assert_eq!(
+            all("Du brauchst:\n- **Mehl**\n2. Eier\n"),
+            vec![String::from("Du brauchst:"), String::from("Mehl"), String::from("Eier")],
+            "a list is said item by item, without its marks"
+        );
+        assert_eq!(
+            all("Das Pixel ist billiger.\n\n| Modell | Preis |\n|---|---|\n| Pixel | 699 |\n\nMehr nicht."),
+            vec![String::from("Das Pixel ist billiger."), String::from("Mehr nicht.")],
+            "a table is shown and not said"
+        );
     }
 }

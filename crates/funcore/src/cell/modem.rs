@@ -286,19 +286,19 @@ impl<G> State<G> {
     }
 
     /// Takes the thread's state machine as it stands after its steps; true where the report has news, a link may be asked for from another time on, as at the end of a failure waited out, or the thread came to rest, which a suspend waits for.
-    pub fn note(&mut self, modem: &mut Modem) -> bool {
+    pub fn note(&mut self, machine: &mut Machine) -> bool {
         let was_off = self.is_off();
-        let usable_from = modem.usable_from();
+        let usable_from = machine.usable_from();
         let is_usable_news = mem::replace(&mut self.usable_from, usable_from) != usable_from;
-        self.is_running = modem.is_running();
+        self.is_running = machine.is_running();
         let is_asked = self.has_wishes
             || self.pin.is_some()
             || !self.commands.is_empty()
             || self.ask.is_some()
             || self.give_up
             || self.release;
-        (self.is_off, self.has_noted) = (!modem.is_busy() && !is_asked, true);
-        let status = modem.take_status();
+        (self.is_off, self.has_noted) = (!machine.is_busy() && !is_asked, true);
+        let status = machine.take_status();
         if status.is_some() {
             self.report.status = status;
         }
@@ -505,7 +505,7 @@ impl Connection {
 }
 
 /// The modem thread's state machine; `now` is boot time and `utc` seconds of UTC, both as of the last call that took them.
-pub struct Modem {
+pub struct Machine {
     is_enabled: bool,
     is_wanted: bool,
     is_seeded: bool,
@@ -550,10 +550,10 @@ pub struct Modem {
     utc: u64,
 }
 
-impl Modem {
+impl Machine {
     /// A modem the kernel has or has not this boot, with the SIM's file and the record of attaches.
-    pub fn new(is_enabled: bool, sim: Sim, attaches: Attaches) -> Modem {
-        Modem {
+    pub fn new(is_enabled: bool, sim: Sim, attaches: Attaches) -> Machine {
+        Machine {
             is_enabled,
             is_wanted: false,
             is_seeded: false,
@@ -1417,7 +1417,7 @@ mod tests {
     const SETUP: [&str; 6] = ["ATE0Q0V1", "AT+CMEE=1", "AT+CGEREP=1,0", "AT+CEREG=1", "AT+EGTYPE=1", "AT+CFUN=4"];
 
     struct Bench {
-        modem: Modem,
+        modem: Machine,
         now: Duration,
         utc: u64,
         // Whether the device is awake, which every wish tells.
@@ -1428,7 +1428,7 @@ mod tests {
 
     impl Bench {
         fn new(sim: Sim) -> Bench {
-            let modem = Modem::new(true, sim, Attaches::default());
+            let modem = Machine::new(true, sim, Attaches::default());
             Bench { modem, now: SECOND, utc: 1_800_000_000, is_awake: false, lines: Vec::new() }
         }
 
@@ -1691,7 +1691,7 @@ mod tests {
 
     #[test]
     fn absent_modem() {
-        let mut modem = Modem::new(false, Sim::default(), Attaches::default());
+        let mut modem = Machine::new(false, Sim::default(), Attaches::default());
         modem.take_wishes(Wishes { is_wanted: true, ask: Some(1), ..Wishes::default() }, SECOND, 0);
         assert_eq!(modem.next(SECOND, 0), Step::Refuse(1, NO_MODEM.into()));
         assert_eq!(modem.next(SECOND, 0), Step::Wait(None), "nothing starts");
@@ -2482,7 +2482,7 @@ mod tests {
         assert_eq!((wishes.holds_attach, wishes.is_awake, wishes.commands), held);
         assert!(state.take_wishes().commands.is_empty(), "each command is handed over once");
         state.hold_attach(false);
-        let mut idle = Modem::new(true, Sim::default(), Attaches::default());
+        let mut idle = Machine::new(true, Sim::default(), Attaches::default());
         state.note(&mut idle);
         assert!(!state.is_off(), "a wish the thread has not taken yet keeps it from sleep");
         state.take_wishes();
@@ -2518,7 +2518,7 @@ mod tests {
         let mut state = State::<u8>::default();
         assert!(state.set_awake(true) && state.set_awake(false), "the device fell asleep");
         assert!(state.is_off(), "a thread still waiting for the partition keeps no suspend off");
-        let mut idle = Modem::new(true, Sim::default(), Attaches::default());
+        let mut idle = Machine::new(true, Sim::default(), Attaches::default());
         state.note(&mut idle);
         assert!(!state.is_off(), "the thread at its work takes the wish first");
         state.take_wishes();

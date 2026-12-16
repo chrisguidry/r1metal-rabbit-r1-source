@@ -1,4 +1,6 @@
-use super::{Aside, CHEVRON, DISC, FIGURE_SCALE, Item, Role, SAMPLE_TIME, paint_sample, paint_under, split_value};
+use super::{
+    Aside, CHEVRON, DISC, FIGURE_SCALE, Item, Role, SAMPLE_TIME, paint_blocks, paint_sample, paint_under, split_value,
+};
 use crate::base::math::round;
 use crate::gfx::palette::{self, Roles};
 use crate::gfx::{Lettering, Rect, Surface};
@@ -41,7 +43,7 @@ fn paint_entry(
 ) {
     let (large, small) = (kit.ruler.large(), kit.ruler.small());
     let top = (height - large - 2 * small) / 2;
-    paint_field(kit, plate, &kit.ruler.heading, (left, top), &item.name, room, roles.text);
+    paint_field(kit, plate, &kit.ruler.heading, (left, top), &item.name, room, item.ink(roles));
     let text = [item.word.as_str(), item.text.as_str()].join(" ");
     paint_lines(kit, plate, (left, top + large), (room, 2 * small), text.trim(), roles.content);
 }
@@ -58,7 +60,7 @@ fn paint_figure(
     let tail = if item.text.is_empty() { tail } else { item.text.as_str() };
     let (top, small) = (figure_top(kit, height), kit.ruler.small());
     paint_field(kit, plate, &kit.ruler.body, (left, top), &item.name, room, roles.text_dim);
-    paint_scaled(kit, plate, FIGURE_SCALE, (left, top + small), head, room, roles.text);
+    paint_scaled(kit, plate, FIGURE_SCALE, (left, top + small), head, room, item.ink(roles));
     paint_field(kit, plate, &kit.ruler.body, (left, tail_top(kit, height)), tail, room, roles.text_dim);
 }
 
@@ -90,7 +92,7 @@ fn paint_plain(
         let end = plate.text(whole, font, (x, top), letter.encode_utf8(&mut [0u8; 4]), roles.text, 1, plain);
         x = end + font.width as i32;
     }
-    paint_field(kit, plate, font, (x, top), &item.name, right - x, roles.text);
+    paint_field(kit, plate, font, (x, top), &item.name, right - x, item.ink(roles));
     if item.palette.is_some() {
         paint_steps_back(kit, plate, roles, (left, top + large));
         paint_sample(kit, plate, roles, (left, top + large + small), right - left, false);
@@ -99,7 +101,7 @@ fn paint_plain(
     }
 }
 
-pub(in crate::ui) fn paint_band(kit: &Kit<'_>, plate: &mut Surface<'_>, item: &Item) {
+pub(super) fn paint_band(kit: &Kit<'_>, plate: &mut Surface<'_>, item: &Item) {
     let (ruler, roles) = (kit.ruler, kit.roles);
     let (width, height) = (plate.width(), plate.height());
     plate.fill(plate.bounds(), roles.background);
@@ -113,28 +115,20 @@ pub(in crate::ui) fn paint_band(kit: &Kit<'_>, plate: &mut Surface<'_>, item: &I
     }
     if let Some(icon) = item.icon {
         let side = band_icon(kit);
-        kit.paint_icon(plate, icon, (left, (height - side) / 2), side, (roles.text, roles.background));
+        kit.paint_icon(plate, icon, (left, (height - side) / 2), side, (item.ink(&roles), roles.background));
         left = after_icon(kit, left);
     }
-    let mut right = width - inset;
+    let (mut right, chevron) = (width - inset, ruler.line_icon_side());
     if item.has_lead {
-        let chevron = ruler.line_icon_side();
-        kit.paint_icon(
-            plate,
-            CHEVRON,
-            (right - chevron, (height - chevron) / 2),
-            chevron,
-            (roles.text, roles.background),
-        );
+        let at = (right - chevron, (height - chevron) / 2);
+        kit.paint_icon(plate, CHEVRON, at, chevron, (roles.text, roles.background));
+    }
+    if item.keeps_lead_room() {
         right -= chevron + gap;
     }
-    if let Aside::Swatches(at) = item.aside {
-        let (block, low, block_gap) = ruler.block();
-        let swatches = Roles::at(at).swatches();
-        let count = swatches.len() as i32;
-        let first = Rect::new(right - count * (block + block_gap) + block_gap, (height - low) / 2, block, low);
-        BlockRow { first, step: block + block_gap }.fill(plate, swatches.map(Some));
-        right -= count * (block + block_gap) + gap;
+    // The microphone's level stands on no line of the band (`Ui::meter_place`).
+    if item.aside != Aside::Meter {
+        right = paint_blocks(kit, plate, item, (right, height / 2), None);
     }
     match item.role {
         Role::Entry => paint_entry(kit, plate, item, (left, right - left), height, &roles),

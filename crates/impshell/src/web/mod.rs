@@ -6,12 +6,13 @@ use crate::timekeeper::read_location;
 use crate::voiced::{Part, Shared, Worker};
 use crate::wifi::radio::{Hold, NetworkDown};
 use r1_funcore::codec::http::Target;
-use r1_funcore::domain::voice::{Phase, Query};
+use r1_funcore::domain::voice::Query;
+use r1_funcore::domain::web::page::{HEADERS, check_head};
 use r1_funcore::domain::web::state::{Browser, PROMPT};
+use r1_funcore::domain::web::to_request;
 use r1_funcore::domain::web::visit::{Outcome, Step, Visit};
-use r1_funcore::domain::web::{HEADERS, check_head};
 use r1_funcore::net::fetch::Fetched;
-use r1_funcore::net::tls::Purpose;
+use r1_funcore::openai::background::Work;
 use r1_funcore::openai::fault::Fault;
 use r1_funcore::openai::transcript::Subject;
 use std::ffi::CStr;
@@ -35,9 +36,7 @@ impl Web {
 
 // Asks for the page at `target` on a connection of its own, and reads the document or where the asker is sent on.
 fn fetch(target: &Target, down: &NetworkDown) -> io::Result<Fetched> {
-    let start = Instant::now();
-    let stream = web::reach(target, Purpose::Http, down)?;
-    web::fetch(stream, target, &HEADERS, start, |head| check_head(head, target))
+    web::fetch_at(target, &HEADERS, |head| check_head(head, target), down)
 }
 
 impl Worker for Visitor {
@@ -52,37 +51,48 @@ impl Worker for Visitor {
         shared.account.hold()
     }
 
-    fn turn(&self, shared: &Shared<Self>, hold: &mut Hold, queries: Vec<Query>) {
+    fn turn(&self, shared: &Shared<Self>, stay: &mut Option<Hold>, queries: Vec<Query>) {
         for query in queries {
-            let outcome = self.visit(shared, query, hold.down());
-            shared.tell(|state| state.take_visit(outcome));
+            let outcome = self.visit(shared, query, stay);
+            shared.board.tell(|state| state.take_visit(outcome));
         }
     }
 }
 
 impl Visitor {
-    fn visit(&self, shared: &Shared<Self>, query: Query, down: &NetworkDown) -> Outcome {
+    // A visit's steps in the stay `stay` keeps, which a model's step lets go of where it waits long, a page then fetched in one taken anew.
+    fn visit(&self, shared: &Shared<Self>, query: Query, stay: &mut Option<Hold>) -> Outcome {
         let subject = (Subject::WebRequest, PROMPT);
-        let said = match shared.write_down(query, down, subject, "web: the request said is not written down", None) {
+        let unwritten = "web: the request said is not written down";
+        let written =
+            shared.account.keep_hold(stay).and_then(|down| shared.write_down(query, &down, subject, unwritten, None));
+        let said = match written {
             Ok(said) => said,
             Err(fault) => return Outcome::Failed(fault),
         };
         let page = shared.board.lock().job.page().cloned();
-        let (mut visit, mut slot) = (Visit::new(&said, page.as_ref()), None);
+        let mut visit = Visit::new(&said, page.as_ref());
         loop {
-            match visit.step() {
+            let step = visit.step();
+            if let Some(phase) = step.phase() {
+                shared.set_phase(phase);
+            }
+            match step {
                 Step::Fetch(target) => {
-                    shared.set_phase(Phase::Searching);
-                    let (start, fetched) = (Instant::now(), fetch(target, down).map_err(|e| e.to_string()));
+                    let start = Instant::now();
+                    let held = shared.account.keep_hold(stay);
+                    let fetched = held.map(|down| fetch(target, &down).map_err(|e| e.to_string()));
                     if let Some(line) = visit.take_fetched(fetched, start.elapsed().as_millis()) {
                         log!("{line}");
                     }
                 }
                 Step::Ask(input) => {
-                    shared.set_phase(Phase::Thinking);
                     let location = read_location(&self.data);
-                    let reply = write::write_page(&shared.account, &mut slot, input, location.as_ref());
-                    visit.take_reply(reply.inspect_err(|fault| log!("web: the model's step: {fault}")));
+                    let reply = write::write_text(&shared.account, stay, Work::Page, input, |thinking, input| {
+                        to_request(thinking, input, location.as_ref())
+                    });
+                    let reply = reply.inspect_err(|fault| log!("web: the model's step: {fault}"));
+                    visit.take_reply(reply.map(|reply| reply.text));
                 }
                 Step::Done(outcome) => return outcome,
             }
@@ -94,11 +104,11 @@ impl Visitor {
 mod tests {
     use super::*;
     use crate::net::served::serve_answers;
+    use crate::sync::tests::wait_until;
     use crate::sys::Epoll;
     use crate::wifi::radio::tests::{up, without_networks};
     use r1_funcore::domain::cause::Cause;
-    use r1_funcore::domain::voice::Bid;
-    use std::thread;
+    use r1_funcore::domain::voice::{Bid, Phase};
     use std::time::Duration;
 
     #[test]
@@ -115,9 +125,7 @@ mod tests {
             assert_eq!(epoll.wait(Some(Duration::from_secs(10))).unwrap(), vec![7], "the screen is told");
             phase = web.latest().phase;
         }
-        while !web.is_off() {
-            thread::yield_now();
-        }
+        wait_until(|| web.is_off());
         assert_eq!(
             web.latest().phase,
             Phase::Failed(Cause::NoAnswer),
@@ -164,7 +172,7 @@ mod tests {
                 match visit.step() {
                     Step::Fetch(target) => {
                         let fetched = fetch(target, &down).map_err(|e| e.to_string());
-                        visit.take_fetched(fetched, 0).iter().for_each(|line| println!("{line}"));
+                        visit.take_fetched(Ok(fetched), 0).iter().for_each(|line| println!("{line}"));
                     }
                     Step::Done(Outcome::Page(page)) => break page,
                     step => panic!("{address} is not read by the device: {step:?}"),

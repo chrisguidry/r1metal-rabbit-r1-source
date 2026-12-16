@@ -1,5 +1,6 @@
 use super::*;
 use crate::base::checksum::crc32;
+use crate::base::math::xorshift64;
 use crate::codec::Flaw;
 use crate::codec::ivf;
 use crate::codec::picture::samples::i420;
@@ -100,28 +101,15 @@ fn frames_refused_by_name() {
     assert_eq!(shown, 2, "the two altref frames are not shown");
 }
 
-// A generator of numbers that looks random and is the same on every run (SplitMix64).
-struct Noise(u64);
-
-impl Noise {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut value = self.0;
-        value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        value ^ (value >> 31)
-    }
-
-    fn below(&mut self, bound: usize) -> usize {
-        (self.next() % bound.max(1) as u64) as usize
-    }
-}
-
 #[test]
 fn damaged_frames_return() {
     let streams = [CALL, BILINEAR, VERSIONS, ALTREF].map(ivf::frames);
     let key = streams[0][0];
-    let mut noise = Noise(0x5650_3820_5250);
+    let mut state = 0x5650_3820_5250u64;
+    let mut below = |bound: usize| {
+        state = xorshift64(state);
+        (state % bound.max(1) as u64) as usize
+    };
     let mut decoder = Decoder::default();
     let mut calls = 0;
     for round in 0..300 {
@@ -130,9 +118,9 @@ fn damaged_frames_return() {
             0 => {
                 for frame in frames {
                     let mut damaged = frame.to_vec();
-                    for _ in 0..1 + noise.below(8) {
-                        let at = noise.below(damaged.len());
-                        damaged[at] ^= 1 << noise.below(8);
+                    for _ in 0..1 + below(8) {
+                        let at = below(damaged.len());
+                        damaged[at] ^= 1 << below(8);
                     }
                     let _ = decoder.decode(&damaged);
                     calls += 1;
@@ -140,20 +128,20 @@ fn damaged_frames_return() {
             }
             1 => {
                 for frame in frames {
-                    let _ = decoder.decode(&frame[..noise.below(frame.len())]);
+                    let _ = decoder.decode(&frame[..below(frame.len())]);
                     calls += 1;
                 }
             }
             _ => {
                 for _ in 0..frames.len() {
-                    let mut bytes: Vec<u8> = (0..noise.below(600)).map(|_| noise.next() as u8).collect();
-                    if bytes.len() >= 10 && noise.below(2) == 0 {
+                    let mut bytes: Vec<u8> = (0..below(600)).map(|_| below(256) as u8).collect();
+                    if bytes.len() >= 10 && below(2) == 0 {
                         // A key frame's tag, start code and a small size, so that the header is read past them.
-                        let tag = (noise.below(bytes.len()) as u32) << 5 | 1 << 4;
+                        let tag = (below(bytes.len()) as u32) << 5 | 1 << 4;
                         bytes[..3].copy_from_slice(&tag.to_le_bytes()[..3]);
                         bytes[3..6].copy_from_slice(&[0x9D, 0x01, 0x2A]);
-                        bytes[6] = 1 + noise.below(200) as u8;
-                        bytes[8] = 1 + noise.below(200) as u8;
+                        bytes[6] = 1 + below(200) as u8;
+                        bytes[8] = 1 + below(200) as u8;
                     }
                     let _ = decoder.decode(&bytes);
                     calls += 1;

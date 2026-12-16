@@ -52,12 +52,6 @@ impl Rect {
         let h = self.bottom().min(to.bottom()) - y;
         (w > 0 && h > 0).then_some(Rect { x, y, w, h })
     }
-
-    #[cfg(test)]
-    fn around(&self, other: Rect) -> Rect {
-        let (x, y) = (self.x.min(other.x), self.y.min(other.y));
-        Rect::new(x, y, self.right().max(other.right()) - x, self.bottom().max(other.bottom()) - y)
-    }
 }
 
 pub(crate) const fn turned_size<T: Copy>((across, down): (T, T), quarters: u8) -> (T, T) {
@@ -91,11 +85,9 @@ mod tests {
     }
 
     #[test]
-    fn clip_and_around() {
+    fn clip_overlap() {
         let (first, second) = (Rect::new(0, 0, 96, 96), Rect::new(48, 48, 96, 96));
         assert_eq!(first.clip(second), Some(Rect::new(48, 48, 48, 48)));
         assert_eq!(first.clip(Rect::new(96, 0, 10, 10)), None, "side by side is not meeting");
-        assert_eq!(first.around(second), Rect::new(0, 0, 144, 144));
-        assert_eq!(second.around(Rect::new(10, 200, 5, 5)), Rect::new(10, 48, 134, 157));
     }
 }

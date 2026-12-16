@@ -23,8 +23,7 @@ const ALIGNMENT_REACH: f32 = 16.0;
 const FINDER_MIDDLE: f32 = 3.5;
 const ALIGNMENT_INSET: f32 = 6.5;
 
-/// The luma of every pixel word, into `out`.
-pub fn to_luma(words: &[u32], format: PixelFormat, out: &mut Vec<u8>) {
+fn to_luma(words: &[u32], format: PixelFormat, out: &mut Vec<u8>) {
     out.clear();
     out.extend(words.iter().map(|&word| {
         let channels = [format.r_shift, format.g_shift, format.b_shift].map(|shift| (word >> shift & 0xFF) as i32);
@@ -35,14 +34,20 @@ pub fn to_luma(words: &[u32], format: PixelFormat, out: &mut Vec<u8>) {
 /// Buffers kept between pictures: a repeated size takes no memory.
 #[derive(Default)]
 pub struct Scanner {
+    light: Vec<u8>,
     plane: Plane,
     points: Vec<u32>,
 }
 
 impl Scanner {
-    /// The bytes of the symbol a luma picture shows.
-    pub fn scan(&mut self, light: &[u8], width: usize) -> Option<Vec<u8>> {
-        if !self.plane.binarize(light, width, &mut self.points) {
+    /// The bytes of the symbol a picture of pixel words in `format`, `width` to a line, shows.
+    pub fn scan(&mut self, words: &[u32], width: usize, format: PixelFormat) -> Option<Vec<u8>> {
+        to_luma(words, format, &mut self.light);
+        self.find(width)
+    }
+
+    fn find(&mut self, width: usize) -> Option<Vec<u8>> {
+        if !self.plane.binarize(&self.light, width, &mut self.points) {
             return None;
         }
         let plane = &self.plane;
@@ -510,7 +515,7 @@ mod tests {
     use crate::codec::qr::make;
 
     fn scan(light: &[u8], width: usize) -> Option<Vec<u8>> {
-        Scanner::default().scan(light, width)
+        Scanner { light: light.to_vec(), ..Scanner::default() }.find(width)
     }
 
     fn picture(

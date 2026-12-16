@@ -16,9 +16,9 @@ const SHARING_SCREEN: u32 = 3;
 const AUDIO_ENABLED: u32 = 4;
 const MAX_BITRATE: u32 = 2;
 
-// What a side sends of itself, each where it says so (`SenderStatus`).
+// What a side sends of itself, each where it says so.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub(crate) struct Sending {
+pub(crate) struct SenderStatus {
     pub(crate) is_video_on: Option<bool>,
     pub(crate) is_sharing_screen: Option<bool>,
     pub(crate) is_audio_on: Option<bool>,
@@ -30,7 +30,7 @@ pub(crate) struct Message {
     pub(crate) accepted: Option<u64>,
     // How the call ended, and for a device of the callee's that did not take it, the device that did.
     pub(crate) hangup: Option<(u64, Hangup, Option<u32>)>,
-    pub(crate) sending: Option<(u64, Sending)>,
+    pub(crate) sending: Option<(u64, SenderStatus)>,
     // A later message carries a larger number.
     pub(crate) seqnum: Option<u64>,
     // The most the side wants sent to it, in bits a second (`ReceiverStatus`).
@@ -48,7 +48,7 @@ impl Message {
                 (id, Hangup::read(hangup.varint(HANGUP_TYPE).unwrap_or(0)), hangup.u32(HANGUP_DEVICE))
             }),
             sending: part(SENDER_STATUS).map(|(id, status)| {
-                let sending = Sending {
+                let sending = SenderStatus {
                     is_video_on: status.bool(VIDEO_ENABLED),
                     is_sharing_screen: status.bool(SHARING_SCREEN),
                     is_audio_on: status.bool(AUDIO_ENABLED),
@@ -94,14 +94,14 @@ mod tests {
             hangup: Some((7, Hangup::Accepted, Some(3))),
             sending: Some((
                 7,
-                Sending { is_video_on: Some(true), is_sharing_screen: Some(false), is_audio_on: Some(true) },
+                SenderStatus { is_video_on: Some(true), is_sharing_screen: Some(false), is_audio_on: Some(true) },
             )),
             seqnum: Some(300),
             max_bitrate: Some((7, 2_000_000)),
         };
         let partly = Message {
             hangup: Some((7, Hangup::Normal, None)),
-            sending: Some((7, Sending { is_video_on: Some(false), ..Sending::default() })),
+            sending: Some((7, SenderStatus { is_video_on: Some(false), ..SenderStatus::default() })),
             ..Message::default()
         };
         for message in [whole, partly, Message::default()] {

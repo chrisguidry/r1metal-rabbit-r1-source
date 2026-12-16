@@ -15,7 +15,7 @@ const TIMESTAMP_AT: usize = 4;
 pub(super) const SSRC_AT: usize = 8;
 
 // An RTP packet read in place; its payload without its padding.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Packet<'a> {
     pub(super) marker: bool,
     pub(super) payload_type: u8,
@@ -67,7 +67,7 @@ fn extensions_of(packet: &[u8], head: usize) -> Option<(usize, Extensions<'_>)> 
 
 impl<'a> Packet<'a> {
     // None for what is no RTP packet, or whose padding's count, which counts itself, is not within its payload.
-    pub(crate) fn read(packet: &'a [u8]) -> Option<Packet<'a>> {
+    pub(super) fn read(packet: &'a [u8]) -> Option<Packet<'a>> {
         let head = head_length(packet)?;
         let first = packet[0];
         let (_, extensions) = extensions_of(packet, head)?;
@@ -94,7 +94,7 @@ impl<'a> Packet<'a> {
 
 impl Header<'_> {
     // Appends the header; false, appending nothing, where a payload type, the CSRCs or an extension do not fit RTP.
-    pub(crate) fn write(&self, out: &mut Vec<u8>) -> bool {
+    pub(super) fn write(&self, out: &mut Vec<u8>) -> bool {
         if self.payload_type > PAYLOAD_TYPE || self.csrcs.len() > usize::from(CSRC_COUNT) {
             return false;
         }

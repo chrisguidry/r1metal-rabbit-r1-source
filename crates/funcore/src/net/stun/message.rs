@@ -25,7 +25,7 @@ const FINGERPRINT_XOR: u32 = 0x5354_554E;
 const SHA256_LEAST: usize = 16;
 // STUN's retransmissions over UDP: the least first wait, the requests sent at the most, and the wait after the last in first waits (RFC 8489, 6.2.1).
 pub(crate) const RTO: Duration = Duration::from_millis(500);
-pub(crate) const TRANSMISSIONS: u32 = 7;
+const TRANSMISSIONS: u32 = 7;
 const LAST_WAIT: u32 = 16;
 // How long a transaction over a stream waits for its answer (RFC 8489, 6.2.2).
 pub(crate) const STREAM_WAIT: Duration = Duration::from_millis(39_500);
@@ -83,11 +83,54 @@ pub(crate) fn new_transaction(crypto: &impl Crypto) -> Option<Transaction> {
 }
 
 // When a transaction over UDP whose first wait is `rto` is due again after `sent` requests, from its first: its next request, or after the last its end (RFC 8489, 6.2.1).
-pub(crate) fn resend_at(rto: Duration, sent: u32) -> Duration {
+fn resend_at(rto: Duration, sent: u32) -> Duration {
     if sent < TRANSMISSIONS {
         rto * ((1 << sent) - 1)
     } else {
         rto * ((1 << (TRANSMISSIONS - 1)) - 1) + rto * LAST_WAIT
+    }
+}
+
+// When a transaction of this side's is due again, from its first request: resent over UDP (RFC 8489, 6.2.1), or sent once and waited for as a stream waits (6.2.2).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Timer {
+    first: Duration,
+    pub(crate) next: Duration,
+    sent: u32,
+    rto: Duration,
+    is_once: bool,
+}
+
+// What a transaction's timer has done at a time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Due {
+    Wait,
+    Resend,
+    End,
+}
+
+impl Timer {
+    // The timer of a transaction first sent at `now`, resent from the first wait `rto` on, or sent once.
+    pub(crate) fn new(now: Duration, rto: Duration, is_once: bool) -> Timer {
+        Timer { first: now, next: now + if is_once { STREAM_WAIT } else { rto }, sent: 1, rto, is_once }
+    }
+
+    // Sends the transaction no more: it waits for its answer as long as a stream's does.
+    pub(crate) fn stop(&mut self) {
+        (self.is_once, self.next) = (true, self.first + STREAM_WAIT);
+    }
+
+    // What is due at `now`: nothing yet, the next request, which it counts, or the transaction's end.
+    pub(crate) fn take(&mut self, now: Duration) -> Due {
+        if now < self.next {
+            return Due::Wait;
+        }
+        if self.is_once || self.sent >= TRANSMISSIONS {
+            return Due::End;
+        }
+        self.sent += 1;
+        self.next = self.first + resend_at(self.rto, self.sent);
+        Due::Resend
     }
 }
 
@@ -119,10 +162,10 @@ pub(crate) struct Message<'a> {
     // The comprehension-required attributes of this message that this code does not know.
     pub(crate) required: Vec<u16>,
     pub(crate) lifetime: Option<u32>,
-    pub(crate) peers: Vec<SocketAddr>,
+    // The first XOR-PEER-ADDRESS: this side asks for one peer a request.
+    pub(crate) peer: Option<SocketAddr>,
     pub(crate) data: Option<&'a [u8]>,
     pub(crate) relayed: Option<SocketAddr>,
-    pub(crate) channel: Option<u16>,
     pub(crate) alternate: Option<SocketAddr>,
     pub(crate) domain: Option<&'a [u8]>,
     pub(crate) algorithms: Option<&'a [u8]>,
@@ -159,10 +202,9 @@ impl<'a> Message<'a> {
             unknown: Vec::new(),
             required: Vec::new(),
             lifetime: None,
-            peers: Vec::new(),
+            peer: None,
             data: None,
             relayed: None,
-            channel: None,
             alternate: None,
             domain: None,
             algorithms: None,
@@ -237,10 +279,11 @@ impl<'a> Message<'a> {
                 self.unknown.extend(kinds.iter().map(|kind| u16::from_be_bytes(*kind)));
             }
             LIFETIME => _ = self.lifetime.get_or_insert(word()?),
-            XOR_PEER_ADDRESS => self.peers.push(read_address(value, xor)?),
+            XOR_PEER_ADDRESS => _ = self.peer.get_or_insert(read_address(value, xor)?),
             DATA => _ = self.data.get_or_insert(value),
             XOR_RELAYED_ADDRESS => _ = self.relayed.get_or_insert(read_address(value, xor)?),
-            CHANNEL_NUMBER => _ = self.channel.get_or_insert(word().map(|word| (word >> 16) as u16)?),
+            // A channel's number is the relay's to read: it is held to its form and passed over.
+            CHANNEL_NUMBER => _ = word()?,
             ALTERNATE_SERVER => _ = self.alternate.get_or_insert(read_address(value, None)?),
             ALTERNATE_DOMAIN => _ = self.domain.get_or_insert(value),
             PASSWORD_ALGORITHMS => _ = self.algorithms.get_or_insert(value),
@@ -486,6 +529,36 @@ mod tests {
     }
 
     #[test]
+    fn timer_schedule() {
+        let mut timer = Timer::new(Duration::ZERO, RTO, false);
+        let (mut resent, mut end) = (Vec::new(), None);
+        while end.is_none() {
+            let at = timer.next;
+            assert_eq!(timer.take(at - Duration::from_millis(1)), Due::Wait, "nothing before it is due");
+            match timer.take(at) {
+                Due::Resend => resent.push(at.as_millis()),
+                due => end = Some((due, at)),
+            }
+        }
+        assert_eq!(resent, [500, 1500, 3500, 7500, 15_500, 31_500], "RFC 8489, 6.2.1: seven requests");
+        assert_eq!(end, Some((Due::End, Duration::from_millis(39_500))), "and its end 39.5 s after the first");
+        let mut once = Timer::new(Duration::ZERO, RTO, true);
+        assert_eq!(
+            (once.next, once.take(STREAM_WAIT)),
+            (STREAM_WAIT, Due::End),
+            "a transaction sent once waits as a stream's does"
+        );
+        let mut stopped = Timer::new(Duration::ZERO, RTO, false);
+        assert_eq!(stopped.take(RTO), Due::Resend);
+        stopped.stop();
+        assert_eq!(
+            (stopped.take(STREAM_WAIT - RTO), stopped.take(STREAM_WAIT)),
+            (Due::Wait, Due::End),
+            "stopped, it is sent no more and waits as a stream's from its first request"
+        );
+    }
+
+    #[test]
     fn type_bits() {
         for method in [BINDING, ALLOCATE, REFRESH, SEND, DATA_METHOD, CREATE_PERMISSION, CHANNEL_BIND, 0x0FFF] {
             for class in [Class::Request, Class::Indication, Class::Success, Class::Error] {
@@ -534,8 +607,9 @@ mod tests {
             (message.realm, message.nonce, message.lifetime),
             (Some(&b"relay"[..]), Some(&b"obMatJos2AAAB"[..]), Some(600))
         );
-        assert_eq!(message.peers, [peer, "198.51.100.4:9".parse().unwrap()], "every peer, in order");
-        assert_eq!((message.data, message.channel), (Some(&b"carried"[..]), Some(0x4002)));
+        assert_eq!(message.peer, Some(peer), "the first peer");
+        let channel = message.find(CHANNEL_NUMBER).and_then(|value| be16(value, 0));
+        assert_eq!((message.data, channel), (Some(&b"carried"[..]), Some(0x4002)));
         assert_eq!(message.relayed, Some("203.0.113.9:50000".parse().unwrap()));
         assert_eq!(message.alternate, Some("192.0.2.80:3478".parse().unwrap()));
         assert_eq!(

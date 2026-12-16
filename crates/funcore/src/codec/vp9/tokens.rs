@@ -119,9 +119,6 @@ impl Tokens<'_> {
     // A token of TWO or more: its nodes after the third by the Pareto table, then a category's extra bits (VP9 9.3).
     fn large(decoder: &mut BoolDecoder<'_>, pivot: u8) -> (i32, u8) {
         let pareto = |node: usize| pareto(pivot, node);
-        let extra = |decoder: &mut BoolDecoder<'_>, probs: &[u8]| {
-            probs.iter().fold(0, |value, &probability| value << 1 | i32::from(decoder.read(probability)))
-        };
         if !decoder.read(pareto(0)) {
             if !decoder.read(pareto(1)) {
                 return (TWO, CACHE_TWO);
@@ -130,20 +127,20 @@ impl Tokens<'_> {
         }
         if !decoder.read(pareto(3)) {
             if decoder.read(pareto(4)) {
-                return (CAT_BASE[1] + extra(decoder, &CAT2_PROBS), CACHE_CAT1_CAT2);
+                return (CAT_BASE[1] + decoder.literal_by(&CAT2_PROBS), CACHE_CAT1_CAT2);
             }
-            return (CAT_BASE[0] + extra(decoder, &CAT1_PROBS), CACHE_CAT1_CAT2);
+            return (CAT_BASE[0] + decoder.literal_by(&CAT1_PROBS), CACHE_CAT1_CAT2);
         }
         let value = if decoder.read(pareto(5)) {
             if decoder.read(pareto(7)) {
-                CAT_BASE[5] + extra(decoder, &CAT6_PROBS)
+                CAT_BASE[5] + decoder.literal_by(&CAT6_PROBS)
             } else {
-                CAT_BASE[4] + extra(decoder, &CAT5_PROBS)
+                CAT_BASE[4] + decoder.literal_by(&CAT5_PROBS)
             }
         } else if decoder.read(pareto(6)) {
-            CAT_BASE[3] + extra(decoder, &CAT4_PROBS)
+            CAT_BASE[3] + decoder.literal_by(&CAT4_PROBS)
         } else {
-            CAT_BASE[2] + extra(decoder, &CAT3_PROBS)
+            CAT_BASE[2] + decoder.literal_by(&CAT3_PROBS)
         };
         (value, CACHE_CAT3_UP)
     }

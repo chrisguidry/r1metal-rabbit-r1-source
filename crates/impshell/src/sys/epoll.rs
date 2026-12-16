@@ -166,7 +166,7 @@ mod tests {
         wake.raise();
         wake.raise();
         assert!(wake.is_raised(), "a look tells it without taking it down");
-        assert_eq!(epoll.wait(None).unwrap(), vec![7]);
+        assert_eq!(epoll.wait(Some(Duration::from_secs(10))).unwrap(), vec![7]);
         let mut tokens = vec![1, 2, 3];
         let start_count = crate::alloc_count::allocations();
         epoll.wait_into(None, &mut tokens).unwrap();

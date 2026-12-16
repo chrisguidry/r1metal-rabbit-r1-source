@@ -318,13 +318,6 @@ pub(super) const PEEK_ASIDE: Gesture = Gesture::new(&[&[
     step(GLANCE_HOLD_MS, 180, Look::REST),
 ]])
 .interruptible();
-pub(super) const GREET: Gesture = Gesture::new(&[&[
-    step(0, 110, GLAD.stretch(-1.0).antennas(-0.6, 0.6)),
-    snap(0, 100, GLAD.stretch(0.6).head(0.0, -0.9).antennas(0.5, -0.5)),
-    fall(40, 100, GLAD.stretch(-0.8).antennas(-0.7, 0.7)),
-    spring(0, 280, GLAD),
-    step(300, 220, Look::REST),
-]]);
 pub(super) const FLASH: Gesture = Gesture::new(&[&[
     snap(0, 60, SHUT.stretch(-0.4).mouth(0.5)),
     step(260, 110, Look::REST.eyes(0.0, 0.7).pupils(0.7)),

@@ -2,10 +2,10 @@ use super::sealing::UNKNOWN;
 use super::{Device, File, Peer, ServiceId};
 use crate::base::proto::Message;
 use crate::base::proto::Writer;
+use crate::base::time::{MILLIS_PER_SECOND, SECONDS_PER_HOUR};
 use crate::signal::address::GROUP_ID_BYTES;
 use crate::signal::content::{self, ACCEPT, BLOCK, BLOCK_AND_DELETE, BLOCK_AND_SPAM, DELETE};
 use crate::signal::conversation::Entry;
-use crate::signal::storage::ListState;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
@@ -15,15 +15,7 @@ const NOTE_TO_SELF: &str = "Note to Self";
 pub(crate) const UNNAMED: &str = "Unknown";
 const MENTION: char = '@';
 // How long a contact found not to be on Signal counts as off it (Signal-Desktop's `isConversationUnregistered`, `SIX_HOURS`).
-pub(super) const UNREGISTERED_AGE: u64 = 6 * 60 * 60 * 1000;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub(crate) struct ListStatus {
-    pub(crate) pinned: Option<usize>,
-    pub(crate) is_archived: bool,
-    pub(crate) is_marked: bool,
-    pub(crate) is_muted: bool,
-}
+pub(super) const UNREGISTERED_AGE: u64 = 6 * SECONDS_PER_HOUR * MILLIS_PER_SECOND;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(in crate::signal) struct Contact {
@@ -226,60 +218,6 @@ impl Device {
 
     pub(crate) fn resolved_entries<'a>(&self, entries: impl IntoIterator<Item = &'a Entry>) -> Vec<Entry> {
         entries.into_iter().map(|entry| self.resolve_mentions(entry)).collect()
-    }
-
-    // Whether a muted conversation tells mentions, replies and calls: its own word, else the account's (`getNotifyWhileMuted`).
-    fn notify_while_muted(&self, peer: &Peer) -> (bool, bool, bool) {
-        let own = self.conversations.get(peer).map_or((None, None, None), |conversation| conversation.notify);
-        let account = self.account.listing.notify;
-        (own.0.unwrap_or(account.0), own.1.unwrap_or(account.1), own.2.unwrap_or(account.2))
-    }
-
-    fn is_muted(&self, peer: &Peer, now: u64) -> bool {
-        self.conversations.get(peer).is_some_and(|conversation| conversation.is_muted(now))
-    }
-
-    pub(super) fn is_noticed(&self, peer: &Peer, text: &content::Text, now: u64) -> bool {
-        let own = self.account.aci();
-        if !self.is_muted(peer, now) {
-            return true;
-        }
-        let (mentions, replies, _) = self.notify_while_muted(peer);
-        let is_mention = text.mentions.iter().any(|mention| mention.aci == own);
-        let is_reply = text.quote.as_ref().is_some_and(|quote| quote.author == own);
-        (is_mention && mentions) || (is_reply && replies)
-    }
-
-    // A call of a muted conversation that does not tell calls tells itself not (`handleIncomingCall`, `handleGroupCallRingUpdate`).
-    pub(super) fn is_call_muted(&self, peer: &Peer, now: u64) -> bool {
-        self.is_muted(peer, now) && !self.notify_while_muted(peer).2
-    }
-
-    pub(crate) fn list_status(&self, peer: &Peer, now: u64) -> ListStatus {
-        let conversation = self.conversations.get(peer);
-        ListStatus {
-            pinned: self.account.listing.pinned.iter().position(|pinned| pinned == peer),
-            is_archived: conversation.is_some_and(|conversation| conversation.archived.is_set),
-            is_marked: conversation.is_some_and(|conversation| conversation.marked_unread.is_set),
-            is_muted: conversation.is_some_and(|conversation| conversation.is_muted(now)),
-        }
-    }
-
-    pub(super) fn apply_list_state(&mut self, peer: Peer, state: ListState) {
-        let held = self.conversations.get(&peer);
-        let held =
-            held.map(|conversation| (conversation.archived, conversation.marked_unread, conversation.muted_until));
-        if held.is_none() && state == ListState::default() {
-            return;
-        }
-        let (mut archived, mut marked_unread, _) = held.unwrap_or_default();
-        archived.apply_record(state.archived);
-        marked_unread.apply_record(state.marked_unread);
-        let listed = (archived, marked_unread, state.muted_until);
-        if held != Some(listed) {
-            let conversation = self.conversation_mut(peer);
-            (conversation.archived, conversation.marked_unread, conversation.muted_until) = listed;
-        }
     }
 
     pub(super) fn take_profile_key(&mut self, service: ServiceId, key: [u8; 32]) {

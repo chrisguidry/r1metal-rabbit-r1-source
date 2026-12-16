@@ -4,8 +4,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # r1-impshell builds only on Linux: on macOS the gates run in the Lima VM that setupcodebase.sh makes.
+VM=r1metal
 if [[ $(uname -s) == Darwin ]]; then
-    exec limactl shell --start --workdir "$(pwd -P)" r1metal scripts/gates.sh
+    exec limactl shell --start --workdir "$(pwd -P)" "$VM" scripts/vmdisk.sh scripts/gates.sh
 fi
 
 failed=()

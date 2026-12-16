@@ -9,16 +9,16 @@ use crate::sys::{self, PAGE};
 use r1_funcore::base::crew::Part;
 use r1_funcore::base::pixel::PixelFormat;
 use r1_funcore::base::planes::{self, Shrink, part_lines, to_planes};
-use r1_funcore::codec::jpeg::{UNIT_PIXELS, oriented, picture_bytes};
-use r1_funcore::domain::camera::{self, Developed, Development, Job, Outcome, Review, Shot, Sight, Taken, Work};
-use r1_funcore::domain::gallery::stills;
+use r1_funcore::codec::jpeg::{UNIT_PIXELS, oriented};
+use r1_funcore::domain::camera::{self, Development, Job, Outcome, Photo, Print, Review, Shot, Sight, Work};
 use r1_funcore::domain::magic::{self, Order, Variant};
 use r1_funcore::gfx::{bands, to_fit};
-use r1_funcore::hw::camera::burst::{Burst, Merged, NO_BURST, Stage};
+use r1_funcore::hw::camera::burst::{Merge, NO_BURST};
 use r1_funcore::hw::camera::develop::{self, Developer, MODE, NO_DEVELOPER};
 use r1_funcore::hw::camera::exposure::Still;
 use r1_funcore::hw::camera::raw::Square;
 use r1_funcore::hw::camera::sharpen::Sharpener;
+use r1_funcore::hw::jpeg::picture_bytes;
 use r1_funcore::hw::{CORES, PARTS};
 use r1_funcore::openai::models::image;
 use r1_funcore::storage::{PICTURE_EXTENSION, PICTURES};
@@ -79,16 +79,28 @@ fn shrink_planes(
     }));
 }
 
-fn shrink<'r>(crew: &Crew, buffers: &'r mut PhotoBuffers) -> io::Result<&'r [u8]> {
+// Encodes once no recording holds the codec block: the kernel has an encode wait behind one, and refuses it where the recording is a long one.
+fn encode<'t>(
+    shared: &Shared,
+    encoder: &mut Jpeg,
+    source: &Buffer,
+    side: usize,
+    target: &'t Buffer,
+) -> io::Result<&'t [u8]> {
+    shared.board.wait(|state| state.may_encode().then_some(()));
+    encoder.encode(source, side, target)
+}
+
+fn shrink<'r>(shared: &Shared, crew: &Crew, buffers: &'r mut PhotoBuffers) -> io::Result<&'r [u8]> {
     let (side, small) = (develop::SIDE, image::SIDE);
     let (pixels, small_pixels) = (side * side, small * small);
     let photo = buffers.planes.bytes(0..picture_bytes(pixels)).split_at(pixels);
     let small_planes = buffers.small_planes.bytes_mut(0..picture_bytes(small_pixels)).split_at_mut(small_pixels);
     shrink_planes(crew, photo, side, small, small_planes);
-    buffers.encoder.encode(&buffers.small_planes, small, &buffers.file)
+    encode(shared, &mut buffers.encoder, &buffers.small_planes, small, &buffers.file)
 }
 
-fn develop(crew: &Crew, buffers: &mut PhotoBuffers, merged: &Merged, developer: &Developer) {
+fn develop(crew: &Crew, buffers: &mut PhotoBuffers, merged: &Merge, developer: &Developer) {
     let side = develop::SIDE;
     let pixels = side * side;
     let (luma, chroma) = buffers.planes.bytes_mut(0..picture_bytes(pixels)).split_at_mut(pixels);
@@ -138,18 +150,14 @@ fn develop_burst(
     crew: &Crew,
     buffers: &mut Option<PhotoBuffers>,
     (frames, still, turn): (&Frames, &Still, r1_funcore::base::sampling::Turn),
-    (photo, clicked_ns): (Option<&Taken>, u64),
+    (photo, clicked_ns): (Option<&Photo>, u64),
 ) -> io::Result<()> {
     let since = || Duration::from_nanos(sys::monotonic_ns().saturating_sub(clicked_ns));
     let begun = since();
     shared.set_development(Development::Merging);
     let frame = MODE.frame();
-    let mut burst = Burst::new(frames.frames(still.frames)?, frame).ok_or_else(|| io::Error::other(NO_BURST))?;
-    for stage in Stage::ALL {
-        let mut parts = burst.parts(stage, PARTS);
-        crew.for_each(&mut parts, |_, part| part.run());
-    }
-    let merged = burst.into_merged();
+    let merged = Merge::new(&frames.frames(still.frames)?, frame, |parts| crew.work(parts))
+        .ok_or_else(|| io::Error::other(NO_BURST))?;
     let merged_at = since();
     shared.set_development(Development::Finishing);
     let lens = Some((MODE.lens(), Square::middle_of(frame)));
@@ -160,14 +168,14 @@ fn develop_burst(
     let developed_at = since();
     sharpen(crew, buffers);
     let sharpened_at = since();
-    let file = buffers.encoder.encode(&buffers.planes, develop::SIDE, &buffers.file)?;
+    let file = encode(shared, &mut buffers.encoder, &buffers.planes, develop::SIDE, &buffers.file)?;
     let (length, encoded_at) = (file.len(), since());
     let times = [begun, merged_at, developed_at, sharpened_at, encoded_at];
-    let developed = |name| Developed { name, length, reference: merged.reference(), noise: merged.noise(), times };
-    let Some(Taken { name: photo, sight }) = photo else {
-        let small = shrink(crew, buffers)?;
+    let print = |name| Print { name, length, reference: merged.reference(), noise: merged.noise(), times };
+    let Some(Photo { name: photo, sight }) = photo else {
+        let small = shrink(shared, crew, buffers)?;
         shared.hand_shot(Shot { jpeg: small.to_vec() });
-        log!("{}", developed(camera::LOOK).to_log_line(camera::LOOKED_TEXT));
+        log!("{}", print(camera::LOOK).to_log_line(camera::LOOKED_TEXT));
         return Ok(());
     };
     let name = shared.data.save(PICTURES, &magic::to_stem(photo, Variant::Original), PICTURE_EXTENSION, file)?;
@@ -175,12 +183,13 @@ fn develop_burst(
     shared.set_review(Review { photo: photo.clone(), picture, width });
     let saved_at = since();
     // The photo is safe; what the pixel cam needs of it comes after, kept so that it outlives a power off, and a failure there loses no photo.
-    let result = shrink(crew, buffers).and_then(|small| hand_over(shared, photo, small, Order::Add(photo.into())));
+    let result =
+        shrink(shared, crew, buffers).and_then(|small| hand_over(shared, photo, small, Order::Add(photo.into())));
     let handover = match result {
         Ok(bytes) => camera::to_handed_text(bytes, since() - saved_at),
         Err(e) => camera::to_unhanded_text(e),
     };
-    log!("{}", developed(&name).to_log_line(&camera::to_saved_text(saved_at - encoded_at, &handover)));
+    log!("{}", print(&name).to_log_line(&camera::to_saved_text(saved_at - encoded_at, &handover)));
     Ok(())
 }
 
@@ -191,7 +200,7 @@ fn decode(
     file: &str,
     to_size: impl FnOnce((usize, usize)) -> (usize, usize),
     format: PixelFormat,
-) -> io::Result<stills::Still> {
+) -> io::Result<still::Still> {
     let bytes = shared.data.read(PICTURES, file)?.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
     still::decode(&bytes, to_size, format, Some(crew), &mut Default::default()).map_err(|e| sys::invalid(e.to_string()))
 }
@@ -217,7 +226,7 @@ fn copy(shared: &Shared, crew: &Crew, buffers: &mut Option<PhotoBuffers>, photo:
     let pixels = side * side;
     let (luma, chroma) = buffers.small_planes.bytes_mut(0..picture_bytes(pixels)).split_at_mut(pixels);
     to_planes(&still.picture.words, side, luma, chroma);
-    let small = buffers.encoder.encode(&buffers.small_planes, side, &buffers.file)?;
+    let small = encode(shared, &mut buffers.encoder, &buffers.small_planes, side, &buffers.file)?;
     hand_over(shared, photo, small, Order::Redraw(photo.into()))
 }
 

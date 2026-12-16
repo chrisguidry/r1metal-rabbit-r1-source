@@ -17,16 +17,6 @@ const PARAGRAPH_CHARS: usize = 600;
 const SENTENCE_ENDS: [char; 3] = ['.', '?', '!'];
 // What a summary is called over its text: on its document's bar, and where the interface names it.
 pub(crate) const SUMMARY: &str = "SUMMARY";
-const NOTE_TASK: &str = include_str!("../../../assets/notes/summary.txt");
-const TALK_TASK: &str = include_str!("../../../assets/notes/talk.txt");
-
-/// The model's instructions for an entry's summary.
-pub const fn summary_task(kind: SummaryKind) -> &'static str {
-    match kind {
-        SummaryKind::Note => NOTE_TASK,
-        SummaryKind::Talk => TALK_TASK,
-    }
-}
 
 // What a rundown is called over its text, by its name: on its document's bar, and where the interface names it.
 pub(crate) fn to_rundown_bar(name: &str) -> String {
@@ -213,7 +203,7 @@ mod tests {
         let file = to_remarks_file(STEM, 95, &turns);
         assert_eq!(
             file,
-            "# Conversation of 12 October 2026, 19:03\n\nA conversation of 1:35 as OpenAI's `gpt-live-1` heard and translated it: each remark as it was spoken, and under it as the translator said it to the other.\n\n---\n\n- **Translator:** Hello, I am the translator.\n- Wo ist der Bahnhof?\n  - Where is the station?\n- Over there.\n"
+            "# Conversation of 12 October 2026, 19:03\n\nA conversation of 1:35 as OpenAI's `gpt-live-1.1` heard and translated it: each remark as it was spoken, and under it as the translator said it to the other.\n\n---\n\n- **Translator:** Hello, I am the translator.\n- Wo ist der Bahnhof?\n  - Where is the station?\n- Over there.\n"
         );
         let summary = to_summary_file(
             TALK,
@@ -226,12 +216,6 @@ mod tests {
             ),
             "the model that wrote it"
         );
-    }
-
-    #[test]
-    fn summary_tasks() {
-        assert!(summary_task(SummaryKind::Note).contains("concise summary"));
-        assert!(summary_task(SummaryKind::Talk).contains("once in each of the two languages"));
     }
 
     #[test]

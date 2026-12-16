@@ -1,4 +1,4 @@
-use super::Shared;
+use super::{Shared, convert};
 use crate::crew::Crew;
 use r1_funcore::base::planes::{self, part_lines};
 use r1_funcore::domain::camera::CallPicture;
@@ -33,17 +33,9 @@ impl Sender {
         (quarters, is_rear): (u8, bool),
     ) {
         let size = self.planes.size();
-        {
-            let planes = &self.planes;
-            let cut = planes::parts_apart(&mut self.picture.planes, size, part_lines(size.1, PARTS));
-            let mut pieces = cut.zip(&mut self.scratch);
-            let mut parts: [_; PARTS] = std::array::from_fn(|_| pieces.next());
-            crew.for_each(&mut parts, |_, piece| {
-                if let Some(((lines, luma, [blue, red]), scratch)) = piece {
-                    planes.convert(raw, lines.clone(), luma, Chroma::Apart([blue, red]), scratch);
-                }
-            });
-        }
+        let cut = planes::parts_apart(&mut self.picture.planes, size, part_lines(size.1, PARTS));
+        let parts = cut.map(|(lines, luma, chroma)| (lines, luma, Chroma::Apart(chroma)));
+        convert(crew, (&self.planes, &mut self.scratch), raw, parts);
         (self.picture.at_ns, self.picture.quarters, self.picture.is_rear) = (at_ns, quarters, is_rear);
         shared.board.lock().put_call_picture(&mut self.picture);
         shared.board.raise();

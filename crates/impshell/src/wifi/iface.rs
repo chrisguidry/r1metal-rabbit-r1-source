@@ -14,15 +14,6 @@ fn packet_address(interface: u32, protocol: u16, target: [u8; 6]) -> libc::socka
     address
 }
 
-pub(super) fn packet_socket(interface: u32, protocol: u16) -> io::Result<OwnedFd> {
-    let socket = sys::socket(libc::AF_PACKET, libc::SOCK_DGRAM | libc::SOCK_NONBLOCK, i32::from(protocol.to_be()))?;
-    let address = packet_address(interface, protocol, [0; 6]);
-    sys::check(unsafe {
-        libc::bind(socket.as_raw_fd(), (&raw const address).cast(), size_of::<libc::sockaddr_ll>() as libc::socklen_t)
-    })?;
-    Ok(socket)
-}
-
 pub(super) fn send_packet(
     socket: &OwnedFd,
     interface: u32,

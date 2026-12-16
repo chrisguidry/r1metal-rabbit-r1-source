@@ -1,6 +1,10 @@
 //! The TCP segments to and from a port as a packet socket hands them over, as a log line that tells a middlebox from the server.
 
-use super::{DESTINATION, ID_AT, LENGTH_AT, SOURCE, TCP, TTL_AT, VERSION_SHIFT, parse_ipv4_head};
+use super::{
+    DESTINATION, HOPS_AT, ID_AT, IPV6, IPV6_FROM, IPV6_HEAD, IPV6_TO, LENGTH_AT, NEXT_AT, PAYLOAD_AT, SOURCE,
+    SOURCE_PORT_AT, TARGET_PORT_AT, TCP, TCP_FLAGS_AT, TCP_HEAD, TCP_WINDOW_AT, TCP_WORDS_AT, TTL_AT, VERSION_SHIFT,
+    parse_ipv4_head,
+};
 use crate::base::bytes::be16;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -12,19 +16,6 @@ use core::ops::Range;
 pub const HEADER_BYTES: usize = 80;
 /// The bytes the watch's socket holds of what it is handed while a query runs, as the kernel takes the size of a receive buffer.
 pub const BUFFER_BYTES: i32 = 1 << 22;
-const IPV6: u8 = 6;
-const IPV6_HEAD: usize = 40;
-const PAYLOAD_AT: usize = 4;
-const NEXT_AT: usize = 6;
-const HOPS_AT: usize = 7;
-const IPV6_FROM: Range<usize> = 8..24;
-const IPV6_TO: Range<usize> = 24..40;
-const SOURCE_AT: usize = 0;
-const DESTINATION_AT: usize = 2;
-const WORDS_AT: usize = 12;
-const FLAGS_AT: usize = 13;
-const WINDOW_AT: usize = 14;
-const TCP_HEAD: usize = 20;
 const FLAGS: [(u8, char); 8] =
     [(0x01, 'F'), (0x02, 'S'), (0x04, 'R'), (0x08, 'P'), (0x10, '.'), (0x20, 'U'), (0x40, 'E'), (0x80, 'W')];
 
@@ -53,17 +44,17 @@ fn parse_segment(packet: &[u8], port: u16) -> Option<Segment> {
         (head, ipv4(SOURCE), ipv4(DESTINATION), packet[TTL_AT], Some(be16(packet, ID_AT)?), length)
     };
     let tcp = packet.get(head..head + TCP_HEAD)?;
-    let is_incoming = be16(tcp, SOURCE_AT)? == port;
-    (is_incoming || be16(tcp, DESTINATION_AT)? == port).then_some(())?;
-    let words = usize::from(tcp[WORDS_AT] >> 4) * 4;
+    let is_incoming = be16(tcp, SOURCE_PORT_AT)? == port;
+    (is_incoming || be16(tcp, TARGET_PORT_AT)? == port).then_some(())?;
+    let words = usize::from(tcp[TCP_WORDS_AT] >> 4) * 4;
     Some(Segment {
         peer: if is_incoming { from } else { to },
         is_incoming,
-        flags: tcp[FLAGS_AT],
+        flags: tcp[TCP_FLAGS_AT],
         payload_bytes: length.saturating_sub(head + words),
         hops,
         id,
-        window: be16(tcp, WINDOW_AT)?,
+        window: be16(tcp, TCP_WINDOW_AT)?,
     })
 }
 
@@ -122,10 +113,10 @@ mod tests {
 
     fn tcp(from: u16, to: u16, flags: u8, window: u16) -> Vec<u8> {
         let mut head = vec![0u8; TCP_HEAD];
-        head[SOURCE_AT..SOURCE_AT + 2].copy_from_slice(&from.to_be_bytes());
-        head[DESTINATION_AT..DESTINATION_AT + 2].copy_from_slice(&to.to_be_bytes());
-        (head[WORDS_AT], head[FLAGS_AT]) = (5 << 4, flags);
-        head[WINDOW_AT..WINDOW_AT + 2].copy_from_slice(&window.to_be_bytes());
+        head[SOURCE_PORT_AT..SOURCE_PORT_AT + 2].copy_from_slice(&from.to_be_bytes());
+        head[TARGET_PORT_AT..TARGET_PORT_AT + 2].copy_from_slice(&to.to_be_bytes());
+        (head[TCP_WORDS_AT], head[TCP_FLAGS_AT]) = (5 << 4, flags);
+        head[TCP_WINDOW_AT..TCP_WINDOW_AT + 2].copy_from_slice(&window.to_be_bytes());
         head
     }
 

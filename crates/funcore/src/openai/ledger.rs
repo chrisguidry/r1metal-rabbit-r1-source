@@ -1,7 +1,6 @@
 //! The ledger of what OpenAI's services were paid, and its file: a line a month, the newest first, each kind apart, and a month's total where its kinds are forgotten.
 
-use super::image::Usage;
-use super::tokens;
+use super::tokens::{Picture, Usage};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -14,10 +13,10 @@ pub enum SummaryKind {
     Talk,
 }
 
-/// The ledger's file, in `key::DIRECTORY`.
+/// The ledger's file, in `storage::OPENAI`.
 pub const FILE: &str = "ledger";
 const MONTHS: core::ops::RangeInclusive<u8> = 1..=12;
-pub(crate) const KINDS: usize = 18;
+pub(crate) const KINDS: usize = 19;
 const FIELDS: usize = 2 * KINDS + 5;
 const REQUIRED_FIELDS: usize = 5;
 const OLD_FORM_WORDS: [usize; 4] = [6, 8, 17, 22];
@@ -59,6 +58,8 @@ pub enum Kind {
     WebReading,
     // A request to the bell the language model read; one said adds its writing down and counts none.
     Bell,
+    // A picture the image model drew for the conversation.
+    Drawing,
 }
 
 /// The kinds Signal is paid for, which the ledger forgets once the phone unlinks the R1.
@@ -116,6 +117,7 @@ impl Kind {
         Kind::Web,
         Kind::WebReading,
         Kind::Bell,
+        Kind::Drawing,
     ];
 }
 
@@ -137,7 +139,7 @@ pub(crate) struct Month {
     year: u32,
     month: u8,
     pub(crate) paid: [Paid; KINDS],
-    usage: Usage,
+    usage: Picture,
     pub(crate) seconds: u64,
     pub(crate) micros: u64,
 }
@@ -180,7 +182,7 @@ impl Ledger {
             }
             (entry.micros, entry.seconds) =
                 (entry.micros.saturating_add(micros), entry.seconds.saturating_add(seconds));
-            entry.usage += Usage { text, image, out };
+            entry.usage += Picture { text, image, out };
         }
         ledger
     }
@@ -220,19 +222,10 @@ impl Ledger {
         line.micros = line.micros.saturating_add(micros);
     }
 
-    /// Adds a picture drawn in that month.
-    pub fn add_picture(&mut self, year: u32, month: u8, usage: Usage) {
+    // Adds a photo redrawn in that month, with its tokens.
+    pub(super) fn add_picture(&mut self, year: u32, month: u8, usage: Picture) {
         self.add(year, month, Entry::one(Kind::Picture), usage.micros());
         self.month_mut(year, month).usage += usage;
-    }
-
-    /// Adds a picture paid for and not sent, as far as the service counted it; true if it was added.
-    pub fn add_failed_picture(&mut self, year: u32, month: u8, usage: Usage) -> bool {
-        let is_counted = usage.is_counted();
-        if is_counted {
-            self.add_picture(year, month, usage);
-        }
-        is_counted
     }
 
     // Adds failed work of the language model as `entry` tells, as far as the service counted it, with what its web searches cost; true if it was added.
@@ -241,7 +234,7 @@ impl Ledger {
         year: u32,
         month: u8,
         entry: Entry,
-        (usage, search_micros): (tokens::Usage, u64),
+        (usage, search_micros): (Usage, u64),
     ) -> bool {
         let is_counted = usage.is_counted() || search_micros > 0;
         if is_counted {
@@ -301,7 +294,7 @@ impl Ledger {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::openai::image::MEDIUM;
+    use crate::openai::tokens::tests::PICTURE;
 
     fn untyped_micros(month: &Month) -> u64 {
         month.micros.saturating_sub(month.paid.iter().fold(0, |all: u64, paid| all.saturating_add(paid.micros)))
@@ -311,10 +304,10 @@ mod tests {
     fn months_and_kinds() {
         let mut ledger = Ledger::default();
         assert_eq!(ledger.to_text(), String::new());
-        ledger.add_picture(2026, 10, MEDIUM);
-        ledger.add_picture(2026, 9, MEDIUM);
-        ledger.add_picture(2026, 10, MEDIUM);
-        ledger.add_picture(2027, 1, Usage { text: 400, image: 1024, out: 1756 });
+        ledger.add_picture(2026, 10, PICTURE);
+        ledger.add_picture(2026, 9, PICTURE);
+        ledger.add_picture(2026, 10, PICTURE);
+        ledger.add_picture(2027, 1, Picture { text: 400, image: 1024, out: 1756 });
         ledger.add_sound(2026, 10, 120, 9_000);
         ledger.add_sound(2026, 10, 67, 5_025);
         ledger.add_note(2026, 10);
@@ -339,12 +332,13 @@ mod tests {
         ledger.add_reading(2026, 10, Kind::WebReading, 900);
         ledger.add(2026, 10, Entry::one(Kind::Bell), 300);
         ledger.add(2026, 10, Entry::work(Kind::Bell), 50);
+        ledger.add(2026, 10, Entry::one(Kind::Drawing), 13_470);
         ledger.add_sound(2026, 11, 60, 4_500);
-        let zeros = " 0".repeat(18);
+        let zeros = " 0".repeat(20);
         assert_eq!(
             ledger.to_text(),
             format!(
-                "2027-01 1 400 1024 1756 62872 0 0 62872 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0{zeros}\n2026-11 0 0 0 0 4500 0 60 0 4500 0 0 0 0 0 0 0 0 0 0 0 0 0 0{zeros}\n2026-10 2 852 2048 878 245751 1 187 46984 14025 1 1200 2 31992 1 85000 1 6300 3 3000 5 50000 1 450 1 900 1 700 1 500 1 300 1 2000 1 400 1 750 1 900 1 350\n2026-09 1 426 1024 439 23492 0 0 23492 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0{zeros}\n"
+                "2027-01 1 400 1024 1756 62872 0 0 62872 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0{zeros}\n2026-11 0 0 0 0 4500 0 60 0 4500 0 0 0 0 0 0 0 0 0 0 0 0 0 0{zeros}\n2026-10 2 852 2048 878 259221 1 187 46984 14025 1 1200 2 31992 1 85000 1 6300 3 3000 5 50000 1 450 1 900 1 700 1 500 1 300 1 2000 1 400 1 750 1 900 1 350 1 13470\n2026-09 1 426 1024 439 23492 0 0 23492 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0{zeros}\n"
             ),
             "the pictures' tokens and seconds, and behind them what each kind cost and how many there were of those that are counted by the line's end: a note of two pieces is one note with the seconds and the cost of both, sound written down for no note is seconds and cost alone, and a part of a turn, a request for the rundowns or one said to the browser or to the bell adds its cost and counts nothing"
         );
@@ -370,13 +364,14 @@ mod tests {
                 Paid { count: 1, micros: 400 },
                 Paid { count: 1, micros: 750 },
                 Paid { count: 1, micros: 900 },
-                Paid { count: 1, micros: 350 }
+                Paid { count: 1, micros: 350 },
+                Paid { count: 1, micros: 13_470 }
             ],
-            "each of the eighteen kinds has its own count and its own cost"
+            "each of the nineteen kinds has its own count and its own cost"
         );
         assert_eq!(
             (october.seconds, untyped_micros(&october), october.micros),
-            (187, 0, 245_751),
+            (187, 0, 259_221),
             "and the kinds add up to the month's cost"
         );
         assert_eq!(
@@ -397,15 +392,15 @@ mod tests {
             (Entry::one(Kind::Auto), Kind::Auto),
         ];
         for (entry, _) in entries {
-            assert!(!ledger.add_failed_work(2026, 10, entry, (tokens::Usage::default(), 0)));
+            assert!(!ledger.add_failed_work(2026, 10, entry, (Usage::default(), 0)));
         }
-        assert!(!ledger.add_failed_picture(2026, 10, Usage::default()) && !ledger.add_session(2026, 10, 0));
+        assert!(!ledger.add_session(2026, 10, 0));
         assert_eq!(ledger, Ledger::default(), "nothing counted, nothing booked");
-        let usage = tokens::Usage { input: 1000, output: 100, ..tokens::Usage::default() };
+        let usage = Usage { input: 1000, output: 100, ..Usage::default() };
         for (entry, _) in entries {
             assert!(ledger.add_failed_work(2026, 10, entry, (usage, 0)));
         }
-        assert!(ledger.add_failed_picture(2026, 10, MEDIUM) && ledger.add_session(2026, 10, 85_000));
+        assert!(ledger.add_session(2026, 10, 85_000));
         let october = ledger.months[0];
         let paid = Paid { count: 1, micros: 150 };
         assert_eq!(
@@ -413,12 +408,9 @@ mod tests {
             [paid, paid, paid, Paid { count: 0, micros: 150 }, paid],
             "work that came to nothing is booked as its kind is, at what the service counted"
         );
-        assert_eq!(
-            (october.paid[Kind::Picture as usize], october.paid[Kind::Session as usize]),
-            (Paid { count: 1, micros: MEDIUM.micros() }, Paid { count: 1, micros: 85_000 })
-        );
+        assert_eq!(october.paid[Kind::Session as usize], Paid { count: 1, micros: 85_000 });
         assert!(ledger.add_failed_work(2026, 10, Entry::one(Kind::Web), (usage, 20_000)));
-        assert!(ledger.add_failed_work(2026, 10, Entry::one(Kind::Web), (tokens::Usage::default(), 10_000)));
+        assert!(ledger.add_failed_work(2026, 10, Entry::one(Kind::Web), (Usage::default(), 10_000)));
         assert_eq!(
             ledger.months[0].paid[Kind::Web as usize],
             Paid { count: 2, micros: 30_150 },
@@ -548,7 +540,7 @@ mod tests {
     fn saturating_sums() {
         let maximum = format!("2026-10{}\n", " 18446744073709551615".repeat(FIELDS));
         let mut full = Ledger::parse(&[maximum, format!("2026-10{}\n", " 1".repeat(FIELDS))].concat());
-        full.add_picture(2026, 10, Usage { text: 1, image: 1, out: 1 });
+        full.add_picture(2026, 10, Picture { text: 1, image: 1, out: 1 });
         full.add_sound(2026, 10, 1, 1);
         let october = full.months[0];
         let [pictures, ..] = october.paid;

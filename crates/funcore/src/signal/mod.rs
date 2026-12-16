@@ -6,16 +6,18 @@ pub mod attachment;
 pub mod call;
 pub mod command;
 pub mod connection;
-pub(crate) mod content;
+mod content;
 pub mod conversation;
 pub mod curve;
 pub mod device;
 mod errand;
 pub mod group;
+pub mod hosts;
 pub mod kem;
 mod keys;
 pub mod link;
 mod message;
+pub(crate) mod placeholder;
 mod sealed;
 mod sender_keys;
 pub mod service;
@@ -109,7 +111,10 @@ pub(crate) mod tests {
     use core::cell::RefCell;
 
     #[derive(Default)]
-    pub(crate) struct Standin(RefCell<Vec<Vec<u8>>>);
+    pub(crate) struct Standin {
+        draws: RefCell<Vec<Vec<u8>>>,
+        is_refusing: bool,
+    }
 
     fn xor_stream(key: &[&[u8]], data: &[u8]) -> Vec<u8> {
         let mut mask = vec![0u8; data.len()];
@@ -120,6 +125,11 @@ pub(crate) mod tests {
     impl Standin {
         pub(super) fn seal(key: &[u8; 32], plain: &[u8]) -> Vec<u8> {
             [&key[..16], plain].concat()
+        }
+
+        // A library that gives no random bytes, as one that fails refuses them.
+        pub(super) fn refusing() -> Standin {
+            Standin { is_refusing: true, ..Standin::default() }
         }
     }
 
@@ -132,7 +142,10 @@ pub(crate) mod tests {
             true
         }
         fn random(&self, out: &mut [u8]) -> bool {
-            let mut draws = self.0.borrow_mut();
+            if self.is_refusing {
+                return false;
+            }
+            let mut draws = self.draws.borrow_mut();
             keccak::shake256(&[&draws.len().to_le_bytes()], out);
             draws.push(out.to_vec());
             true
@@ -191,7 +204,7 @@ pub(crate) mod tests {
                 return Some(keccak::sha3_256(&[&keccak::sha3_256(&[private])]));
             }
             let header = kem::header_of(&private[kem::T_BYTES..2 * kem::T_BYTES + kem::SEED_BYTES]);
-            self.0.borrow().iter().rev().find_map(|message| {
+            self.draws.borrow().iter().rev().find_map(|message| {
                 let (first, secret, half) = kem::encapsulate_first(&header, message.as_slice().try_into().ok()?);
                 let second = kem::encapsulate_second(&half, kem::t_of(private))?;
                 ([first, second].concat() == ciphertext).then_some(secret)
@@ -301,12 +314,13 @@ pub(crate) mod tests {
         use super::curve::Pair;
         use super::device::{Device, Order};
         use super::errand::Errand;
-        use super::group::{Context, Group, GroupFetch, GroupUpdate};
+        use super::group::{self, Context, Group};
+        use super::hosts::Request;
         use super::keys::{KyberKey, Ring};
         use super::link::Provision;
         use super::message::{encode_key, encode_kyber};
         use super::sender_keys::{self, Distribution};
-        use super::service::{self, Frame, Request};
+        use super::service::{self, Frame};
         use super::session::{Bundle, ChainKey, Record, State};
         use super::storage::Manifest;
         use alloc::borrow::Cow;
@@ -334,16 +348,16 @@ pub(crate) mod tests {
         let distribution =
             sender_keys::tests::distribution([6; 16], 1, &ChainKey { key: [5; 32], index: 0 }, &identity);
         let mut group = Group::new([8; 32]);
-        group.apply(GroupUpdate::State(super::group::State {
+        group.apply(group::Update::State(group::State {
             revision: 3,
             title: Some("Climbing".into()),
             members: vec![ServiceId::Aci([4; 16])],
-            ..super::group::State::default()
+            ..group::State::default()
         }));
         let context =
             Context::read(&crate::base::proto::Message::parse(&Context::write(&[8; 32], 2).finish()).unwrap());
-        let credential = super::group::tests::credential(&crypto);
-        let fetch = || GroupFetch::new(credential.clone(), vec![(address::Peer::Group([8; 32]), [8; 32])]);
+        let credential = group::tests::credential(&crypto);
+        let fetch = || group::Fetch::new(credential.clone(), vec![(address::Peer::Group([8; 32]), [8; 32])]);
         let actual = [
             format!("{device:?}"),
             format!("{account:?}"),
@@ -421,6 +435,7 @@ pub(crate) mod tests {
                 )
             ),
             format!("{:?}", device.membership(&crypto, &climbing, "token".into()).unwrap()),
+            format!("{:?}", super::content::DecryptionError { ratchet: Some([5; 32]), timestamp: 7, device: 2 }),
             format!(
                 "{:?}",
                 super::device::Event::Called(alloc::boxed::Box::new(super::device::Incoming {
@@ -465,6 +480,7 @@ pub(crate) mod tests {
                 "Relays(1)",
                 "Token { given: true, .. }",
                 "Membership { members: 1, .. }",
+                "DecryptionError { timestamp: 7, device: 2, .. }",
                 "Called(Incoming { signals: 1, age: 9, accepted: true, .. })",
             ]
         );
@@ -474,10 +490,10 @@ pub(crate) mod tests {
     fn debug_without_words() {
         use super::address::{Address, Peer, ServiceId};
         use super::call::{Kind, Signal};
-        use super::command::{Command, Outbound, Outgoing, Target};
+        use super::command::{Command, Course, Note, Outbound, Outgoing, Target};
         use super::content::{Content, Text};
         use super::conversation::tests::entry;
-        use super::device::{Access, Course, DropReason, Event, File, Note};
+        use super::device::{Access, DropReason, Event, File};
         use super::errand::{self, Outcome};
         use super::service;
         use super::session::Error;

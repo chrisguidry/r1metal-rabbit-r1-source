@@ -19,7 +19,7 @@ pub use time::{
 };
 
 use crate::log;
-use r1_funcore::base::text::{parse_kernel_number, to_kernel_text, to_no_number_text};
+use r1_funcore::base::text::{parse_trimmed, to_kernel_text, to_no_number_text};
 use r1_funcore::domain::device::Sources;
 use r1_funcore::domain::flash::{self, Flash};
 use r1_funcore::hw::power::Power;
@@ -28,7 +28,8 @@ use std::cell::UnsafeCell;
 use std::ffi::{CStr, CString};
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::net::SocketAddr;
+use std::marker::PhantomData;
+use std::net::{IpAddr, SocketAddr};
 use std::ops::{Deref, DerefMut};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
@@ -150,7 +151,7 @@ impl<T> PiMutex<T> {
     pub fn lock(&self) -> PiGuard<'_, T> {
         // musl returns from a lock of a mutex of the normal kind only once it holds it (pthread_mutex_timedlock.c).
         unsafe { libc::pthread_mutex_lock(self.mutex.get()) };
-        PiGuard { owner: self }
+        PiGuard { owner: self, _thread: PhantomData }
     }
 }
 
@@ -163,6 +164,8 @@ impl<T> Drop for PiMutex<T> {
 /// The value of a `PiMutex` while it is held; dropping it lets the lock go.
 pub struct PiGuard<'a, T> {
     owner: &'a PiMutex<T>,
+    // Neither sent nor shared between threads: a priority-inheriting mutex is let go only by the thread that took it.
+    _thread: PhantomData<*const ()>,
 }
 
 impl<T> Deref for PiGuard<'_, T> {
@@ -188,7 +191,7 @@ impl<T> Drop for PiGuard<'_, T> {
 /// The number in a kernel text file.
 pub fn read_number<T: FromStr>(path: impl AsRef<Path>) -> io::Result<T> {
     let (path, text) = (path.as_ref(), fs::read_to_string(path.as_ref())?);
-    parse_kernel_number(&text).ok_or_else(|| invalid(to_no_number_text(&path.display().to_string(), &text)))
+    parse_trimmed(&text).ok_or_else(|| invalid(to_no_number_text(&path.display().to_string(), &text)))
 }
 
 /// The text of a kernel file without surrounding whitespace.
@@ -209,22 +212,22 @@ pub fn read_flash() -> Option<Flash> {
 fn read_cluster_khz() -> Vec<u32> {
     let policies = fs::read_dir(CPUFREQ).into_iter().flatten().flatten();
     let texts = policies.filter_map(|policy| fs::read_to_string(policy.path().join(MAX_FREQ_FILE)).ok());
-    texts.filter_map(|text| parse_kernel_number(&text)).collect()
+    texts.filter_map(|text| parse_trimmed(&text)).collect()
 }
 
-/// The text of a kernel file; a failure goes to the log.
-pub fn read_text(path: &str, label: &str) -> Option<String> {
-    fs::read_to_string(path).inspect_err(|e| log!("about: {label}: {e}")).ok()
+/// The text of a kernel file; a failure goes to the log under the log tag of the part that reads it.
+pub fn read_text(path: &str, tag: &str, label: &str) -> Option<String> {
+    fs::read_to_string(path).inspect_err(|e| log!("{tag}: {label}: {e}")).ok()
 }
 
-/// The kernel's, CPU's, memory's and partition's facts; each failure goes to the log.
-pub fn read_sources(read_storage: &impl Fn() -> io::Result<(u64, u64)>) -> Sources {
+/// The kernel's, CPU's, memory's and partition's facts; each failure goes to the log under the log tag of the part that reads them.
+pub fn read_sources(tag: &str, read_storage: &impl Fn() -> io::Result<(u64, u64)>) -> Sources {
     Sources {
-        version: read_text(KERNEL_VERSION, "the kernel's version"),
-        cpuinfo: read_text(CPUINFO, "the CPU"),
+        version: read_text(KERNEL_VERSION, tag, "the kernel's version"),
+        cpuinfo: read_text(CPUINFO, tag, "the CPU"),
         clusters_khz: read_cluster_khz(),
-        meminfo: read_text(MEMINFO, "the memory"),
-        storage_bytes: read_storage().inspect_err(|e| log!("about: the room on the data partition: {e}")).ok(),
+        meminfo: read_text(MEMINFO, tag, "the memory"),
+        storage_bytes: read_storage().inspect_err(|e| log!("{tag}: the room on the data partition: {e}")).ok(),
         ..Sources::default()
     }
 }
@@ -295,10 +298,14 @@ pub fn send_to(socket: &OwnedFd, address: &SocketAddr, datagram: &[u8]) -> io::R
     check_count(count).map(drop)
 }
 
-/// Begins a connection to `address` on a socket that does not block: it is writable once the connection has come or failed.
-pub fn begin_connect(address: &SocketAddr) -> io::Result<OwnedFd> {
+/// Begins a connection to `address`, from the local address `from` where one is given, on a socket that does not block: it is writable once the connection has come or failed.
+pub fn begin_connect(from: Option<IpAddr>, address: &SocketAddr) -> io::Result<OwnedFd> {
     let family = if address.is_ipv4() { libc::AF_INET } else { libc::AF_INET6 };
     let socket = socket(family, libc::SOCK_STREAM | libc::SOCK_NONBLOCK, 0)?;
+    if let Some(ip) = from {
+        let (local, length) = socket_address(&SocketAddr::new(ip, 0));
+        check(unsafe { libc::bind(socket.as_raw_fd(), (&raw const local).cast(), length) })?;
+    }
     let (target, length) = socket_address(address);
     match unsafe { libc::connect(socket.as_raw_fd(), (&raw const target).cast(), length) } {
         0 => Ok(socket),

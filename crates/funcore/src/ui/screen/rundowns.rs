@@ -1,6 +1,7 @@
 use super::bar::BarWords;
+use super::settings::language_word;
 use super::voice::{RequestLine, RequestList, VoiceId};
-use super::{BACKWARD, FORWARD, Screen, View};
+use super::{BACKWARD, FORWARD, Screen, View, take_changed};
 use crate::domain::chat::tools::Destination;
 use crate::domain::news::feed::Feed;
 use crate::domain::news::request::{Change, Report, Standing};
@@ -14,7 +15,7 @@ use crate::ui::grid::Grid;
 use crate::ui::item::{Aside, Item};
 use crate::ui::robot::Reaction;
 use crate::ui::view::lines::List;
-use crate::ui::words::{OFF, WHAT_YOU_SAY};
+use crate::ui::words::{CLICK_TO_REMOVE, NEW, NONE_KEPT, OFF, WHAT_YOU_SAY};
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
@@ -26,23 +27,21 @@ const DROP_ICON: &str = icon!("close");
 const DELETE_ICON: &str = icon!("delete");
 const FEED_ICON: &str = icon!("rss_feed");
 pub(super) const ICONS: [&str; 4] = [ADD_ICON, DROP_ICON, DELETE_ICON, FEED_ICON];
-const NEW: &str = "NEW";
 const HOLD_AND_SAY: &str = "OR A CHANGE: HOLD AND SAY IT";
 const ADD_OR_CHANGE: &str = "ADD OR CHANGE";
 const ADD: &str = "ADD";
 const AS_NEW: &str = "AS A NEW DEVICE HAS IT";
 const MADE: &str = "MADE";
 const EVERY_EDITION: &str = "WITH EVERY EDITION";
+const LANGUAGE: &str = "LANGUAGE";
 const ABOUT: &str = "ABOUT";
 const SILENT: &str = "GAVE NO STORY";
-const CLICK_TO_REMOVE: &str = "CLICK AGAIN TO REMOVE";
 const DELETE: &str = "DELETE";
-const THE_RUNDOWN: &str = "THE RUNDOWN";
+const THE_RUNDOWN: &str = "THE SECTION";
 const CLICK_AGAIN_TO_DELETE: &str = "CLICK AGAIN TO DELETE";
 const KEEP: &str = "KEEP";
 const AS_IT_IS: &str = "IT AS IT IS";
 const CLICK_TO_DELETE: &str = "CLICK TO DELETE";
-const NONE_KEPT: &str = "NONE KEPT";
 // The list's first line takes a request; the rundowns follow it.
 const FIRST_ENTRY: usize = 1;
 
@@ -61,6 +60,7 @@ enum PageLine {
     Deletion,
     Keep,
     Made,
+    Language,
     About,
     // A feed, by its place among the rundown's.
     Feed(usize),
@@ -76,8 +76,6 @@ pub(crate) struct Rundowns {
     // The rundown whose page shows, and its name as the bar writes it.
     open: Option<String>,
     title: String,
-    // The page's line a click armed: the next click on it removes what it stands for.
-    armed: Option<usize>,
     // The rundowns a request asks to delete and the owner has neither deleted nor kept, the first on the page.
     deleting: VecDeque<String>,
     pub(super) request: RequestLine<Standing>,
@@ -93,7 +91,6 @@ impl Rundowns {
             page: Grid::empty(),
             open: None,
             title: String::new(),
-            armed: None,
             deleting: VecDeque::new(),
             request: RequestLine::new(),
         }
@@ -107,9 +104,9 @@ fn write_feeds(text: &mut String, count: usize) {
 
 fn write_list_speech(ui: &Ui, text: &mut String) {
     let _ = match ui.rundowns.kept.made().count() {
-        0 => text.write_str("No rundown is made."),
-        1 => text.write_str("One rundown is made."),
-        count => write!(text, "{count} rundowns are made."),
+        0 => text.write_str("No section is made."),
+        1 => text.write_str("One section is made."),
+        count => write!(text, "{count} sections are made."),
     };
 }
 
@@ -130,11 +127,8 @@ impl Ui {
 
     /// The rundowns to keep, where they changed since they were last taken, once what an earlier run kept is read.
     pub fn take_changed_rundowns(&mut self) -> Option<Topics> {
-        if !self.rundowns.is_changed || !self.are_settled() {
-            return None;
-        }
-        self.rundowns.is_changed = false;
-        Some(self.rundowns.kept.clone())
+        let is_settled = self.are_settled();
+        take_changed(&self.rundowns.kept, &mut self.rundowns.is_changed, is_settled)
     }
 
     // Takes the feeds that gave no story when they were last read; true if the screen changed.
@@ -272,7 +266,7 @@ impl Ui {
     }
 
     pub(super) fn open_rundowns(&mut self) {
-        (self.rundowns.open, self.rundowns.armed) = (None, None);
+        (self.rundowns.open, self.armed) = (None, None);
         self.rundowns.deleting.clear();
         self.show_lines(List::Rundowns, self.rundown_list_count(), None);
         self.screen = Some(Screen::Rundowns);
@@ -280,7 +274,7 @@ impl Ui {
 
     // Lays the list anew as the rundowns stand, on the line it stood on; a deletion asked and neither made nor refused goes as its page is left.
     pub(in crate::ui) fn lay_rundown_list(&mut self) {
-        (self.rundowns.open, self.rundowns.armed) = (None, None);
+        (self.rundowns.open, self.armed) = (None, None);
         self.rundowns.deleting.clear();
         let count = self.rundown_list_count();
         let selection = self.rundowns.list.selection.min(count - 1);
@@ -323,7 +317,7 @@ impl Ui {
                 };
                 self.depart(FORWARD);
                 (self.rundowns.title, self.rundowns.open) = (name.to_ascii_uppercase(), Some(name));
-                self.rundowns.armed = None;
+                self.armed = None;
                 self.screen = Some(Screen::Rundown);
                 self.show_lines(List::Rundown, self.rundown_page_lines().len(), None);
             }
@@ -353,7 +347,7 @@ impl Ui {
         let about = (!topic.about.is_empty()).then_some(PageLine::About);
         let feeds = (0..topic.feed_lines().len()).map(PageLine::Feed);
         let delete = (!is_asked).then_some(PageLine::Delete);
-        head.chain([PageLine::Made]).chain(about).chain(feeds).chain(delete).collect()
+        head.chain([PageLine::Made, PageLine::Language]).chain(about).chain(feeds).chain(delete).collect()
     }
 
     // The page of the first rundown a request asks to delete, with its name on the bar.
@@ -361,7 +355,7 @@ impl Ui {
         let Some(name) = self.rundowns.deleting.front().map(|name| name.to_ascii_uppercase()) else {
             return;
         };
-        (self.rundowns.title, self.rundowns.armed) = (name, None);
+        (self.rundowns.title, self.armed) = (name, None);
         self.show_lines(List::Rundown, self.rundown_page_lines().len(), None);
     }
 
@@ -379,23 +373,17 @@ impl Ui {
 
     pub(crate) fn rundown_item(&self, index: usize) -> Option<Item> {
         let topic = self.page_topic()?;
-        let is_armed = self.rundowns.armed == Some(index);
+        let is_armed = self.armed == Some((List::Rundown, index));
         Some(match *self.rundown_page_lines().get(index)? {
             PageLine::Deletion => Item::action(DELETE, THE_RUNDOWN, DELETE_ICON),
             PageLine::Keep => Item::action(KEEP, AS_IT_IS, DROP_ICON),
             PageLine::Made => Item::new(MADE, if topic.is_on { EVERY_EDITION } else { OFF }),
+            PageLine::Language => Item::new(LANGUAGE, language_word(topic.language)),
             PageLine::About => Item::new(ABOUT, topic.about.clone()),
             PageLine::Feed(at) => self.feed_item(topic, at, is_armed)?,
             PageLine::Delete if is_armed => Item::action(DELETE, CLICK_AGAIN_TO_DELETE, DELETE_ICON),
             PageLine::Delete => Item::action(DELETE, THE_RUNDOWN, DELETE_ICON),
         })
-    }
-
-    pub(super) fn wheel_rundown(&mut self, detents: i32) {
-        if self.rundowns.armed.take().is_some() {
-            self.deal_lines(List::Rundown, |_| true);
-        }
-        self.wheel_lines(List::Rundown, detents);
     }
 
     // Deletes the first rundown a request asks to delete, or keeps it: the next one's page follows, or the list.
@@ -414,7 +402,7 @@ impl Ui {
         self.note_rundowns_change();
     }
 
-    // A click on a page's line: a deletion a request asks is made or refused; a rundown is switched, and a feed or the rundown itself goes at the second click on its line.
+    // A click on a page's line: a deletion a request asks is made or refused; a rundown is switched, its language steps on to the next, and a feed or the rundown itself goes at the second click on its line.
     pub(super) fn act_on_rundown(&mut self, now_ns: u64) {
         let at = self.rundowns.page.selection;
         let line = self.rundown_page_lines().get(at).copied();
@@ -422,7 +410,7 @@ impl Ui {
         let Some(name) = self.page_topic().map(|topic| topic.name.clone()) else {
             return;
         };
-        let was_armed = self.rundowns.armed.take() == Some(at);
+        let was_armed = self.armed.take() == Some((List::Rundown, at));
         match line {
             Some(PageLine::Deletion) => self.settle_deletion(true, now_ns),
             Some(PageLine::Keep) => self.settle_deletion(false, now_ns),
@@ -432,6 +420,10 @@ impl Ui {
                 self.rundowns.is_changed |= self.rundowns.kept.switch(&name, !is_on);
                 self.deal_lines(List::Rundown, |_| true);
                 self.redeal_lines(&[Use::Open(Destination::Rundowns)]);
+            }
+            Some(PageLine::Language) if !is_asked => {
+                self.rundowns.is_changed |= self.rundowns.kept.step_language(&name);
+                self.deal_lines(List::Rundown, |_| true);
             }
             Some(PageLine::Feed(feed)) if !is_asked && was_armed => {
                 if !self.rundowns.kept.remove_feed(&name, feed) {
@@ -447,10 +439,7 @@ impl Ui {
                 self.react(Reaction::Shake, now_ns);
                 self.note_rundowns_change();
             }
-            Some(PageLine::Feed(_) | PageLine::Delete) if !is_asked => {
-                self.rundowns.armed = Some(at);
-                self.deal_lines(List::Rundown, |_| true);
-            }
+            Some(PageLine::Feed(_) | PageLine::Delete) if !is_asked => self.arm(List::Rundown, at),
             _ => {
                 self.deal_lines(List::Rundown, |_| true);
                 self.rundowns.page.swing(1.0);
@@ -462,10 +451,10 @@ impl Ui {
         let has_status = self.rundowns.request.voice.write_word(now_ns, word);
         let status: &'a str = word;
         let count = self.rundowns.kept.all().len();
-        let selection = self.rundowns.list.selection.checked_sub(FIRST_ENTRY).filter(|at| *at < count);
+
         let words = BarWords {
             status: has_status.then_some(status),
-            place: selection.map(|at| (at + 1, count)),
+            place: self.entry_place(List::Rundowns, FIRST_ENTRY, count),
             subject: (count == 0).then_some(NONE_KEPT),
             speech: Some(write_list_speech),
             ..BarWords::default()

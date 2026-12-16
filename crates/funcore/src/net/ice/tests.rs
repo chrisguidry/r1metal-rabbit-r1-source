@@ -5,7 +5,7 @@ use crate::crypto::Primitives;
 use crate::net::stun::tests::Exact;
 use crate::net::stun::{
     Attribute, BINDING, Class, FINGERPRINT, Frames, Framing, Integrity, MESSAGE_INTEGRITY, Message, ROLE_CONFLICT,
-    Writer, is_message, prefixed,
+    STREAM_WAIT, Writer, is_message, prefixed,
 };
 use crate::net::turn::tests::{Out, Relay};
 use alloc::string::ToString;
@@ -820,6 +820,35 @@ fn consent_cadence() {
     assert!(connected(&world), "consent kept");
 }
 
+#[test]
+fn media_stirs_nothing() {
+    let mut world = World::new(
+        151,
+        vec![
+            Device::new(Role::Controlling, 33, &["198.51.100.10"], false),
+            Device::new(Role::Controlled, 34, &["203.0.113.20"], false),
+        ],
+    );
+    pair_of(&mut world);
+    assert!(connected(&world));
+    let before = world.devices[1].delivered.len();
+    world.media(0, 1, &MEDIA);
+    let until = world.now + LEAST_DELAY;
+    world.run(until);
+    assert!(world.devices[1].delivered[before..].contains(&(0, MEDIA.to_vec())), "the media came");
+    let now = world.now;
+    assert!(
+        world
+            .devices
+            .iter()
+            .all(|device| !device.agent.is_stirred && device.agent.next_wait(now).is_some_and(|wait| !wait.is_zero())),
+        "a packet of media sent and one taken leave nothing to do before what is due"
+    );
+    let agent = &mut world.devices[0].agent;
+    agent.far_candidate(1, "candidate:9 1 udp 2000000000 203.0.113.30 7000 typ host");
+    assert_eq!(agent.next_wait(now), Some(Duration::ZERO), "a candidate is taken up at once");
+}
+
 // Drains an agent's steps at `now`: the sockets it opens bound at once, the rest kept.
 fn drain(agent: &mut Agent, crypto: &Exact, now: Duration) -> Vec<Step> {
     let mut steps = Vec::new();
@@ -1053,7 +1082,7 @@ fn role_conflicts() {
 }
 
 #[test]
-fn conflict_leaves_the_role_sent() {
+fn role_conflict_answer() {
     const PWD: &str = "aFarPasswordOf22Chars0";
     for (sent, is_switched_meanwhile) in
         [(Role::Controlling, false), (Role::Controlling, true), (Role::Controlled, false), (Role::Controlled, true)]
@@ -1088,7 +1117,7 @@ fn conflict_leaves_the_role_sent() {
 }
 
 #[test]
-fn closed_stream_ends_its_nomination() {
+fn closed_stream_nomination() {
     let crypto = Exact(Cell::new(47));
     let mut agent = Agent::new(&crypto, Role::Controlling, false).unwrap();
     let (side, socket) = (agent.side_of(1).unwrap(), agent.socket());
@@ -1353,6 +1382,57 @@ fn side_dropped_streams() {
     assert!(
         !steps.iter().any(|step| matches!(step, Step::State { side: 1, .. } | Step::Selected { side: 1, .. })),
         "nothing told of the side let go"
+    );
+}
+
+#[test]
+fn connect_deadline() {
+    let crypto = Exact(Cell::new(157));
+    let mut agent = Agent::new(&crypto, Role::Controlling, false).unwrap();
+    agent.local("198.51.100.10".parse().unwrap());
+    agent.far_credentials(1, "Srv1", "aFarPasswordOf22Chars0");
+    agent.far_server(1, "192.0.2.80:443".parse().unwrap(), Transport::Tcp, None);
+    let relay = Relay::new(RELAY.parse().unwrap(), RELAY_V4.parse().unwrap(), RELAY_V6.parse().unwrap());
+    agent.add_relay(relay.server(Transport::Tcp));
+    let (mut connects, mut closes, mut lines, mut failed) = (Vec::new(), Vec::new(), Vec::new(), None);
+    let (mut now, mut stalls) = (Duration::ZERO, 0);
+    while now < second(100) {
+        for step in drain(&mut agent, &crypto, now) {
+            match step {
+                Step::Connect { socket, .. } => connects.push(socket),
+                Step::Close(socket) => closes.push((now, socket)),
+                Step::Log(line) => lines.push(line),
+                Step::State { side: 1, state: State::Failed } => failed = Some(now),
+                _ => {}
+            }
+        }
+        let Some(wait) = agent.next_wait(now) else { break };
+        stalls = if wait.is_zero() { stalls + 1 } else { 0 };
+        assert!(stalls < 100, "something is due at {now:?} and is never done");
+        now += wait;
+    }
+    assert_eq!(connects.len(), 3, "a stream to the server and one for each allocation at the relay, none answered");
+    let mut closed: Vec<Socket> = closes.iter().map(|(_, socket)| *socket).collect();
+    closed.sort();
+    connects.sort();
+    assert_eq!(closed, connects, "each is given up");
+    assert!(
+        closes.iter().all(|(at, _)| *at == STREAM_WAIT),
+        "once it has not connected for as long as a transaction over a stream waits: {closes:?}"
+    );
+    let unanswered = lines.iter().filter(|line| *line == "ice: relay over tcp failed: no answer").count();
+    assert_eq!(unanswered, 2, "the relay's two told as not answering: {lines:?}");
+    assert!(
+        agent.streams.is_empty()
+            && agent.relays.is_empty()
+            && agent.pairs.len() == 1
+            && agent.pairs[0].status == Status::Failed,
+        "nothing waits any more, and the stream's pair failed"
+    );
+    assert_eq!(
+        failed,
+        Some(STREAM_WAIT + second(30)),
+        "so its side fails once nothing was left to check for as long as consent lasts"
     );
 }
 
@@ -1683,7 +1763,7 @@ fn fuzz_entry_points() {
     }
     let crypto = Exact(Cell::new(3));
     let relay = Relay::new(RELAY.parse().unwrap(), RELAY_V4.parse().unwrap(), RELAY_V6.parse().unwrap());
-    let mut client = crate::net::turn::Client::new(relay.server(Transport::Udp), crate::net::stun::IPV4);
+    let mut client = crate::net::turn::Client::new(relay.server(Transport::Udp), crate::net::stun::IPV4, MOST_PAIRS);
     let mut frames = Frames::new(Framing::Messages);
     client.start(&crypto, Duration::ZERO);
     for round in 0..3000 {

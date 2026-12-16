@@ -106,14 +106,14 @@ mod tests {
     fn passages_of_words() {
         let arrived = [String::from("One."), String::from("Two.")];
         assert_eq!(Words::Arrived(&arrived).to_passages(), arrived, "what arrived, as it came");
-        let text = "# Head\n\nOne\ntwo.\n\n---\n\n- item\n\nEnd.";
+        let text = "# Head\n\nOne\ntwo.\n\n---\n\n- item\n\n| a | b |\n\nEnd.";
         assert_eq!(
             Words::Text(text, 0).to_passages(),
             ["Head", "One two.", "item", "End."],
-            "a text's blocks, the line across saying nothing"
+            "a text's blocks, the line across and a table saying nothing"
         );
         assert_eq!(Words::Text(text, 2).to_passages(), ["item", "End."], "from that block on");
-        assert!(Words::Text(text, 5).to_passages().is_empty());
+        assert!(Words::Text(text, 6).to_passages().is_empty());
     }
 
     #[test]

@@ -92,7 +92,6 @@ impl<W: Write, F: FnMut(&StartBody) -> io::Result<W>> Video<W, F> {
         }
     }
 
-    // The line that tells what was recorded.
     pub(super) fn told(&self, out: &Path) -> String {
         let (rate, filled) =
             self.showing.as_ref().map_or((0, 0), |showing| (showing.started.rate, showing.timeline.places()));

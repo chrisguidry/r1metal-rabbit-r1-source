@@ -9,7 +9,7 @@ const RTCP_PAYLOAD_TYPES: RangeInclusive<u8> = 64..=95;
 
 // What a datagram on a call's one port is under rtcp-mux, and what it is routed by.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Kind {
+pub(super) enum Kind {
     Rtp { ssrc: u32, payload_type: u8 },
     Rtcp,
 }

@@ -2,7 +2,7 @@ use super::sealing::UNKNOWN;
 use super::{Device, File, Peer};
 use crate::signal::Crypto;
 use crate::signal::content::{ACCEPT, BLOCK};
-use crate::signal::storage::{AccountRecord, ContactRecord, GroupRecord, Pin, StorageRead, StorageRecords};
+use crate::signal::storage::{self, AccountRecord, ContactRecord, GroupRecord, Pin};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -31,9 +31,9 @@ impl Device {
             self.take_record_identity(aci, identity, is_first, now);
         }
         let peer = Peer::Contact(aci);
-        let held = self.conversations.get(&peer).map(|conversation| conversation.notify.2);
+        let held = self.conversations.get(&peer).map(|conversation| conversation.notify.calls);
         if held.map_or(record.notify_calls.is_some(), |held| held != record.notify_calls) {
-            self.conversation_mut(peer).notify.2 = record.notify_calls;
+            self.conversation_mut(peer).notify.calls = record.notify_calls;
         }
         self.apply_request_state(peer, record.blocked, record.whitelisted);
         let contact = self.contact_mut(aci);
@@ -94,10 +94,16 @@ impl Device {
         self.dirty.insert(File::Account);
     }
 
-    /// Takes in a reading of the storage service, as it ended at `now`, a first one where none listed the groups (`storageFetchComplete`); the log line.
-    pub fn take_storage_read(&mut self, crypto: &impl Crypto, read: StorageRead, now: u64) -> String {
+    // Takes in a reading of the storage service, as it ended at `now`, a first one where none listed the groups (`storageFetchComplete`); the log line, and whether it listed anything.
+    pub(in crate::signal) fn take_storage_read(
+        &mut self,
+        crypto: &impl Crypto,
+        read: storage::Read,
+        now: u64,
+    ) -> (String, bool) {
         let (records, line) = read.finish();
-        if let Some(StorageRecords { version, contacts, groups, account }) = records {
+        let has_listed = records.is_some();
+        if let Some(storage::Records { version, contacts, groups, account }) = records {
             let is_first = !self.has_listed_groups;
             for record in contacts {
                 self.merge_contact(record, is_first, now);
@@ -112,6 +118,6 @@ impl Device {
         }
         self.storage_read_at = now;
         self.dirty.insert(File::Seen);
-        line
+        (line, has_listed)
     }
 }

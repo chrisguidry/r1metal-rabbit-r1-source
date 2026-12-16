@@ -1,3 +1,5 @@
+use crate::codec::boolean::Paths;
+
 // The intra modes of a macroblock and of a subblock, and the inter modes (RFC 6386, 8.1, 11.2, 16.2, 16.4).
 pub(super) const DC_PRED: u8 = 0;
 pub(super) const V_PRED: u8 = 1;
@@ -57,6 +59,17 @@ pub(super) const SUB_MV_REF_TREE: [i8; 6] =
 pub(super) const MVPARTITION_TREE: [i8; 6] =
     [-(MV_16 as i8), 2, -(MV_QUARTERS as i8), 4, -(MV_TOP_BOTTOM as i8), -(MV_LEFT_RIGHT as i8)];
 pub(super) const SMALL_MVTREE: [i8; 14] = [2, 8, 4, 6, 0, -1, -2, -3, 10, 12, -4, -5, -6, -7];
+
+// The paths to each tree's leaves, which the encoder writes and costs a leaf by: a tree of N nodes has N + 1 leaves.
+pub(super) const YMODE_PATHS: Paths<{ YMODE_TREE.len() / 2 + 1 }> = Paths::new(&YMODE_TREE);
+pub(super) const KF_YMODE_PATHS: Paths<{ KF_YMODE_TREE.len() / 2 + 1 }> = Paths::new(&KF_YMODE_TREE);
+pub(super) const UV_MODE_PATHS: Paths<{ UV_MODE_TREE.len() / 2 + 1 }> = Paths::new(&UV_MODE_TREE);
+pub(super) const BMODE_PATHS: Paths<{ BMODE_TREE.len() / 2 + 1 }> = Paths::new(&BMODE_TREE);
+pub(super) const MB_SEGMENT_PATHS: Paths<{ MB_SEGMENT_TREE.len() / 2 + 1 }> = Paths::new(&MB_SEGMENT_TREE);
+pub(super) const MV_REF_PATHS: Paths<{ MV_REF_TREE.len() / 2 + 1 }> = Paths::new(&MV_REF_TREE);
+pub(super) const SUB_MV_REF_PATHS: Paths<{ SUB_MV_REF_TREE.len() / 2 + 1 }> = Paths::new(&SUB_MV_REF_TREE);
+pub(super) const MVPARTITION_PATHS: Paths<{ MVPARTITION_TREE.len() / 2 + 1 }> = Paths::new(&MVPARTITION_TREE);
+pub(super) const SMALL_MV_PATHS: Paths<{ SMALL_MVTREE.len() / 2 + 1 }> = Paths::new(&SMALL_MVTREE);
 
 // RFC 6386, 11.2 and 11.4.
 pub(super) const KF_YMODE_PROB: [u8; 4] = [145, 156, 163, 128];

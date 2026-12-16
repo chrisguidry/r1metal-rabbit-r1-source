@@ -3,6 +3,7 @@ use super::group;
 use super::picture::{Arrival, Frame};
 use super::state::{Answer, State, Wishes};
 use super::{Order, View};
+use crate::base::handoff::Hold;
 use crate::codec::http::{Head, OK};
 use crate::domain::cause::Cause;
 use crate::hw::sound::call::Packet;
@@ -10,18 +11,19 @@ use crate::net::ice::{self, Agent, Role, Socket};
 use crate::net::rtp::estimate::Bounds;
 use crate::net::rtp::extension::AudioLevel;
 use crate::net::rtp::layout::Kind as Streams;
-use crate::net::rtp::session::{Encoded, Session, Taken};
+use crate::net::rtp::session::{Encoded, Intake, Session};
 use crate::net::stun::{Transport, Uri};
 use crate::net::{rtp, stun, turn};
 use crate::signal;
 use crate::signal::address::{Peer, ServiceId};
-use crate::signal::call::data::{Message, Sending};
+use crate::signal::call::data::{Message, SenderStatus};
 use crate::signal::call::sfu;
 use crate::signal::call::{self, BUSY_RESPONSE, Candidate, Codec, GroupSignal, Kind, Parameters, Signal};
-use crate::signal::command::{Command, Outbound, Target};
+use crate::signal::command::{Command, Course, Note, Outbound, Target};
 use crate::signal::curve::Pair;
-use crate::signal::device::{Course, Incoming, Note};
-use crate::signal::service::{Relay, Request};
+use crate::signal::device::Incoming;
+use crate::signal::hosts::Request;
+use crate::signal::service::Relay;
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -53,22 +55,24 @@ impl<T: signal::Crypto + stun::Crypto + rtp::Crypto> Library for T {}
 
 /// What the calls' thread does next, one effect each; it has no `Debug`, as it holds the far side's sound.
 pub enum Step {
-    // Holds the network for the call, and waits for it; `Machine::take_hold` takes what came of it.
-    Hold,
-    // Lets go of the hold.
+    // Asks for the network for the call on a thread beside the calls' one, by the asking's number; `Answer::Held` tells by that number that the radio answered.
+    Hold(u32),
+    // Takes what the asking of that number came to; `Machine::take_hold` takes it.
+    TakeHold(u32),
+    // Lets go of the hold, and of an asking for one not yet taken.
     Release,
-    // Reads the addresses the device holds in the stay; `Answer::Addresses` brings them.
+    // Reads the addresses the device holds in the stay; `Machine::take_addresses` takes them.
     Addresses,
     // Opens a UDP socket on the local address, any port; `Machine::take_bound` takes what came of it.
     Bind { socket: Socket, local: IpAddr },
-    // Connects a TCP stream, under TLS checked by the name where one is given; `Machine::take_connected` takes what came of it.
+    // Connects a TCP stream from the local address to the far one, under TLS checked by the name where one is given; `Machine::take_connected` takes what came of it.
     Connect { socket: Socket, local: IpAddr, far: SocketAddr, name: Option<String> },
     // A datagram for the address, from the socket.
     Send { socket: Socket, to: SocketAddr, datagram: Vec<u8> },
     // Bytes for the stream, written as they are.
     Write { socket: Socket, bytes: Vec<u8> },
     Close(Socket),
-    // Starts the microphone and the speaker for the call's sound, or stops them.
+    // Starts the microphone and the speaker for the call's sound, or stops them; `Machine::take_sounding` takes what came of a start.
     Sound(bool),
     // Has the microphone heard no more, or again.
     Mute(bool),
@@ -79,13 +83,6 @@ pub enum Step {
     Log(String),
     // Waits for news, that long at the most.
     Wait(Option<Duration>),
-}
-
-// How the hold of the network stands while a call wants one.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Hold {
-    Asked,
-    Held,
 }
 
 // The times of a step: the paced clock's, and the wall clock's in milliseconds for what the log keeps.
@@ -122,7 +119,7 @@ struct Direct {
     fars: Vec<Far>,
     // The device sound and pictures flow with, once the call is talked in.
     media: Option<u32>,
-    far: Sending,
+    far: SenderStatus,
 }
 
 // A group's call's own: its course, the session of its way to the calling server once joined, the request the server was last asked, by its number and whether it is the join, whether the call was begun with this side's picture, and whether sound and pictures flow.
@@ -179,7 +176,7 @@ pub struct Machine {
     standing: Option<Standing>,
     // The call that ended, as its screen shows it until the owner lets it go or another begins.
     ended: Option<View>,
-    hold: Option<Hold>,
+    hold: Hold,
     steps: VecDeque<Step>,
     commands: Vec<Command>,
     // The requests asked of the calling server so far: the last one's number.
@@ -220,7 +217,7 @@ impl Direct {
             identities: None,
             fars: Vec::new(),
             media: None,
-            far: Sending::default(),
+            far: SenderStatus::default(),
         }
     }
 
@@ -240,8 +237,8 @@ impl Direct {
 }
 
 // What this side sends, as a one-to-one call's far side is told it.
-const fn to_sending(is_muted: bool, is_video_on: bool) -> Sending {
-    Sending { is_video_on: Some(is_video_on), is_sharing_screen: None, is_audio_on: Some(!is_muted) }
+const fn to_sending(is_muted: bool, is_video_on: bool) -> SenderStatus {
+    SenderStatus { is_video_on: Some(is_video_on), is_sharing_screen: None, is_audio_on: Some(!is_muted) }
 }
 
 impl Standing {
@@ -421,12 +418,17 @@ impl Machine {
         crypto.random(&mut bytes).then(|| u64::from_le_bytes(bytes).max(1))
     }
 
+    // Asks for the network under the next number, which the asking's answer is known by.
+    fn ask_hold(&mut self) {
+        let number = self.hold.ask();
+        self.steps.push_back(Step::Hold(number));
+    }
+
     // Has the network held for the call that stands, and the device's addresses asked.
     fn hold_network(&mut self) {
-        if self.hold.is_none() {
-            self.hold = Some(Hold::Asked);
-            self.steps.push_back(Step::Hold);
-        } else if self.hold == Some(Hold::Held) {
+        if self.hold.is_free() {
+            self.ask_hold();
+        } else if self.hold.is_held() {
             self.steps.push_back(Step::Addresses);
         }
     }
@@ -445,29 +447,29 @@ impl Machine {
         self.stand(standing);
     }
 
-    /// Takes what came of holding the network.
-    pub fn take_hold(&mut self, crypto: &impl Library, is_held: bool, now: Duration, wall: u64) {
-        if self.hold != Some(Hold::Asked) {
-            return;
+    /// Takes what the asking of that number came to; true where its hold is the call's to keep, which one of an asking let go of is not.
+    pub fn take_hold(&mut self, crypto: &impl Library, number: u32, is_held: bool, now: Duration, wall: u64) -> bool {
+        if !self.hold.take(number, is_held) {
+            return false;
         }
         if is_held {
-            self.hold = Some(Hold::Held);
-            return self.steps.push_back(Step::Addresses);
+            self.steps.push_back(Step::Addresses);
+            return true;
         }
-        self.hold = None;
         self.log(UNHELD_LINE);
         self.fail(crypto, Cause::NoNetwork, Clock { now, wall });
+        false
     }
 
     /// Takes the end of the stay the call's hold made: a call that stands asks for a hold anew, whose stay's addresses its ways are then sought from.
     pub fn take_down(&mut self) {
-        if self.hold != Some(Hold::Held) {
+        if !self.hold.is_held() {
             return;
         }
         self.steps.push_back(Step::Release);
-        self.hold = self.standing.as_ref().map(|_| Hold::Asked);
-        if self.hold.is_some() {
-            self.steps.push_back(Step::Hold);
+        self.hold.release();
+        if self.standing.is_some() {
+            self.ask_hold();
         }
     }
 
@@ -478,24 +480,14 @@ impl Machine {
             direct.relays.get_or_insert(relays);
         }
         for answer in wishes.answers {
-            let addresses = match answer {
-                Answer::Addresses(addresses) => addresses,
-                Answer::Fetched(number, answer) => {
-                    self.take_fetched(crypto, number, answer, clock);
-                    continue;
+            match answer {
+                Answer::Fetched(number, answer) => self.take_fetched(crypto, number, answer, clock),
+                Answer::Held(number) => {
+                    if self.hold.is_asking(number) {
+                        self.steps.push_back(Step::TakeHold(number));
+                    }
                 }
-            };
-            let Some(standing) = self.standing.as_mut() else { continue };
-            let Some(agent) = standing.agent.as_mut() else {
-                standing.addresses = Some(addresses);
-                continue;
-            };
-            // The addresses of a new stay take the place of the last one's.
-            for gone in standing.locals.iter().filter(|ip| !addresses.contains(ip)) {
-                agent.drop_local(crypto, *gone, now);
             }
-            addresses.iter().for_each(|ip| agent.local(*ip));
-            standing.locals = addresses;
         }
         for (peer, membership) in wishes.tokens {
             let Some(group) = self.group_mut().filter(|group| group.call.group() == peer) else { continue };
@@ -515,6 +507,24 @@ impl Machine {
         self.want_keys(&wishes.flawed);
         self.take_frames(crypto, wishes.frames, now);
         self.proceed(crypto, clock);
+    }
+
+    /// Takes the addresses the device holds in the stay the call's hold made, which the call's ways are sought from.
+    pub fn take_addresses(&mut self, crypto: &impl Library, addresses: Vec<IpAddr>, now: Duration, wall: u64) {
+        if let Some(standing) = self.standing.as_mut() {
+            match standing.agent.as_mut() {
+                None => standing.addresses = Some(addresses),
+                Some(agent) => {
+                    // The addresses of a new stay take the place of the last one's.
+                    for gone in standing.locals.iter().filter(|ip| !addresses.contains(ip)) {
+                        agent.drop_local(crypto, *gone, now);
+                    }
+                    addresses.iter().for_each(|ip| agent.local(*ip));
+                    standing.locals = addresses;
+                }
+            }
+        }
+        self.proceed(crypto, Clock { now, wall });
     }
 
     fn take_order(&mut self, crypto: &impl Library, order: Order, clock: Clock) {
@@ -766,6 +776,11 @@ impl Machine {
                         self.steps.push_back(Step::Mute(true));
                     }
                 }
+                group::Effect::Gone(demux_ids) => {
+                    if let Some(session) = group.session.as_mut() {
+                        demux_ids.into_iter().for_each(|demux_id| session.forget(demux_id));
+                    }
+                }
                 group::Effect::Log { call, is_outgoing, ringer, course } => {
                     let peer = group.call.group();
                     let note = Note { peer, call, kind: Kind::Group, is_outgoing, ringer, at: clock.wall };
@@ -780,7 +795,7 @@ impl Machine {
 
     // Goes on with a one-to-one call once its relays, the hold and the device's addresses are in: the agent of its ways, its key pair, and its offer or its answer.
     fn proceed(&mut self, crypto: &impl Library, clock: Clock) {
-        let is_held = self.hold == Some(Hold::Held);
+        let is_held = self.hold.is_held();
         let Some(standing) = self.standing.as_mut().filter(|standing| standing.agent.is_none() && is_held) else {
             return;
         };
@@ -878,14 +893,14 @@ impl Machine {
                     }
                 }
                 Effect::Far(sending) => {
-                    direct.far = Sending {
+                    direct.far = SenderStatus {
                         is_video_on: sending.is_video_on.or(direct.far.is_video_on),
                         is_sharing_screen: sending.is_sharing_screen.or(direct.far.is_sharing_screen),
                         is_audio_on: sending.is_audio_on.or(direct.far.is_audio_on),
                     };
                 }
-                Effect::Limit(limit) => {
-                    if let Some(far) = direct.media.and_then(|device| direct.far_mut(device)) {
+                Effect::Limit(device, limit) => {
+                    if let Some(far) = direct.far_mut(device) {
                         far.limit = Some(limit);
                         far.bound();
                     }
@@ -910,7 +925,7 @@ impl Machine {
                 self.steps.extend(to_step(step));
             }
         }
-        if self.hold.take().is_some() {
+        if self.hold.release() {
             self.steps.push_back(Step::Release);
         }
     }
@@ -928,17 +943,17 @@ impl Machine {
             }
             ice::Step::Deliver { mut packet, .. } => {
                 match group.session.as_mut().map(|session| session.take(crypto, &mut packet, now)) {
-                    Some(Taken::Server { payload }) => group.call.take_update(crypto, &payload, now),
-                    Some(Taken::Data { from, timestamp, payload }) => {
+                    Some(Intake::Server { payload }) => group.call.take_update(crypto, &payload, now),
+                    Some(Intake::Data { from, timestamp, payload }) => {
                         group.call.take_relayed(crypto, (from, timestamp), &payload, now)
                     }
-                    Some(Taken::Audio { from, sequence, timestamp, payload, .. }) if group.is_flowing => {
+                    Some(Intake::Audio { from, sequence, timestamp, payload, .. }) if group.is_flowing => {
                         if let Some(payload) = group.call.open(crypto, from, &payload) {
                             self.steps.push_back(Step::Hear { member: from, sequence, timestamp, payload });
                         }
                         return;
                     }
-                    Some(Taken::Video { from, frames }) if group.is_flowing && group.call.shown() == Some(from) => {
+                    Some(Intake::Video { from, frames }) if group.is_flowing && group.call.shown() == Some(from) => {
                         for frame in frames {
                             match frame.open(|layer| group.call.open(crypto, from, layer)) {
                                 Some(opened) => self.arrivals.push(Arrival::new(&opened, (SERVER, from))),
@@ -948,7 +963,7 @@ impl Machine {
                         }
                         return;
                     }
-                    Some(Taken::KeyFrame) => {
+                    Some(Intake::KeyFrame) => {
                         standing.wants_key = true;
                         return;
                     }
@@ -1001,19 +1016,19 @@ impl Machine {
                         let is_heard = direct.media == Some(side);
                         let taken = direct.far_mut(side).map(|far| far.session.take(crypto, &mut packet, clock.now));
                         match taken {
-                            Some(Taken::Data { payload, .. }) => match Message::read(&payload) {
+                            Some(Intake::Data { payload, .. }) => match Message::read(&payload) {
                                 Some(word) => direct.call.take_word(side, &word, clock.now),
                                 None => continue,
                             },
-                            Some(Taken::Audio { from, sequence, timestamp, payload, .. }) if is_heard => {
+                            Some(Intake::Audio { from, sequence, timestamp, payload, .. }) if is_heard => {
                                 self.steps.push_back(Step::Hear { member: from, sequence, timestamp, payload });
                                 continue;
                             }
-                            Some(Taken::Video { from, frames }) if is_heard => {
+                            Some(Intake::Video { from, frames }) if is_heard => {
                                 self.arrivals.extend(frames.iter().map(|frame| Arrival::new(frame, (side, from))));
                                 continue;
                             }
-                            Some(Taken::KeyFrame) if is_heard => {
+                            Some(Intake::KeyFrame) if is_heard => {
                                 standing.wants_key = true;
                                 continue;
                             }
@@ -1090,6 +1105,13 @@ impl Machine {
     pub fn take_closed(&mut self, socket: Socket) {
         if let Some(agent) = self.agent() {
             agent.take_closed(socket);
+        }
+    }
+
+    /// Takes what came of starting the microphone and the speaker: a call whose sound does not run fails.
+    pub fn take_sounding(&mut self, crypto: &impl Library, is_sounding: bool, now: Duration, wall: u64) {
+        if !is_sounding {
+            self.fail(crypto, Cause::SessionFailed, Clock { now, wall });
         }
     }
 
@@ -1224,12 +1246,12 @@ mod tests {
     use crate::codec::vp8::{Decoder, is_key_frame};
     use crate::crypto::exact;
     use crate::gfx::{Picture, to_fill};
-    use crate::net::rtp::extension::{Orientation, Turn};
+    use crate::net::rtp::extension::Orientation;
     use crate::net::wireguard::tests::Toy;
     use crate::signal::address::tests::address;
     use crate::signal::call::frame;
     use crate::signal::call::sfu::tests::{joined_or_left, numbered, speaker};
-    use crate::signal::call::sfu::{Heartbeat, Relayed};
+    use crate::signal::call::sfu::{DeviceToDevice, Heartbeat};
     use crate::signal::call::{ACCEPTED, DECLINED};
     use crate::signal::device::{GroupMember, Membership};
     use crate::signal::tests::Standin;
@@ -1399,15 +1421,17 @@ mod tests {
                         self.decode();
                         break wait;
                     }
-                    Step::Hold => {
+                    Step::Hold(number) => {
                         self.is_held = true;
-                        self.machine.take_hold(crypto, true, now, WALL);
+                        let wishes = Wishes { answers: alloc::vec![Answer::Held(number)], ..Wishes::default() };
+                        self.machine.take_wishes(crypto, wishes, now, WALL);
                     }
+                    Step::TakeHold(number) => assert!(self.machine.take_hold(crypto, number, true, now, WALL)),
                     Step::Release => self.is_released = true,
                     Step::Addresses => {
-                        let answers = alloc::vec![Answer::Addresses(alloc::vec![self.ip])];
-                        let wishes = Wishes { answers, relays: Some(Vec::new()), ..Wishes::default() };
+                        let wishes = Wishes { relays: Some(Vec::new()), ..Wishes::default() };
                         self.machine.take_wishes(crypto, wishes, now, WALL);
+                        self.machine.take_addresses(crypto, alloc::vec![self.ip], now, WALL);
                     }
                     Step::Bind { socket, local } => {
                         let address = SocketAddr::new(local, 40_000 + self.bound.len() as u16);
@@ -1421,7 +1445,11 @@ mod tests {
                         }
                     }
                     Step::Close(socket) => self.bound.retain(|(bound, _)| *bound != socket),
-                    Step::Sound(is_on) => self.is_sounding = is_on,
+                    Step::Sound(true) => {
+                        self.is_sounding = true;
+                        self.machine.take_sounding(crypto, true, now, WALL);
+                    }
+                    Step::Sound(false) => self.is_sounding = false,
                     Step::Mute(is_muted) => self.is_muted = is_muted,
                     Step::Hear { member, sequence, payload, .. } => self.heard.push((member, sequence, payload)),
                     Step::Fetch { number, request } => self.fetches.push((number, request)),
@@ -1624,7 +1652,7 @@ mod tests {
             size: (size.0 as u16, size.1 as u16),
             frame_rate: 30,
             sampled,
-            orientation: Orientation { turn: Turn::Quarter, is_flipped: false, is_back: false },
+            orientation: Orientation { quarters: 1, is_flipped: false, is_back: false },
             rate: FIRST_SEND,
             quantizer: 0,
         };
@@ -1782,13 +1810,73 @@ mod tests {
         assert!(world.sides[0].is_released && world.sides[0].courses == [Course::Missed]);
     }
 
+    #[test]
+    fn limit_told_while_ringing() {
+        let mut world = World::new();
+        world.order(0, Order::Call { peer: Peer::Contact(BEN), name: None, is_video: true });
+        world.run(Duration::from_secs(3));
+        let callee = &mut world.sides[1].machine;
+        callee.apply(&world.crypto, alloc::vec![Effect::Limit(1, 100_000)], Clock { now: world.now, wall: WALL });
+        let direct = callee.direct_mut().expect("a one-to-one call");
+        assert_eq!(
+            (direct.media, direct.fars.iter().map(|far| far.limit).collect::<Vec<_>>()),
+            (None, alloc::vec![Some(100_000)]),
+            "what the caller's device asked while the call rang bounds what goes to it, before sound and pictures flow"
+        );
+    }
+
+    #[test]
+    fn sound_not_started() {
+        let mut world = World::new();
+        world.order(0, Order::Call { peer: Peer::Contact(BEN), name: None, is_video: false });
+        world.run(Duration::from_secs(3));
+        world.order(1, Order::Accept);
+        world.run(Duration::from_secs(1));
+        world.sides[1].machine.take_sounding(&world.crypto, false, world.now, WALL);
+        world.run(Duration::from_secs(1));
+        assert_eq!(
+            (world.sides[1].phase(), world.sides[0].phase()),
+            (Some(Phase::Ended(Ending::Failed(Cause::SessionFailed))), Some(Phase::Ended(Ending::FarHungUp))),
+            "no microphone and no speaker: the call fails here, and the far side is told"
+        );
+        assert!(world.sides[1].is_released && !world.sides[1].is_sounding, "its hold let go, as any call's that ends");
+    }
+
+    #[test]
+    fn orders_served_while_hold_asked() {
+        let (crypto, now, mut machine) = (Standin::default(), Duration::from_secs(100), Machine::default());
+        let ordered = |order| Wishes { orders: alloc::vec![order], ..Wishes::default() };
+        let answered = |number| Wishes { answers: alloc::vec![Answer::Held(number)], ..Wishes::default() };
+        let call = Order::Call { peer: Peer::Contact(BEN), name: None, is_video: false };
+        machine.take_wishes(&crypto, ordered(call.clone()), now, WALL);
+        assert!(matches!(machine.next(&crypto, now, WALL), Step::Hold(1)), "the network asked for at the order");
+        assert!(matches!(machine.next(&crypto, now, WALL), Step::Wait(_)), "and the thread waits on its board");
+        machine.take_wishes(&crypto, ordered(Order::End), now, WALL);
+        assert!(
+            matches!(machine.next(&crypto, now, WALL), Step::Release),
+            "ended before the radio answered: the asking is let go of"
+        );
+        assert_eq!(machine.view().map(|view| view.phase), Some(Phase::Ended(Ending::HungUp)));
+        machine.take_wishes(&crypto, answered(1), now, WALL);
+        assert!(matches!(machine.next(&crypto, now, WALL), Step::Wait(_)), "its answer is nobody's");
+        assert!(!machine.take_hold(&crypto, 1, true, now, WALL), "nor is its hold the call's");
+        machine.take_wishes(&crypto, ordered(call), now, WALL);
+        assert!(matches!(machine.next(&crypto, now, WALL), Step::Hold(2)), "another call asks anew");
+        machine.take_wishes(&crypto, answered(1), now, WALL);
+        assert!(matches!(machine.next(&crypto, now, WALL), Step::Wait(_)), "the asking before answers for none after");
+        machine.take_wishes(&crypto, answered(2), now, WALL);
+        assert!(matches!(machine.next(&crypto, now, WALL), Step::TakeHold(2)));
+        assert!(machine.take_hold(&crypto, 2, true, now, WALL), "its own answer's hold is the call's");
+        assert!(matches!(machine.next(&crypto, now, WALL), Step::Addresses), "and the stay's addresses are read");
+    }
+
     const GROUP: Peer = Peer::Group([7; 32]);
     // The demux ids the made-up server gives this device and Ben's.
     const HERE: u32 = 0x1000;
     const THERE: u32 = 0x2000;
     const ERA: &str = "1122334455667788";
     const MOVED: &str = "https://region.example/v2/conference/participants";
-    const UPRIGHT: Orientation = Orientation { turn: Turn::None, is_flipped: false, is_back: false };
+    const UPRIGHT: Orientation = Orientation { quarters: 0, is_flipped: false, is_back: false };
 
     fn head(text: &str) -> Head {
         Head::parse(format!("HTTP/1.1 {text}\r\n\r\n").as_bytes()).unwrap().unwrap().0
@@ -1814,7 +1902,7 @@ mod tests {
         ben: frame::Outbound,
         own: frame::Inbound,
         creator: &'static str,
-        taken: Vec<Taken>,
+        taken: Vec<Intake>,
     }
 
     // What this side sent through the server, opened under its keys: its sound, its pictures, its words to the devices and its messages to the server.
@@ -1822,7 +1910,7 @@ mod tests {
     struct Sent {
         sounds: Vec<Option<Vec<u8>>>,
         pictures: Vec<Option<Vec<u8>>>,
-        words: Vec<Option<Relayed>>,
+        words: Vec<Option<DeviceToDevice>>,
         told: Vec<Vec<u8>>,
     }
 
@@ -1883,7 +1971,7 @@ mod tests {
                     ice::Step::Send { to, datagram, .. } => wire.push((self.address, to, datagram)),
                     ice::Step::Deliver { mut packet, .. } => {
                         let taken = self.session.as_mut().map(|session| session.take(crypto, &mut packet, now));
-                        self.taken.extend(taken.filter(|taken| *taken != Taken::Nothing));
+                        self.taken.extend(taken.filter(|taken| *taken != Intake::Nothing));
                     }
                     _ => {}
                 }
@@ -1896,14 +1984,14 @@ mod tests {
             let mut sent = Sent::default();
             for taken in core::mem::take(&mut self.taken) {
                 match taken {
-                    Taken::Audio { from: HERE, payload, .. } => sent.sounds.push(self.own.open(crypto, &payload)),
-                    Taken::Video { from: HERE, frames } => {
+                    Intake::Audio { from: HERE, payload, .. } => sent.sounds.push(self.own.open(crypto, &payload)),
+                    Intake::Video { from: HERE, frames } => {
                         sent.pictures.extend(frames.iter().map(|frame| self.own.open(crypto, &frame.join())));
                     }
-                    Taken::Data { from: HERE, payload, .. } => {
-                        sent.words.push(self.own.open(crypto, &payload).and_then(|plain| Relayed::read(&plain)));
+                    Intake::Data { from: HERE, payload, .. } => {
+                        sent.words.push(self.own.open(crypto, &payload).and_then(|plain| DeviceToDevice::read(&plain)));
                     }
-                    Taken::Server { payload } => sent.told.push(payload),
+                    Intake::Server { payload } => sent.told.push(payload),
                     _ => {}
                 }
             }
@@ -2076,7 +2164,7 @@ mod tests {
         assert!(world.side.is_sounding && world.side.machine.view().unwrap().since.is_some(), "the sound runs");
         world.deliver(BEN, GroupSignal::MediaKey { group: GROUP, demux_id: THERE, ratchet: 0, secret: [0xB2; 32] });
         let beat = Heartbeat { is_audio_muted: Some(false), is_video_muted: Some(false), ..Heartbeat::default() };
-        let sealed = world.server.ben.seal(&world.crypto, &Relayed::Heartbeat(beat).write()).unwrap();
+        let sealed = world.server.ben.seal(&world.crypto, &DeviceToDevice::Heartbeat(beat).write()).unwrap();
         world.server.session().send_data(&sealed, false, now);
         world.server.session().send_data(&numbered(speaker(THERE), 2, None), true, now);
         let sounds = [alloc::vec![1u8; 80], alloc::vec![2u8; 80]];
@@ -2141,7 +2229,7 @@ mod tests {
         assert_eq!(sent.pictures, [Some(clip[0].to_vec())], "and so does its picture");
         let beat = Heartbeat { is_audio_muted: Some(false), is_video_muted: Some(false), ..Heartbeat::default() };
         assert!(
-            sent.words.contains(&Some(Relayed::Heartbeat(beat))),
+            sent.words.contains(&Some(DeviceToDevice::Heartbeat(beat))),
             "its heartbeat through the server: heard, with a picture"
         );
         assert!(
@@ -2153,7 +2241,7 @@ mod tests {
         let muted = Heartbeat { is_audio_muted: Some(true), ..beat };
         assert!(
             world.side.is_muted
-                && world.server.take_sent(&world.crypto).words.contains(&Some(Relayed::Heartbeat(muted))),
+                && world.server.take_sent(&world.crypto).words.contains(&Some(DeviceToDevice::Heartbeat(muted))),
             "muted: the microphone heard no more, and the others told at once"
         );
         world.order(Order::End);
@@ -2161,7 +2249,8 @@ mod tests {
         assert_eq!(world.side.phase(), Some(Phase::Ended(Ending::HungUp)), "left");
         let sent = world.server.take_sent(&world.crypto);
         assert!(
-            sent.words.contains(&Some(Relayed::Leaving)) && sent.told == [sfu::write_leave(), sfu::write_leave()],
+            sent.words.contains(&Some(DeviceToDevice::Leaving))
+                && sent.told == [sfu::write_leave(), sfu::write_leave()],
             "the leave told the devices through the server, and the server twice"
         );
         let leaving = GroupSignal::Leaving { group: GROUP, demux_id: HERE };

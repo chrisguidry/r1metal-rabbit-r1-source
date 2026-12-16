@@ -2,10 +2,11 @@
 
 use super::address::{GROUP_ID_BYTES, Peer, ServiceId, parse_uuid};
 use super::attachment::{Attachment, read_kind};
-use super::call::{self, LogChange, Logged, Signal};
+use super::call::{self, CallEvent, LogChange, Signal};
 use super::curve::Pair;
 use super::group::Context;
 use super::message::{decode_key, decode_kyber, encode_key};
+use super::placeholder::{Placeholder, placeholder_of};
 use crate::base::proto::Message;
 use crate::base::proto::Writer;
 use crate::gfx::glyph;
@@ -56,6 +57,14 @@ fn read_service_id(message: &Message, binary: u32, text: u32) -> Option<ServiceI
     }
 }
 
+// An ACI as Signal-Desktop takes one of its two fields (`fromAciUuidBytesOrString`): bytes that are there count alone, and a text names no PNI.
+pub(super) fn read_aci(message: &Message, binary: u32, text: u32) -> Option<ServiceId> {
+    match message.bytes(binary).filter(|bytes| !bytes.is_empty()) {
+        Some(bytes) => parse_aci(bytes),
+        None => ServiceId::from_text(message.text(text)?).filter(|id| matches!(id, ServiceId::Aci(_))),
+    }
+}
+
 impl Envelope {
     pub(crate) fn read(bytes: &[u8]) -> Option<Envelope> {
         let message = Message::parse(bytes)?;
@@ -78,19 +87,6 @@ impl Envelope {
             },
         })
     }
-}
-
-/// A conversation's stand-in for what the R1 does not show.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Placeholder {
-    Photo,
-    Video,
-    VoiceNote,
-    File,
-    Sticker,
-    Contact,
-    Poll,
-    Unsupported,
 }
 
 /// A mention in a message's words (`BodyRange`): its start and length in UTF-16 units, and the account.
@@ -192,16 +188,25 @@ impl core::fmt::Debug for PniChange {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct DecryptionError {
     pub(super) ratchet: Option<[u8; 32]>,
     pub(super) timestamp: u64,
     pub(super) device: u32,
 }
 
+impl core::fmt::Debug for DecryptionError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DecryptionError")
+            .field("timestamp", &self.timestamp)
+            .field("device", &self.device)
+            .finish_non_exhaustive()
+    }
+}
+
 // A reaction to a message: the message by its timestamp and author, the emoji, none for one taken back, and the reaction's own timestamp.
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct Reacted {
+pub(super) struct Reaction {
     pub(super) target: u64,
     pub(super) author: ServiceId,
     pub(super) emoji: Option<String>,
@@ -209,9 +214,9 @@ pub(super) struct Reacted {
     pub(super) group: Option<Context>,
 }
 
-impl core::fmt::Debug for Reacted {
+impl core::fmt::Debug for Reaction {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Reacted")
+        f.debug_struct("Reaction")
             .field("target", &self.target)
             .field("is_taken_back", &self.emoji.is_none())
             .finish_non_exhaustive()
@@ -222,8 +227,8 @@ impl core::fmt::Debug for Reacted {
 pub(super) enum Content {
     Text(Text),
     Sent { to: Option<ServiceId>, text: Text, started: Option<u64> },
-    Reaction(Reacted),
-    SentReaction { to: Option<ServiceId>, reaction: Reacted },
+    Reaction(Reaction),
+    SentReaction { to: Option<ServiceId>, reaction: Reaction },
     Edit { target: u64, text: Text },
     SentEdit { to: Option<ServiceId>, target: u64, text: Text },
     Delete { target: u64, group: Option<Context> },
@@ -249,7 +254,7 @@ pub(super) enum Content {
     // A group's call seen begun or left (`GroupCallUpdate`), by its era where it names one.
     GroupCall { group: Context, era: Option<String>, timestamp: u64 },
     // A call as another device of the account tells it for the log.
-    Logged(Logged),
+    CallEvent(CallEvent),
     LogChange(LogChange),
     Nothing,
 }
@@ -322,24 +327,10 @@ impl core::fmt::Debug for Content {
             Content::GroupCall { group, timestamp, .. } => {
                 f.debug_struct("GroupCall").field("group", group).field("timestamp", timestamp).finish_non_exhaustive()
             }
-            Content::Logged(logged) => f.debug_tuple("Logged").field(logged).finish(),
+            Content::CallEvent(event) => f.debug_tuple("CallEvent").field(event).finish(),
             Content::LogChange(change) => f.debug_tuple("LogChange").field(change).finish(),
             Content::Nothing => f.write_str("Nothing"),
         }
-    }
-}
-
-pub(super) fn placeholder_of(kind: &str, is_voice: bool) -> Placeholder {
-    if is_voice {
-        Placeholder::VoiceNote
-    } else if kind.starts_with("image/") {
-        Placeholder::Photo
-    } else if kind.starts_with("video/") {
-        Placeholder::Video
-    } else if kind.starts_with("audio/") {
-        Placeholder::VoiceNote
-    } else {
-        Placeholder::File
     }
 }
 
@@ -370,10 +361,7 @@ fn read_attachments(data: &Message) -> Vec<Attachment> {
 
 fn read_mentions(data: &Message) -> Vec<Mention> {
     let mention = |range: Message| {
-        let aci = match range.bytes(5).filter(|bytes| !bytes.is_empty()) {
-            Some(bytes) => parse_aci(bytes)?,
-            None => ServiceId::from_text(range.text(3)?).filter(|id| matches!(id, ServiceId::Aci(_)))?,
-        };
+        let aci = read_aci(&range, 5, 3)?;
         Some(Mention { start: range.u32(1).unwrap_or(0), length: range.u32(2).unwrap_or(0), aci })
     };
     data.repeated(18).filter_map(Message::parse).filter_map(mention).collect()
@@ -381,10 +369,7 @@ fn read_mentions(data: &Message) -> Vec<Mention> {
 
 fn read_quote(data: &Message) -> Option<Quote> {
     let quote = data.message(8)?;
-    let author = match quote.bytes(8).filter(|bytes| !bytes.is_empty()) {
-        Some(bytes) => parse_aci(bytes)?,
-        None => ServiceId::from_text(quote.text(5)?)?,
-    };
+    let author = read_aci(&quote, 8, 5)?;
     Some(Quote { timestamp: quote.varint(1)?, author, text: String::from(quote.text(3).unwrap_or_default()) })
 }
 
@@ -423,16 +408,13 @@ fn read_text(data: &Message, timestamp: u64) -> Option<Text> {
 }
 
 // A reaction names its message's author and timestamp, and unless it takes one back, one emoji the screen draws.
-fn read_reaction(reaction: &Message, timestamp: u64, group: Option<Context>) -> Option<Reacted> {
-    let author = match reaction.bytes(6).filter(|bytes| !bytes.is_empty()) {
-        Some(bytes) => parse_aci(bytes)?,
-        None => ServiceId::from_text(reaction.text(4)?).filter(|id| matches!(id, ServiceId::Aci(_)))?,
-    };
+fn read_reaction(reaction: &Message, timestamp: u64, group: Option<Context>) -> Option<Reaction> {
+    let author = read_aci(reaction, 6, 4)?;
     let emoji = match reaction.bool(2) {
         Some(true) => None,
         _ => Some(String::from(reaction.text(1).filter(|emoji| glyph::is_emoji(emoji))?)),
     };
-    Some(Reacted { target: reaction.varint(5)?, author, emoji, timestamp, group })
+    Some(Reaction { target: reaction.varint(5)?, author, emoji, timestamp, group })
 }
 
 fn parse_data(data: &Message, timestamp: u64) -> Option<Content> {
@@ -559,8 +541,8 @@ pub(super) fn parse_content(content: &[u8], timestamp: u64, is_own_account: bool
             let pool = keys.text(3).filter(|pool| !pool.is_empty()).map(String::from);
             return Some(Content::Keys { master, pool });
         }
-        if let Some(logged) = call::read_sync(&sync) {
-            return Some(logged.map_or_else(Content::LogChange, Content::Logged));
+        if let Some(event) = call::read_sync(&sync) {
+            return Some(event.map_or_else(Content::LogChange, Content::CallEvent));
         }
         if let Some(delete) = sync.message(22) {
             return Some(parse_delete_for_me(&delete));
@@ -711,11 +693,7 @@ fn parse_response(response: &Message) -> Content {
     let kind = response.u32(4).filter(|kind| *kind <= BLOCK_AND_SPAM).unwrap_or(0);
     let thread = match response.bytes(3).filter(|id| !id.is_empty()) {
         Some(id) => id.try_into().ok().map(Peer::Group),
-        None => response
-            .bytes(5)
-            .and_then(parse_aci)
-            .or_else(|| ServiceId::from_text(response.text(2)?).filter(|id| matches!(id, ServiceId::Aci(_))))
-            .map(Peer::Contact),
+        None => read_aci(response, 5, 2).map(Peer::Contact),
     };
     thread.map_or(Content::Nothing, |thread| Content::Response { thread, kind })
 }
@@ -1281,7 +1259,7 @@ mod tests {
             matches!(parse_content(&sent, 1700, true), Some(Content::GroupCall { ref era, .. }) if era.as_deref() == Some("e")),
             "the owner's from another device"
         );
-        let logged = Logged {
+        let event = CallEvent {
             peer: Peer::Contact(ALICE),
             call: 9,
             timestamp: 1,
@@ -1289,8 +1267,8 @@ mod tests {
             is_outgoing: false,
             outcome: Outcome::Accepted,
         };
-        assert_eq!(parse_content(&logged.write(&[]), 5, true), Some(Content::Logged(logged)), "a call's sync");
-        assert_eq!(parse_content(&logged.write(&[]), 5, false), Some(Content::Nothing), "from the account alone");
+        assert_eq!(parse_content(&event.write(&[]), 5, true), Some(Content::CallEvent(event)), "a call's sync");
+        assert_eq!(parse_content(&event.write(&[]), 5, false), Some(Content::Nothing), "from the account alone");
         let change = LogChange { kind: 1, timestamp: 4, target: None };
         assert_eq!(parse_content(&change.write(&[]), 5, true), Some(Content::LogChange(change)), "a change of the log");
         assert_eq!(
@@ -1332,7 +1310,7 @@ mod tests {
         };
         let named = || Writer::new().varint(5, 1600).bytes(6, &ALICE.to_binary());
         let reacted = |emoji: Option<&str>| {
-            Some(Content::Reaction(Reacted {
+            Some(Content::Reaction(Reaction {
                 target: 1600,
                 author: ALICE,
                 emoji: emoji.map(String::from),
@@ -1369,7 +1347,7 @@ mod tests {
         );
         assert_eq!(
             alloc::format!("{:?}", reacted(Some("\u{1F44D}"))),
-            "Some(Reaction(Reacted { target: 1600, is_taken_back: false, .. }))",
+            "Some(Reaction(Reaction { target: 1600, is_taken_back: false, .. }))",
             "its emoji is told nowhere"
         );
         let receipt = write_receipt(true, &[1, 2]);
@@ -1410,8 +1388,6 @@ mod tests {
             (0, vec![Placeholder::Photo]),
             "a pointer that names no place is a word alone"
         );
-        assert_eq!(placeholder_of("audio/mp4", false), Placeholder::VoiceNote);
-        assert_eq!(placeholder_of("image/png", true), Placeholder::VoiceNote, "the flag first");
     }
 
     #[test]
@@ -1451,6 +1427,37 @@ mod tests {
         );
         assert!(
             matches!(parse_content(&write_message(later(PROTOCOL_VERSION)), 1700, false), Some(Content::Text(ref text)) if text.body == "secret")
+        );
+    }
+
+    #[test]
+    fn aci_by_bytes_or_text() {
+        let read = |fields: Writer| read_aci(&Message::parse(&fields.finish()).unwrap(), 2, 1);
+        let pni = "PNI:a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1";
+        assert_eq!(read(Writer::new().bytes(2, &ALICE.to_binary())), Some(ALICE));
+        assert_eq!(read(Writer::new().text(1, &ALICE.to_text())), Some(ALICE), "its text where no bytes are there");
+        assert_eq!(
+            read(Writer::new().bytes(2, &[1; 15]).text(1, &ALICE.to_text())),
+            None,
+            "bytes that are there count alone, also where they are no ACI"
+        );
+        assert_eq!(
+            (read(Writer::new().text(1, pni)), read(Writer::new())),
+            (None, None),
+            "a text that names a PNI, and neither field"
+        );
+        let quoted = Writer::new().varint(1, 1600).text(5, pni).text(3, "Lunch?");
+        let reply = write_message(Writer::new().text(1, "yes").message(8, quoted).varint(7, 1700));
+        assert!(
+            matches!(parse_content(&reply, 1700, false), Some(Content::Text(ref text)) if text.quote.is_none()),
+            "a quote whose author's text names a PNI is no quote, as a mention and a reaction of such a text are none"
+        );
+        let response = Writer::new().bytes(5, &[1; 15]).text(2, &ALICE.to_text()).varint(4, 1);
+        let sync = Writer::new().message(2, Writer::new().message(14, response)).finish();
+        assert_eq!(
+            parse_content(&sync, 1, true),
+            Some(Content::Nothing),
+            "nor is a response's text read behind its bytes"
         );
     }
 

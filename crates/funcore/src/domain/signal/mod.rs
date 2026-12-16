@@ -3,7 +3,7 @@
 pub mod auto;
 pub mod drafts;
 pub mod list;
-pub mod pictures;
 pub mod robot;
+pub mod spellings;
 pub mod state;
 mod voices;

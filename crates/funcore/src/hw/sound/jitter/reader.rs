@@ -2,8 +2,8 @@ use super::super::PEAK_FLOOR;
 use super::super::pace::Source;
 use super::accelerate::{self, WINDOW};
 use super::timing::MOST_SPREAD;
-use super::{MOST_PACKETS, RATE, Stats};
-use crate::codec::opus::Decoder;
+use super::{MOST_PACKETS, Stats};
+use crate::codec::opus::{Decoder, RATE};
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
@@ -309,6 +309,11 @@ impl Reader {
                 made
             }
         };
+        self.stall(made);
+    }
+
+    // Books sound made up while the plan may still wait as waited, the far side's clock standing; else as the far side's time.
+    fn stall(&mut self, made: usize) {
         if self.rooms.stall > 0 {
             self.inserted += made;
             self.stalled += made as i64;
@@ -316,6 +321,18 @@ impl Reader {
         } else {
             self.lose(made);
         }
+    }
+
+    // Books sound made up into the room the plan has to stretch: the far side's clock stands while it plays.
+    fn stretch(&mut self, made: usize) {
+        self.inserted += made;
+        self.rooms.stretch -= made as i64;
+    }
+
+    // Cuts `cut` samples of the far side's silence: its clock moves on without them, and the plan gives them back.
+    fn cut_silence(&mut self, cut: i64) {
+        (self.fed, self.moved, self.rooms.shed) =
+            (self.fed.saturating_add(cut), self.moved - cut, self.rooms.shed - cut);
     }
 
     // Takes sound made up as the far side's time once the plan may wait no longer: what it waited so far is delay.
@@ -328,16 +345,11 @@ impl Reader {
     // Fills a gap the far side left in its timestamps while silent: cut where the plan holds too much delay, stretched where too little.
     fn fill_silence(&mut self, gap: i64) {
         if self.rooms.shed > 0 {
-            let cut = self.rooms.shed.min(gap);
-            (self.fed, self.moved, self.rooms.shed) =
-                (self.fed.saturating_add(cut), self.moved - cut, self.rooms.shed - cut);
-            return;
+            return self.cut_silence(self.rooms.shed.min(gap));
         }
         if self.rooms.stretch > 0 {
             let made = self.conceal(UNIT);
-            self.inserted += made;
-            self.rooms.stretch -= made as i64;
-            return;
+            return self.stretch(made);
         }
         let made = self.conceal(usize::try_from(gap).unwrap_or(UNIT));
         self.fed = self.fed.saturating_add(made as i64);
@@ -353,14 +365,13 @@ impl Reader {
         if self.is_silent && self.silence < SILENCE_TIMEOUT {
             if self.rooms.shed > 0 {
                 let cut = self.rooms.shed;
-                (self.fed, self.moved, self.rooms.shed) = (self.fed.saturating_add(cut), self.moved - cut, 0);
+                self.cut_silence(cut);
                 self.silence = self.silence.saturating_add(cut as usize);
                 return;
             }
             let made = self.conceal(UNIT);
             if self.rooms.stretch > 0 {
-                self.inserted += made;
-                self.rooms.stretch -= made as i64;
+                self.stretch(made);
             } else {
                 self.fed = self.fed.saturating_add(made as i64);
                 self.silence += made;
@@ -369,13 +380,7 @@ impl Reader {
         }
         let made = self.conceal(UNIT);
         self.stats.concealed += made as u64;
-        if self.rooms.stall > 0 {
-            self.inserted += made;
-            self.stalled += made as i64;
-            self.rooms.stall -= made as i64;
-        } else {
-            self.lose(made);
-        }
+        self.stall(made);
     }
 
     // Cuts quiet samples off the front of the line while the plan holds more delay than it needs, but for a run's last stretch; the scan goes on from the quiet samples found before, as the line grows only once it is empty.

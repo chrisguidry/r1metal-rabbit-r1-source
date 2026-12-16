@@ -24,14 +24,6 @@ pub fn to_decoded_line(
     )
 }
 
-/// A decoded photo.
-pub struct Still {
-    /// The upright picture.
-    pub picture: Picture,
-    /// The picture's size in its file.
-    pub size: (usize, usize),
-}
-
 /// The next step for the open photo.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Next<'a> {
@@ -43,7 +35,7 @@ pub enum Next<'a> {
 
 /// The roll's decoded pictures and the one last shown large.
 pub struct Cache {
-    ready: Vec<(String, Option<Still>)>,
+    ready: Vec<(String, Option<Picture>)>,
     last: Option<(usize, u32, String)>,
     is_heading_older: bool,
 }
@@ -83,13 +75,13 @@ impl Cache {
         files.into_iter().find(|name| !self.has(name)).map_or(Next::Wait, Next::Decode)
     }
 
-    /// Adds a file's decoded picture.
-    pub fn add(&mut self, file: &str, still: Option<Still>) {
-        self.ready.push((file.into(), still));
+    /// Adds a file's decoded picture, none where it could not be decoded.
+    pub fn add(&mut self, file: &str, picture: Option<Picture>) {
+        self.ready.push((file.into(), picture));
     }
 
     /// A file's decoded picture.
-    pub fn picture(&self, file: &str) -> Option<&Still> {
+    pub fn picture(&self, file: &str) -> Option<&Picture> {
         self.ready.iter().find(|entry| entry.0 == file)?.1.as_ref()
     }
 
@@ -105,8 +97,8 @@ mod tests {
     use crate::domain::gallery::items::photos;
     use alloc::vec;
 
-    fn still(word: u32) -> Option<Still> {
-        Some(Still { picture: Picture { words: vec![word], width: 1 }, size: (1, 1) })
+    fn picture(word: u32) -> Option<Picture> {
+        Some(Picture { words: vec![word], width: 1 })
     }
 
     fn roll() -> Vec<Item> {
@@ -123,10 +115,10 @@ mod tests {
         let (items, mut cache) = (roll(), Cache::default());
         let file = items[2].view(false).0;
         assert_eq!(cache.next(&items, 2, 0, false), Next::Decode(file), "a photo just opened is decoded first");
-        cache.add(file, still(2));
+        cache.add(file, picture(2));
         assert_eq!(cache.next(&items, 2, 0, false), Next::Show(file), "and then shows");
         cache.mark_shown(2, 0, file);
-        assert_eq!(cache.picture(file).map(|still| still.picture.words[0]), Some(2));
+        assert_eq!(cache.picture(file).map(|picture| picture.words[0]), Some(2));
         let mut decoded = Vec::new();
         while let Next::Decode(name) = cache.next(&items, 2, 0, false) {
             decoded.push(name);
@@ -158,7 +150,7 @@ mod tests {
         let (items, mut cache) = (roll(), Cache::default());
         cache.mark_shown(3, 0, items[3].view(false).0);
         for at in [3, 4, 1, 2] {
-            cache.add(items[at].view(false).0, still(at as u32));
+            cache.add(items[at].view(false).0, picture(at as u32));
         }
         let file = items[2].view(false).0;
         assert_eq!(cache.next(&items, 2, 1, false), Next::Show(file));

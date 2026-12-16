@@ -1,22 +1,25 @@
 mod band;
+mod cap;
 mod card;
 mod large;
 mod row;
 mod tile;
 mod typed;
 
-pub(super) use band::{band_blocks, paint_band};
+pub(super) use band::band_blocks;
+pub(super) use cap::cap_sweep;
 pub(super) use large::{entry_marked_height, large_height};
 pub(super) use row::{line_blocks, row_sweep};
 pub(super) use typed::{BUTTON_MARKS, Table, caret_of, typed_sweep};
 
-use super::field::{cells, cut, paint_field};
+use super::field::{cut, paint_field};
 use super::gauge::BlockRow;
 use super::kit::Kit;
 use super::words::PALETTE_NAMES;
 use crate::base::math::round;
 use crate::base::pixel::Color;
 use crate::gfx::key::Key;
+use crate::gfx::measures::PHI;
 use crate::gfx::palette::Roles;
 use crate::gfx::{Lettering, Rect, Surface};
 use crate::hw::sound::LOUDNESS_STEPS;
@@ -31,7 +34,7 @@ const SAMPLE_MARK: &str = "marked";
 const WHOLE_LEVEL: u8 = 100;
 const SIGNAL_FAINT: i32 = -90;
 const SIGNAL_FULL: i32 = -50;
-pub(super) const SIGNAL_BLOCKS: usize = LOUDNESS_STEPS;
+pub(super) const ASIDE_BLOCKS: usize = LOUDNESS_STEPS;
 pub(super) const CHEVRON: &str = icon!("chevron_right");
 pub(super) const DISC: &str = "<svg viewBox=\"0 -960 960 960\"><path d=\"M950-480Q950-285.32 812.34-147.66Q674.68-10 480-10Q285.32-10 147.66-147.66Q10-285.32 10-480Q10-674.68 147.66-812.34Q285.32-950 480-950Q674.68-950 812.34-812.34Q950-674.68 950-480Z\"/></svg>";
 pub(super) const FIGURE_SCALE: i32 = 2;
@@ -40,7 +43,7 @@ pub(super) const ENTRY_LINES: usize = 2;
 
 fn lit_count(signal: i32) -> usize {
     let (span, level) = (SIGNAL_FULL - SIGNAL_FAINT, signal.clamp(SIGNAL_FAINT, SIGNAL_FULL) - SIGNAL_FAINT);
-    ((level * SIGNAL_BLOCKS as i32 + span - 1) / span).max(1) as usize
+    ((level * ASIDE_BLOCKS as i32 + span - 1) / span).max(1) as usize
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -87,6 +90,12 @@ pub(super) enum Form {
     PaletteCard(usize),
     PaletteTyped,
     Icon,
+    // A cap as large as a cell of home's grid, with the number of its place, its icon and its name.
+    Pad(usize),
+    // A cap of a line's height with its name and what it holds.
+    Cap,
+    // The line the dial's band holds, as large as the band.
+    Band,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -210,6 +219,9 @@ impl Item {
             Form::PaletteCard(at) => tile::paint_palette_card(kit, plate, at),
             Form::PaletteTyped => typed::paint_palette(kit, plate, self),
             Form::Icon => row::paint_icon_line(kit, plate, self),
+            Form::Pad(number) => cap::paint_pad(kit, plate, self, number, is_reversed),
+            Form::Cap => cap::paint_cap(kit, plate, self, is_reversed),
+            Form::Band => band::paint_band(kit, plate, self),
         }
     }
 }
@@ -218,9 +230,18 @@ fn split_value(value: &str) -> (&str, &str) {
     value.split_once(PART_SEPARATOR).unwrap_or((value, ""))
 }
 
+// The rooms of a name and of what follows it on one line: each its width where both fit, else what follows its width and the name the rest, but never less than the larger golden part or the name's width, whichever is less.
+fn split_room(room: i32, (name_width, detail_width): (i32, i32)) -> (i32, i32) {
+    if name_width + detail_width <= room {
+        return (name_width, detail_width);
+    }
+    let name = (room - detail_width).max(name_width.min(round(room as f32 / PHI)));
+    (name, room - name)
+}
+
 fn blocks_at(kit: &Kit<'_>, right: i32, middle: i32) -> BlockRow {
     let (block, low, gap) = kit.ruler.block();
-    let first = right - SIGNAL_BLOCKS as i32 * (block + gap) + gap;
+    let first = right - ASIDE_BLOCKS as i32 * (block + gap) + gap;
     BlockRow { first: Rect::new(first, middle - low / 2, block, low), step: block + gap }
 }
 
@@ -237,7 +258,7 @@ fn paint_blocks(
 ) -> i32 {
     let (block, low, gap) = kit.ruler.block();
     let roles = kit.roles;
-    let colours: [Option<Color>; SIGNAL_BLOCKS] = match item.aside {
+    let colours: [Option<Color>; ASIDE_BLOCKS] = match item.aside {
         Aside::Nothing => return right,
         Aside::Signal(dbm) => {
             core::array::from_fn(|at| Some(if at < lit_count(dbm) { item.ink(&roles) } else { roles.rule }))
@@ -246,7 +267,7 @@ fn paint_blocks(
             let [text, content, mark] = Roles::at(at).swatches();
             [None, Some(text), Some(content), Some(mark)]
         }
-        Aside::Meter => [Some(roles.rule); SIGNAL_BLOCKS],
+        Aside::Meter => [Some(roles.rule); ASIDE_BLOCKS],
     };
     let row = blocks_at(kit, right, middle);
     if let (Some(well), Some(lit)) = (well, colours.iter().position(Option::is_some)) {
@@ -267,7 +288,7 @@ fn paint_under(
 ) -> i32 {
     let body = &kit.ruler.body;
     if item.word.is_empty() && !item.text.is_empty() {
-        let text = cut(&item.text, cells(room, body));
+        let text = cut(&item.text, body.cells(room));
         return plate.text(plate.bounds(), body, (x, y), text, colour, 1, Lettering::default());
     }
     paint_field(kit, plate, body, (x, y), &item.word, room, colour)

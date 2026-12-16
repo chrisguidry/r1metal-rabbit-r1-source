@@ -2,20 +2,23 @@ use super::lines::List;
 use super::rail::is_rail_level;
 use crate::base::math::round;
 use crate::gfx::Rect;
+use crate::gfx::icon::Icon;
 use crate::gfx::pen::Pen;
 use crate::ui::Ui;
 use crate::ui::field::{draw_field, draw_sentence};
 use crate::ui::grid::Grid;
 use crate::ui::kit::draw_rule;
+use crate::ui::kit::read_icon;
 use crate::ui::layout::{HomeSeat, HomeWords};
 use crate::ui::list::stage::{Stage, draw_arrows, draw_name};
 use crate::ui::list::{BOARD_COLUMNS, BOARD_ROWS, ListForm, Page};
 use crate::ui::robot::Seat;
 use crate::ui::ruler::HOME_SCALE;
 use crate::ui::screen::bar::BarWords;
-use crate::ui::screen::tree::{Content, HOME, Level, Node, SUGGESTED, Shape, TREE, Tree, icon_of, visible_of};
+use crate::ui::screen::tree::{Content, HOME, Level, NOTHING, Node, SUGGESTED, Shape, TREE, Tree, icon_of, visible_of};
 use crate::ui::words::HOLD_TO_TALK;
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 impl Ui {
@@ -71,6 +74,16 @@ impl Ui {
         if self.look().home.is_suggested { &SUGGESTED } else { &TREE }
     }
 
+    // True where the robot stands apart from home's lines, in its square or the display's, and is their first place itself.
+    pub(in crate::ui) fn is_robot_apart(&self) -> bool {
+        matches!(self.look().home.seat, HomeSeat::Square | HomeSeat::Display)
+    }
+
+    // True while home's wheel stands on the robot standing apart, which glows for it.
+    pub(in crate::ui) fn is_robot_chosen(&self) -> bool {
+        self.is_at_home() && self.is_robot_place(List::Menu(0), self.tree.levels[0].selection())
+    }
+
     pub(in crate::ui) fn does_home_speak(&self) -> bool {
         self.look().home.words == HomeWords::Sentence
     }
@@ -93,14 +106,24 @@ impl Ui {
         tree
     }
 
+    // A stage's icons of the nodes that show; at home the robot stands in its first place, which draws nothing.
+    pub(in crate::ui) fn stage_icons(&self, nodes: &[Node], visible: &[usize], is_home: bool) -> Vec<Icon> {
+        let icon = |(item, at): (usize, &usize)| {
+            if is_home && item == HOME { read_icon(NOTHING) } else { icon_of(&self.glyphs, &nodes[*at]) }
+        };
+        visible.iter().enumerate().map(icon).collect()
+    }
+
     fn grow(&self, levels: &mut Vec<Level>, nodes: &'static [Node], depth: usize) -> usize {
         let visible = visible_of(nodes, self.gate());
         let shape = if self.look().home.has_stages {
-            let icons = visible.iter().map(|at| icon_of(&self.glyphs, &nodes[*at])).collect();
+            let icons = self.stage_icons(nodes, &visible, depth == 0);
             Shape::Stage(Stage::new(self.ruler.width, self.ruler.height, self.ruler.stage_side(), icons))
         } else {
             let is_rail = self.look().has_rail && is_rail_level(nodes);
-            let mut grid = Box::new(self.menu_grid(visible.len(), depth == 0 || is_rail));
+            let is_home = depth == 0 || is_rail || self.is_pad_level(nodes);
+            let grid = self.menu_grid(visible.len(), is_home);
+            let mut grid = Box::new(if depth == 0 && self.is_robot_apart() { grid.with_place_apart() } else { grid });
             grid.begin();
             if is_rail { Shape::Rail(grid) } else { Shape::Menu(grid) }
         };
@@ -119,7 +142,7 @@ impl Ui {
         level
     }
 
-    // A level that stands at home or on the rail takes the layout's home grid.
+    // A level that stands at home, on the rail or as pads takes the layout's home grid.
     fn menu_grid(&self, count: usize, is_home: bool) -> Grid {
         let style = self.look().list;
         if is_home {
@@ -131,7 +154,7 @@ impl Ui {
                 Grid::new(&self.ids, room, height, gap, BOARD_COLUMNS, BOARD_ROWS).with_fill()
             }
             ListForm::Dial => Grid::new(&self.ids, room, height, gap, 1, count.max(1)),
-            ListForm::Rows | ListForm::Typed => self.list_grid(),
+            ListForm::Rows | ListForm::Typed | ListForm::Caps => self.list_grid(),
         }
     }
 
@@ -186,10 +209,8 @@ impl Ui {
 
     fn draw_stages(&self, pen: &mut Pen<'_, '_>) {
         let (kit, tree) = (self.kit(), &self.tree);
-        for (index, level) in tree.levels.iter().enumerate() {
-            if let Some(stage) = level.stage() {
-                stage.draw(pen, &kit.roles, (index == 0).then_some(HOME));
-            }
+        for stage in tree.levels.iter().filter_map(Level::stage) {
+            stage.draw(pen, &kit.roles);
         }
         let docked = &tree.path[..tree.path.len().saturating_sub(2)];
         draw_arrows(pen, &kit, docked.iter().filter_map(|index| tree.levels[*index].stage()));
@@ -199,27 +220,37 @@ impl Ui {
         }
     }
 
-    pub(in crate::ui) fn draw_home(&self, pen: &mut Pen<'_, '_>, sentence: &str) {
+    pub(in crate::ui) fn draw_home(&self, pen: &mut Pen<'_, '_>, greeting: &mut String) {
         let (look, ruler) = (self.look(), &self.ruler);
         pen.fill(pen.bounds(), self.roles.background);
         match look.home.words {
             HomeWords::Nothing => {}
             HomeWords::Prompt => self.draw_prompt(pen),
             HomeWords::Sentence => {
+                self.write_greeting(greeting);
                 let at = (self.sentence_left(), ruler.square_foot());
-                draw_sentence(&self.kit(), pen, sentence, at, self.sentence_room());
+                draw_sentence(&self.kit(), pen, greeting, at, self.sentence_room());
             }
         }
         if look.home.has_stages {
             self.draw_stages(pen);
         } else if look.list.form == ListForm::Dial {
             let (top, foot) = (ruler.square_foot(), ruler.foot_top() - ruler.gap);
-            self.draw_dial(pen, List::Menu(0), Rect::new(0, top, ruler.width, foot - top));
+            let area = Rect::new(0, top, ruler.width, foot - top);
+            self.draw_dial(pen, List::Menu(0), area);
+            if self.is_robot_place(List::Menu(0), self.dial.band_item()) && !self.is_awaited {
+                let x = (ruler.width - ruler.body.text_width(HOLD_TO_TALK)) / 2;
+                self.draw_hold_word(pen, x, area.y + area.h / 2 - ruler.small() / 2);
+            }
         } else {
             self.draw_rows(pen, List::Menu(0));
         }
         if look.has_status {
             self.draw_status(pen, &BarWords::default());
+        } else if look.has_display {
+            pen.fill(Rect::new(0, 0, ruler.width, self.top()), self.roles.background);
+            self.draw_home_display(pen);
+            self.draw_corner(pen);
         } else {
             self.draw_corner(pen);
         }
@@ -232,14 +263,18 @@ impl Ui {
     pub(in crate::ui) fn home_seat(&self) -> Seat {
         let ruler = &self.ruler;
         match self.look().home.seat {
-            HomeSeat::Square => self.seat_in_square(ruler.centre_left(ruler.home_side()), ruler.gap),
+            HomeSeat::Square => self.seat_in_square(ruler.centre_left(ruler.home_side()), ruler.gap, ruler.home_side()),
+            HomeSeat::Display => {
+                let square = ruler.display_square();
+                self.seat_in_square(square.x, square.y, square.w)
+            }
             HomeSeat::Bar => self.bar_seat(),
             HomeSeat::Hero => {
                 let hero = self.tree.levels[0].menu().map_or(Rect::new(0, 0, 0, 0), |home| {
                     let rest = home.rest_area(0);
                     home.drawn_area(0).unwrap_or(Rect::new(rest.x, rest.y - ruler.height, rest.w, rest.h))
                 });
-                self.seat_in_square(hero.x + ruler.card_inset(), hero.y + ruler.card_inset())
+                self.seat_in_square(hero.x + ruler.card_inset(), hero.y + ruler.card_inset(), ruler.home_side())
             }
             HomeSeat::Flight => {
                 let (shape_width, shape_height) = ruler.robot;

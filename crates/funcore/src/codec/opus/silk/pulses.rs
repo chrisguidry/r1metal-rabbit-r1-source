@@ -75,7 +75,7 @@ fn place(range: &mut RangeDecoder, pulses: &mut [i32], count: usize, depth: usiz
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::range::RangeEncoder;
+    use super::super::super::range::{RangeCoder, RangeEncoder};
     use super::*;
 
     // The iCDF symbol of a table, written.

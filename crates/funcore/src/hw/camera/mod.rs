@@ -7,6 +7,7 @@ pub mod camsv;
 mod colour;
 pub mod develop;
 pub mod exposure;
+pub mod finder;
 pub mod frame;
 mod fusion;
 mod genlock;

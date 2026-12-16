@@ -82,7 +82,7 @@ pub(super) fn read_handover(code: &str) -> Result<Config, Flaw> {
 /// How the router stands.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Standing {
-    // The device shows a host no network adapter.
+    // The router's thread has ended, as it does at its start where the device shows a host no network adapter.
     Absent,
     Off,
     // On, and no host's link is up.

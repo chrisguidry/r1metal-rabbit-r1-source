@@ -24,6 +24,7 @@ mod picture;
 mod robot;
 mod ruler;
 mod screen;
+mod segments;
 mod speech;
 mod textroom;
 mod view;
@@ -32,15 +33,13 @@ mod words;
 pub use robot::Robot;
 pub use screen::action::Action;
 pub use screen::chat::Reading;
-pub use screen::input::PoseScreen;
 
 use bar::{BarWord, Typing};
 use corner::Corner;
 use edit::Caret;
 use field::TickerClock;
-use grid::Grid;
 use keys::{KEY_ICONS, Keyboard};
-use kit::{Canvas, read_glyphs, read_icon};
+use kit::{Canvas, find_glyph, read_glyphs, read_icon};
 use layout::{Layout, Look, Motion, layout_of};
 use list::dial::Dial;
 use list::{BOARD_COLUMNS, BOARD_ROWS, CARD_ROWS};
@@ -52,7 +51,7 @@ use screen::Screen;
 use screen::input::Touch;
 use screen::seat::RobotPlace;
 use screen::tree::{SUGGESTED, TREE, Tree, max_points, node_icons};
-use screen::voice::RequestList;
+use screen::voice::{PageId, RequestList};
 use view::lines::{List, Lists};
 use view::passage::{Offscreen, Passage};
 use view::rail::Rail;
@@ -64,18 +63,19 @@ use crate::domain::battery;
 use crate::domain::device::Part;
 use crate::domain::news::Edition;
 use crate::domain::news::topics;
-use crate::domain::settings::{BRIGHTNESS_SCALE, Setting, Settings, Value};
+use crate::domain::settings::{Setting, Settings, Value};
 use crate::domain::tally::Tally;
 use crate::domain::uses::Use;
-use crate::gfx::icon::Icon;
+use crate::gfx::icon::{Icon, ROBOT};
 use crate::gfx::key::{Ids, Key};
 use crate::gfx::mask::Mask;
 use crate::gfx::measures::PHI;
-use crate::gfx::motion::{Edge, Pace};
+use crate::gfx::motion::{Clock, Edge};
 use crate::gfx::palette::Roles;
 use crate::gfx::pen::{DisplayList, FrameKind, Pen};
 use crate::gfx::stamp::Stamp;
 use crate::gfx::{Rect, Surface};
+use crate::hw::backlight;
 use crate::hw::power::doze::Doze;
 use crate::hw::sound::volume;
 use crate::input::pose::Pose;
@@ -116,13 +116,16 @@ pub struct Ui {
     has_tunnel: Option<bool>,
     bells: screen::bell::Bells,
     rundowns: screen::rundowns::Rundowns,
+    spellings: screen::spellings::Spellings,
+    // The line of a list a click armed: the next click on it takes away what it stands for.
+    armed: Option<(List, usize)>,
     notice_count: u32,
     tally: Tally,
     utc: Option<u64>,
     clock: Option<(String, String)>,
     screen: Option<Screen>,
     hold_start: Option<u64>,
-    talk_start: Option<(u64, Screen)>,
+    talk_start: Option<(u64, screen::voice::VoiceId)>,
     pressed_on: Option<Option<Screen>>,
     used_at: Option<u64>,
     input_at: Option<u64>,
@@ -161,14 +164,13 @@ pub struct Ui {
     microphone: screen::voice::Meter,
     format: PixelFormat,
     run_time: RefCell<String>,
-    disc: Icon,
     pose: Pose,
     settings: Settings,
     staged: Option<(Setting, Value)>,
     is_awaited: bool,
     doze: Option<Doze>,
     is_button_down: bool,
-    console_radio: screen::sleep::ConsoleRadio,
+    console_radio: screen::console::ConsoleRadio,
     is_camera_held: bool,
     has_store: bool,
     stored_settings: Option<Settings>,
@@ -177,15 +179,14 @@ pub struct Ui {
     gauges: screen::levels::Gauges,
     face: screen::clock::Face,
     slide: Edge,
-    pace: Pace,
-    is_calm: bool,
+    motions: Clock,
     caret: Caret,
     ticking: TickerClock,
     ids: Ids,
 }
 
 fn tree_glyphs() -> Vec<&'static str> {
-    let mut files = Vec::from([item::CHEVRON, item::DISC, robot::DRAWING, list::MORE]);
+    let mut files = Vec::from([item::CHEVRON, item::DISC, ROBOT, list::MORE]);
     files.extend(screen::ICONS.iter().flat_map(|icons| icons.iter().copied()));
     files.extend(topics::ICONS.iter().map(|icon| icon.1));
     files.extend(edit::EYE_ICONS);
@@ -199,18 +200,12 @@ impl Ui {
     pub fn new(width: i32, height: i32, format: PixelFormat, facts: Vec<(Part, Option<String>)>) -> Self {
         let (robot, ids) = (Robot::new(), Ids::default());
         let ruler = Ruler::new(width, height, robot.shape());
-        let (gap, band, small_cell) = (ruler.gap, ruler.band, ruler.small_cell());
-        let line_bytes = (width / small_cell.max(1)).max(1) as usize * char::MAX.len_utf8();
+        let (band, line_bytes) = (ruler.band, ruler.line_bytes());
         let keys_height = keys::ROWS * round((width / keys::COLUMNS) as f32 * PHI);
         let keys = Rect::new(0, height - keys_height, width, keys_height);
-        let (line_length, chat_line_length) = (ruler.secret_cells(), ruler.text_cells().0.0);
-        let typed_keys = || {
-            let (heading, body) = (ruler.heading.clone(), ruler.body.clone());
-            Keyboard::new(keys, chat_line_length).with_forms(move |form| heading.has(form) && body.has(form))
-        };
+        let typed_keys = || Keyboard::new(keys).with_forms(|form| ruler.heading.has(form) && ruler.body.has(form));
         let (chat_keys, pokedex_keys, signal_keys, web_keys) = (typed_keys(), typed_keys(), typed_keys(), typed_keys());
-        let under_bar = Rect::new(gap, ruler.bar(), width - 2 * gap, height - ruler.bar() - gap);
-        let cards = Grid::new(&ids, under_bar, height, gap, screen::themes::COLUMNS, screen::themes::ROWS);
+        let (spelling_keys, search_keys) = (typed_keys(), typed_keys());
         let rim = ruler.lines().0 as usize;
         let stamp = |svg: &str| Stamp::new(&read_icon(svg), band / PHI / LIVE_SHARE, rim);
         let (columns, rows) = (width.max(0) as usize, height.max(0) as usize);
@@ -218,9 +213,8 @@ impl Ui {
         let points = max_points(&TREE, &glyphs) + robot.points();
         let display_list = DisplayList::new(columns, rows, points);
         let offscreen = Offscreen::new(columns, rows, DisplayList::offscreen(columns, rows), &ids);
-        let disc = read_icon(item::DISC);
         let mut mask = Mask::new(columns, rows);
-        mask.reserve(glyphs.iter().map(|entry| entry.1.points()).max().unwrap_or(0).max(disc.points()));
+        mask.reserve(glyphs.iter().map(|entry| entry.1.points()).max().unwrap_or(0));
         let mut ui = Ui {
             tree: Tree::default(),
             dial: Dial::default(),
@@ -250,6 +244,8 @@ impl Ui {
             has_tunnel: None,
             bells: screen::bell::Bells::new(),
             rundowns: screen::rundowns::Rundowns::new(),
+            spellings: screen::spellings::Spellings::new(spelling_keys),
+            armed: None,
             notice_count: 0,
             tally: Tally::default(),
             utc: None,
@@ -274,45 +270,43 @@ impl Ui {
             is_unlocked: false,
             uses: Vec::new(),
             debug: screen::debug::Debugging::new(facts),
-            themes: screen::themes::Themes::new(cards),
+            themes: screen::themes::Themes::new(),
             roles: Roles::at(Settings::default().palette()),
             is_keyed: None,
             keying: screen::keying::Keying::new(),
-            safe: screen::safe::Safe::new(Keyboard::new(keys, crate::storage::safe::MAX_LENGTH)),
+            safe: screen::safe::Safe::new(Keyboard::new(keys)),
             is_beneath: false,
             key_icons: KEY_ICONS.map(read_icon),
-            networks: screen::networks::Networks::new(Keyboard::new(keys, line_length)),
-            pin: screen::pin::SimPin::new(Keyboard::new(keys, line_length)),
+            networks: screen::networks::Networks::new(Keyboard::new(keys)),
+            pin: screen::pin::SimPin::new(Keyboard::new(keys)),
             memos: screen::memos::Memos::new(),
             reader: screen::reader::Reader::default(),
-            aloud: screen::aloud::Aloud::new(),
-            translator: screen::talk::Translator::new(),
+            aloud: screen::aloud::Aloud::default(),
+            translator: screen::talk::Translator::default(),
             chat: screen::chat::Chat::new(chat_keys),
             pokedex: screen::voice::PageScreen::new(pokedex_keys),
             web: screen::voice::PageScreen::new(web_keys),
             signal: screen::signal::Signal::new(signal_keys),
-            calls: screen::calls::Calls::new(&ids),
+            calls: screen::calls::Calls::new(&ids, search_keys),
             microphone: screen::voice::Meter::default(),
             format,
             run_time: RefCell::new(String::new()),
-            disc,
             pose: Pose::Upright,
             settings: Settings::default(),
             staged: None,
             is_awaited: false,
             doze: None,
             is_button_down: false,
-            console_radio: screen::sleep::ConsoleRadio::default(),
+            console_radio: screen::console::ConsoleRadio::default(),
             is_camera_held: false,
             has_store: false,
             stored_settings: None,
             robot,
             robot_place: RobotPlace::default(),
             gauges: screen::levels::Gauges::new(),
-            face: screen::clock::Face::new(),
+            face: screen::clock::Face::default(),
             slide: Edge::still(0.0),
-            pace: Pace::default(),
-            is_calm: true,
+            motions: Clock::new(),
             caret: Caret::default(),
             ticking: TickerClock::default(),
             ids,
@@ -344,6 +338,11 @@ impl Ui {
         self.offscreen.display_list.reserve_canvas(Canvas::Opening as usize, words, false);
     }
 
+    // The disc a recording's time and the talking rooms show.
+    fn disc(&self) -> &Icon {
+        find_glyph(&self.glyphs, item::DISC).expect("the disc stands among the glyphs (`tree_glyphs`)")
+    }
+
     fn layout(&self) -> &'static dyn Layout {
         layout_of(self.settings.theme)
     }
@@ -357,15 +356,6 @@ impl Ui {
         self.ruler.set_look(look.is_one_size, look.has_status, look.has_rail);
     }
 
-    fn set_line_lengths(&mut self) {
-        let (secret, text) = (self.ruler.secret_cells(), self.ruler.text_cells().0.0);
-        self.networks.keyboard.set_line_length(secret);
-        self.pin.keys.set_line_length(secret);
-        for keys in [&mut self.chat.keys, &mut self.pokedex.keys, &mut self.signal.keys, &mut self.web.keys] {
-            keys.set_line_length(text);
-        }
-    }
-
     fn relayout(&mut self) {
         self.let_go_staged();
         self.set_ruler();
@@ -373,6 +363,8 @@ impl Ui {
         for list in List::SCREENS {
             let grid = if self.has_cards(list) {
                 self.board_grid(BOARD_COLUMNS, BOARD_ROWS / CARD_ROWS).with_fill()
+            } else if self.is_padded(list) {
+                self.layout().home_grid(&self.ids, &self.ruler, 0)
             } else {
                 self.list_grid()
             };
@@ -385,7 +377,6 @@ impl Ui {
         (self.lists, self.rail) = (Lists::default(), Rail::default());
         self.stand_dial(0);
         self.tree = self.grow_tree();
-        self.show_robot_place();
         self.deal_menu();
         self.reflow_rooms();
         if self.bells.window.is_open {
@@ -453,7 +444,7 @@ impl Ui {
     #[must_use]
     pub fn set_settings(&mut self, settings: Settings) -> bool {
         let settings = Settings {
-            brightness: BRIGHTNESS_SCALE.nearest(u32::from(settings.brightness)),
+            brightness: backlight::SCALE.nearest(u32::from(settings.brightness)),
             volume: volume::SCALE.nearest(u32::from(settings.volume)),
             sounds: volume::SCALE.nearest(u32::from(settings.sounds)),
             ..settings
@@ -464,7 +455,6 @@ impl Ui {
         let is_offset_new = self.settings.offset != settings.offset;
         let has_changed =
             core::mem::replace(&mut self.settings, settings) != settings || self.does_robot_live() != was_alive;
-        self.show_robot_place();
         self.recolour();
         self.update_clock();
         if is_redesigned {
@@ -544,7 +534,7 @@ impl Ui {
             .any(does_move);
         let does_screen_move = match self.screen {
             None => {
-                is_listed || self.tree.levels.iter().any(|level| level.stage().is_some_and(|stage| !stage.is_resting))
+                is_listed || self.tree.levels.iter().any(|level| level.stage().is_some_and(|stage| !stage.is_resting()))
             }
             Some(Screen::Debug) => is_listed || self.is_pacing(),
             Some(Screen::Grid(_) | Screen::Roll(_)) => {
@@ -554,6 +544,8 @@ impl Ui {
             Some(
                 Screen::Keyboard
                 | Screen::Pin
+                | Screen::Spelling
+                | Screen::CallSearch
                 | Screen::Safe
                 | Screen::Chat
                 | Screen::Pokedex
@@ -570,7 +562,7 @@ impl Ui {
         does_robot_move
             || does_screen_move
             || does_unfold
-            || !self.is_calm
+            || !self.motions.is_resting()
             || self.passage.is_some()
             || self.ticking.is_moving()
     }
@@ -600,7 +592,7 @@ impl Ui {
         let robot = self.robot.deadline().filter(|_| self.does_robot_live() && !self.is_dark);
         let keys = self.keys_up().and_then(|id| self.keyboard(id).deadline());
         let (safe, hold) = (self.safe_due(), self.hold_due());
-        let row = self.painting.row_due.filter(|_| self.do_photos_show());
+        let row = self.painting.full_until.filter(|_| self.do_photos_show());
         let seconds = [
             self.memos.recording.due(self.is_hearing_note()),
             self.translator.running.due(self.screen == Some(Screen::Talk)),
@@ -635,6 +627,9 @@ impl Ui {
         self.ticking.tick_ns = now_ns;
         self.let_go_finder();
         self.let_go_rolls();
+        self.let_go_requests();
+        self.let_go_signal();
+        self.let_go_chat_pictures();
         let was_home = self.is_at_home();
         self.cost_tick();
         if self.entered_screen().is_none() {
@@ -707,8 +702,8 @@ impl Ui {
         self.rolls.grid.press(false);
         self.themes.cards_grid.press(false);
         self.let_go_chat();
-        self.let_go_pokedex();
-        self.let_go_web();
+        self.pokedex.let_go();
+        self.web.let_go();
         for list in RequestList::ALL {
             self.let_go_request(list);
         }
@@ -721,8 +716,8 @@ impl Ui {
 
     fn leave_screen(&mut self) {
         self.leave_chat();
-        self.leave_pokedex();
-        self.leave_web();
+        self.leave_paged(PageId::Pokedex);
+        self.leave_paged(PageId::Web);
         for list in RequestList::ALL {
             self.leave_request_list(list);
         }
@@ -766,6 +761,7 @@ impl Ui {
 
     fn ready(&mut self, now_ns: u64) {
         self.ticking.draw_ns = now_ns;
+        self.ready_display();
         self.ready_room();
         self.ready_beneath(now_ns);
     }

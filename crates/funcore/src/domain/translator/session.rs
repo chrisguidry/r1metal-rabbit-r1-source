@@ -2,9 +2,10 @@
 
 use super::{BlockKind, classify_block};
 use crate::base::json::{number_at, text_at, unescape};
+use crate::base::time::span_of;
 use crate::codec::aac;
 use crate::domain::voice::Phase;
-use crate::hw::sound::{fill, peak, to_span};
+use crate::hw::sound::{card, fill, peak};
 use crate::openai::fault::{Ending, Fault};
 use crate::openai::models::interpreter;
 use crate::openai::money::{dollars, parse_whole_seconds};
@@ -42,6 +43,11 @@ pub fn to_unanswered_line() -> String {
 /// The log line of a session that stands.
 pub fn to_stood_line(round: u32, ms: u128) -> String {
     format!("translator: session {round} stands after {ms} ms")
+}
+
+/// The log line of a session that did not open in `ms`.
+pub fn to_no_session_line(ms: u128, fault: &Fault) -> String {
+    format!("translator: no session after {ms} ms: {fault}")
 }
 
 /// The log line of a session's cost and remarks.
@@ -215,7 +221,7 @@ impl Session {
                 Some((Action::AddSource(delta(), number_at(message, &["start_ms"])), None))
             }
             "session.output_transcript.delta" => {
-                let sent = to_span(self.counts.sent_samples, interpreter::RATE);
+                let sent = span_of(self.counts.sent_samples, interpreter::RATE);
                 Some((Action::AddTranslation(delta(), sent.as_millis() as u64), None))
             }
             "session.usage.updated" => {
@@ -273,8 +279,8 @@ impl Session {
     /// The session's last log lines and the seconds to book.
     pub fn finish(&self, round: u32, duration: Duration, playout: Playout) -> ([String; 2], Option<u64>) {
         let counts = &self.counts;
-        let model_s = |samples| to_span(samples, interpreter::RATE).as_secs();
-        let card_span = |samples| to_span(samples, aac::RATE);
+        let model_s = |samples| span_of(samples, interpreter::RATE).as_secs();
+        let card_span = |samples| span_of(samples, card::RATE);
         let lines = [
             format!(
                 "translator: session {round} over after {} s: {} s of the microphone went up, {} s of that as silence while the voice sounded, the largest sample of the rest {} of 32768",
@@ -320,6 +326,10 @@ mod tests {
     #[test]
     fn lines_of_a_session() {
         assert_eq!(to_stood_line(3, 7), "translator: session 3 stands after 7 ms");
+        assert_eq!(
+            to_no_session_line(7, &Fault::Temporary("refused".into())),
+            "translator: no session after 7 ms: refused"
+        );
         assert_eq!(to_session_line(3, 60, 50_000, 9), "translator: session 3: 60 s for $0.05, 9 remarks");
         assert_eq!(to_kept_line("t"), "translator: the conversation is kept as t");
         assert_eq!(to_network_gone(), Ending::Failed(Fault::Offline("the network is gone".into())));
@@ -363,7 +373,7 @@ mod tests {
     #[test]
     fn speaker_blocks() {
         use crate::hw::sound::PEAK_FLOOR;
-        let (loud, second) = (PEAK_FLOOR as i16, aac::RATE as usize);
+        let (loud, second) = (PEAK_FLOOR as i16, card::RATE as usize);
         let mut lanes = Lanes::default();
         lanes.down.extend([loud; 3]);
         let mut block = [9i16; 4];

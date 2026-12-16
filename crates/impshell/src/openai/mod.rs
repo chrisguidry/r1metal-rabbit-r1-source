@@ -24,6 +24,7 @@ use r1_funcore::openai::key;
 use r1_funcore::openai::ledger::{self, Ledger};
 use r1_funcore::openai::models::{Task, Thinking};
 use r1_funcore::openai::refusal::Refusal;
+use r1_funcore::storage::OPENAI;
 use request::Key;
 use std::io;
 use std::sync::{Arc, Condvar, Mutex};
@@ -53,7 +54,7 @@ impl Account {
     }
 
     fn read_key(&self) -> io::Result<Option<String>> {
-        let text = self.0.data.text(key::DIRECTORY, key::FILE)?;
+        let text = self.0.data.text(OPENAI, key::FILE)?;
         Ok(text.as_deref().and_then(key::parse_file).map(String::from))
     }
 
@@ -120,11 +121,11 @@ impl Account {
     }
 
     fn write_key(&self, key: &str) -> io::Result<()> {
-        self.0.data.put(key::DIRECTORY, key::FILE, key::to_file_text(key).as_bytes())
+        self.0.data.put(OPENAI, key::FILE, key::to_file_text(key).as_bytes())
     }
 
     fn remove_key(&self) -> io::Result<()> {
-        self.0.data.remove(key::DIRECTORY, key::FILE)
+        self.0.data.remove(OPENAI, key::FILE)
     }
 
     fn note_refusal(&self, status: Option<u16>, refusal: &Refusal) {
@@ -137,7 +138,7 @@ impl Account {
     }
 
     fn read_ledger(&self) -> io::Result<Ledger> {
-        let text = self.0.data.text(key::DIRECTORY, ledger::FILE)?;
+        let text = self.0.data.text(OPENAI, ledger::FILE)?;
         Ok(text.map_or_else(Ledger::default, |text| Ledger::parse(&text)))
     }
 
@@ -160,7 +161,7 @@ impl Account {
             if !change(ledger) {
                 return Ok(());
             }
-            self.0.data.put(key::DIRECTORY, ledger::FILE, ledger.to_text().as_bytes())
+            self.0.data.put(OPENAI, ledger::FILE, ledger.to_text().as_bytes())
         })
     }
 
@@ -229,7 +230,7 @@ pub(crate) mod tests {
         let now = Moment::from_seconds(clock::local());
         let mut ledger = Ledger::default();
         ledger.add(now.year, now.month, Entry::one(Kind::Rundown), 2_000_000);
-        account.0.data.put(key::DIRECTORY, ledger::FILE, ledger.to_text().as_bytes()).unwrap();
+        account.0.data.put(OPENAI, ledger::FILE, ledger.to_text().as_bytes()).unwrap();
         assert!(account.paying().is_ok(), "no limit, no hold");
         account.set_terms(Terms { limit: Some(2), ..Terms::default() });
         assert!(matches!(account.paying(), Err(Fault::Limit)), "two dollars spent of two");
@@ -246,10 +247,10 @@ pub(crate) mod tests {
         let mut ledger = Ledger::default();
         ledger.add(2026, 10, Entry::one(Kind::Auto), 2_000);
         ledger.add(2026, 10, Entry::one(Kind::Rundown), 15_583);
-        account.0.data.put(key::DIRECTORY, ledger::FILE, ledger.to_text().as_bytes()).unwrap();
+        account.0.data.put(OPENAI, ledger::FILE, ledger.to_text().as_bytes()).unwrap();
         account.forget(&ledger::SIGNAL).unwrap();
         ledger.forget(&ledger::SIGNAL);
-        let text = std::fs::read_to_string(root.join(key::DIRECTORY).join(ledger::FILE)).unwrap();
+        let text = std::fs::read_to_string(root.join(OPENAI).join(ledger::FILE)).unwrap();
         assert_eq!((Ledger::parse(&text), account.ledger().unwrap()), (ledger.clone(), ledger), "kept and held");
         account.forget(&ledger::SIGNAL).unwrap();
         std::fs::remove_dir_all(root).unwrap();

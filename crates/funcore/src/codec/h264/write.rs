@@ -20,7 +20,6 @@ const DECODER_FRAMES: u32 = 2;
 const FIELDS_PER_FRAME: u32 = 2;
 const START_CODE: [u8; 3] = [0, 0, 1];
 const ESCAPE_LIMIT: u8 = 4;
-pub(crate) const LENGTH_BYTES: usize = size_of::<u32>();
 
 #[derive(Default)]
 pub(super) struct Bits(crate::base::bits::BitWriter);
@@ -190,7 +189,7 @@ fn start_code(bytes: &[u8]) -> Option<usize> {
     None
 }
 
-fn units(stream: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub(crate) fn units(stream: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut rest = stream;
     core::iter::from_fn(move || {
         let body = &rest[start_code(rest)? + START_CODE.len()..];
@@ -201,21 +200,10 @@ fn units(stream: &[u8]) -> impl Iterator<Item = &[u8]> {
     })
 }
 
-pub(crate) fn pack(stream: &[u8], sample: &mut Vec<u8>) -> usize {
-    let mut count = 0;
-    for unit in units(stream).filter(|unit| !unit.is_empty()) {
-        sample.extend_from_slice(&(unit.len() as u32).to_be_bytes());
-        sample.extend_from_slice(unit);
-        count += 1;
-    }
-    count
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::codec::h264::read::Bits as Reader;
-    use alloc::vec;
 
     const STOCK_SEQUENCE: [u8; 19] = [
         0x67, 0x64, 0x00, 0x29, 0xAC, 0x1B, 0x1A, 0x80, 0x50, 0x05, 0xBA, 0x6A, 0x02, 0x02, 0x02, 0x0F, 0x08, 0x84,
@@ -317,13 +305,5 @@ mod tests {
             assert_eq!(start_code(rest), naive, "from {from}");
         }
         assert_eq!((start_code(&[0, 0]), start_code(&[]), start_code(&[0, 0, 0, 0, 1])), (None, None, Some(2)));
-    }
-
-    #[test]
-    fn units_behind_lengths() {
-        let mut sample = vec![0xEE];
-        assert_eq!(pack(&[0, 0, 0, 1, 0x41, 0x9A, 0, 0, 1, 0x06, 5, 0x80, 0], &mut sample), 2);
-        assert_eq!(sample, [0xEE, 0, 0, 0, 2, 0x41, 0x9A, 0, 0, 0, 3, 0x06, 5, 0x80]);
-        assert_eq!(pack(&[0, 0, 1, 0, 0, 1], &mut sample), 0, "empty units are left out");
     }
 }

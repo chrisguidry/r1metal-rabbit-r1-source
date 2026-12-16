@@ -1,21 +1,20 @@
-use super::{Robot, files, read};
+use super::{Robot, files, hue, read};
 use crate::openai::chat::Conversation;
 use crate::voiced::{ChoreRunner, ReadyCheck, Shared, Worker};
 use crate::wifi::radio::{Hold, NetworkDown};
 use crate::{clock, log, sys, timekeeper};
-use r1_funcore::base::text::has_words;
 use r1_funcore::base::time::Moment;
-use r1_funcore::domain::chat::calls::{self, Step};
+use r1_funcore::domain::chat::calls::{self, Effect, Step};
 use r1_funcore::domain::chat::instructions::{self, Instructions};
-use r1_funcore::domain::chat::reply::{Reply, Update};
-use r1_funcore::domain::chat::state::{Input, Milestone, Store, Turns, to_kind};
+use r1_funcore::domain::chat::reply::{self, Reply, Update};
+use r1_funcore::domain::chat::state::{Input, Store, Turns, to_kind};
 use r1_funcore::domain::chat::thread::{RobotState, Shown, Thread};
 use r1_funcore::domain::chat::tools::{self, Asked, MemoryCall, UNKNOWN};
 use r1_funcore::domain::chat::transcript::{Entry, EntryKind};
-use r1_funcore::domain::chat::{InputKind, MET_LINE, ONBOARDING_ANSWER, message, recall};
+use r1_funcore::domain::chat::{InputKind, MET_LINE, message, recall};
 use r1_funcore::domain::settings::{Settings, Tool};
 use r1_funcore::domain::signal::robot::Reply as Answered;
-use r1_funcore::domain::voice::{Phase, Query};
+use r1_funcore::domain::voice::Query;
 use r1_funcore::openai::chat::answer::{Answer, Call};
 use r1_funcore::openai::chat::request::{Location, build_tools, function_output, user_message};
 use r1_funcore::openai::fault::Fault;
@@ -41,7 +40,8 @@ impl Worker for Robot {
         Ok((conversation, hold))
     }
 
-    fn turn(&self, shared: &Shared<Robot>, (conversation, hold): &mut (Conversation, Hold), inputs: Vec<Input>) {
+    fn turn(&self, shared: &Shared<Robot>, stay: &mut Option<(Conversation, Hold)>, inputs: Vec<Input>) {
+        let Some((conversation, hold)) = stay else { return };
         let mut instructions = shared.board.wait(|state| state.job.instructions.take());
         shared.run_turn(&mut instructions, inputs, (conversation, hold.down()));
         shared.board.lock().job.give_instructions(instructions);
@@ -59,7 +59,12 @@ impl Shared<Robot> {
     }
 
     fn write_entry(&self, kind: EntryKind, text: &str) {
-        let now = Moment::from_seconds(clock::local());
+        self.write_entry_at(clock::local(), kind, text);
+    }
+
+    // Writes an entry into the day of the local time `local`, at its time of day.
+    pub(super) fn write_entry_at(&self, local: u64, kind: EntryKind, text: &str) {
+        let now = Moment::from_seconds(local);
         let entry = Entry::new(kind, &now, text);
         let robot = self.read_store(|store| store.memory.robot_name().map(String::from));
         match files::write_entry(&self.job.data, &now, &entry, robot.as_deref()) {
@@ -122,36 +127,25 @@ impl Shared<Robot> {
         for input in inputs {
             let (kind, words, cut_reply, photo) = match input {
                 Input::Wake => {
-                    self.set_phase(Phase::Waking);
+                    self.board.tell(|state| state.begin_wake());
                     let wake = message::to_wake_message(&message::to_stamp(clock::local(), city, None));
                     items.push((user_message(&wake, &[]), None));
                     continue;
                 }
                 Input::Message { query, cut_reply, photo } => {
-                    let kind = to_kind(&query);
-                    let Some(words) = self.write_message(query, down).filter(|words| has_words(words)) else {
-                        // A message that comes to no words goes nowhere: the reply cut short and the photo wait for the next.
-                        let stale = self.board.lock().job.give_back(cut_reply, photo);
-                        drop(stale);
-                        self.set_current(None);
-                        continue;
-                    };
-                    (kind, words, cut_reply, photo)
+                    (to_kind(&query), self.write_message(query, down), cut_reply, photo)
                 }
             };
-            self.write_entry(EntryKind::User(kind), &words);
+            // Its own statement: a photo a message of no words gives back drops outside the board's lock.
+            let said = self.board.lock().job.take_words(kind, words, cut_reply, photo);
+            if let Ok(said) = said {
+                let (entries, item) = message::compose(said, clock::local(), city);
+                for (kind, text) in entries {
+                    self.write_entry(kind, &text);
+                }
+                items.push(item);
+            }
             self.set_current(None);
-            let stamp = message::to_stamp(clock::local(), city, Some(kind));
-            let part = cut_reply.and_then(|round| self.board.lock().job.take_heard_part(round));
-            let message = message::to_message(&stamp, part.as_deref(), &words);
-            let Some(photo) = photo else {
-                items.push((user_message(&message, &[]), None));
-                continue;
-            };
-            self.write_entry(EntryKind::Shown, "");
-            let (with_photo, kept) = message::to_shown_messages(&message);
-            let sent = user_message(&with_photo, &[photo.jpeg.as_slice()]);
-            items.push((user_message(&kept, &[]), Some(sent)));
         }
         if items.is_empty() {
             self.set_idle();
@@ -166,7 +160,7 @@ impl Shared<Robot> {
                 }
             }
         }
-        self.answer(instructions, conversation, (place.as_ref(), &shown));
+        self.answer(instructions, (conversation, down), (place.as_ref(), &shown));
     }
 
     fn instructions(&self, instructions: &mut Option<Instructions>, settings: &Settings) -> String {
@@ -200,11 +194,11 @@ impl Shared<Robot> {
     }
 
     fn write_answer(&self, answer: &Answer) {
-        for (kind, text) in calls::to_entries(answer) {
+        for (kind, text) in reply::to_entries(answer) {
             self.write_entry(kind, &text);
         }
         self.set_current(None);
-        if let Some(line) = calls::to_cut_line(answer) {
+        if let Some(line) = reply::to_cut_line(answer) {
             log!("{line}");
         }
     }
@@ -212,7 +206,7 @@ impl Shared<Robot> {
     fn answer(
         &self,
         instructions: &mut Option<Instructions>,
-        conversation: &mut Conversation,
+        (conversation, down): (&mut Conversation, &NetworkDown),
         (place, shown): (Option<&Location>, &[Shown]),
     ) {
         self.board.lock().job.begin_answer();
@@ -227,14 +221,15 @@ impl Shared<Robot> {
             reply.begin_round(Moment::from_seconds(clock::local()).to_time_text());
             let items = thread.to_sent(shown);
             let is_first = reply.is_first();
-            let result = conversation.turn((&text, &items, &tools), is_first, |event| match reply.take_event(event) {
-                Update::Text(entry) => {
-                    self.set_phase(Phase::Thinking);
+            let result = conversation.turn((&text, &items, &tools), is_first, |event| {
+                let update = reply.take_event(event);
+                if let Some(phase) = update.phase() {
+                    self.set_phase(phase);
+                }
+                if let Update::Text(entry) = update {
                     self.set_current(Some(entry));
                     self.add_passages(reply.take_passages(false));
                 }
-                Update::Search => self.set_phase(Phase::Searching),
-                Update::Nothing => {}
             });
             let now = sys::monotonic();
             instructions.iter_mut().for_each(|instructions| instructions.mark_used(now));
@@ -251,7 +246,7 @@ impl Shared<Robot> {
             self.write_answer(&answer);
             let tool_calls = answer.calls();
             for call in &tool_calls {
-                let output = self.run_call(call, &mut reply, instructions, &settings);
+                let output = self.run_call(call, &mut reply, (instructions, down), &settings);
                 self.add_item(function_output(&call.id, &output));
             }
             if !reply.next_round(&answer, &tool_calls) {
@@ -265,7 +260,7 @@ impl Shared<Robot> {
         }
         self.set_current(None);
         match ending {
-            Ok(()) => self.set_phase(Phase::Idle),
+            Ok(()) => self.board.tell(|state| state.end_answer()),
             Err(fault) => {
                 log!("chat: the turn came to nothing: {fault}");
                 self.fail(&fault);
@@ -278,7 +273,7 @@ impl Shared<Robot> {
         &self,
         call: &Call,
         reply: &mut Reply,
-        instructions: &mut Option<Instructions>,
+        (instructions, down): (&mut Option<Instructions>, &NetworkDown),
         settings: &Settings,
     ) -> String {
         let Some(tool_call) = tools::parse_tool_call(&call.name, &call.arguments, settings.tools) else {
@@ -295,13 +290,12 @@ impl Shared<Robot> {
             }
             Step::Read { target, day } => {
                 let readout = |kind| self.readout(Asked::Device(kind)).told;
-                (read::read_target(&self.job.data, &self.account, (target, day), settings, readout), None)
+                (read::target(&self.job.data, &self.account, (target, day), settings, readout), None)
             }
             Step::Ask(asked) => calls::to_asked_answer(&tool_call, self.readout(asked)),
-            Step::EndOnboarding => {
-                self.mark_onboarded();
-                instructions::mark_stale(instructions);
-                (ONBOARDING_ANSWER.into(), None)
+            Step::Effects(answer, effects) => {
+                self.make_effects(effects, instructions);
+                (answer.into(), None)
             }
             Step::Forget(which) => {
                 let memory = self.read_store(|store| store.memory.clone());
@@ -309,6 +303,8 @@ impl Shared<Robot> {
             }
             Step::Remember(call) => (self.remember(call, instructions), None),
             Step::Answer(answer, act) => (answer.into(), Some(act)),
+            Step::Hue(call) => (hue::run(&self.job.data, call.clone(), down), None),
+            Step::Picture(call) => (self.show_picture(call.clone(), down), None),
         };
         if let Some(act) = act {
             reply.add_act(act);
@@ -328,20 +324,19 @@ impl Shared<Robot> {
         });
         let is_meeting = self.read_store(Store::is_meeting);
         let effects = calls::effects_of(call, previous_name.as_deref(), name.as_deref(), knows_enough, is_meeting);
-        if effects.is_renamed {
-            self.post_identity();
-        }
-        if effects.is_named {
-            self.add_milestone(Milestone::Name);
-        }
-        if effects.is_onboarded {
-            self.mark_onboarded();
-            self.add_milestone(Milestone::Enough);
-        }
-        if effects.is_stale {
-            instructions::mark_stale(instructions);
-        }
+        self.make_effects(effects, instructions);
         output
+    }
+
+    fn make_effects(&self, effects: Vec<Effect>, instructions: &mut Option<Instructions>) {
+        for effect in effects {
+            match effect {
+                Effect::Renamed => self.post_identity(),
+                Effect::Milestone(milestone) => self.add_milestone(milestone),
+                Effect::Onboarded => self.mark_onboarded(),
+                Effect::Stale => instructions::mark_stale(instructions),
+            }
+        }
     }
 
     fn mark_onboarded(&self) {

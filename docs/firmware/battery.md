@@ -6,7 +6,7 @@ The firmware counts the battery level itself from the kernel's raw readings. It 
 |---|---|
 | Gauge and cutoff | `r1_funcore::hw::power::battery` |
 | Charge control | `r1_funcore::hw::power::charge` |
-| Usage and time to empty | `r1_funcore::hw::power::usage` |
+| Usage and time to empty | `r1_funcore::hw::power::battery::usage` |
 | Battery thread's decisions: each sample's steps in order, what is logged, switched, kept and shown | `r1_funcore::hw::power::battery::Meter` |
 | Battery thread: sysfs reads, the charge switch's write, the gauge and usage files, power off | `crates/impshell/src/power/battery.rs` |
 

@@ -6,7 +6,7 @@ use crate::crypto::KEY_BYTES;
 use crate::net::rtp::AES128_BYTES;
 use crate::net::rtp::srtp::{Master, SALT_BYTES};
 use crate::signal::curve::Pair;
-use crate::signal::service::{Request, basic_auth};
+use crate::signal::hosts::{Request, basic_auth};
 use crate::signal::{Crypto, hkdf};
 use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
@@ -121,7 +121,7 @@ pub(crate) fn parse_peek(document: &str) -> Option<Vec<Member>> {
 
 // What the server answers a join with: this device's place in the call and the server's side of the media path; it has no `Debug`, as it holds the server's ICE password.
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct Joined {
+pub(crate) struct JoinAnswer {
     pub(crate) demux_id: u32,
     pub(crate) udp: Vec<SocketAddr>,
     pub(crate) tcp: Vec<SocketAddr>,
@@ -138,14 +138,14 @@ pub(crate) struct Joined {
 }
 
 // Reads a join's answer; none for what is none.
-pub(crate) fn parse_join(document: &str) -> Option<Joined> {
+pub(crate) fn parse_join(document: &str) -> Option<JoinAnswer> {
     let text = |name: &str| json::text_at(document, &[name]).map(json::unescape);
     let addresses = |name: &str| -> Vec<SocketAddr> {
         let path = [name];
-        let items = json::items(document, &path).filter_map(|item| item.strip_prefix('"')?.strip_suffix('"'));
+        let items = json::items(document, &path).filter_map(|item| json::text_at(item, &[]));
         items.filter_map(|address| address.parse().ok()).collect()
     };
-    Some(Joined {
+    Some(JoinAnswer {
         demux_id: json::number_at(document, &["demuxId"])?,
         udp: addresses("udpAddresses"),
         tcp: addresses("tcpAddresses"),
@@ -297,21 +297,21 @@ pub(crate) struct Heartbeat {
     pub(crate) muted_by: Option<u32>,
 }
 
-// What a device tells the others through the server, in a frame encrypted as its media is (`DeviceToDevice`).
+// What a device tells the others through the server, in a frame encrypted as its media is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Relayed {
+pub(crate) enum DeviceToDevice {
     Heartbeat(Heartbeat),
     Leaving,
     // Asks the device of that demux id to mute its microphone.
     Mute(u32),
 }
 
-impl Relayed {
+impl DeviceToDevice {
     // None for what tells none of these: a reaction, or no protobuf.
-    pub(crate) fn read(bytes: &[u8]) -> Option<Relayed> {
+    pub(crate) fn read(bytes: &[u8]) -> Option<DeviceToDevice> {
         let message = Message::parse(bytes)?;
         if let Some(heartbeat) = message.message(HEARTBEAT) {
-            return Some(Relayed::Heartbeat(Heartbeat {
+            return Some(DeviceToDevice::Heartbeat(Heartbeat {
                 is_audio_muted: heartbeat.bool(AUDIO_MUTED),
                 is_video_muted: heartbeat.bool(VIDEO_MUTED),
                 is_presenting: heartbeat.bool(PRESENTING),
@@ -320,15 +320,15 @@ impl Relayed {
             }));
         }
         if message.has(LEAVING) {
-            return Some(Relayed::Leaving);
+            return Some(DeviceToDevice::Leaving);
         }
-        message.message(MUTE_REQUEST)?.u32(MUTE_TARGET).map(Relayed::Mute)
+        message.message(MUTE_REQUEST)?.u32(MUTE_TARGET).map(DeviceToDevice::Mute)
     }
 
     pub(crate) fn write(&self) -> Vec<u8> {
         let flag = |field: u32, value: Option<bool>| value.map(|value| move |w: Writer| w.bool(field, value));
         let message = match self {
-            Relayed::Heartbeat(heartbeat) => {
+            DeviceToDevice::Heartbeat(heartbeat) => {
                 let muted_by = heartbeat.muted_by.map(|by| move |w: Writer| w.varint(MUTED_BY, u64::from(by)));
                 let fields = Writer::new()
                     .maybe(flag(AUDIO_MUTED, heartbeat.is_audio_muted))
@@ -338,8 +338,8 @@ impl Relayed {
                     .maybe(muted_by);
                 Writer::new().message(HEARTBEAT, fields)
             }
-            Relayed::Leaving => Writer::new().message(LEAVING, Writer::new()),
-            Relayed::Mute(target) => {
+            DeviceToDevice::Leaving => Writer::new().message(LEAVING, Writer::new()),
+            DeviceToDevice::Mute(target) => {
                 Writer::new().message(MUTE_REQUEST, Writer::new().varint(MUTE_TARGET, u64::from(*target)))
             }
         };
@@ -562,20 +562,24 @@ pub(crate) mod tests {
             muted_by: Some(0x30),
         };
         for relayed in [
-            Relayed::Heartbeat(heartbeat),
-            Relayed::Heartbeat(Heartbeat::default()),
-            Relayed::Leaving,
-            Relayed::Mute(0x40),
+            DeviceToDevice::Heartbeat(heartbeat),
+            DeviceToDevice::Heartbeat(Heartbeat::default()),
+            DeviceToDevice::Leaving,
+            DeviceToDevice::Mute(0x40),
         ] {
-            assert_eq!(Relayed::read(&relayed.write()), Some(relayed), "{relayed:?}");
+            assert_eq!(DeviceToDevice::read(&relayed.write()), Some(relayed), "{relayed:?}");
         }
         assert_eq!(
-            Relayed::Heartbeat(Heartbeat { is_audio_muted: Some(true), ..Heartbeat::default() }).write(),
+            DeviceToDevice::Heartbeat(Heartbeat { is_audio_muted: Some(true), ..Heartbeat::default() }).write(),
             [0x1A, 0x02, 0x08, 0x01],
             "the heartbeat in field 3"
         );
         let reaction = Writer::new().message(5, Writer::new().text(1, "+")).finish();
-        assert_eq!((Relayed::read(&reaction), Relayed::read(&[0xFF])), (None, None), "a reaction, and no protobuf");
+        assert_eq!(
+            (DeviceToDevice::read(&reaction), DeviceToDevice::read(&[0xFF])),
+            (None, None),
+            "a reaction, and no protobuf"
+        );
     }
 
     #[test]
@@ -592,7 +596,7 @@ pub(crate) mod tests {
             }
             inbox.take(&bytes);
             inbox.take_ack();
-            Relayed::read(&bytes);
+            DeviceToDevice::read(&bytes);
             assert!(inbox.held.len() as u64 <= WINDOW, "no more held than the window");
         }
     }

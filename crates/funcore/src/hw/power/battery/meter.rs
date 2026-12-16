@@ -1,10 +1,10 @@
+use super::usage::Usage;
 use super::{
     CUTOFF_MV, Charger, Figures, Gauge, Memory, SAMPLE_PERIOD, Sample, UNKNOWN_BOOT, parse_charger, to_suspend_ms,
 };
-use crate::base::handoff::Latch;
+use crate::base::handoff::{Asks, Latch};
 use crate::base::time::suspended_ns;
 use crate::hw::power::charge::Charge;
-use crate::hw::power::usage::Usage;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -105,9 +105,8 @@ pub struct Report {
 pub struct State {
     pub is_hosted: bool,
     is_touched: bool,
-    // The saves the main loop asked for before a way down, and the last the thread made.
-    asked_saves: u64,
-    saved: u64,
+    // The saves the main loop asks for before a way down.
+    saves: Asks,
     pub report: Report,
 }
 
@@ -123,22 +122,21 @@ impl State {
 
     /// Asks the thread to save its record for a coming way down; the number its save is told by.
     pub const fn ask_save(&mut self) -> u64 {
-        self.asked_saves += 1;
-        self.asked_saves
+        self.saves.ask()
     }
 
     const fn save_due(&self) -> Option<u64> {
-        if self.saved < self.asked_saves { Some(self.asked_saves) } else { None }
+        self.saves.due()
     }
 
     /// Notes the save of that number made.
     pub const fn note_saved(&mut self, number: u64) {
-        self.saved = number;
+        self.saves.end(number);
     }
 
     /// True once the save of that number is made.
     pub const fn is_saved(&self, number: u64) -> bool {
-        self.saved >= number
+        self.saves.is_done(number)
     }
 
     /// Takes the report whole.

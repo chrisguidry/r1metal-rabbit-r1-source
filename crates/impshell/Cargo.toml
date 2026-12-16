@@ -14,6 +14,10 @@ default = ["debug-shell"]
 debug-shell = []
 extras = ["r1-funcore/extras"]
 
+[lints.rust]
+# A build that records a profile sets `profile`, by which the debug shell's `profile` writes it.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(profile)"] }
+
 [dependencies]
 r1-funcore.workspace = true
 r1-image.workspace = true

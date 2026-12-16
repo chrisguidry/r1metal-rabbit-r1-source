@@ -1,7 +1,8 @@
-//! The service's WebSocket of `chat.signal.org`: its URLs, headers, frames, and the requests and answers the R1 makes of it; and a request over HTTPS to another of Signal's hosts.
+//! The service's WebSocket of `chat.signal.org`: its paths, headers, frames, and the requests and answers the R1 makes of it.
 
 use super::account::Account;
 use super::address::ServiceId;
+use super::hosts::{TIMESTAMP_HEADER, basic_auth};
 use super::session::{Bundle, Ciphertext};
 use crate::base::code::base64;
 use crate::base::code::unbase64_unpadded;
@@ -9,24 +10,12 @@ use crate::base::json;
 use crate::base::proto::Message;
 use crate::base::proto::Writer;
 use crate::codec::http::{FORBIDDEN, OK, UNAUTHORIZED, USER_AGENT};
-use crate::net::tls::Purpose;
 use crate::net::websocket;
-use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::time::Duration;
 
-/// Signal's two root certificates, as libsignal ships them: RSA, valid to 24 January 2032, and Ed25519, valid to 16 June 2036.
-pub const ROOTS: [&[u8]; 2] =
-    [include_bytes!("../../assets/signal/root-rsa.cer"), include_bytes!("../../assets/signal/root-ed25519.cer")];
-
-const HOST: &str = "chat.signal.org";
-const STORAGE_HOST: &str = "storage.signal.org";
-const PROTOBUF: &str = "application/x-protobuf";
-// The CDNs by their numbers, as Signal Desktop's production configuration has them (`cdn`); a number it does not know is the first's.
-pub(super) const CDNS: [(u32, &str); 3] =
-    [(0, "https://cdn.signal.org"), (2, "https://cdn2.signal.org"), (3, "https://cdn3.signal.org")];
 pub const PROVISIONING_PATH: &str = "/v1/websocket/provisioning/";
 pub const SOCKET_PATH: &str = "/v1/websocket/";
 /// How long the service is given for each piece of an answer.
@@ -41,77 +30,14 @@ pub(super) const STORAGE_AUTH: &str = "/v1/storage/auth";
 pub(super) const CAPABILITIES: &str = "/v1/devices/capabilities";
 // Signal-Desktop's `getIceServers`.
 pub(super) const RELAYS: &str = "/v2/calling/relays";
-// The header of the service's time, by which libsignal tells when a message was delivered (`TIMESTAMP_HEADER_NAME`) and Signal's own servers tell themselves.
-pub(super) const TIMESTAMP_HEADER: &str = "x-signal-timestamp";
-/// Why a request is not made.
-pub const NO_URL: &str = "no URL";
 pub const NOT_A_FRAME_LINE: &str = "signal: a frame that is none of the service's";
 const TEXT_FRAME_LINE: &str = "signal: a text frame, which the service does not send";
 pub(super) const ANONYMOUS_REQUEST_LINE: &str = "signal: a request on the unauthenticated socket";
-const TOO_LARGE: &str = "an answer larger than the attachment it is for";
-
-/// A request over HTTPS on a connection of its own, to the storage service, the groups server or a CDN, and the most of its answer's body that is taken.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Request<'a> {
-    pub method: &'static str,
-    pub url: String,
-    pub headers: Vec<(String, String)>,
-    pub body: Cow<'a, [u8]>,
-    pub(super) most: u64,
-}
-
-impl<'a> Request<'a> {
-    /// A request whose answer's body is taken whole.
-    pub const fn new(
-        method: &'static str,
-        url: String,
-        headers: Vec<(String, String)>,
-        body: Cow<'a, [u8]>,
-    ) -> Request<'a> {
-        Request { method, url, headers, body, most: u64::MAX }
-    }
-
-    /// Refuses an answer's body that grew past the most taken, by its length so far.
-    pub const fn check_size(&self, bytes: usize) -> Result<(), &'static str> {
-        if bytes as u64 > self.most { Err(TOO_LARGE) } else { Ok(()) }
-    }
-}
-
-impl core::fmt::Debug for Request<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Request").field("method", &self.method).field("body", &self.body.len()).finish_non_exhaustive()
-    }
-}
 
 /// The reason of a socket the service closed, with the status it gave.
 pub fn to_closed_text(status: Option<u16>) -> String {
     let suffix = status.map_or_else(String::new, |status| format!(" with {status}"));
     format!("the service closed the socket{suffix}")
-}
-
-/// The URL of a path on `HOST`.
-pub fn url(path: &str) -> String {
-    format!("https://{HOST}{path}")
-}
-
-pub(super) fn storage_url(path: &str) -> String {
-    format!("https://{STORAGE_HOST}{path}")
-}
-
-// The storage service and the groups server, one host, take the same headers under an authorization.
-pub(super) fn storage_headers(authorization: String) -> Vec<(String, String)> {
-    alloc::vec![(String::from("Authorization"), authorization), (String::from("Content-Type"), String::from(PROTOBUF))]
-}
-
-// True for a host of Signal's, its CDNs among them, whatever the case of its letters.
-fn is_pinned_host(host: &str) -> bool {
-    let cdns = CDNS.iter().filter_map(|(_, base)| base.strip_prefix("https://"));
-    [HOST, STORAGE_HOST].into_iter().chain(cdns).any(|pinned| host.eq_ignore_ascii_case(pinned))
-}
-
-/// The purpose of a TLS connection to `host`: Signal's for a host of Signal's, whoever makes it, so that it trusts Signal's roots alone; else the one asked for.
-pub fn to_purpose(host: &str, purpose: Purpose) -> Purpose {
-    if is_pinned_host(host) { Purpose::Signal } else { purpose }
 }
 
 /// The headers a socket of the service's opens with: for the account's socket the device's credentials and no stories, and for every socket the firmware's name.
@@ -253,10 +179,6 @@ pub(super) fn write_ok(id: u64) -> Vec<u8> {
     Writer::new().varint(1, 2).message(3, response).finish()
 }
 
-pub(super) fn basic_auth(username: &str, password: &str) -> String {
-    format!("Basic {}", base64(format!("{username}:{password}").as_bytes()))
-}
-
 pub(super) const JSON: (&str, &str) = ("content-type", "application/json");
 
 fn parse_key(text: &str) -> Option<[u8; 32]> {
@@ -332,7 +254,7 @@ pub(super) fn parse_mismatches(document: &str) -> Vec<(ServiceId, Mismatch)> {
 }
 
 pub(super) fn parse_not_on_signal(document: &str) -> Vec<ServiceId> {
-    let texts = json::items(document, &["uuids404"]).filter_map(|item| item.strip_prefix('"')?.strip_suffix('"'));
+    let texts = json::items(document, &["uuids404"]).filter_map(|item| json::text_at(item, &[]));
     texts.filter_map(ServiceId::from_text).collect()
 }
 
@@ -367,7 +289,7 @@ impl core::fmt::Debug for Relay {
 pub(super) fn parse_relays(document: &str) -> Vec<Relay> {
     let texts = |relay: &str, name: &str| -> Vec<String> {
         let path = [name];
-        let items = json::items(relay, &path).filter_map(|item| item.strip_prefix('"')?.strip_suffix('"'));
+        let items = json::items(relay, &path).filter_map(|item| json::text_at(item, &[]));
         items.map(json::unescape).collect()
     };
     json::items(document, &["relays"])
@@ -393,19 +315,6 @@ mod tests {
     fn closed_text() {
         assert_eq!(to_closed_text(None), "the service closed the socket");
         assert_eq!(to_closed_text(Some(1006)), "the service closed the socket with 1006");
-    }
-
-    #[test]
-    fn answer_size_limit() {
-        let whole = Request::new("PUT", "https://x".into(), Vec::new(), Cow::Borrowed(b"abc"));
-        assert_eq!(whole.check_size(usize::MAX), Ok(()), "an answer taken whole");
-        let request = Request { most: 9, ..whole };
-        assert_eq!(
-            (request.check_size(9), request.check_size(10)),
-            (Ok(()), Err(TOO_LARGE)),
-            "a body is taken up to the most and refused past it"
-        );
-        assert_eq!(format!("{request:?}"), "Request { method: \"PUT\", body: 3, .. }", "its place is not told");
     }
 
     #[test]
@@ -540,7 +449,6 @@ mod tests {
         assert_eq!(mismatch, Mismatch { missing: vec![2, 3], extra: vec![4], stale: vec![] });
         assert_eq!(parse_mismatch(r#"{"staleDevices":[1]}"#).stale, vec![1]);
         assert_eq!(parse_counts(r#"{"count":42,"pqCount":7}"#), Some((42, 7)));
-        assert_eq!(basic_auth("a", "b"), "Basic YTpi");
     }
 
     #[test]
@@ -576,7 +484,7 @@ mod tests {
 
     #[test]
     fn socket_credentials() {
-        assert_eq!(url(SOCKET_PATH), "https://chat.signal.org/v1/websocket/");
+        assert_eq!(super::super::hosts::url(SOCKET_PATH), "https://chat.signal.org/v1/websocket/");
         let account = super::super::device::Device::unkeyed().account;
         assert_eq!(
             socket_headers(Some(&account)),
@@ -593,29 +501,5 @@ mod tests {
         );
         assert!(is_unlinked(401) && is_unlinked(403));
         assert!(!is_unlinked(404) && !is_unlinked(500), "any other refusal is a stay that broke");
-    }
-
-    #[test]
-    fn pinned_hosts() {
-        assert!(
-            is_pinned_host(HOST) && is_pinned_host(STORAGE_HOST) && is_pinned_host("Chat.Signal.Org"),
-            "a name is no matter of case"
-        );
-        assert!(
-            ["cdn.signal.org", "cdn2.signal.org", "CDN3.signal.org"].into_iter().all(is_pinned_host),
-            "its CDNs, as Signal Desktop trusts them under its own roots alone"
-        );
-        assert!(
-            !is_pinned_host("signal.org")
-                && !is_pinned_host("chat.signal.org.example")
-                && !is_pinned_host("api.openai.com")
-                && !is_pinned_host("cdn4.signal.org")
-                && !is_pinned_host("cdn.signal.org.example")
-        );
-        assert_eq!(
-            [to_purpose("cdn2.signal.org", Purpose::Http), to_purpose("api.openai.com", Purpose::Http)],
-            [Purpose::Signal, Purpose::Http],
-            "a host of Signal's is reached under its roots, whoever asks; any other as asked"
-        );
     }
 }

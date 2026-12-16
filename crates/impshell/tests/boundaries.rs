@@ -8,7 +8,7 @@ use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use syntax::{Kind, Leaf};
+use syntax::{Kind, Leaf, opening, text_at as text};
 
 // The standard library's names that reach the OS, beside the locks and paths of `INCIDENTAL`; `libc` reaches it by its calls (`calls_libc`), a library by its crate's name (`LIBRARIES`).
 const OS: [&str; 16] = [
@@ -142,10 +142,16 @@ struct Token {
     line: usize,
 }
 
+impl AsRef<str> for Token {
+    fn as_ref(&self) -> &str {
+        &self.text
+    }
+}
+
 // A source's tokens, its comments left out, each with the line it begins on.
 fn tokens(source: &str) -> Vec<Token> {
     let (mut at, mut line, mut tokens) = (0, 1, Vec::new());
-    for (kind, range, _) in syntax::pieces(source) {
+    for (kind, range) in syntax::pieces(source) {
         line += source[at..range.start].matches('\n').count();
         at = range.start;
         if kind != Kind::Comment {
@@ -155,56 +161,12 @@ fn tokens(source: &str) -> Vec<Token> {
     tokens
 }
 
-fn find_closing(tokens: &[Token], open: usize) -> usize {
-    let close = match tokens[open].text.as_str() {
-        "(" => ")",
-        "[" => "]",
-        "<" => ">",
-        _ => "}",
-    };
-    let mut depth = 0;
-    for (at, token) in tokens.iter().enumerate().skip(open) {
-        if token.text == tokens[open].text {
-            depth += 1;
-        } else if token.text == close {
-            depth -= 1;
-            if depth == 0 {
-                return at;
-            }
-        }
-    }
-    tokens.len() - 1
-}
-
 fn is_word(tokens: &[Token], at: usize) -> bool {
     tokens.get(at).is_some_and(|token| token.kind == Kind::Word)
 }
 
-fn text(tokens: &[Token], at: usize) -> &str {
-    tokens.get(at).map_or("", |token| token.text.as_str())
-}
-
 fn words(tokens: &[Token]) -> impl Iterator<Item = (usize, &str)> {
     tokens.iter().enumerate().filter(|(_, token)| token.kind == Kind::Word).map(|(at, token)| (at, token.text.as_str()))
-}
-
-fn read_path(tokens: &[Token], mut at: usize) -> (Vec<String>, usize) {
-    while matches!(text(tokens, at), "&" | "dyn" | "mut") {
-        at += 1;
-    }
-    let mut words = Vec::new();
-    while is_word(tokens, at) {
-        words.push(tokens[at].text.clone());
-        at += 1;
-        if text(tokens, at) != "::" {
-            break;
-        }
-        at += 1;
-    }
-    if text(tokens, at) == "<" {
-        at = find_closing(tokens, at) + 1;
-    }
-    (words, at)
 }
 
 fn find_semicolon(tokens: &[Token], mut at: usize) -> usize {
@@ -224,20 +186,6 @@ fn find_semicolon(tokens: &[Token], mut at: usize) -> usize {
 fn find_statement(tokens: &[Token], at: usize) -> (usize, usize) {
     let end = find_semicolon(tokens, at);
     (end, (at..end).find(|&place| text(tokens, place) == "=").unwrap_or(end))
-}
-
-fn find_opening(tokens: &[Token], mut at: usize) -> usize {
-    let mut depth = 0i32;
-    while at < tokens.len() {
-        match text(tokens, at) {
-            "(" | "[" => depth += 1,
-            ")" | "]" => depth -= 1,
-            "{" | ";" if depth == 0 => return at,
-            _ => {}
-        }
-        at += 1;
-    }
-    at
 }
 
 struct Function {
@@ -367,7 +315,7 @@ fn items(tokens: &[Token], is_test_file: bool) -> Items {
             "#" => {
                 let open = if next == "!" { at + 2 } else { at + 1 };
                 if text(tokens, open) == "[" {
-                    let close = find_closing(tokens, open);
+                    let close = syntax::closing(tokens, open);
                     attributes.push(tokens[open + 1..close].iter().map(|token| token.text.as_str()).collect());
                     at = close + 1;
                     continue;
@@ -377,7 +325,7 @@ fn items(tokens: &[Token], is_test_file: bool) -> Items {
             "mod" if is_word(tokens, at + 1) => {
                 if text(tokens, at + 2) == "{" {
                     if is_test_item {
-                        items.test_ranges.push(at..find_closing(tokens, at + 2) + 1);
+                        items.test_ranges.push(at..syntax::closing(tokens, at + 2) + 1);
                     }
                     groups.push(Group { is_test: is_test_item, ..Group::default() });
                 } else {
@@ -387,27 +335,26 @@ fn items(tokens: &[Token], is_test_file: bool) -> Items {
                 Some(at + 3)
             }
             "impl" => {
-                let start = if next == "<" { find_closing(tokens, at + 1) + 1 } else { at + 1 };
-                let (mut words, end) = read_path(tokens, start);
-                let name = words.pop().unwrap_or_default();
-                groups.push(if text(tokens, end) == "for" {
-                    let kind = read_path(tokens, end + 1).0.pop().unwrap_or_default();
-                    Group { is_test: is_test_item, owner: Some(kind), trait_name: Some(name), trait_path: words }
-                } else {
-                    Group { is_test: is_test_item, owner: Some(name), ..Group::default() }
+                let (owner, of_trait, end) = syntax::impl_header(tokens, at);
+                groups.push(match of_trait {
+                    Some(mut path) => {
+                        let trait_name = Some(path.pop().unwrap_or_default());
+                        Group { is_test: is_test_item, owner: Some(owner), trait_name, trait_path: path }
+                    }
+                    None => Group { is_test: is_test_item, owner: Some(owner), ..Group::default() },
                 });
-                let open = find_opening(tokens, end);
+                let open = opening(tokens, end);
                 if is_test_item {
-                    items.test_ranges.push(at..find_closing(tokens, open) + 1);
+                    items.test_ranges.push(at..syntax::closing(tokens, open) + 1);
                 }
                 Some(open + 1)
             }
             "trait" if is_word(tokens, at + 1) => {
                 items.traits.push(next.into());
                 groups.push(Group { is_test: is_test_item, trait_name: Some(next.into()), ..Group::default() });
-                let open = find_opening(tokens, at + 2);
+                let open = opening(tokens, at + 2);
                 if is_test_item {
-                    items.test_ranges.push(at..find_closing(tokens, open) + 1);
+                    items.test_ranges.push(at..syntax::closing(tokens, open) + 1);
                 }
                 Some(open + 1)
             }
@@ -429,13 +376,13 @@ fn items(tokens: &[Token], is_test_file: bool) -> Items {
                 Some(end + 1)
             }
             "thread_local" if next == "!" && text(tokens, at + 2) == "{" => {
-                items.thread_statics.push(at..find_closing(tokens, at + 2) + 1);
+                items.thread_statics.push(at..syntax::closing(tokens, at + 2) + 1);
                 None
             }
             "fn" if is_word(tokens, at + 1) => {
-                let open = find_opening(tokens, at + 2);
+                let open = opening(tokens, at + 2);
                 if text(tokens, open) == "{" {
-                    let end = find_closing(tokens, open) + 1;
+                    let end = syntax::closing(tokens, open) + 1;
                     let is_test = attributes.iter().any(|attribute| attribute == "test");
                     // A method's trait is that of the impl that owns it; a function of a trait's own, that trait.
                     let owner_group = groups.iter().rev().find(|group| group.owner.is_some());
@@ -465,8 +412,8 @@ fn items(tokens: &[Token], is_test_file: bool) -> Items {
                 while !matches!(text(tokens, open), "{" | "(" | ";" | "") {
                     open += 1;
                 }
-                let close = if text(tokens, open) == ";" { open } else { find_closing(tokens, open) + 1 };
-                let end = if text(tokens, open) == "(" { find_opening(tokens, close) + 1 } else { close.max(open + 1) };
+                let close = if text(tokens, open) == ";" { open } else { syntax::closing(tokens, open) + 1 };
+                let end = if text(tokens, open) == "(" { opening(tokens, close) + 1 } else { close.max(open + 1) };
                 let is_kernel = attributes.iter().any(|attribute| attribute.starts_with("repr(C"));
                 items.types.push(Type { name: next.into(), fields: open..close, is_kernel });
                 Some(end)
@@ -484,9 +431,9 @@ fn items(tokens: &[Token], is_test_file: bool) -> Items {
                 }
                 Some(end + 1)
             }
-            "macro_rules" if next == "!" => Some(find_closing(tokens, find_opening(tokens, at + 2)) + 1),
+            "macro_rules" if next == "!" => Some(syntax::closing(tokens, opening(tokens, at + 2)) + 1),
             _ if tokens[at].kind == Kind::Word && next == "!" && matches!(text(tokens, at + 2), "{" | "(" | "[") => {
-                Some(find_closing(tokens, at + 2) + 1)
+                Some(syntax::closing(tokens, at + 2) + 1)
             }
             _ => None,
         };
@@ -602,7 +549,7 @@ fn find_angle_opening(tokens: &[Token], close: usize) -> Option<usize> {
     let mut depth = 0;
     for at in (0..=close).rev() {
         match text(tokens, at) {
-            ">" => depth += 1,
+            ">" if syntax::closes_angle(tokens, at) => depth += 1,
             "<" if depth == 1 => return Some(at),
             "<" => depth -= 1,
             _ => {}
@@ -633,47 +580,15 @@ fn let_name(tokens: &[Token], at: usize) -> usize {
     if text(tokens, at + 1) == "mut" { at + 2 } else { at + 1 }
 }
 
-fn to_fields(tokens: &[Token], range: Range<usize>, is_named: bool) -> Vec<(String, Range<usize>)> {
-    if range.len() < 2 {
-        return Vec::new();
-    }
-    let (mut parts, mut start, mut depth) = (Vec::new(), range.start + 1, 0i32);
-    for at in range.start + 1..range.end - 1 {
-        match tokens[at].text.as_str() {
-            "(" | "[" | "<" | "{" => depth += 1,
-            ">" if tokens[at - 1].text == "-" => {}
-            ")" | "]" | ">" | "}" => depth -= 1,
-            "," if depth == 0 => {
-                parts.push(start..at);
-                start = at + 1;
-            }
-            _ => {}
-        }
-    }
-    parts.push(start..range.end - 1);
-    parts
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .enumerate()
-        .filter_map(|(place, part)| {
-            if !is_named {
-                return Some((place.to_string(), part));
-            }
-            let colon = part.clone().find(|&at| tokens[at].text == ":").filter(|&colon| colon > part.start)?;
-            Some((tokens[colon - 1].text.clone(), colon + 1..part.end))
-        })
-        .collect()
-}
-
 fn parameters(tokens: &[Token], start: usize) -> HashMap<String, Range<usize>> {
     let mut open = start + 2;
     if text(tokens, open) == "<" {
-        open = find_closing(tokens, open) + 1;
+        open = syntax::closing(tokens, open) + 1;
     }
     if text(tokens, open) != "(" {
         return HashMap::new();
     }
-    to_fields(tokens, open..find_closing(tokens, open) + 1, true).into_iter().collect()
+    syntax::fields(tokens, open..syntax::closing(tokens, open) + 1, true).into_iter().collect()
 }
 
 // The place of the file that defines an item among the crate's, and its name.
@@ -717,7 +632,7 @@ impl Crate {
             let items = &source.items;
             for kind in &items.types {
                 let is_named = text(&source.tokens, kind.fields.start) == "{";
-                for (field, range) in to_fields(&source.tokens, kind.fields.clone(), is_named) {
+                for (field, range) in syntax::fields(&source.tokens, kind.fields.clone(), is_named) {
                     field_kinds.insert(((file, kind.name.clone()), field), range);
                 }
             }
@@ -903,7 +818,7 @@ impl Crate {
                 let types = &self.sources[*defining].items.types;
                 types.iter().filter(|candidate| candidate.name == *kind).any(|candidate| {
                     let is_named = text(tokens, candidate.fields.start) == "{";
-                    to_fields(tokens, candidate.fields.clone(), is_named).into_iter().any(|(name, range)| {
+                    syntax::fields(tokens, candidate.fields.clone(), is_named).into_iter().any(|(name, range)| {
                         name == *field
                             && tokens[range]
                                 .iter()
@@ -976,7 +891,7 @@ impl Crate {
                         path.push(text(tokens, end));
                         end += 1;
                         if text(tokens, end) == "::" && text(tokens, end + 1) == "<" {
-                            end = find_closing(tokens, end + 1) + 1;
+                            end = syntax::closing(tokens, end + 1) + 1;
                         }
                         if text(tokens, end) != "::" {
                             break;
@@ -1010,14 +925,24 @@ impl Crate {
         LIBRARIES.contains(&word) || taken_from.is_some_and(|first| LIBRARIES.contains(&first.as_str()))
     }
 
-    fn to_reach(&self) -> Reach {
-        let (mut shapes, mut constants, mut kernel) = (Vec::new(), Vec::new(), HashSet::new());
+    // Every type and alias of the crate with the tokens of what it holds.
+    fn shapes(&self) -> Vec<(Key, &[Token])> {
+        let mut shapes = Vec::new();
         for (file, source) in self.sources.iter().enumerate() {
             let (items, tokens) = (&source.items, &source.tokens);
             let aliases = items.aliases.iter().map(|(name, target)| (name, target));
             for (name, range) in items.types.iter().map(|kind| (&kind.name, &kind.fields)).chain(aliases) {
                 shapes.push(((file, name.clone()), &tokens[range.clone()]));
             }
+        }
+        shapes
+    }
+
+    fn to_reach(&self) -> Reach {
+        let shapes = self.shapes();
+        let (mut constants, mut kernel) = (Vec::new(), HashSet::new());
+        for (file, source) in self.sources.iter().enumerate() {
+            let (items, tokens) = (&source.items, &source.tokens);
             kernel.extend(items.types.iter().filter(|kind| kind.is_kernel).map(|kind| (file, kind.name.clone())));
             constants.extend(items.constants.iter().map(|constant| {
                 let is_thread = items.thread_statics.iter().any(|range| range.contains(&constant.kind.start));
@@ -1397,6 +1322,10 @@ const LIFTS: [&str; 3] = ["allow", "expect", "warn"];
 const MUTABLE: [&str; 9] =
     ["Cell", "RefCell", "UnsafeCell", "OnceCell", "LazyCell", "Mutex", "RwLock", "OnceLock", "LazyLock"];
 
+fn is_mutable(word: &str) -> bool {
+    word.starts_with("Atomic") || MUTABLE.contains(&word)
+}
+
 fn to_literal_text(token: &str) -> String {
     let text = token.trim_start_matches(['b', 'r', 'c']).trim_matches('#').trim_matches('"');
     let mut result = String::new();
@@ -1519,7 +1448,7 @@ fn find_named_words(shell: &Crate, core: &Crate, words: &HashSet<Key>) -> Vec<St
 fn inline_modules(tokens: &[Token]) -> Vec<Range<usize>> {
     (0..tokens.len())
         .filter(|&at| text(tokens, at) == "mod" && is_word(tokens, at + 1) && text(tokens, at + 2) == "{")
-        .map(|at| at..find_closing(tokens, at + 2))
+        .map(|at| at..syntax::closing(tokens, at + 2))
         .collect()
 }
 
@@ -1543,7 +1472,7 @@ fn first_names(tokens: &[Token], at: usize) -> Vec<usize> {
         return vec![at];
     }
     let (mut places, mut depth) = (Vec::new(), 0);
-    for place in at..find_closing(tokens, at) {
+    for place in at..syntax::closing(tokens, at) {
         match text(tokens, place) {
             "{" => depth += 1,
             "}" => depth -= 1,
@@ -1587,11 +1516,27 @@ fn find_state(tokens: &[Token], at: usize) -> Option<String> {
         ("static", "mut") => Some("static mut".into()),
         ("static", name) => {
             let mut kind = tokens[at + 2..find_semicolon(tokens, at)].iter().take_while(|token| token.text != "=");
-            kind.any(|token| token.text.starts_with("Atomic") || MUTABLE.contains(&token.text.as_str()))
-                .then(|| format!("static {name}"))
+            kind.any(|token| is_mutable(&token.text)).then(|| format!("static {name}"))
         }
         _ => None,
     }
+}
+
+// Each static outside the tests of a type of the crate's own that holds an atomic or a cell, itself or through a type it holds.
+fn find_held_state(target: &Crate) -> Vec<String> {
+    let holders = target.holders(&target.shapes(), |_, fields| fields.iter().any(|token| is_mutable(&token.text)));
+    let mut locations = Vec::new();
+    for (file, source) in target.sources.iter().enumerate() {
+        let tokens = &source.tokens;
+        for at in (0..tokens.len()).filter(|&at| text(tokens, at) == "static" && !source.is_test_at(at)) {
+            let (_, equals) = find_statement(tokens, at);
+            if (at + 2..equals).any(|place| target.names_item(file, tokens, place, &holders)) {
+                let name = text(tokens, at + 1);
+                locations.push(format!("{} static {name}", to_location(&source.path, tokens[at].line)));
+            }
+        }
+    }
+    locations
 }
 
 fn find_os(tokens: &[Token], at: usize) -> Option<String> {
@@ -1643,6 +1588,8 @@ fn functions_where(target: &Crate, is_wrong: impl Fn(usize, &Function) -> bool) 
         .collect()
 }
 
+const KERNEL_CONFIGURATION: [&str; 2] = ["kernel/config", "kernel/config.changes"];
+
 // Of the kernel's tracked files, a line each, those that are neither a patch file directly in one of the two folders of patches nor its configuration.
 fn find_kernel_strays(names: &str) -> Vec<&str> {
     let is_patch = |name: &str| {
@@ -1650,7 +1597,7 @@ fn find_kernel_strays(names: &str) -> Vec<&str> {
             name.strip_prefix(directory).is_some_and(|file| file.ends_with(".patch") && !file.contains('/'))
         })
     };
-    names.lines().filter(|name| !is_patch(name) && !["kernel/config", "kernel/config.changes"].contains(name)).collect()
+    names.lines().filter(|name| !is_patch(name) && !KERNEL_CONFIGURATION.contains(name)).collect()
 }
 
 // Each text outside the shell's tests that is one of the screen's words.
@@ -1664,7 +1611,13 @@ fn find_written_words(shell: &Crate, words: &HashSet<String>) -> Vec<String> {
 #[test]
 fn kernel_changed_by_patches_alone() {
     let output = std::process::Command::new("git").arg("-C").arg(workspace()).args(["ls-files", "kernel"]).output();
-    let names = String::from_utf8(output.expect("git lists what is tracked").stdout).unwrap();
+    let output = output.expect("git runs");
+    assert!(output.status.success(), "git lists what is tracked: {}", String::from_utf8_lossy(&output.stderr));
+    let names = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        KERNEL_CONFIGURATION.iter().all(|file| names.lines().any(|name| name == *file)),
+        "the kernel's tracked files are known"
+    );
     let others = find_kernel_strays(&names);
     assert!(
         others.is_empty(),
@@ -1724,8 +1677,36 @@ fn unsafe_found_outside_kernels() {
 
 #[test]
 fn funcore_keeps_no_state() {
-    let locations = outside_tests(funcore(), find_state);
+    let mut locations = outside_tests(funcore(), find_state);
+    locations.extend(find_held_state(funcore()));
     assert!(locations.is_empty(), "state no caller hands in:\n{}", locations.join("\n"));
+}
+
+#[test]
+fn state_found_through_types() {
+    let lines = [
+        "struct Seen(AtomicU32);",
+        "struct Counts {\n    seen: Seen,\n    most: u32,\n}",
+        "type Kept = Counts;",
+        "struct Table([u8; 3]);",
+        "static SEEN: Seen = Seen(AtomicU32::new(0));",
+        "static COUNTS: Counts = Counts { seen: Seen(AtomicU32::new(0)), most: 1 };",
+        "static KEPT: Kept = Counts { seen: Seen(AtomicU32::new(0)), most: 1 };",
+        "static TABLE: Table = Table([1, 2, 3]);",
+        "#[cfg(test)]\nstatic TESTED: Seen = Seen(AtomicU32::new(0));",
+    ];
+    let fixture = module_crate("state", &lines);
+    let locations = find_held_state(&fixture);
+    let names: Vec<&str> = locations.iter().filter_map(|location| location.rsplit(' ').next()).collect();
+    assert_eq!(
+        names,
+        ["SEEN", "COUNTS", "KEPT"],
+        "a static of a type that holds an atomic, of one that holds such a type, and of an alias of one; none of a table's type, none in a test"
+    );
+    assert!(
+        outside_tests(&fixture, find_state).is_empty(),
+        "none of which names an atomic or a cell in its own declared type"
+    );
 }
 
 #[test]
@@ -1899,6 +1880,10 @@ fn tokens_skip_comments_keep_literals() {
     let expected = "fn one < 'a > ( x : & 'a str ) - > char { let s = r#\"{\"\"# ; 'x' } const N : u8 = b'}' ;";
     assert_eq!(texts, expected.split(' ').collect::<Vec<_>>());
     assert_eq!(lexed[0].line, 2, "the line a token begins on");
+}
+
+#[test]
+fn item_walk() {
     let file = "#[cfg(test)]\nmod tests {\n    #[test]\n    fn checks() {}\n}\nimpl From<u8> for Thing {\n    fn from(_: u8) -> Thing { Thing }\n}\n";
     let file_items = items(&tokens(file), false);
     // A function as the walk reads it: its name, its owner and trait, and whether it is a test and test code.
@@ -1936,11 +1921,38 @@ fn tokens_skip_comments_keep_literals() {
         (vec!["next", "after"], vec!["Op"], 0),
         "a raw pointer's mark is no constant, and an alias of a trait's impl is none of the file's own"
     );
+    let file = "#[cfg(not(test))]\nfn shipped() {}\n#[cfg(any(test, feature = \"x\"))]\nfn both() {}\n#[cfg(all(unix, test))]\nfn tested() {}\n#[cfg_attr(test, allow(dead_code))]\nfn kept() {}\n";
+    let checked: Vec<(String, bool)> = items(&tokens(file), false)
+        .functions
+        .into_iter()
+        .map(|function| (function.name, function.is_test_code))
+        .collect();
+    assert_eq!(
+        checked,
+        [("shipped", false), ("both", false), ("tested", true), ("kept", false)]
+            .map(|(name, is_test)| (name.to_string(), is_test)),
+        "code is the tests' own only where no other build holds it"
+    );
+    let file = "#[cfg(test)]\nimpl Gauge {\n    fn sample(&self) -> u8 {\n        1\n    }\n}\n#[cfg(test)]\nstatic SEEN: AtomicU8 = AtomicU8::new(0);\n#[cfg(test)]\nuse crate::words::SAVED;\nstatic KEPT: AtomicU8 = AtomicU8::new(0);\nfn shipped() {}\n";
+    let lexed = tokens(file);
+    let source = Source { path: PathBuf::new(), items: items(&lexed, false), tokens: lexed, is_test: false };
+    let is_test_code = |name: &str| {
+        let at = source.tokens.iter().position(|token| token.text == name);
+        at.is_some_and(|at| source.is_test_at(at))
+    };
+    assert_eq!(
+        ["sample", "SEEN", "SAVED", "KEPT", "shipped"].map(is_test_code),
+        [true, true, true, false, false],
+        "an impl, a static and a `use` of the tests' build alone are test code, as a function and a module of it are"
+    );
+}
+
+#[test]
+fn screen_word_letters() {
+    let (words, others) = (["NO NETWORK", "SAVED"], ["No network", "Y\\n", "0x0200", "chat.md", "A"]);
     assert!(
-        is_screen_word("NO NETWORK")
-            && !is_screen_word("No network")
-            && !is_screen_word("Y\\n")
-            && !is_screen_word("0x0200")
+        words.iter().all(|word| is_screen_word(word)) && !others.iter().any(|word| is_screen_word(word)),
+        "two capitals together and no small letter, as the screen writes"
     );
 }
 
@@ -1971,10 +1983,6 @@ fn rules_find_their_targets() {
         ["Instant", "elapsed"],
         "a time handed on is none, the clock read is"
     );
-    assert!(
-        is_screen_word("NO NETWORK") && is_screen_word("SAVED") && !is_screen_word("chat.md") && !is_screen_word("A"),
-        "as the screen writes"
-    );
     let manifest = "[package]\nname = \"x\"\nbuild = \"make.rs\"\n\n[dependencies]\nserde = \"1\"\nkept = { version = \"1\" }\n\n[dependencies.toml]\nversion = \"1\"\n\n[dependencies.\"held\"]\nversion = \"1\"\n\n[target.'cfg(unix)'.dependencies]\nlibc = \"0.2\"\n\n[target.'cfg(unix)'.build-dependencies.cc]\nversion = \"1\"\n\n[build-dependencies]\ncc = \"1\"\n\n[dev-dependencies]\npng = \"0.18\"\n\n[dev-dependencies.rand]\nversion = \"1\"\n\n[features]\nextras = []\n";
     assert_eq!(
         find_dependencies(manifest, &["kept", "held"]),
@@ -1987,30 +1995,6 @@ fn rules_find_their_targets() {
             "[build-dependencies] cc = \"1\""
         ],
         "a build script, and a dependency by a key of its table or by a table of its own, for a target too; none for one allowed, for the tests' or for a feature"
-    );
-    let file = "#[cfg(not(test))]\nfn shipped() {}\n#[cfg(any(test, feature = \"x\"))]\nfn both() {}\n#[cfg(all(unix, test))]\nfn tested() {}\n#[cfg_attr(test, allow(dead_code))]\nfn kept() {}\n";
-    let checked: Vec<(String, bool)> = items(&tokens(file), false)
-        .functions
-        .into_iter()
-        .map(|function| (function.name, function.is_test_code))
-        .collect();
-    assert_eq!(
-        checked,
-        [("shipped", false), ("both", false), ("tested", true), ("kept", false)]
-            .map(|(name, is_test)| (name.to_string(), is_test)),
-        "code is the tests' own only where no other build holds it"
-    );
-    let file = "#[cfg(test)]\nimpl Gauge {\n    fn sample(&self) -> u8 {\n        1\n    }\n}\n#[cfg(test)]\nstatic SEEN: AtomicU8 = AtomicU8::new(0);\n#[cfg(test)]\nuse crate::words::SAVED;\nstatic KEPT: AtomicU8 = AtomicU8::new(0);\nfn shipped() {}\n";
-    let lexed = tokens(file);
-    let source = Source { path: PathBuf::new(), items: items(&lexed, false), tokens: lexed, is_test: false };
-    let is_test_code = |name: &str| {
-        let at = source.tokens.iter().position(|token| token.text == name);
-        at.is_some_and(|at| source.is_test_at(at))
-    };
-    assert_eq!(
-        ["sample", "SEEN", "SAVED", "KEPT", "shipped"].map(is_test_code),
-        [true, true, true, false, false],
-        "an impl, a static and a `use` of the tests' build alone are test code, as a function and a module of it are"
     );
     assert_eq!(
         find_kernel_strays(

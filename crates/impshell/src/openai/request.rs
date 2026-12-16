@@ -1,10 +1,11 @@
 use super::Account;
+use crate::net::http::{self, Answer};
 use crate::net::tls::Stream;
-use crate::net::web::{self, Answer};
+use crate::net::web;
 use crate::net::websocket::{self, Socket};
 use crate::sys::lock;
 use crate::wifi::radio::NetworkDown;
-use r1_funcore::codec::http::{self, GET, POST, READ_BYTES, Target};
+use r1_funcore::codec::http::{GET, POST, READ_BYTES, Target, should_retry};
 use r1_funcore::net::tls::Purpose;
 use r1_funcore::openai::fault::Fault;
 use r1_funcore::openai::key;
@@ -71,11 +72,11 @@ impl Account {
         let (mut stream, mut is_reused) = self.connection(target, down)?;
         loop {
             on_step(Step::Reached);
-            let (error, is_sent) = match web::send(&mut stream, method, target, &headers, body) {
+            let (error, is_sent) = match http::send(&mut stream, method, target, &headers, body) {
                 Err(e) => (e, false),
                 Ok(()) => {
                     on_step(Step::Sent);
-                    match web::answer(&mut stream, method) {
+                    match http::answer(&mut stream, method) {
                         Err(e) => (e, true),
                         Ok(mut answer) => {
                             let status = answer.head.status;
@@ -96,7 +97,7 @@ impl Account {
                 }
             };
             stream.close();
-            if !http::should_retry(is_reused, is_peer_close(&error), is_sent, method) {
+            if !should_retry(is_reused, is_peer_close(&error), is_sent, method) {
                 return Err(error);
             }
             (stream, is_reused) = (reach(target, down)?, false);
@@ -110,6 +111,7 @@ impl Account {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Key {
     pub(super) bearer: String,
     pub(super) account: Account,
@@ -270,17 +272,9 @@ mod tests {
         assert!(account.take_refused(), "a request made with the kept key tells the account");
         let requests = receiver.recv().unwrap();
         assert!(
-            requests[0].1.starts_with("GET /v1/responses HTTP/1.1\r\n")
-                && requests[0].1.contains(&format!("\r\nUser-Agent: {USER_AGENT}\r\n"))
-                && requests[0].1.contains(&format!("\r\nAuthorization: Bearer {FAKE}\r\n"))
-                && requests[0].1.contains("\r\nAccept: application/json\r\n"),
-            "{}",
+            requests[0].1.contains(&format!("\r\nAuthorization: Bearer {FAKE}\r\n")),
+            "a key checked goes as the kept one does: {}",
             requests[0].1
-        );
-        assert!(
-            requests[1].1.contains("\r\nContent-Type: application/json\r\n") && requests[1].2 == b"{}",
-            "{}",
-            requests[1].1
         );
         let (target, receiver) = serve_answers("/v1/responses", vec![scope, unknown]);
         let scope_fault = key.open(&target, TIMEOUT, &down).map(|_| ()).unwrap_err();
@@ -303,14 +297,51 @@ mod tests {
     }
 
     #[test]
+    fn request_heads() {
+        let (down, account) = (up(), unusable());
+        let key = key_of(&account);
+        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec();
+        let (target, receiver) = serve_answers("/v1/responses", vec![answer.clone(), answer]);
+        key.ask((&target, &down), GET, None, &[], |_| {}).unwrap();
+        key.ask((&target, &down), POST, Some(JSON), b"{}", |_| {}).unwrap();
+        let requests = receiver.recv().unwrap();
+        assert!(
+            requests[0].1.starts_with("GET /v1/responses HTTP/1.1\r\n")
+                && requests[0].1.contains(&format!("\r\nUser-Agent: {USER_AGENT}\r\n"))
+                && requests[0].1.contains(&format!("\r\nAuthorization: Bearer {FAKE}\r\n"))
+                && requests[0].1.contains("\r\nAccept: application/json\r\n"),
+            "under the firmware's own name, with the key, for JSON: {}",
+            requests[0].1
+        );
+        assert!(
+            requests[1].1.contains("\r\nContent-Type: application/json\r\n") && requests[1].2 == b"{}",
+            "a body told by its kind: {}",
+            requests[1].1
+        );
+    }
+
+    #[test]
+    fn request_steps() {
+        let (down, account) = (up(), unusable());
+        let key = key_of(&account);
+        let (target, _requests) =
+            serve_answers("/v1/responses", vec![b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec()]);
+        let mut steps = Vec::new();
+        let result = key.ask((&target, &down), POST, Some(JSON), b"{}", |step| steps.push(step));
+        assert_eq!(
+            (result.unwrap(), steps),
+            ((200, b"ok".to_vec()), vec![Step::Reached, Step::Sent, Step::Answered]),
+            "each step of the request told as it is reached"
+        );
+    }
+
+    #[test]
     fn stay_reuses_its_connection() {
         let (account, answer) = (unusable(), b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec());
         let key = key_of(&account);
         let (first, second) = (up(), up());
         let (target, receiver) = serve_answers("/v1/responses", vec![answer.clone(); 5]);
-        let mut steps = Vec::new();
-        let result = key.ask((&target, &first), POST, Some(JSON), b"{}", |step| steps.push(step));
-        assert_eq!((result.unwrap(), steps), ((200, b"ok".to_vec()), vec![Step::Reached, Step::Sent, Step::Answered]));
+        assert_eq!(key.ask((&target, &first), POST, Some(JSON), b"{}", |_| {}).unwrap(), (200, b"ok".to_vec()));
         assert_eq!(key.ask((&target, &first), GET, None, &[], |_| {}).unwrap().0, 200);
         assert_eq!(
             key.ask((&target, &second), GET, None, &[], |_| {}).unwrap().0,

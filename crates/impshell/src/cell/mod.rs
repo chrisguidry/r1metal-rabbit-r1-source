@@ -5,20 +5,19 @@ mod seed;
 use crate::log;
 use crate::power::alarm::Alarm;
 use crate::storage::{Data, nvram};
-use crate::sync::Board;
+use crate::sync::Mailbox;
 use crate::sys::{self, Epoll, Wake, klog};
 use r1_funcore::cell::at::{Command, Lines};
 use r1_funcore::cell::attaches::{self, Attaches};
 use r1_funcore::cell::ccci::{Answer, BOOT_WORDS, SBP_FILES, answer_message, is_enabled, parse_event};
 use r1_funcore::cell::files::{self, Service};
 use r1_funcore::cell::link::Routed;
-use r1_funcore::cell::modem::{self, Modem as Machine, NO_CHANNEL, NO_MODEM, NOT_STOPPED, Report, Step};
+use r1_funcore::cell::modem::{self, Machine, NO_CHANNEL, NO_MODEM, NOT_STOPPED, Report, Step};
 use r1_funcore::cell::sim::{FILE, Pin, Sim};
 use r1_funcore::cell::stream::{PACKET_BYTES, Request, Slots, to_drop_line};
 use r1_funcore::cell::{DIRECTORY, rpc};
-use r1_funcore::domain::device::NVRAM;
 use r1_funcore::hw::power::alarm::Reason;
-use r1_funcore::storage::NOT_MOUNTED;
+use r1_funcore::storage::{NOT_MOUNTED, NVRAM};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::IpAddr;
@@ -80,14 +79,13 @@ impl Link {
 type State = modem::State<Link>;
 
 struct Shared {
-    board: Board<State>,
-    nudge: Wake,
+    mailbox: Mailbox<State>,
     answered: Wake,
 }
 
 impl Shared {
     fn is_usable(&self) -> bool {
-        self.board.lock().is_usable(Duration::from_nanos(sys::boottime_ns()))
+        self.mailbox.board.lock().is_usable(Duration::from_nanos(sys::boottime_ns()))
     }
 }
 
@@ -253,7 +251,7 @@ impl Worker<'_> {
     }
 
     fn answer(&self, number: u64, answer: Result<Link, String>) {
-        self.shared.board.lock().answer(number, answer);
+        self.shared.mailbox.board.lock().answer(number, answer);
         self.shared.answered.raise();
     }
 
@@ -335,8 +333,7 @@ impl Worker<'_> {
         let (now, utc) = (Duration::from_nanos(sys::boottime_ns()), sys::realtime_seconds());
         let result = match token {
             NUDGE => {
-                self.shared.nudge.clear();
-                let wishes = self.shared.board.lock().take_wishes();
+                let wishes = self.shared.mailbox.take(State::take_wishes);
                 machine.take_wishes(wishes, now, utc);
                 Ok(())
             }
@@ -357,10 +354,11 @@ impl Worker<'_> {
     }
 
     fn wait(&mut self, machine: &mut Machine, limit: Option<Duration>) -> io::Result<()> {
-        if self.shared.board.lock().note(machine) {
-            self.shared.board.raise();
+        let board = &self.shared.mailbox.board;
+        if board.lock().note(machine) {
+            board.raise();
         }
-        self.shared.board.notify();
+        board.notify();
         for token in self.epoll.wait(limit)? {
             self.take_ready(machine, token)?;
         }
@@ -449,7 +447,7 @@ fn work(shared: &Shared, data: &Data) -> io::Result<()> {
     let attaches = Attaches::parse(&read_text(data, attaches::FILE));
     let mut machine = Machine::new(monitor.is_some(), sim, attaches);
     let mut epoll = Epoll::new()?;
-    epoll.add(shared.nudge.fd(), NUDGE)?;
+    epoll.add(shared.mailbox.nudge_fd(), NUDGE)?;
     if let Some(status) = &status {
         epoll.add(status.as_raw_fd(), STATUS)?;
     }
@@ -480,73 +478,63 @@ pub struct Modem {
 impl Modem {
     /// Starts the thread, which waits for the data partition its files are on.
     pub fn start(data: Data) -> io::Result<Modem> {
-        let shared =
-            Arc::new(Shared { board: Board::new(State::default())?, nudge: Wake::new()?, answered: Wake::new()? });
+        let shared = Arc::new(Shared { mailbox: Mailbox::new(State::default())?, answered: Wake::new()? });
         let worker = Arc::clone(&shared);
         thread::Builder::new().name(THREAD.into()).spawn(move || {
             if let Err(e) = work(&worker, &data) {
                 log!("cell: the modem's thread ends: {e}");
             }
-            worker.board.lock().end_thread();
+            let board = &worker.mailbox.board;
+            board.lock().end_thread();
             worker.answered.raise();
-            worker.board.notify();
-            worker.board.raise();
+            board.notify();
+            board.raise();
         })?;
         Ok(Modem { shared })
     }
 
-    /// Readable when the modem's status changed.
+    /// Readable when the report has news, a link may be asked for from another time on, or the thread came to rest or ended.
     pub fn fd(&self) -> RawFd {
-        self.shared.board.fd()
+        self.shared.mailbox.board.fd()
     }
 
     /// Takes the thread's report.
     pub fn latest(&self) -> Report {
-        self.shared.board.take(State::take_report)
+        self.shared.mailbox.board.take(State::take_report)
     }
 
     /// Sets whether the modem is wanted; the thread follows.
     pub fn want(&self, is_wanted: bool) {
-        if self.shared.board.lock().want(is_wanted) {
-            self.shared.nudge.raise();
-        }
+        self.shared.mailbox.tell(|state| state.want(is_wanted));
     }
 
     /// Sets whether a PIN the SIM takes is kept; the thread follows.
     pub fn keep_pin(&self, keeps_pin: bool) {
-        if self.shared.board.lock().keep_pin(keeps_pin) {
-            self.shared.nudge.raise();
-        }
+        self.shared.mailbox.tell(|state| state.keep_pin(keeps_pin));
     }
 
     pub fn enter_pin(&self, pin: Pin) {
-        self.shared.board.lock().enter_pin(pin);
-        self.shared.nudge.raise();
+        self.shared.mailbox.hand(|state| state.enter_pin(pin));
     }
 
     /// Sets whether the attach outlasts the stays; the thread follows.
     pub fn hold_attach(&self, holds_attach: bool) {
-        if self.shared.board.lock().hold_attach(holds_attach) {
-            self.shared.nudge.raise();
-        }
+        self.shared.mailbox.tell(|state| state.hold_attach(holds_attach));
     }
 
     /// Sets whether the device is awake: a stay begun awake keeps its attach after it.
     pub fn set_awake(&self, is_awake: bool) {
-        if self.shared.board.lock().set_awake(is_awake) {
-            self.shared.nudge.raise();
-        }
+        self.shared.mailbox.tell(|state| state.set_awake(is_awake));
     }
 
     /// Hands the modem an AT command, its answer told in the log.
     pub fn send(&self, command: String) {
-        self.shared.board.lock().send(command);
-        self.shared.nudge.raise();
+        self.shared.mailbox.hand(|state| state.send(command));
     }
 
     /// True while the thread works on nothing and nothing waits for it.
     pub fn is_off(&self) -> bool {
-        self.shared.board.lock().is_off()
+        self.shared.mailbox.board.lock().is_off()
     }
 
     /// True while the modem takes asks for a data connection.
@@ -563,8 +551,8 @@ impl Modem {
     pub fn shut(&self, deadline: Instant) -> io::Result<()> {
         self.want(false);
         let limit = deadline.saturating_duration_since(Instant::now());
-        let guard = self.shared.board.lock();
-        if self.shared.board.wait_while_within(guard, limit, |state| state.is_running()) {
+        let board = &self.shared.mailbox.board;
+        if board.wait_while_within(board.lock(), limit, |state| state.is_running()) {
             Ok(())
         } else {
             Err(io::Error::new(io::ErrorKind::TimedOut, NOT_STOPPED))
@@ -587,18 +575,17 @@ impl Cellular {
         let mut epoll = Epoll::new()?;
         epoll.add(self.0.answered.fd(), ANSWERED)?;
         epoll.add(preempt, PREEMPT)?;
-        let number = self.0.board.lock().ask_link();
-        self.0.nudge.raise();
+        let (mailbox, number) = (&self.0.mailbox, self.0.mailbox.hand(State::ask_link));
         loop {
-            if let Some(answer) = self.0.board.lock().take_answer(number) {
+            if let Some(answer) = mailbox.board.lock().take_answer(number) {
                 return Ok(Some(answer));
             }
             let ready = epoll.wait(None)?;
             self.0.answered.clear();
             if ready.contains(&PREEMPT) && should_yield() {
-                let (answer, is_news) = self.0.board.lock().take_back(number);
+                let (answer, is_news) = mailbox.board.lock().take_back(number);
                 if is_news {
-                    self.0.nudge.raise();
+                    mailbox.nudge();
                 }
                 return Ok(answer);
             }
@@ -607,7 +594,6 @@ impl Cellular {
 
     /// Lets go of the data connection.
     pub fn release(&self) {
-        self.0.board.lock().release_link();
-        self.0.nudge.raise();
+        self.0.mailbox.hand(State::release_link);
     }
 }

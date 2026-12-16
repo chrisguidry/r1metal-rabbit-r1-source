@@ -3,7 +3,7 @@
 use super::allocation::BIT;
 use super::bands::haar;
 use super::tables::{E_BANDS, E_MEANS, LOG_N, TF_SELECT};
-use super::{BANDS, FRAME, OVERLAP, SHORT, SPREAD_NORMAL, WIDEST};
+use super::{BANDS, CELT_SHORTEST, FRAME, OVERLAP, SPREAD_NORMAL, WIDEST};
 use crate::base::math::{atan2_turns, dot, floor, pow2_f64, sqrt};
 use core::f32::consts::PI;
 use core::f64::consts::TAU;
@@ -428,7 +428,7 @@ pub(super) fn boosts(
     }
     if tone.toneishness > TONE_BOOST_PURITY {
         // Opus allocates too little to a pure tone: the bands nearest it get more.
-        let bin = floor(0.5 + tone.frequency * SHORT as f32 / PI) as i32;
+        let bin = floor(0.5 + tone.frequency * CELT_SHORTEST as f32 / PI) as i32;
         for band in 0..end {
             for (reach, boost) in TONE_BOOSTS {
                 let reach = reach as i32;

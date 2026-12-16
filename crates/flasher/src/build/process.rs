@@ -28,27 +28,46 @@ pub(super) fn checksum(file: &Path) -> Result<String> {
     }
 }
 
-// Fetches an archive unless it is there, and makes sure it is the one whose SHA-256 is `sha256`.
+// Makes sure a file is the one whose SHA-256 is `sha256`.
+fn hold_to(file: &Path, sha256: &str) -> Result<()> {
+    let found = checksum(file)?;
+    if found == sha256 { Ok(()) } else { Err(of(file, format!("its SHA-256 is {found}, not {sha256}"))) }
+}
+
+// Fetches an archive unless it is there, held to its SHA-256 before it is put in place, as one that is there is too.
 pub(super) fn fetch_archive(url: &str, sha256: &str, archive: &Path) -> Result<()> {
-    if !archive.exists() {
-        eprintln!("fetching {url}");
-        if let Some(parent) = archive.parent() {
-            fs::create_dir_all(parent).map_err(|e| of(parent, e))?;
-        }
-        let partial = part(archive);
-        run(Command::new("curl").args(["-sSfL", "-o"]).arg(&partial).arg(url))?;
-        fs::rename(&partial, archive).map_err(|e| of(archive, e))?;
+    if archive.exists() {
+        return hold_to(archive, sha256);
     }
-    let found = checksum(archive)?;
-    if found != sha256 {
-        return Err(of(archive, format!("its SHA-256 is {found}, not {sha256}")));
+    eprintln!("fetching {url}");
+    if let Some(parent) = archive.parent() {
+        fs::create_dir_all(parent).map_err(|e| of(parent, e))?;
     }
-    Ok(())
+    let partial = part(archive);
+    run(Command::new("curl").args(["-sSfL", "-o"]).arg(&partial).arg(url))?;
+    hold_to(&partial, sha256)?;
+    fs::rename(&partial, archive).map_err(|e| of(archive, e))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fetched_archive_held_to_its_sum() {
+        let root = std::env::temp_dir().join(format!("r1-fetch-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let (served, archive) = (root.join("served"), root.join("archives/made.tar.gz"));
+        fs::write(&served, b"abc").unwrap();
+        let (url, sum) = (format!("file://{}", served.display()), checksum(&served).unwrap());
+        assert!(fetch_archive(&url, &"0".repeat(64), &archive).is_err() && !archive.exists(), "not put in place");
+        fetch_archive(&url, &sum, &archive).unwrap();
+        assert_eq!(fs::read(&archive).unwrap(), b"abc", "fetched anew over what was refused");
+        fs::write(&archive, b"another").unwrap();
+        let refused = fetch_archive(&url, &sum, &archive).unwrap_err().to_string();
+        assert!(refused.ends_with(&format!(", not {sum}")), "one that is there is held to it too: {refused}");
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn checksum_vectors() {

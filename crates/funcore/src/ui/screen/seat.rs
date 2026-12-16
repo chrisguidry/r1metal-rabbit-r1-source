@@ -40,7 +40,7 @@ pub(in crate::ui) struct RobotPlace {
 
 impl Ui {
     pub(in crate::ui) const fn does_robot_live(&self) -> bool {
-        self.settings.has_robot && (!self.is_awaited || self.safe.window.is_open)
+        !self.is_awaited || self.safe.window.is_open
     }
 
     pub(in crate::ui) fn hush_robot(&mut self, is_hushed: bool, now_ns: u64) {
@@ -53,13 +53,20 @@ impl Ui {
         }
     }
 
+    // Hands the robot news it answers at its next rest, under the gate of `react`.
+    pub(in crate::ui) fn tell_robot(&mut self, news: News) {
+        if self.does_robot_live() {
+            self.robot.tell(news);
+        }
+    }
+
     pub(in crate::ui) fn activity(&self) -> Activity {
         let session = if self.is_talking() { self.translator.session } else { Phase::Idle };
         let reading = if self.is_voiced() { self.aloud.phase } else { Phase::Idle };
         let phases = || [session, reading].into_iter().chain(self.voices().map(|voice| voice.0.phase));
         let is_at = |target: Phase| phases().any(|phase| phase == target);
         let is_filming = self.finder.recording.is_some() && self.screen == Some(Screen::Finder(Kind::Video));
-        let is_radio = self.radio().is_some() || self.joining().is_some() || self.face.is_asking;
+        let is_radio = self.scan_request().is_some() || self.trial_request().is_some() || self.face.is_asking;
         let is_hearing =
             self.memos.recording.start_ns.is_some() || self.memos.playing.is_some() || is_at(Phase::Listening);
         let is_writing = self.memos.writing.is_some()
@@ -74,7 +81,7 @@ impl Ui {
             Activity::Listening
         } else if is_at(Phase::Searching) {
             Activity::Searching
-        } else if self.painting.drawing.is_some() {
+        } else if self.painting.drawing.is_some() || is_at(Phase::Drawing) {
             Activity::Painting
         } else if is_writing || is_connecting {
             Activity::Thinking
@@ -131,7 +138,7 @@ impl Ui {
     pub fn take_lift(&mut self, is_lifted: bool) -> bool {
         let is_noticed = is_lifted && self.tilts() && self.robot_place.is_shown;
         if is_noticed {
-            self.robot.news = Some(News::Lifted);
+            self.tell_robot(News::Lifted);
         }
         is_noticed
     }

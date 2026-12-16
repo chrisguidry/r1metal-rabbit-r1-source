@@ -13,6 +13,7 @@ use crate::wifi::known::UNKNOWN;
 use crate::wifi::places::Place;
 use crate::wifi::places::Places;
 use crate::wifi::scan::Network;
+use crate::wifi::search::Preemption;
 use crate::wifi::search::ScanOutcome;
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -34,9 +35,9 @@ fn to_passed_over_line(network: &Entry) -> String {
     format!("wifi: {:?} is passed over for {} min, the modem standing in", network.name, KEEP.as_secs() / 60)
 }
 
-/// A request to the radio's thread; `A` answers a hold.
+/// A request to the radio's thread.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub enum Request<A> {
+pub enum Request {
     Power(bool),
     // A pass of listening for the list of networks, by its number, or none any more.
     Pass(Option<u32>),
@@ -50,53 +51,56 @@ pub enum Request<A> {
     Route(bool),
     // Asleep the device is in no network, whoever asks.
     Rest(bool),
-    // To be in a network for as long as the asker holds on to it; the answer comes when the device is in, or cannot be.
-    Hold(A),
+    // To be in a network for as long as the asker holds on to it, by the number its answer goes under; the answer comes when the device is in, or cannot be.
+    Hold(u64),
     // A holder of the stay of that number has done.
     Release(u64),
 }
 
-impl<A> Request<A> {
-    // A scan or a join that runs gives way to the request; one that only changes who holds the network waits its turn.
-    const fn is_urgent(&self) -> bool {
-        !matches!(self, Request::Hold(_) | Request::Release(_))
-    }
-}
-
+// The requests by what gives way to them: a scan or a join that runs to an urgent one, a look nobody waits for to a hold too, and nothing to a release, which only lowers a stay's holders.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 struct Count {
     urgent: usize,
-    normal: usize,
+    holds: usize,
+    releases: usize,
 }
 
 impl Count {
-    const fn add<A>(&mut self, request: &Request<A>) {
-        if request.is_urgent() {
-            self.urgent += 1;
-        } else {
-            self.normal += 1;
+    const fn add(&mut self, request: &Request) {
+        match request {
+            Request::Hold(_) => self.holds += 1,
+            Request::Release(_) => self.releases += 1,
+            _ => self.urgent += 1,
         }
     }
 
     const fn is_zero(self) -> bool {
-        self.urgent == 0 && self.normal == 0
+        self.urgent == 0 && self.holds == 0 && self.releases == 0
     }
 
     const fn remove(&mut self, taken: Count) {
         self.urgent -= taken.urgent;
-        self.normal -= taken.normal;
+        self.holds -= taken.holds;
+        self.releases -= taken.releases;
     }
 }
 
+/// What the step a round is at has taken of the requests, by which a scan or a join that runs tells that more are on their way: the urgent ones, and in a look nobody waits for the holds too.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Intake {
+    urgent: usize,
+    holds: Option<usize>,
+}
+
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
-struct Round<A> {
-    askers: Vec<A>,
+struct Round {
+    askers: Vec<u64>,
     releases: Vec<u64>,
     count: Count,
 }
 
-impl<A> Round<A> {
-    fn add(&mut self, wants: &mut Wants, request: Request<A>) {
+impl Round {
+    fn add(&mut self, wants: &mut Wants, request: Request) {
         self.count.add(&request);
         match request {
             Request::Power(is_on) => wants.power = is_on,
@@ -172,9 +176,9 @@ pub struct Report {
     pub trial: Option<TrialResult>,
 }
 
-/// The state the radio's thread, its askers and the main loop share; `G` is a grant.
+/// The state the radio's thread, its askers and the main loop share; `G` is what a hold is answered with, its stay.
 pub struct State<G> {
-    requests: Vec<Request<u64>>,
+    requests: Vec<Request>,
     answers: BTreeMap<u64, Result<G, String>>,
     holds: u64,
     is_ended: bool,
@@ -213,7 +217,7 @@ impl<G> Default for State<G> {
 
 impl<G> State<G> {
     /// Puts a request on its way, unless the thread has ended.
-    pub fn ask(&mut self, request: Request<u64>) {
+    pub fn ask(&mut self, request: Request) {
         if !self.is_ended {
             self.count.add(&request);
             self.requests.push(request);
@@ -228,11 +232,10 @@ impl<G> State<G> {
     }
 
     /// Takes the requests that piled up.
-    pub fn take_requests(&mut self) -> Vec<Request<u64>> {
+    pub fn take_requests(&mut self) -> Vec<Request> {
         core::mem::take(&mut self.requests)
     }
 
-    /// Answers the hold of that number.
     pub fn answer(&mut self, number: u64, answer: Result<G, String>) {
         self.answers.insert(number, answer);
     }
@@ -248,7 +251,7 @@ impl<G> State<G> {
     }
 
     // Puts the request of a wish on its way where the wish is new; true if it went out.
-    fn ask_new(&mut self, is_new: bool, request: impl FnOnce() -> Request<u64>) -> bool {
+    fn ask_new(&mut self, is_new: bool, request: impl FnOnce() -> Request) -> bool {
         if is_new {
             self.ask(request());
         }
@@ -317,9 +320,13 @@ impl<G> State<G> {
         }
     }
 
-    /// True while more urgent requests are on their way than the `count` a scan or a join works for: it gives way.
-    pub const fn has_more(&self, count: usize) -> bool {
-        self.count.urgent > count
+    /// True while more requests are on their way than a scan or a join has taken of the kinds it counts (`intake`): it gives way.
+    pub const fn has_more(&self, intake: Intake) -> bool {
+        self.count.urgent > intake.urgent
+            || match intake.holds {
+                Some(holds) => self.count.holds > holds,
+                None => false,
+            }
     }
 
     /// Notes the core coming up, which counts as having power.
@@ -327,7 +334,6 @@ impl<G> State<G> {
         self.has_no_power = false;
     }
 
-    /// Takes the end of a round.
     pub fn end_round(&mut self, end: RoundEnd) {
         self.has_no_power = !end.has_power;
         self.report.link = end.link;
@@ -520,12 +526,16 @@ pub struct Rounds {
     is_wifi_away: bool,
     // A look for the known networks is owed since a stay over the modem ended.
     is_look_due: bool,
+    // The step the round is at is a look nobody waits for, which gives way to a hold too.
+    is_unwaited: bool,
+    // A look of this round gave way to a request: the round ends with the core as it is, and the next, which begins at once, decides its power by that request.
+    is_yielding: bool,
     // Boot time as of the round's beginning.
     now: Duration,
     joining: Option<Way>,
     is_powered: bool,
     is_linked: bool,
-    round: Round<u64>,
+    round: Round,
     stage: Stage,
     refusal: Option<Step>,
     scan: Option<ScanResult>,
@@ -534,14 +544,14 @@ pub struct Rounds {
 
 impl Rounds {
     /// Begins a round with the requests that piled up.
-    pub fn begin(&mut self, requests: Vec<Request<u64>>) {
+    pub fn begin(&mut self, requests: Vec<Request>) {
         self.round = Round::default();
         requests.into_iter().for_each(|request| self.round.add(&mut self.wants, request));
         if let Some(stay) = &mut self.stay {
             stay.holders -= self.round.release_count(stay.number);
         }
         (self.stage, self.joining) = (Stage::Refusal, None);
-        (self.is_wifi_failed, self.is_cell_failed) = (false, false);
+        (self.is_wifi_failed, self.is_cell_failed, self.is_yielding) = (false, false, false);
     }
 
     /// Begins the thread's last round, as it can wait no more: the stay ends and the core goes off.
@@ -591,17 +601,26 @@ impl Rounds {
     }
 
     /// Takes the word of a look after a stay over the modem: whether a known network is heard, which decides the next stay's first way, with the log's line; a look that gave way or could not be made is owed still.
-    pub const fn end_look(&mut self, word: Option<bool>) -> Option<&'static str> {
+    pub const fn end_look(&mut self, word: Result<Option<bool>, Preemption>) -> Option<&'static str> {
         match word {
-            Some(is_heard) => {
+            Ok(Some(is_heard)) => {
                 self.is_wifi_away = !is_heard;
                 Some(if is_heard { NEAR_LINE } else { AWAY_LINE })
             }
-            None => {
+            Ok(None) => {
                 self.is_look_due = true;
                 None
             }
+            Err(Preemption) => {
+                (self.is_look_due, self.is_yielding) = (true, true);
+                None
+            }
         }
+    }
+
+    /// Takes how the look on the low band after a WiFi stay ended, the place it found kept by its caller.
+    pub const fn end_low_band(&mut self, looked: Result<(), Preemption>) {
+        self.is_yielding |= looked.is_err();
     }
 
     // A look can tell the next stay's way: the modem takes asks, and a network a stay may join has a place to look at.
@@ -641,9 +660,10 @@ impl Rounds {
             }
     }
 
-    /// The urgent requests the round handles: a scan or a join gives way to any more.
-    pub const fn urgent_count(&self) -> usize {
-        self.round.count.urgent
+    /// What the step the round is at has taken of the requests: a scan or a join gives way to any more.
+    pub const fn intake(&self) -> Intake {
+        let count = self.round.count;
+        Intake { urgent: count.urgent, holds: if self.is_unwaited { Some(count.holds) } else { None } }
     }
 
     /// Notes the stay lost; one lost after the round's survey has the round join nothing for its holders, as one lost at its start does.
@@ -730,6 +750,7 @@ impl Rounds {
 
     /// What the round does next.
     pub fn next_step(&mut self) -> Step {
+        self.is_unwaited = false;
         if let Some(refusal) = self.refusal.take() {
             return refusal;
         }
@@ -786,6 +807,7 @@ impl Rounds {
                 Stage::LowBand => {
                     self.stage = Stage::Power;
                     if self.wants.is_awake() {
+                        self.is_unwaited = true;
                         return Step::LowBand;
                     }
                 }
@@ -795,7 +817,7 @@ impl Rounds {
                     if should_power && !self.is_powered {
                         return Step::PowerUp;
                     }
-                    if !should_power && self.is_powered {
+                    if !should_power && self.is_powered && !self.is_yielding {
                         self.is_powered = false;
                         return Step::PowerDown;
                     }
@@ -861,13 +883,14 @@ impl Rounds {
                 Stage::Look => {
                     self.stage = Stage::PowerOff;
                     if mem::take(&mut self.is_look_due) && self.is_powered {
+                        self.is_unwaited = true;
                         return Step::Look;
                     }
                 }
                 Stage::PowerOff => {
                     self.stage = Stage::End;
                     // Power only the list needed goes before the list is told how it went: a frame drawn while the core goes off takes four times as long as another.
-                    if !self.wants.should_power(self.needs_wifi()) && self.is_powered {
+                    if !self.wants.should_power(self.needs_wifi()) && self.is_powered && !self.is_yielding {
                         self.is_powered = false;
                         return Step::PowerDown;
                     }
@@ -944,13 +967,13 @@ mod tests {
         let (mut round, mut wants) = (Round::default(), Wants::default());
         for request in [
             Request::Power(true),
-            Request::Hold('a'),
+            Request::Hold(1),
             Request::Pass(Some(3)),
             Request::Trial(Some((4, remember("home")))),
             Request::Release(7),
             Request::Link(true),
             Request::Power(false),
-            Request::Hold('b'),
+            Request::Hold(2),
             Request::Pass(None),
             Request::Trial(Some((5, remember("cafe")))),
             Request::Release(7),
@@ -973,13 +996,13 @@ mod tests {
             },
             "of each kind the last wish counts"
         );
-        assert_eq!(round.askers, ['a', 'b'], "every asker in turn");
+        assert_eq!(round.askers, [1, 2], "every asker in turn");
         assert_eq!(
             (round.release_count(7), round.release_count(6), round.release_count(8)),
             (2, 1, 0),
             "each letting go counts for its stay"
         );
-        assert_eq!(round.count, Count { urgent: 9, normal: 5 });
+        assert_eq!(round.count, Count { urgent: 9, holds: 2, releases: 3 });
     }
 
     // The round's end, past the asking how a WiFi link just joined does.
@@ -989,6 +1012,17 @@ mod tests {
             Step::End(end) => end,
             other => panic!("the round goes on with {other:?}"),
         }
+    }
+
+    // A round that powers the core, joins WiFi for hold 1 and hands it the stay, to its end.
+    fn grant_wifi_stay(rounds: &mut Rounds) {
+        rounds.begin(alloc::vec![Request::Hold(1)]);
+        assert_eq!(rounds.next_step(), Step::PowerUp);
+        rounds.set_powered(true);
+        assert_eq!(rounds.next_step(), Step::Join);
+        rounds.begin_stay(Way::Wifi);
+        assert_eq!(rounds.next_step(), Step::Grant(1));
+        round_end(rounds);
     }
 
     #[test]
@@ -1003,20 +1037,15 @@ mod tests {
         assert_eq!((rounds.next_step(), rounds.next_step()), (Step::Grant(1), Step::Grant(2)));
         assert_eq!(rounds.next_step(), Step::Quality, "how the link does is asked once nobody waits for the stay");
         let Step::End(end) = rounds.next_step() else { panic!("asked once") };
-        assert!(end.has_power && end.link == Some(Way::Wifi) && end.count == Count { urgent: 0, normal: 2 });
+        assert!(
+            end.has_power && end.link == Some(Way::Wifi) && end.count == Count { urgent: 0, holds: 2, releases: 0 }
+        );
     }
 
     #[test]
     fn stay_end_on_release() {
-        let mut rounds = Rounds::default();
-        rounds.begin(alloc::vec![Request::Hold(1)]);
-        rounds.is_known = true;
-        assert_eq!(rounds.next_step(), Step::PowerUp);
-        rounds.set_powered(true);
-        assert_eq!(rounds.next_step(), Step::Join);
-        rounds.begin_stay(Way::Wifi);
-        assert_eq!(rounds.next_step(), Step::Grant(1));
-        round_end(&mut rounds);
+        let mut rounds = Rounds { is_known: true, ..Rounds::default() };
+        grant_wifi_stay(&mut rounds);
         rounds.begin(alloc::vec![Request::Hold(3)]);
         assert_eq!(rounds.next_step(), Step::Grant(3), "a stay that stands is the asker's at once");
         round_end(&mut rounds);
@@ -1124,13 +1153,7 @@ mod tests {
     #[test]
     fn stay_lost_after_survey() {
         let mut rounds = Rounds { is_known: true, ..Rounds::default() };
-        rounds.begin(alloc::vec![Request::Hold(1)]);
-        assert_eq!(rounds.next_step(), Step::PowerUp);
-        rounds.set_powered(true);
-        assert_eq!(rounds.next_step(), Step::Join);
-        rounds.begin_stay(Way::Wifi);
-        assert_eq!(rounds.next_step(), Step::Grant(1));
-        round_end(&mut rounds);
+        grant_wifi_stay(&mut rounds);
         rounds.begin(alloc::vec![Request::Pass(Some(3))]);
         assert_eq!(rounds.next_step(), Step::Survey, "a pass during the stay");
         rounds.end_survey(ScanOutcome::Found(Vec::new()));
@@ -1143,13 +1166,7 @@ mod tests {
     #[test]
     fn ending_round() {
         let mut rounds = Rounds { is_known: true, ..Rounds::default() };
-        rounds.begin(alloc::vec![Request::Hold(1)]);
-        assert_eq!(rounds.next_step(), Step::PowerUp);
-        rounds.set_powered(true);
-        assert_eq!(rounds.next_step(), Step::Join);
-        rounds.begin_stay(Way::Wifi);
-        assert_eq!(rounds.next_step(), Step::Grant(1));
-        round_end(&mut rounds);
+        grant_wifi_stay(&mut rounds);
         rounds.end();
         assert_eq!(
             (rounds.next_step(), rounds.next_step()),
@@ -1237,13 +1254,7 @@ mod tests {
     fn console_cell_only() {
         let mut rounds = Rounds::default();
         (rounds.is_known, rounds.is_placed, rounds.is_cellular) = (true, true, true);
-        rounds.begin(alloc::vec![Request::Hold(1)]);
-        assert_eq!(rounds.next_step(), Step::PowerUp);
-        rounds.set_powered(true);
-        assert_eq!(rounds.next_step(), Step::Join);
-        rounds.begin_stay(Way::Wifi);
-        assert_eq!(rounds.next_step(), Step::Grant(1));
-        round_end(&mut rounds);
+        grant_wifi_stay(&mut rounds);
         rounds.begin(alloc::vec![Request::Cell(true)]);
         assert_eq!(
             (rounds.next_step(), rounds.next_step()),
@@ -1269,13 +1280,7 @@ mod tests {
     fn routed_stays_cell_only() {
         let mut rounds = Rounds::default();
         (rounds.is_known, rounds.is_placed, rounds.is_cellular) = (true, true, true);
-        rounds.begin(alloc::vec![Request::Hold(1)]);
-        assert_eq!(rounds.next_step(), Step::PowerUp);
-        rounds.set_powered(true);
-        assert_eq!(rounds.next_step(), Step::Join);
-        rounds.begin_stay(Way::Wifi);
-        assert_eq!(rounds.next_step(), Step::Grant(1));
-        round_end(&mut rounds);
+        grant_wifi_stay(&mut rounds);
         rounds.begin(alloc::vec![Request::Route(true), Request::Hold(2)]);
         assert_eq!(
             (rounds.next_step(), rounds.next_step(), rounds.next_step()),
@@ -1331,6 +1336,19 @@ mod tests {
         (known, places)
     }
 
+    // A stay over the modem for hold 1 while no known network is heard, let go of: the round has ended it and asks for the core's power, for its look.
+    fn release_cell_stay(rounds: &mut Rounds) {
+        backed_at(rounds, Duration::ZERO);
+        rounds.is_wifi_away = true;
+        rounds.begin(alloc::vec![Request::Hold(1)]);
+        assert_eq!(rounds.next_step(), Step::CellJoin);
+        rounds.begin_stay(Way::Cell);
+        assert_eq!(rounds.next_step(), Step::Grant(1));
+        round_end(rounds);
+        rounds.begin(alloc::vec![Request::Release(1)]);
+        assert_eq!((rounds.next_step(), rounds.next_step()), (Step::EndStay, Step::PowerUp));
+    }
+
     #[test]
     fn modem_first_when_away() {
         let mut rounds = Rounds::default();
@@ -1352,7 +1370,7 @@ mod tests {
             Step::Look,
             "the look for WiFi is made once the stay is over, when nobody waits"
         );
-        assert_eq!(rounds.end_look(Some(false)), Some(AWAY_LINE));
+        assert_eq!(rounds.end_look(Ok(Some(false))), Some(AWAY_LINE));
         assert_eq!(rounds.next_step(), Step::PowerDown);
         round_end(&mut rounds);
         rounds.begin(alloc::vec![Request::Hold(2)]);
@@ -1367,14 +1385,25 @@ mod tests {
         );
         rounds.set_powered(true);
         assert_eq!(rounds.next_step(), Step::Look, "a stay's end has its look as the device goes to rest too");
-        assert_eq!(rounds.end_look(None), None, "a look that gave way");
+        assert_eq!(rounds.end_look(Ok(None)), None, "a look that could not be made");
         assert_eq!(rounds.next_step(), Step::PowerDown);
         round_end(&mut rounds);
         rounds.begin(alloc::vec![Request::Power(false)]);
         assert_eq!((rounds.next_step(), rounds.next_step()), (Step::Refuse(Vec::new(), ASLEEP.into()), Step::PowerUp));
         rounds.set_powered(true);
         assert_eq!(rounds.next_step(), Step::Look, "is owed still");
-        assert_eq!(rounds.end_look(Some(true)), Some(NEAR_LINE));
+        assert_eq!(rounds.end_look(Err(Preemption)), None, "as is one that gave way");
+        assert!(
+            round_end(&mut rounds).has_power,
+            "whose round leaves the core as it is for the request it gave way to"
+        );
+        rounds.begin(alloc::vec![Request::Power(false)]);
+        assert_eq!(
+            (rounds.next_step(), rounds.next_step()),
+            (Step::Refuse(Vec::new(), ASLEEP.into()), Step::Look),
+            "and the next round, which that request begins, makes it with the core still on"
+        );
+        assert_eq!(rounds.end_look(Ok(Some(true))), Some(NEAR_LINE));
         assert_eq!(rounds.next_step(), Step::PowerDown);
         round_end(&mut rounds);
         rounds.begin(alloc::vec![Request::Rest(false), Request::Hold(3)]);
@@ -1389,15 +1418,7 @@ mod tests {
     #[test]
     fn owed_look_waits() {
         let mut rounds = Rounds::default();
-        backed_at(&mut rounds, Duration::ZERO);
-        rounds.is_wifi_away = true;
-        rounds.begin(alloc::vec![Request::Hold(1)]);
-        assert_eq!(rounds.next_step(), Step::CellJoin);
-        rounds.begin_stay(Way::Cell);
-        assert_eq!(rounds.next_step(), Step::Grant(1));
-        round_end(&mut rounds);
-        rounds.begin(alloc::vec![Request::Release(1)]);
-        assert_eq!((rounds.next_step(), rounds.next_step()), (Step::EndStay, Step::PowerUp));
+        release_cell_stay(&mut rounds);
         rounds.set_powered(false);
         assert_eq!(rounds.next_step(), Step::Refuse(Vec::new(), NO_POWER.into()));
         assert!(!round_end(&mut rounds).has_power, "a core that does not come on makes no look");
@@ -1549,7 +1570,7 @@ mod tests {
 
     #[test]
     fn urgent_requests() {
-        let urgent: [Request<()>; 7] = [
+        let urgent: [Request; 7] = [
             Request::Power(true),
             Request::Pass(None),
             Request::Trial(None),
@@ -1558,15 +1579,71 @@ mod tests {
             Request::Route(true),
             Request::Rest(true),
         ];
-        assert!(urgent.iter().all(Request::is_urgent));
-        assert!(
-            !Request::Hold(()).is_urgent() && !Request::<()>::Release(3).is_urgent(),
-            "holding and letting go wait their turn"
-        );
+        let mut count = Count::default();
+        urgent.iter().for_each(|request| count.add(request));
+        assert_eq!(count, Count { urgent: 7, holds: 0, releases: 0 });
+        count.add(&Request::Hold(1));
+        count.add(&Request::Release(3));
+        assert_eq!(count, Count { urgent: 7, holds: 1, releases: 1 }, "holding and letting go are counted apart");
         let mut state = State::<()>::default();
         state.ask(Request::Power(true));
         state.ask_hold();
-        assert!(state.has_more(0) && !state.has_more(1), "a scan or a join gives way to urgent requests alone");
+        state.ask(Request::Release(3));
+        let waited = |urgent| Intake { urgent, holds: None };
+        assert!(
+            state.has_more(waited(0)) && !state.has_more(waited(1)),
+            "a scan or a join somebody waits for gives way to urgent requests alone"
+        );
+        let unwaited = |holds| Intake { urgent: 1, holds: Some(holds) };
+        assert!(
+            state.has_more(unwaited(0)) && !state.has_more(unwaited(1)),
+            "a look nobody waits for gives way to a hold too, and to no letting go"
+        );
+    }
+
+    #[test]
+    fn hold_ends_unwaited_look() {
+        let mut rounds = Rounds { is_known: true, ..Rounds::default() };
+        rounds.begin(alloc::vec![Request::Hold(1)]);
+        assert_eq!(rounds.next_step(), Step::PowerUp);
+        rounds.set_powered(true);
+        assert_eq!(rounds.next_step(), Step::Join);
+        assert_eq!(rounds.intake(), Intake { urgent: 0, holds: None }, "a join somebody waits for counts no hold");
+        rounds.begin_stay(Way::Wifi);
+        assert_eq!(rounds.next_step(), Step::Grant(1));
+        round_end(&mut rounds);
+        rounds.begin(alloc::vec![Request::Release(1)]);
+        assert_eq!((rounds.next_step(), rounds.next_step()), (Step::EndStay, Step::LowBand));
+        assert_eq!(
+            rounds.intake(),
+            Intake { urgent: 0, holds: Some(0) },
+            "the look on the low band, which nobody waits for, counts the holds too"
+        );
+        rounds.end_low_band(Err(Preemption));
+        assert!(round_end(&mut rounds).has_power, "a look that gave way to a hold leaves the core on");
+        rounds.begin(alloc::vec![Request::Hold(2)]);
+        assert_eq!(rounds.next_step(), Step::Join, "and the hold's round joins at once, with no power-up before it");
+        rounds.begin_stay(Way::Wifi);
+        assert_eq!(rounds.next_step(), Step::Grant(2));
+        round_end(&mut rounds);
+        rounds.begin(alloc::vec![Request::Release(2)]);
+        assert_eq!((rounds.next_step(), rounds.next_step()), (Step::EndStay, Step::LowBand));
+        rounds.end_low_band(Ok(()));
+        assert_eq!(rounds.next_step(), Step::PowerDown, "a look made to its end has the core go off as before");
+        round_end(&mut rounds);
+        let mut rounds = Rounds::default();
+        release_cell_stay(&mut rounds);
+        rounds.set_powered(true);
+        assert_eq!(rounds.next_step(), Step::Look);
+        assert_eq!(rounds.intake(), Intake { urgent: 0, holds: Some(0) }, "the look after a stay over the modem too");
+        assert_eq!(rounds.end_look(Err(Preemption)), None);
+        assert!(round_end(&mut rounds).has_power);
+        rounds.begin(alloc::vec![Request::Hold(2)]);
+        assert_eq!(
+            (rounds.next_step(), rounds.next_step()),
+            (Step::PowerDown, Step::CellJoin),
+            "away still, the hold's round has the core go off and asks the modem, with no scan before it"
+        );
     }
 
     #[test]

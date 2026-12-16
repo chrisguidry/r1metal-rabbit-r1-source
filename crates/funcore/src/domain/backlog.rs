@@ -90,8 +90,8 @@ impl<K: PartialEq + Clone, B: Copy> Backlog<K, B> {
         }
     }
 
-    /// Takes a piece just handed over; one that waits moves up, one that is busy stays.
-    pub fn add_new(&mut self, key: K) {
+    // Takes a piece just handed over; one that waits moves up, one that is busy stays.
+    pub(super) fn add_new(&mut self, key: K) {
         match self.position(&key) {
             None => self.pieces.push((key, Status::New)),
             Some(index) if matches!(self.pieces[index].1, Status::Waiting | Status::Failed) => {
@@ -101,16 +101,22 @@ impl<K: PartialEq + Clone, B: Copy> Backlog<K, B> {
         }
     }
 
-    /// Drops a deleted piece; one that is busy stays.
-    pub fn forget<Q: PartialEq + ?Sized>(&mut self, key: &Q)
+    // A piece asked for from a screen that shows the work: due as a new one, and what stalled is tried again with it.
+    pub(super) fn add_asked(&mut self, key: K) {
+        self.is_stalled = false;
+        self.add_new(key);
+    }
+
+    // Drops a deleted piece; one that is busy stays.
+    pub(super) fn forget<Q: PartialEq + ?Sized>(&mut self, key: &Q)
     where
         K: Borrow<Q>,
     {
         self.pieces.retain(|(piece, status)| matches!(status, Status::Busy(_)) || piece.borrow() != key);
     }
 
-    /// Counts a piece as `busy` from now.
-    pub fn set_busy<Q: PartialEq + ?Sized>(&mut self, key: &Q, busy: B)
+    // Counts a piece as `busy` from now.
+    pub(super) fn set_busy<Q: PartialEq + ?Sized>(&mut self, key: &Q, busy: B)
     where
         K: Borrow<Q>,
     {
@@ -134,8 +140,8 @@ impl<K: PartialEq + Clone, B: Copy> Backlog<K, B> {
         }
     }
 
-    /// Notes whether a screen of such work shows; true where one opened, which retries everything.
-    pub fn set_wanted(&mut self, is_wanted: bool) -> bool {
+    // Notes whether a screen of such work shows; true where one opened, which retries everything.
+    pub(super) fn set_wanted(&mut self, is_wanted: bool) -> bool {
         let has_opened = is_wanted && !self.is_wanted;
         self.is_wanted = is_wanted;
         if has_opened {
@@ -150,8 +156,8 @@ impl<K: PartialEq + Clone, B: Copy> Backlog<K, B> {
         has_opened
     }
 
-    /// The pieces being worked on, with how far each is.
-    pub fn busy(&self) -> impl Iterator<Item = (&K, B)> {
+    // The pieces being worked on, with how far each is.
+    pub(super) fn busy(&self) -> impl Iterator<Item = (&K, B)> {
         self.pieces.iter().filter_map(|(key, status)| match status {
             Status::Busy(busy) => Some((key, *busy)),
             _ => None,
@@ -228,8 +234,31 @@ mod tests {
         backlog.forget(&"a");
         backlog.forget(&"c");
         assert_eq!(backlog.pieces, [("b", Status::Waiting), ("c", Status::Busy(1))]);
+    }
+
+    #[test]
+    fn busy_progress() {
+        let mut backlog = Backlog::<&str, u64>::default();
+        backlog.add_new("c");
+        assert_eq!(backlog.take_next(1), Some(("c", true)));
         backlog.set_busy(&"c", 2);
         assert_eq!(backlog.busy().collect::<Vec<_>>(), [(&"c", 2)]);
+    }
+
+    #[test]
+    fn asked_anew() {
+        let mut backlog = Backlog::<&str, u64>::default();
+        backlog.add_new("a");
+        assert_eq!(backlog.take_next(1), Some(("a", true)));
+        backlog.end(&"a", false, true);
+        assert_eq!((backlog.is_stalled, backlog.take_next(1)), (true, None));
+        backlog.add_asked("b");
+        assert_eq!((backlog.is_stalled, backlog.take_next(1)), (false, Some(("b", true))), "tried at once");
+        assert_eq!(
+            backlog.pieces,
+            [("a", Status::Failed), ("b", Status::Busy(1))],
+            "what failed waits for a screen to open"
+        );
     }
 
     #[test]

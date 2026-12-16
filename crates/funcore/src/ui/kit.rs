@@ -2,7 +2,7 @@ use super::field::TickerClock;
 use super::ruler::{RULE, Ruler};
 use crate::base::math::round;
 use crate::base::pixel::{Color, PixelFormat};
-use crate::gfx::icon::{Icon, Point};
+use crate::gfx::icon::{Icon, Point, ROBOT};
 use crate::gfx::key::{Ids, Key};
 use crate::gfx::mask::{Mask, SHADES};
 use crate::gfx::palette::Roles;
@@ -86,7 +86,10 @@ impl Kit<'_> {
         Kit { roles, ..self }
     }
 
+    // The robot's drawing stands in the robot's colour wherever it is drawn.
     pub(super) fn draw_icon(&self, target: &mut impl Target, icon: &Icon, place: IconPlace, colours: (Color, Color)) {
+        let is_robot = find_glyph(self.glyphs, ROBOT).is_some_and(|robot| core::ptr::eq(robot, icon));
+        let colours = if is_robot { (self.roles.robot, colours.1) } else { colours };
         target.cover(self.mask, colours, |mask| trace(mask, icon, place.left, place.top, place.side));
     }
 

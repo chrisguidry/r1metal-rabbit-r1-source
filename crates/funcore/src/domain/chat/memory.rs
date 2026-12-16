@@ -1,6 +1,7 @@
 //! The robot's memory of the user and of itself, as two Markdown files.
 
-use crate::base::text::to_one_line;
+use crate::base::text::{to_matched, to_one_line};
+use crate::base::time::Moment;
 use crate::base::time::stamp::parse_iso_day;
 use crate::domain::paper::sheet::{HEAD_END, body};
 use crate::gfx::font::{spleen_12x24, spleen_16x32};
@@ -98,19 +99,21 @@ fn label_value<'a>(line: &'a str, label: &str) -> Option<&'a str> {
     Some(text.trim())
 }
 
+// The day a learned fact's line begins with, as it is written and as it reads, and what follows it; none for a fact that always holds.
+fn read_day(line: &str) -> Option<(&str, Moment, &str)> {
+    let (day, text) = line.split_once(": ")?;
+    Some((day, parse_iso_day(day)?, text))
+}
+
 pub(super) fn split_day(line: String) -> (String, String) {
-    match line.split_once(": ").filter(|parts| parse_iso_day(parts.0).is_some()) {
-        Some((day, text)) => (day.into(), text.into()),
+    match read_day(&line) {
+        Some((day, _, text)) => (day.into(), text.into()),
         None => (String::new(), line),
     }
 }
 
 pub(super) fn join_day(day: &str, text: &str) -> String {
     if day.is_empty() { text.into() } else { format!("{day}: {text}") }
-}
-
-fn to_folded(text: &str) -> String {
-    to_one_line(text).to_lowercase()
 }
 
 fn is_heading(line: &str) -> bool {
@@ -184,11 +187,13 @@ fn value_of<'a>(lines: &'a [String], label: &str) -> Option<&'a str> {
     lines.iter().find_map(|line| label_value(line, label))
 }
 
-fn is_writable(character: char) -> bool {
+fn is_writable(name: &str) -> bool {
     let (large_font, small_font) = (spleen_16x32(), spleen_12x24());
-    let is_allowed = character.is_alphanumeric() || NAME_SIGNS.contains(&character);
-    let capital = character.to_uppercase().next().unwrap_or(character);
-    is_allowed && large_font.has(character) && small_font.has(character) && large_font.has(capital)
+    name.chars().all(|character| {
+        let is_allowed = character.is_alphanumeric() || NAME_SIGNS.contains(&character);
+        let capital = character.to_uppercase().next().unwrap_or(character);
+        is_allowed && large_font.has(character) && small_font.has(character) && large_font.has(capital)
+    })
 }
 
 impl Memory {
@@ -258,7 +263,7 @@ impl Memory {
             Some(name) if name.chars().count() > NAME_MAX_CHARS => {
                 return Err(format!("longer than the {NAME_MAX_CHARS} characters the screen has room for"));
             }
-            Some(name) if !name.chars().all(is_writable) => {
+            Some(name) if !is_writable(name) => {
                 return Err(String::from("has a character the screen cannot write"));
             }
             Some(name) => {
@@ -299,8 +304,8 @@ impl Memory {
 
     pub(super) fn save(&mut self, content: &str, is_core: bool, replaces: Option<&str>, day: &str) -> String {
         let fact = to_one_line(content);
-        let needle = replaces.map(to_folded).filter(|needle| !needle.is_empty());
-        let is_match = |line: &String| needle.as_ref().is_some_and(|needle| to_folded(line).contains(needle));
+        let needle = replaces.map(to_matched).filter(|needle| !needle.is_empty());
+        let is_match = |line: &String| needle.as_ref().is_some_and(|needle| to_matched(line).contains(needle));
         let match_count = self.core.iter().filter(|line| is_match(line)).count()
             + self.knowledge.iter().filter(|fact| is_match(&fact.1)).count();
         if match_count > 1 {
@@ -346,8 +351,8 @@ impl Memory {
 
     // The facts that hold `text`, whatever its letters' case and blanks.
     pub(super) fn holding(&self, text: &str) -> Vec<String> {
-        let needle = to_folded(text);
-        self.facts().into_iter().filter(|fact| !needle.is_empty() && to_folded(fact).contains(&needle)).collect()
+        let needle = to_matched(text);
+        self.facts().into_iter().filter(|fact| !needle.is_empty() && to_matched(fact).contains(&needle)).collect()
     }
 
     /// Forgets the fact its file keeps as `line`; true where it held one.
@@ -362,8 +367,7 @@ impl Memory {
 
 // The `yyyymmdd` a fact was learned on; none for one that always holds.
 pub(crate) fn fact_day(line: &str) -> Option<String> {
-    let (day, _) = line.split_once(": ")?;
-    parse_iso_day(day).map(|moment| moment.to_compact_date())
+    read_day(line).map(|(_, moment, _)| moment.to_compact_date())
 }
 
 #[cfg(test)]
@@ -382,17 +386,24 @@ mod tests {
         memory.save("Likes tea.", false, None, "2026-10-16");
         memory.save("Lives in Vienna.", true, None, "2026-10-16");
         assert_eq!(Memory::parse(&memory.to_core_text(), &memory.to_knowledge_text()), memory);
-        assert_eq!(
-            format!("{memory:?}"),
-            "Memory { you: 3, robot: 2, core: 1, knowledge: 1 }",
-            "formatted, it tells how many facts it holds and none of them"
-        );
         assert_eq!(memory.robot_name(), Some("Rabbit"));
         assert_eq!(memory.user_name(), Some("Anna"));
         assert_eq!(memory.tones(), ["witty", "warm"]);
         assert_eq!(memory.profile_of(Area::Movies), Some(ProfileEntry { is_declined: false, pick_count: 2 }));
         assert_eq!(memory.profile_of(Area::Age), Some(ProfileEntry { is_declined: true, pick_count: 0 }));
         assert_eq!(memory.profile_of(Area::Games), None);
+    }
+
+    #[test]
+    fn told_by_counts() {
+        let mut memory = Memory::default();
+        memory.set_profile(Area::Name, &["Anna".into()], false);
+        memory.save("Likes tea.", false, None, "2026-10-16");
+        assert_eq!(
+            format!("{memory:?}"),
+            "Memory { you: 1, robot: 0, core: 0, knowledge: 1 }",
+            "formatted, it tells how many facts it holds and none of them"
+        );
     }
 
     #[test]
@@ -471,14 +482,18 @@ mod tests {
         );
         assert_eq!(memory.holding(" LIKES "), ["2026-10-17: Likes rain.", "2026-10-16: Likes tea."]);
         assert!(memory.holding(" ").is_empty());
-        assert_eq!(
-            [fact_day("2026-10-16: Likes tea."), fact_day("Lives in Vienna."), fact_day("**Name:** Anna")],
-            [Some("20261016".into()), None, None]
-        );
         assert!(memory.forget("**Name:** Anna") && memory.forget("Lives in Vienna."));
         assert!(memory.forget("2026-10-16: Likes tea.") && !memory.forget("Likes rain."));
         assert_eq!(memory.facts(), ["2026-10-17: Likes rain."]);
         assert_eq!(memory.user_name(), None);
+    }
+
+    #[test]
+    fn fact_days() {
+        assert_eq!(
+            [fact_day("2026-10-16: Likes tea."), fact_day("Lives in Vienna."), fact_day("**Name:** Anna")],
+            [Some("20261016".into()), None, None]
+        );
     }
 
     #[test]

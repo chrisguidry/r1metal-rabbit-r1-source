@@ -109,14 +109,17 @@ pub fn is_on() -> bool {
     active_writer().is_some()
 }
 
+// What the overflow holds was made before, some of it by this thread: nothing goes past it, and where it is taken the thread keeps its queue.
 fn hand_over(shared: &Shared, thread_queue: &mut Queue) {
-    if let Some(mut state) = shared.board.try_lock() {
-        if let Some(mut overflow) = try_lock(&shared.overflow) {
+    let Some(mut overflow) = try_lock(&shared.overflow) else {
+        return;
+    };
+    match shared.board.try_lock() {
+        Some(mut state) => {
             state.queue.merge(&mut overflow);
+            state.queue.merge(thread_queue);
         }
-        state.queue.merge(thread_queue);
-    } else if let Some(mut overflow) = try_lock(&shared.overflow) {
-        overflow.merge(thread_queue);
+        None => overflow.merge(thread_queue),
     }
 }
 
@@ -156,7 +159,7 @@ pub fn snapshot(reason: &str) {
 }
 
 fn settle_on(shared: &Shared, deadline: Instant) -> bool {
-    let mut state = shared.board.lock();
+    let mut state = shared.take_overflow();
     THREAD_QUEUE.with_borrow_mut(|thread_queue| {
         if shared.is_on.load(Ordering::Relaxed) {
             state.queue.merge(thread_queue);
@@ -227,6 +230,7 @@ impl Logs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync::tests::wait_until;
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -269,7 +273,10 @@ mod tests {
                 sender.send(()).unwrap();
             })
         };
-        assert!(receiver.recv_timeout(TIMEOUT).is_ok(), "the thread that draws waited for the writer");
+        assert!(
+            receiver.recv_timeout(TIMEOUT).is_ok(),
+            "the thread that draws hands its lines over while the writer holds the queue, without a wait"
+        );
         draw_thread.join().unwrap();
         assert!(
             LineFile::ALL.iter().all(|file| guard.queue.lines.of(*file).is_empty()) && guard.queue.snapshots.is_empty(),
@@ -322,6 +329,28 @@ mod tests {
     }
 
     #[test]
+    fn overflow_goes_first() {
+        let shared = on_writer();
+        let frames = || shared.board.lock().queue.lines.of(LineFile::Frames).to_string();
+        let add_parked = |word: &str| {
+            let guard = shared.board.lock();
+            add_line_to(&shared, LineFile::Frames, word);
+            drop(guard);
+        };
+        add_parked("one");
+        let guard = lock(&shared.overflow);
+        add_line_to(&shared, LineFile::Frames, "two");
+        drop(guard);
+        assert!(frames().is_empty(), "a line waits with its thread while what was made before it is in the overflow");
+        add_line_to(&shared, LineFile::Frames, "three");
+        assert_eq!(words(&frames()), ["one", "two", "three"]);
+        add_parked("four");
+        add_while_locked(&shared, LineFile::Frames, "five");
+        settle_on(&shared, Instant::now() + TIMEOUT);
+        assert_eq!(words(&frames()), ["one", "two", "three", "four", "five"], "settling takes the overflow first too");
+    }
+
+    #[test]
     fn settle_deadline() {
         let shared = on_writer();
         shared.begin_period();
@@ -358,9 +387,7 @@ mod tests {
             let shared = Arc::clone(&shared);
             thread::spawn(move || shared.scrub().map_err(|e| e.to_string()))
         };
-        while shared.scrub_due().is_none() {
-            thread::yield_now();
-        }
+        wait_until(|| shared.scrub_due().is_some());
         assert_eq!(shared.scrub_due(), Some(1));
         assert!(!asker.is_finished(), "the asker waits");
         shared.end_scrub(1, Some("no room".into()));
@@ -370,9 +397,7 @@ mod tests {
             let shared = Arc::clone(&shared);
             thread::spawn(move || shared.scrub().is_ok())
         };
-        while shared.scrub_due().is_none() {
-            thread::yield_now();
-        }
+        wait_until(|| shared.scrub_due().is_some());
         shared.end_scrub(2, None);
         assert!(asker.join().unwrap());
     }
@@ -391,7 +416,7 @@ mod tests {
         });
         assert!(
             receiver.recv_timeout(TIMEOUT).is_ok(),
-            "the thread that draws waited for the writer to say the same again"
+            "the same setting again is no change, and the main loop asks nothing of the writer's board for it"
         );
         drop(guard);
         asker.join().unwrap();

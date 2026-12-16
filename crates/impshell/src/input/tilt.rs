@@ -7,13 +7,16 @@ use r1_funcore::input::pose::{Pose, Posture};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, RawFd};
+use std::path::Path;
 use std::sync::Arc;
 
 const NODE: &str = "/dev/m_acc_misc";
+const DIRECTORY: &str = "/sys/class/sensor/m_acc_misc";
 
 fn switch(board: &Board<Orders<bool>>) {
     while let Step::Serve(is_on) = board.wait(Orders::next_step) {
-        if let Err(e) = to_switch_writes(is_on).into_iter().try_for_each(|(file, text)| fs::write(file, text)) {
+        let mut writes = to_switch_writes(is_on).into_iter();
+        if let Err(e) = writes.try_for_each(|(file, text)| fs::write(Path::new(DIRECTORY).join(file), text)) {
             log!("accelerometer: switching {}: {e}", switch_word(is_on));
         }
     }

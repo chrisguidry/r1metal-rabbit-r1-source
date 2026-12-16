@@ -3,13 +3,13 @@
 use super::models::{interpreter, reader};
 use crate::base::code::unbase64_onto;
 use crate::base::json::unescape;
-use crate::codec::aac;
+use crate::hw::sound::card;
 use crate::hw::sound::resample::Doubler;
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
 // The doubler brings a live voice to the card's rate only from half of it.
-const _: () = assert!(2 * interpreter::RATE == aac::RATE && 2 * reader::RATE == aac::RATE);
+const _: () = assert!(2 * interpreter::RATE == card::RATE && 2 * reader::RATE == card::RATE);
 
 #[derive(Default)]
 pub(crate) struct Downlink {

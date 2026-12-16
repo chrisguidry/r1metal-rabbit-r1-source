@@ -7,7 +7,6 @@ pub mod battery;
 mod charge;
 pub mod doze;
 pub mod thermal;
-pub mod usage;
 
 /// The longest a way down waits for the threads that save data, and a suspend for the logs; then the device goes down, or suspends, all the same.
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);

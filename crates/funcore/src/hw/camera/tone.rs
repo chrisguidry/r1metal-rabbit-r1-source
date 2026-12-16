@@ -1,6 +1,7 @@
 //! From the sensor's raw codes to the picture's: a recipe's gains, veil and matrix, and the sRGB curve with more contrast about grey.
 
 use crate::base::pixel::PixelFormat;
+use crate::base::srgb;
 use crate::hw::camera::BLUE;
 use crate::hw::camera::FRACTION;
 use crate::hw::camera::GREEN;
@@ -27,11 +28,6 @@ impl Scratch {
 const CURVE_STEPS: usize = 1024;
 const TOP: i32 = CURVE_STEPS as i32 - 1;
 const LAST_CODE: usize = u8::MAX as usize;
-const SRGB_SLOPE: f64 = 12.92;
-const SRGB_KNEE: f64 = 0.04045;
-const SRGB_OFFSET: f64 = 0.055;
-const SRGB_SCALE: f64 = 1.055;
-const SRGB_EXPONENT: f64 = 2.4;
 const ROOT_STEPS: u32 = 48;
 const CONTRAST_PIVOT: f64 = 118.0 / 255.0;
 const CONTRAST_SLOPE: f64 = 1.25;
@@ -47,20 +43,6 @@ fn inverse(curve: impl Fn(f64) -> f64, target: f64) -> f64 {
     (low + high) / 2.0
 }
 
-pub(super) fn srgb_to_light(code: f64) -> f64 {
-    if code <= SRGB_KNEE {
-        return code / SRGB_SLOPE;
-    }
-    crate::base::math::power_f64((code + SRGB_OFFSET) / SRGB_SCALE, SRGB_EXPONENT)
-}
-
-pub(super) fn light_to_srgb(light: f64) -> f64 {
-    if light <= SRGB_KNEE / SRGB_SLOPE {
-        return light * SRGB_SLOPE;
-    }
-    SRGB_SCALE * crate::base::math::power_f64(light, 1.0 / SRGB_EXPONENT) - SRGB_OFFSET
-}
-
 fn add_contrast(share: f64) -> f64 {
     let bend = (CONTRAST_SLOPE - 1.0) / (CONTRAST_PIVOT * (1.0 - CONTRAST_PIVOT));
     share + bend * share * (share - CONTRAST_PIVOT) * (1.0 - share)
@@ -74,7 +56,7 @@ pub(super) fn tone_curve<const STEPS: usize>() -> [u8; STEPS] {
     let mut curve = [0u8; STEPS];
     let mut step = 0;
     for code in 1..=LAST_CODE {
-        let start = srgb_to_light(remove_contrast((code as f64 - 0.5) / LAST_CODE as f64)) * (STEPS - 1) as f64;
+        let start = srgb::to_light(remove_contrast((code as f64 - 0.5) / LAST_CODE as f64)) * (STEPS - 1) as f64;
         while step < STEPS && (step as f64) < start {
             curve[step] = (code - 1) as u8;
             step += 1;
@@ -287,9 +269,6 @@ mod tests {
         );
         for share in [0.02, 0.3, CONTRAST_PIVOT, 0.8, 0.99] {
             assert!((add_contrast(remove_contrast(share)) - share).abs() < 1e-9, "share {share}");
-        }
-        for code in [0.0, 0.02, 0.04045, 0.3, 0.5, 1.0] {
-            assert!((light_to_srgb(srgb_to_light(code)) - code).abs() < 1e-9, "sRGB's two ways at {code}");
         }
     }
 

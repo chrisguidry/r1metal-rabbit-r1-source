@@ -1,4 +1,5 @@
 use super::LineFile;
+use crate::base::handoff::Asks;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -35,8 +36,7 @@ pub struct Queue {
     pub lines: Lines,
     /// The snapshots asked for: the stamp of the asking and what it was for.
     pub snapshots: Vec<String>,
-    last_wait: u64,
-    written_wait: u64,
+    waits: Asks,
     is_open: bool,
     period: u64,
 }
@@ -55,24 +55,23 @@ impl Queue {
     }
 
     /// Begins a wait for everything made up to now to be written, and gives its number.
-    pub fn begin_wait(&mut self) -> u64 {
-        self.last_wait += 1;
-        self.last_wait
+    pub const fn begin_wait(&mut self) -> u64 {
+        self.waits.ask()
     }
 
     /// The number of the last wait begun: a pass that begins now writes what it waits for.
     pub const fn last_wait(&self) -> u64 {
-        self.last_wait
+        self.waits.last()
     }
 
     /// Marks what the waits up to that number wait for as written.
     pub const fn set_written(&mut self, wait: u64) {
-        self.written_wait = wait;
+        self.waits.end(wait);
     }
 
     /// True if the wait of that number is over: all is written, or no folder is open to write it to.
     pub const fn is_settled(&self, wait: u64) -> bool {
-        !self.is_open || self.written_wait >= wait
+        !self.is_open || self.waits.is_done(wait)
     }
 
     /// Takes in a thread's queue in the order it was made, unless it is of an on-period that is over.

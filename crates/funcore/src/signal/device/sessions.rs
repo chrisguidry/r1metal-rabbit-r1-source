@@ -47,9 +47,14 @@ impl Device {
         }
     }
 
-    pub(in crate::signal) fn archive_sessions(&mut self, service: ServiceId) {
-        let addresses: Vec<Address> =
-            self.sessions.keys().filter(|address| address.service == service).copied().collect();
+    // Sets aside the sessions with an account's devices, all but `except`.
+    pub(in crate::signal) fn archive_sessions(&mut self, service: ServiceId, except: Option<u32>) {
+        let addresses: Vec<Address> = self
+            .sessions
+            .keys()
+            .filter(|address| address.service == service && Some(address.device) != except)
+            .copied()
+            .collect();
         addresses.into_iter().for_each(|address| self.archive_session(address));
     }
 

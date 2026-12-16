@@ -47,6 +47,7 @@ pub(super) trait RangeCoder {
     fn tell(&self) -> u32;
     fn tell_frac(&self) -> u32;
     fn len(&self) -> usize;
+    // Counts every bit of the frame as used, as a silent CELT frame has it (4.3).
     fn exhaust(&mut self);
 }
 
@@ -117,7 +118,7 @@ impl<'a> RangeDecoder<'a> {
         (1 << bits) - (self.value / self.scale + 1).min(1 << bits)
     }
 
-    pub(super) fn update(&mut self, low: u32, high: u32, total: u32) {
+    fn update(&mut self, low: u32, high: u32, total: u32) {
         let above = self.scale * (total - high);
         self.value -= above;
         self.range = if low > 0 { self.scale * (high - low) } else { self.range - above };
@@ -189,15 +190,6 @@ impl<'a> RangeDecoder<'a> {
         self.total_bits - ilog(self.range)
     }
 
-    pub(super) fn tell_frac(&self) -> u32 {
-        tell_frac(self.total_bits, self.range)
-    }
-
-    // Counts every bit of the frame as used, as a silent CELT frame has it (4.3).
-    pub(super) fn exhaust(&mut self) {
-        self.total_bits = self.bytes.len() as u32 * SYMBOL_BITS + ilog(self.range);
-    }
-
     // The range as the symbols read so far leave it: after a frame's last, its final range (6).
     pub(super) const fn range(&self) -> u32 {
         self.range
@@ -253,7 +245,7 @@ impl RangeCoder for RangeDecoder<'_> {
     }
 
     fn tell_frac(&self) -> u32 {
-        RangeDecoder::tell_frac(self)
+        tell_frac(self.total_bits, self.range)
     }
 
     fn len(&self) -> usize {
@@ -261,7 +253,7 @@ impl RangeCoder for RangeDecoder<'_> {
     }
 
     fn exhaust(&mut self) {
-        RangeDecoder::exhaust(self);
+        self.total_bits = self.bytes.len() as u32 * SYMBOL_BITS + ilog(self.range);
     }
 }
 
@@ -367,42 +359,6 @@ impl RangeEncoder {
         self.narrow(low, high, 1 << bits, self.range >> bits);
     }
 
-    pub(super) fn bit(&mut self, is_one: bool, logp: u32) {
-        let split = self.range >> logp;
-        if is_one {
-            self.value += self.range - split;
-            self.range = split;
-        } else {
-            self.range -= split;
-        }
-        self.normalize();
-    }
-
-    pub(super) fn icdf(&mut self, symbol: usize, table: &[u8], bits: u32) {
-        let step = self.range >> bits;
-        let low = step * u32::from(table[symbol]);
-        if symbol > 0 {
-            let high = step * u32::from(table[symbol - 1]);
-            self.value += self.range - high;
-            self.range = high - low;
-        } else {
-            self.range -= low;
-        }
-        self.normalize();
-    }
-
-    pub(super) fn uint(&mut self, value: u32, total: u32) {
-        let largest = total - 1;
-        let bits = ilog(largest);
-        if bits <= UINT_BITS {
-            return self.encode(value, value + 1, total);
-        }
-        let raw = bits - UINT_BITS;
-        let high = value >> raw;
-        self.encode(high, high + 1, (largest >> raw) + 1);
-        self.bits(value & ((1 << raw) - 1), raw);
-    }
-
     pub(super) fn bits(&mut self, value: u32, count: u32) {
         if self.window_bits + count > WINDOW_BITS {
             while self.window_bits >= SYMBOL_BITS {
@@ -424,18 +380,10 @@ impl RangeEncoder {
         tell_frac(self.total_bits, self.range)
     }
 
-    pub(super) const fn len(&self) -> usize {
-        self.bytes.len()
-    }
-
     // The range as the symbols written so far leave it: after a frame's last, its final range (6).
+    #[cfg(test)]
     pub(super) const fn range(&self) -> u32 {
         self.range
-    }
-
-    // Counts every bit of the frame as used, as a silent CELT frame has it (4.3).
-    pub(super) fn exhaust(&mut self) {
-        self.total_bits = self.bytes.len() as u32 * SYMBOL_BITS + ilog(self.range);
     }
 
     // The frame, of the bytes the encoder was made for; none where they did not hold what was coded.
@@ -498,17 +446,42 @@ impl RangeCoder for RangeEncoder {
     const IS_ENCODER: bool = true;
 
     fn bit(&mut self, is_one: bool, logp: u32) -> bool {
-        RangeEncoder::bit(self, is_one, logp);
+        let split = self.range >> logp;
+        if is_one {
+            self.value += self.range - split;
+            self.range = split;
+        } else {
+            self.range -= split;
+        }
+        self.normalize();
         is_one
     }
 
     fn icdf(&mut self, symbol: usize, table: &[u8], bits: u32) -> usize {
-        RangeEncoder::icdf(self, symbol, table, bits);
+        let step = self.range >> bits;
+        let low = step * u32::from(table[symbol]);
+        if symbol > 0 {
+            let high = step * u32::from(table[symbol - 1]);
+            self.value += self.range - high;
+            self.range = high - low;
+        } else {
+            self.range -= low;
+        }
+        self.normalize();
         symbol
     }
 
     fn uint(&mut self, value: u32, total: u32) -> u32 {
-        RangeEncoder::uint(self, value, total);
+        let largest = total - 1;
+        let bits = ilog(largest);
+        if bits <= UINT_BITS {
+            self.encode(value, value + 1, total);
+            return value;
+        }
+        let raw = bits - UINT_BITS;
+        let high = value >> raw;
+        self.encode(high, high + 1, (largest >> raw) + 1);
+        self.bits(value & ((1 << raw) - 1), raw);
         value
     }
 
@@ -542,11 +515,11 @@ impl RangeCoder for RangeEncoder {
     }
 
     fn len(&self) -> usize {
-        RangeEncoder::len(self)
+        self.bytes.len()
     }
 
     fn exhaust(&mut self) {
-        RangeEncoder::exhaust(self);
+        self.total_bits = self.bytes.len() as u32 * SYMBOL_BITS + ilog(self.range);
     }
 }
 
@@ -610,9 +583,9 @@ mod tests {
             match *symbol {
                 Symbol::Frequency(low, high, total) => encoder.encode(low, high, total),
                 Symbol::Bin(low, bits) => encoder.encode_bin(low, low + 1, bits),
-                Symbol::Bit(is_one, logp) => encoder.bit(is_one, logp),
-                Symbol::Icdf(symbol) => encoder.icdf(symbol, &TABLE, TABLE_BITS),
-                Symbol::Uint(value, total) => encoder.uint(value, total),
+                Symbol::Bit(is_one, logp) => _ = encoder.bit(is_one, logp),
+                Symbol::Icdf(symbol) => _ = encoder.icdf(symbol, &TABLE, TABLE_BITS),
+                Symbol::Uint(value, total) => _ = encoder.uint(value, total),
                 Symbol::Raw(value, count) => encoder.bits(value, count),
             }
             tells.push((encoder.tell(), encoder.tell_frac()));

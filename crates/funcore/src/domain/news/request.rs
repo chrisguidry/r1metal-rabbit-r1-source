@@ -1,20 +1,23 @@
 //! A request said or typed for the rundowns: the model's task and input, what its reply asks, what of that stands once its feeds are read, and what the job's threads and the main loop share.
 
 use super::silent::Silent;
-use super::topics::{ICONS, Topic, Topics};
+use super::topics::{ICONS, Topic, Topics, names_language};
 use crate::base::lines::values;
 use crate::base::text::to_one_line;
 use crate::domain::cause::Cause;
 use crate::domain::paper::names::is_name;
 use crate::domain::voice::{Changes, Request, Voice};
+use crate::openai::background;
+use crate::openai::chat::request::Location;
 use crate::openai::fault::Fault;
+use crate::openai::models::Thinking;
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 /// The transcriber's prompt for a request said.
-pub const PROMPT: &str = "A request about the rundowns of a daily news edition: a subject to add with its sources, its language and its length, or a rundown to change, switch off or delete.";
+pub const PROMPT: &str = "A request about the sections of a daily news edition: a subject to add with its sources, its language and its length, or a section to change, switch off or delete.";
 const TASK: &str = include_str!("../../../assets/news/request.txt");
 const ICONS_MARK: &str = "{ICONS}";
 const KEPT_LABEL: &str = "The rundowns the device keeps:";
@@ -23,10 +26,15 @@ const SILENT_LABEL: &str = "Feeds that gave no story when the device last read t
 const REQUEST_LABEL: &str = "Request";
 const KEY_DELETE: &str = "delete";
 
-/// The task of the model that turns a request into the lines that change the rundowns, with the names of the icons a rundown may go by.
-pub fn task() -> String {
+// The task of the model that turns a request into the lines that change the rundowns, with the names of the icons a rundown may go by.
+fn task() -> String {
     let names: Vec<&str> = ICONS.iter().map(|icon| icon.0).collect();
     TASK.replace(ICONS_MARK, &names.join(", "))
+}
+
+/// The request that has a request for the rundowns read, from the input `Standing::to_input` writes, the model free to search the web from `location` for a new one's feeds.
+pub fn to_request(thinking: Thinking, input: &str, location: Option<&Location>) -> String {
+    background::search_request(thinking, &task(), input, location)
 }
 
 /// The log line of a request read: the count of the changes it asks, and of those that stand once the device has read the feeds they add.
@@ -49,14 +57,19 @@ pub enum Change {
 }
 
 impl Standing {
-    /// The model's input for a request: the rundowns with every feed each reads, those of them that were silent, and the request on one line.
-    pub fn to_input(&self, request: &str) -> String {
+    // What a model is told of them: the rundowns with every feed each reads, and those of the feeds that were silent.
+    pub(crate) fn to_told(&self) -> String {
         let Standing(topics, silent) = self;
         let kept = topics.to_told();
         let kept = if kept.is_empty() { String::from(NONE_KEPT) } else { format!("{KEPT_LABEL}\n{}", kept.trim_end()) };
         let silent = silent.to_told(topics);
         let silent = if silent.is_empty() { silent } else { format!("\n{SILENT_LABEL}\n{}", silent.trim_end()) };
-        format!("{kept}{silent}\n{REQUEST_LABEL}: {}", to_one_line(request))
+        format!("{kept}{silent}")
+    }
+
+    /// The model's input for a request: what it is told of the rundowns, and the request on one line.
+    pub fn to_input(&self, request: &str) -> String {
+        format!("{}\n{REQUEST_LABEL}: {}", self.to_told(), to_one_line(request))
     }
 
     // The changes a reply asks of the rundowns: each rundown it names as it is kept from then on, what the reply leaves out as it is, and each one it deletes; what changes nothing is passed over.
@@ -70,6 +83,9 @@ impl Standing {
                 continue;
             }
             if let Some(kept) = kept.get(&topic.name) {
+                if !names_language(reply, &topic.name) {
+                    topic.language = kept.language;
+                }
                 if topic.about.is_empty() {
                     topic.about.clone_from(&kept.about);
                 }
@@ -97,13 +113,17 @@ impl Standing {
 
     // The change that keeps a rundown, once the device has read the feeds it adds: `found` holds for each of `added` the line that gave stories, its own or a feed its page names, none where nothing did, and such a feed is left out; no feed is kept twice. None where nothing is left to keep.
     fn settle(&self, mut topic: Topic, added: &[String], found: &[Option<String>]) -> Option<Change> {
-        let mut feeds = Vec::new();
+        let (mut feeds, named) = (Vec::new(), !topic.feeds.is_empty());
         for line in core::mem::take(&mut topic.feeds) {
             let read = added.iter().position(|added| *added == line).map(|at| found.get(at).cloned().flatten());
             let line = read.unwrap_or(Some(line));
             if let Some(line) = line.filter(|line| !feeds.contains(line)) {
                 feeds.push(line);
             }
+        }
+        // A rundown left with none of the feeds its reply named reads no firmware's list in their place.
+        if named && feeds.is_empty() {
+            return None;
         }
         topic.feeds = feeds;
         let kept = self.0.get(&topic.name);
@@ -189,6 +209,7 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::base::language::Language;
     use crate::domain::voice::Phase;
     use alloc::vec;
 
@@ -218,6 +239,11 @@ mod tests {
             "{input}"
         );
         assert_eq!(input.matches("\nfeed news ").count(), 21);
+        assert_eq!(
+            format!("{}\nRequest: add formula one", standing().to_told()),
+            input,
+            "the robot is told the rundowns as the request's model is"
+        );
         let stale = Silent::parse("feed tech https://gone.example/feed\nfeed f1 https://f1.example/rss\n");
         assert!(
             !Standing(Topics::parse(KEPT), stale).to_input("x").contains(SILENT_LABEL),
@@ -227,6 +253,10 @@ mod tests {
             Standing(Topics::parse(""), Silent::default()).to_input("news"),
             "The device keeps no rundown.\nRequest: news"
         );
+    }
+
+    #[test]
+    fn request_task() {
         let task = task();
         assert!(task.contains("\nfeed NAME ADDRESS\n") && task.contains("reply NOTHING."));
         assert!(
@@ -235,6 +265,10 @@ mod tests {
                 && !task.contains(ICONS_MARK),
             "the icons a rundown may go by, by their names: {task}"
         );
+    }
+
+    #[test]
+    fn read_line() {
         assert_eq!(
             to_read_line(2, 1),
             "news: a request for the rundowns asks 2 changes, 1 of them stand with their feeds read"
@@ -270,6 +304,27 @@ mod tests {
         assert_eq!(
             standing.parse_reply("rundown tech on\nabout tech only chips\n"),
             [Change::Put(Topic { about: "only chips".into(), ..tech() })]
+        );
+        let german = Topic { language: Language::German, ..tech() };
+        assert_eq!(
+            standing.parse_reply("rundown tech on\nlanguage tech de\n"),
+            [Change::Put(german.clone())],
+            "a language alone is a change"
+        );
+        let in_german = Standing(Topics::parse(&format!("{KEPT}language tech de\n")), Silent::default());
+        assert_eq!(
+            in_german.parse_reply("rundown tech off\n"),
+            [Change::Put(Topic { is_on: false, ..german.clone() })],
+            "the language a reply leaves out stays"
+        );
+        assert_eq!(
+            in_german.parse_reply("rundown tech on\nlanguage tech en\n"),
+            [Change::Put(tech())],
+            "and English is a language to change to, as any"
+        );
+        assert!(
+            in_german.to_input("x").contains("\nrundown tech on\nlanguage tech de\nabout tech "),
+            "the model is told the language a rundown is written in"
         );
         let fewer = Topic { feeds: vec!["https://a.example/rss".into()], ..tech() };
         assert_eq!(
@@ -344,6 +399,13 @@ mod tests {
             standing.settle(restored.clone(), &[], &[]),
             Some(Change::Put(restored)),
             "one of the two a new device has reads the firmware's feeds"
+        );
+        let own = Standing(Topics::parse("rundown news on\nfeed news https://a.example/rss\n"), Silent::default());
+        let other = Topic { feeds: vec!["https://x.example/rss".into()], ..own.0.get("news").unwrap().clone() };
+        assert_eq!(
+            own.settle(other.clone(), &own.added_feeds(&other), &[None]),
+            None,
+            "and where it keeps feeds of its own, a reply whose feeds all gave no story leaves them, the firmware's not taken"
         );
     }
 

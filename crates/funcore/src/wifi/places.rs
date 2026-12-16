@@ -210,7 +210,7 @@ impl Places {
     }
 }
 
-pub(super) fn scan_places<E>(
+pub(super) fn scan<E>(
     known: &Known,
     places: &Places,
     mut look: impl FnMut(&[u32]) -> Result<Vec<scan::Network>, E>,
@@ -471,7 +471,7 @@ mod tests {
         let air: Vec<scan::Network> =
             air.iter().map(|(name, frequency, signal)| beacon(name, *frequency as u8, *frequency, *signal)).collect();
         let (mut looks, mut channels) = (Vec::new(), Vec::new());
-        let result = scan_places(known, places, |frequencies| {
+        let result = scan(known, places, |frequencies| {
             looks.push(frequencies.to_vec());
             if looks.len() > deaf {
                 channels.extend(frequencies);

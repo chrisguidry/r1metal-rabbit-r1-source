@@ -1,9 +1,9 @@
 //! What the writer decides: when it gathers, marks and commits, and whether it opens or closes.
 
 use super::lines::to_stamp_time;
-use super::records::{Stream, clock_ahead_us, first_line, record_time_ms, split_records, trusted_mark};
+use super::records::{self, Stream, clock_ahead_us, first_line, split_records, trusted_mark};
 use super::{CRASH, Logging};
-use crate::base::text::parse_number;
+use crate::base::text::{cmdline_value, parse_number};
 use crate::base::time::Moment;
 use crate::fs::kedump::PARTITION;
 use alloc::format;
@@ -28,7 +28,7 @@ const fn is_mark_due(passes: u32) -> bool {
 }
 
 fn crash_store(cmdline: &str) -> Option<u64> {
-    cmdline.split_whitespace().find_map(|word| word.strip_prefix(CRASH_STORE)).and_then(parse_number)
+    cmdline_value(cmdline, CRASH_STORE).and_then(parse_number)
 }
 
 fn commit_bytes(cmdline: &str) -> u64 {
@@ -126,7 +126,7 @@ impl Progress {
             }
         }
         for record in split_records(read, ends) {
-            let at = to_stamp_time(record_time_ms(record, self.ahead_us, now), offset);
+            let at = to_stamp_time(records::time_ms(record, self.ahead_us, now), offset);
             self.stream.add_record(record, at, out);
         }
     }
@@ -261,6 +261,10 @@ mod tests {
         assert_eq!(to_new_day(86_400, "19700101"), Some("19700102".into()));
         assert_eq!(to_scrub_turn(Some(1), None), None);
         assert_eq!(to_scrub_turn(Some(1), Some(Logging::Off)), Some(1));
+    }
+
+    #[test]
+    fn copied_lines() {
         assert_eq!(to_copied_line(0, "20261011"), None);
         assert_eq!(
             to_copied_line(2, "20261011").as_deref(),

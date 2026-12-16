@@ -1,5 +1,5 @@
 use super::packet::Packet;
-use crate::base::time::NANOS_PER_SECOND;
+use crate::base::time::{NANOS_PER_SECOND, span_of};
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::time::Duration;
@@ -44,11 +44,6 @@ fn bits_in(rate: u64, span: Duration) -> u64 {
     u64::try_from(u128::from(rate) * span.as_nanos() / u128::from(NANOS_PER_SECOND)).unwrap_or(u64::MAX)
 }
 
-fn span_of(bits: u64, rate: u64) -> Duration {
-    let nanos = u128::from(bits) * u128::from(NANOS_PER_SECOND) / u128::from(rate.max(1));
-    Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
-}
-
 impl Pacer {
     // Takes the pacing rate in bits a second.
     pub(super) fn set_rate(&mut self, rate: u64) {
@@ -56,7 +51,7 @@ impl Pacer {
     }
 
     // Queues an RTP packet; the first packet of a key frame lets go of the video and retransmissions queued before it, so that the key frame goes at once (pacing_controller.cc:203-215).
-    pub(crate) fn push(&mut self, class: Class, packet: Vec<u8>, now: Duration) {
+    pub(super) fn push(&mut self, class: Class, packet: Vec<u8>, now: Duration) {
         if self.retransmissions.is_empty() && self.video.is_empty() {
             self.reckon(now);
         }
@@ -78,7 +73,7 @@ impl Pacer {
     }
 
     // The next packet to send now, and its kind; none while the debt holds the rest back.
-    pub(crate) fn pop(&mut self, now: Duration) -> Option<(Class, Vec<u8>)> {
+    pub(super) fn pop(&mut self, now: Duration) -> Option<(Class, Vec<u8>)> {
         self.reckon(now);
         if let Some(queued) = self.unpaced.pop_front() {
             return Some((Class::Unpaced, queued.packet));

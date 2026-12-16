@@ -20,8 +20,8 @@ mod tokens;
 mod transform;
 
 pub(crate) use decode::Decoder;
-#[cfg(test)]
-pub(crate) use decode::is_key_frame;
 pub use encode::Laps;
 pub(crate) use encode::{Encoder, Request, Step};
 pub(crate) use encode::{ac_step, quantizer_of};
+#[cfg(test)]
+pub(crate) use header::is_key_frame;

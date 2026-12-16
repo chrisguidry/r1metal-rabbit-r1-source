@@ -153,7 +153,6 @@ impl Capture {
         Capture { frames, window, queued, done: 0 }
     }
 
-    /// How many frames are queued so far.
     pub const fn queued(&self) -> usize {
         self.queued
     }
@@ -198,13 +197,8 @@ impl BufferQueue {
     }
 
     /// How many are queued.
-    pub fn len(&self) -> usize {
+    pub fn count(&self) -> usize {
         self.0.len()
-    }
-
-    /// True while none is.
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
     }
 
     /// Takes the `full` oldest buffers: returns the newest's slot, out of the line, and the others', to be queued again; none where `full` is nought or more than are queued.
@@ -242,7 +236,8 @@ fn reset<H: Hardware>(hw: &mut H) -> bool {
     for value in [SW_RESET, 0, DMA_RESET] {
         hw.write(Block::Camsv, SW_CTL, value);
     }
-    let is_done = poll(hw, (Block::Camsv, SW_CTL), (RESET_POLLS, RESET_POLL_PAUSE), |state| state == DMA_RESET_DONE);
+    let read = |hw: &mut H| hw.read(Block::Camsv, SW_CTL);
+    let is_done = poll(hw, (RESET_POLLS, RESET_POLL_PAUSE), read, |state| *state == DMA_RESET_DONE).is_ok();
     hw.write(Block::Camsv, SW_CTL, 0);
     is_done
 }
@@ -495,14 +490,14 @@ mod tests {
     fn buffer_queue() {
         let mut queued = BufferQueue::all(3);
         let (newest, stale) = queued.take(1).unwrap();
-        assert_eq!((newest, stale.count(), queued.len()), (0, 0, 2), "one full: the oldest is the newest");
+        assert_eq!((newest, stale.count(), queued.count()), (0, 0, 2), "one full: the oldest is the newest");
         queued.put(0);
         let (newest, stale) = queued.take(2).unwrap();
         assert_eq!((newest, stale.collect::<Vec<_>>()), (2, vec![1]), "of two full, the older is queued again");
         assert_eq!(queued.0, [0, 1], "behind the one that still waits");
         queued.put(2);
         let (newest, stale) = queued.take(3).unwrap();
-        assert_eq!((newest, stale.collect::<Vec<_>>(), queued.len()), (2, vec![0, 1], 2), "all full");
+        assert_eq!((newest, stale.collect::<Vec<_>>(), queued.count()), (2, vec![0, 1], 2), "all full");
         assert!(queued.take(0).is_none() && queued.take(3).is_none(), "none full, or more than are queued");
         assert_eq!(queued.0, [0, 1], "and the line is left as it was");
     }
@@ -512,6 +507,10 @@ mod tests {
         let mut sent = FrameCount::default();
         assert_eq!([sent.add(1, 0), sent.add(2, 0), sent.add(1, 3), sent.add(1, 3)], [1, 3, 7, 8]);
         assert_eq!(sent.add(1, 1), 10, "a count that started anew: what it shows was dropped since");
+    }
+
+    #[test]
+    fn error_message() {
         assert_eq!(Error::NoInput.message(), "CAMSV0 has no sensor input");
     }
 

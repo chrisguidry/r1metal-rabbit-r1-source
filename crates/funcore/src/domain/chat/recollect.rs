@@ -3,12 +3,13 @@
 use super::memory::{ALWAYS, Memory, join_day, list_items, split_day, to_bullets};
 use crate::base::time::Moment;
 use crate::domain::paper::sheet::HEAD_END;
+use crate::openai::background;
+use crate::openai::models::Thinking;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-/// The instructions of the model that settles a day.
-pub const PROMPT: &str = include_str!("../../../assets/chat/recollect.txt");
+const PROMPT: &str = include_str!("../../../assets/chat/recollect.txt");
 const DAY: &str = "## Day";
 const KNOWLEDGE: &str = "## Knowledge";
 
@@ -31,7 +32,7 @@ impl core::fmt::Debug for Recollection {
 }
 
 /// The input of the model that settles a day.
-pub fn to_request(memory: &Memory, moment: &Moment, words: &str) -> String {
+pub fn to_input(memory: &Memory, moment: &Moment, words: &str) -> String {
     let knowledge = memory.knowledge.iter().map(|(day, line)| join_day(day, line));
     format!(
         "{ALWAYS}\n\n{}\n{KNOWLEDGE}\n\n{}\n## The words of {}\n\n{}\n",
@@ -40,6 +41,11 @@ pub fn to_request(memory: &Memory, moment: &Moment, words: &str) -> String {
         moment.to_date_words(true, true),
         words.trim()
     )
+}
+
+/// The request that has a day settled from that input.
+pub fn to_request(thinking: Thinking, input: &str) -> String {
+    background::request(thinking, PROMPT, input)
 }
 
 impl Recollection {
@@ -121,12 +127,12 @@ mod tests {
     const NOW: u64 = 1_792_159_320;
 
     #[test]
-    fn request_text() {
+    fn input_text() {
         let mut memory = Memory::default();
         memory.core = vec!["Lives in Vienna.".into()];
         memory.knowledge = vec![("2026-10-16".into(), "Likes tea.".into())];
         assert_eq!(
-            to_request(&memory, &Moment::from_seconds(NOW), " Words. "),
+            to_input(&memory, &Moment::from_seconds(NOW), " Words. "),
             "## Always\n\n- Lives in Vienna.\n\n## Knowledge\n\n- 2026-10-16: Likes tea.\n\n## The words of Friday 16 October 2026\n\nWords.\n"
         );
     }

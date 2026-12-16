@@ -1,6 +1,6 @@
 use crate::sys;
 use r1_funcore::base::text::{DIGITS, write_digits};
-use r1_funcore::domain::settings::backlight_level;
+use r1_funcore::hw::backlight;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::FileExt;
@@ -31,7 +31,7 @@ fn write_level(file: &File, level: u32) -> io::Result<()> {
 /// Sets the brightness in percent of the maximum; returns the level written.
 pub fn set(percent: u8) -> io::Result<u32> {
     let led = led()?;
-    let level = backlight_level(led.max, percent);
+    let level = backlight::level(led.max, percent);
     write_level(&led.brightness, level)?;
     Ok(level)
 }

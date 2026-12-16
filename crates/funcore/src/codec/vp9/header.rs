@@ -6,6 +6,7 @@ use super::tables::{
 use crate::base::bits::{BYTE_BITS, BitReader};
 use crate::codec::Flaw;
 use crate::codec::boolean::BoolDecoder;
+use crate::codec::picture::check_size;
 use alloc::boxed::Box;
 
 // The frame marker and the key frame's sync code (VP9 6.2, 7.2, 7.2.1).
@@ -75,7 +76,7 @@ impl Segmentation {
 
 // What the frame headers keep from one frame to the next.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub(super) struct Kept {
+pub(super) struct State {
     loop_filter: LoopFilter,
     segmentation: Segmentation,
 }
@@ -117,7 +118,7 @@ impl Header {
 
 // A frame's first bytes: a reference slot to show again, or a frame to decode (VP9 6.2).
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub(super) enum Parsed {
+pub(super) enum Start {
     Existing(usize),
     Frame(Box<Header>),
 }
@@ -254,24 +255,23 @@ fn read_tiles(reader: &mut BitReader<'_>, width: usize) -> Result<(u32, u32), Fl
 }
 
 // setup_past_independence for what the header keeps: no segment features, the loop filter's first deltas (VP9 7.2).
-fn forget_past(kept: &mut Kept) {
-    kept.segmentation.features = [[None; SEG_LVL_MAX]; MAX_SEGMENTS];
-    kept.segmentation.is_absolute = false;
-    kept.loop_filter.ref_deltas = DEFAULT_REF_DELTAS;
-    kept.loop_filter.mode_deltas = [0; 2];
+fn forget_past(state: &mut State) {
+    state.segmentation.features = [[None; SEG_LVL_MAX]; MAX_SEGMENTS];
+    state.segmentation.is_absolute = false;
+    state.loop_filter.ref_deltas = DEFAULT_REF_DELTAS;
+    state.loop_filter.mode_deltas = [0; 2];
 }
 
 // The uncompressed header (VP9 6.2), by the slots' frame sizes; an inter frame is refused while the decoder resyncs.
 pub(super) fn read(
     frame: &[u8],
-    kept: &mut Kept,
+    state: &mut State,
     (sizes, is_resyncing): (&[Option<(usize, usize)>; NUM_REF_FRAMES], bool),
-    check_size: impl Fn(usize, usize) -> Result<(), Flaw>,
-) -> Result<Parsed, Flaw> {
+) -> Result<Start, Flaw> {
     let mut reader = BitReader::new(frame);
     read_profile(&mut reader)?;
     if flag(&mut reader)? {
-        return Ok(Parsed::Existing(take(&mut reader, SLOT_BITS)? as usize));
+        return Ok(Start::Existing(take(&mut reader, SLOT_BITS)? as usize));
     }
     let mut header = Header { is_key: !flag(&mut reader)?, is_shown: flag(&mut reader)?, ..Header::default() };
     header.is_error_resilient = flag(&mut reader)?;
@@ -329,30 +329,30 @@ pub(super) fn read(
     }
     header.context = take(&mut reader, CONTEXT_BITS)? as usize;
     if header.is_intra() || header.is_error_resilient {
-        forget_past(kept);
+        forget_past(state);
         header.sign_bias = [false; 4];
     }
-    read_loop_filter(&mut reader, &mut kept.loop_filter)?;
-    header.loop_filter = kept.loop_filter;
+    read_loop_filter(&mut reader, &mut state.loop_filter)?;
+    header.loop_filter = state.loop_filter;
     header.base_q = take(&mut reader, QINDEX_BITS)? as i32;
     for delta in &mut header.delta_q {
         *delta = if flag(&mut reader)? { signed(&mut reader, DELTA_Q_BITS)? } else { 0 };
     }
     header.is_lossless = header.base_q == 0 && header.delta_q == [0; 3];
-    read_segmentation(&mut reader, &mut kept.segmentation)?;
-    header.segmentation = kept.segmentation;
+    read_segmentation(&mut reader, &mut state.segmentation)?;
+    header.segmentation = state.segmentation;
     (header.tile_cols_log2, header.tile_rows_log2) = read_tiles(&mut reader, header.width)?;
     header.compressed_size = take(&mut reader, HEADER_SIZE_BITS)? as usize;
     if header.compressed_size == 0 {
         return Err(Flaw::Invalid("header size"));
     }
     header.size = reader.position().div_ceil(BYTE_BITS);
-    Ok(Parsed::Frame(Box::new(header)))
+    Ok(Start::Frame(Box::new(header)))
 }
 
 // What the compressed header sets besides probabilities (VP9 6.3).
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub(super) struct Compressed {
+pub(super) struct CompressedHeader {
     pub(super) tx_mode: u8,
     pub(super) reference_mode: u8,
     pub(super) fixed: i8,
@@ -360,8 +360,8 @@ pub(super) struct Compressed {
 }
 
 // The compressed header: the transform mode, the reference mode and the probabilities' updates (VP9 6.3).
-pub(super) fn read_compressed(decoder: &mut BoolDecoder<'_>, header: &Header, probs: &mut Probs) -> Compressed {
-    let mut compressed = Compressed::default();
+pub(super) fn read_compressed(decoder: &mut BoolDecoder<'_>, header: &Header, probs: &mut Probs) -> CompressedHeader {
+    let mut compressed = CompressedHeader::default();
     if !header.is_lossless {
         compressed.tx_mode = decoder.literal(TX_MODE_BITS) as u8;
         if compressed.tx_mode == ALLOW_32X32 {

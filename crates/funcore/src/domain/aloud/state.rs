@@ -4,6 +4,7 @@ use super::reading::Reading;
 use super::{ReadingSource, Script, Words};
 use crate::base::handoff::Request;
 use crate::domain::voice::Phase;
+use crate::openai::fault::Ending;
 
 /// A reading the reader is wanted for.
 pub struct ReadingRequest<'a> {
@@ -29,7 +30,7 @@ pub struct Report {
 /// What the reader's thread and the main loop tell each other.
 #[derive(Default)]
 pub struct State {
-    pub request: Request<(u32, ReadingSource)>,
+    request: Request<(u32, ReadingSource)>,
     script: Option<Script>,
     reply: Option<(u32, Script)>,
     heard: Option<(u32, usize)>,
@@ -70,7 +71,6 @@ impl State {
         }
     }
 
-    /// True while that reading is wanted.
     pub fn is_wanted(&self, target: (u32, ReadingSource)) -> bool {
         self.request.target == Some(target)
     }
@@ -88,8 +88,25 @@ impl State {
         !self.request.is_busy
     }
 
-    /// Tells the main loop how a reading stands; true if that is news.
-    pub fn set_phase(&mut self, (round, source): (u32, ReadingSource), phase: Phase) -> bool {
+    /// Begins that reading, connecting; true where that is news for the main loop.
+    pub fn begin(&mut self, reading: (u32, ReadingSource)) -> bool {
+        self.request.begin(reading);
+        self.set_phase(reading, Phase::Connecting)
+    }
+
+    /// Notes that the voice of that reading began to come; true where that is news.
+    pub fn note_voice(&mut self, reading: (u32, ReadingSource)) -> bool {
+        self.set_phase(reading, Phase::Speaking)
+    }
+
+    /// Notes how that reading ended: one let go of is no failure; true where that is news.
+    pub fn end(&mut self, reading: (u32, ReadingSource), ending: &Ending) -> bool {
+        let phase = Phase::from_ending(ending, self.is_wanted(reading));
+        self.set_phase(reading, phase)
+    }
+
+    // Tells the main loop how a reading stands; true if that is news.
+    fn set_phase(&mut self, (round, source): (u32, ReadingSource), phase: Phase) -> bool {
         let entry = Some((round, source, phase));
         // Each slot is one taker's: a reading's last word is not written over by the first of another taker's.
         let slot = match source {
@@ -176,6 +193,21 @@ mod tests {
             Some((7, ReadingSource::Signal, Phase::Idle)),
             "the end of Signal's reading is told though a reply's began before the report was taken"
         );
+    }
+
+    #[test]
+    fn reading_phases() {
+        use crate::domain::cause::Cause;
+        use crate::openai::fault::Fault;
+        let (passages, mut state) = ([String::from("One.")], State::default());
+        state.set_wanted(request(1, false, &passages));
+        assert!(state.begin((1, TEXT)) && state.note_voice((1, TEXT)) && !state.note_voice((1, TEXT)));
+        let ending = Ending::Failed(Fault::Offline("gone".into()));
+        assert!(state.end((1, TEXT), &ending));
+        assert_eq!(state.report.text, Some((1, TEXT, Phase::Failed(Cause::NoNetwork))), "a wanted reading failed");
+        state.set_wanted(None);
+        assert!(state.end((1, TEXT), &ending));
+        assert_eq!(state.report.text, Some((1, TEXT, Phase::Idle)), "one let go of is no failure");
     }
 
     #[test]

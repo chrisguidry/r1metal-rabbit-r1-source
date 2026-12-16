@@ -62,35 +62,44 @@ impl Ui {
         }
     }
 
+    // True while no window may rise over what shows by itself: the safe is shut, or the passphrase's or the key's window stands.
+    pub(in crate::ui) const fn is_rise_barred(&self) -> bool {
+        self.safe.is_shut || self.safe.window.is_open || self.keying.window.is_open
+    }
+
+    // Lays a window's lines anew, standing at once on the first.
+    pub(in crate::ui) fn lay_window(&mut self, list: List, count: usize) {
+        let grid = self.grid_of_mut(list);
+        grid.begin();
+        grid.set_items_at(count, 0);
+        grid.land();
+        self.deal_lines(list, |_| true);
+    }
+
     pub(in crate::ui) fn does_window_move(&self) -> bool {
         self.open_window().is_some_and(|window| window.rise != Edge::still(window.aim(self.ruler.height)))
     }
 
     pub(in crate::ui) fn end_window(&mut self) {
-        let (gone, height) = (self.screen, self.ruler.height);
-        let window = match gone {
-            Some(Screen::Safe) => &mut self.safe.window,
-            Some(Screen::Key) => &mut self.keying.window,
-            Some(Screen::Ring) => &mut self.bells.window,
-            Some(Screen::Incoming) => &mut self.calls.window,
+        let height = self.ruler.height;
+        let (window, tell_gone): (&mut Window, fn(&mut Ui)) = match self.screen {
+            Some(Screen::Safe) => (&mut self.safe.window, Ui::safe_gone),
+            Some(Screen::Key) => (&mut self.keying.window, Ui::key_gone),
+            Some(Screen::Ring) => (&mut self.bells.window, Ui::ring_gone),
+            Some(Screen::Incoming) => (&mut self.calls.window, Ui::incoming_gone),
             _ => return,
         };
         if !window.is_gone(height) {
             return;
         }
         (window.is_open, self.screen) = (false, window.beneath);
-        match gone {
-            Some(Screen::Safe) => self.safe_gone(),
-            Some(Screen::Ring) => self.ring_gone(),
-            Some(Screen::Incoming) => self.incoming_gone(),
-            _ => self.key_gone(),
-        }
+        tell_gone(self);
     }
 
     pub(in crate::ui) fn window_seat(&self) -> Seat {
         match self.open_window() {
             Some(window) if window.is_closing && window.beneath.is_none() => self.home_seat(),
-            _ => self.bar_seat(),
+            _ => self.top_seat(),
         }
     }
 
@@ -130,8 +139,11 @@ impl Ui {
         pen.shift(drop);
         pen.fill(Rect::new(0, 0, self.ruler.width, self.ruler.height), background);
         content(self, pen);
-        pen.fill(Rect::new(0, 0, self.ruler.width, self.ruler.bar()), background);
-        self.draw_bar(pen, name, words);
+        pen.fill(Rect::new(0, 0, self.ruler.width, self.top()), background);
+        match self.visible_list() {
+            Some(list) => self.draw_top(pen, list, name, words),
+            None => self.draw_bar(pen, name, words),
+        }
         pen.shift(-drop);
     }
 }

@@ -87,6 +87,13 @@ impl<T> Board<T> {
         self.flag.clear();
     }
 
+    /// Has the state take something under its lock, and tells the main loop where `take` says that is news.
+    pub fn tell(&self, take: impl FnOnce(&mut T) -> bool) {
+        if take(&mut self.lock()) {
+            self.raise();
+        }
+    }
+
     /// Takes what the flag told of off the state: the flag first, so that what is posted meanwhile raises it anew.
     pub fn take<R>(&self, take: impl FnOnce(&mut T) -> R) -> R {
         self.clear();
@@ -118,7 +125,7 @@ mod tests {
         *board.lock() = Some(5);
         board.notify();
         assert_eq!(waiting.join().unwrap(), 5, "what the board was given is taken off it");
-        assert_eq!(epoll.wait(None).unwrap(), vec![7], "and the loop is told");
+        assert_eq!(epoll.wait(Some(Duration::from_secs(10))).unwrap(), vec![7], "and the loop is told");
         board.clear();
         assert_eq!(epoll.wait(Some(Duration::ZERO)).unwrap(), Vec::<u64>::new(), "until the flag is taken down");
         assert_eq!(*board.lock(), None);
@@ -156,15 +163,14 @@ mod tests {
     fn newest_value_once() {
         let board = Board::new(None).unwrap();
         let mut epoll = Epoll::with_fd(board.fd());
-        let post = |value| {
-            board.lock().replace(value);
-            board.raise();
-        };
+        let post = |value| board.tell(|state| state.replace(value) != Some(value));
         let take = || board.take(Option::take);
         assert_eq!(take(), None);
+        board.tell(|_| false);
+        assert_eq!(epoll.wait(Some(Duration::ZERO)).unwrap(), Vec::<u64>::new(), "what is no news raises nothing");
         post("first");
         post("second");
-        assert_eq!(epoll.wait(None).unwrap(), vec![7]);
+        assert_eq!(epoll.wait(Some(Duration::from_secs(10))).unwrap(), vec![7]);
         assert_eq!((take(), take()), (Some("second"), None), "the newest, once");
         assert_eq!(epoll.wait(Some(Duration::ZERO)).unwrap(), Vec::<u64>::new(), "taking clears the flag");
     }

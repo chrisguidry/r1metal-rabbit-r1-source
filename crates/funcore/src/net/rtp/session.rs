@@ -1,8 +1,8 @@
 use super::allocation::Allocation;
 use super::demux::{self, Kind as Arrival};
-use super::dependency::{Descriptor as Dependency, Dti, Frame as Dependent, Structure};
+use super::dependency::{Descriptor as Dependency, Dti, Structure, Template};
 use super::estimate::{Bounds, Estimator};
-use super::extension::{AudioLevel, DEPENDENCY_DESCRIPTOR, Element, LAYERS_ALLOCATION, Orientation, Turn};
+use super::extension::{AudioLevel, DEPENDENCY_DESCRIPTOR, Element, LAYERS_ALLOCATION, Orientation};
 use super::feedback::{write_nack, write_pli};
 use super::frames::{Assembler, Codec, Frame, Incoming};
 use super::history::History;
@@ -16,7 +16,7 @@ use super::send::Sender;
 use super::srtp::{Inbound, Master, Outbound};
 use super::transport_cc::{Departures, Recorder};
 use super::vp8::{self, Budget, Picture};
-use super::{Crypto, TAG_BYTES, red, rtx, units};
+use super::{Crypto, TAG_BYTES, VIDEO_MTU, red, rtx, units};
 use crate::base::math::xorshift64;
 use alloc::collections::VecDeque;
 use alloc::vec;
@@ -26,8 +26,7 @@ use core::time::Duration;
 // The RTP clocks of Opus and of video (RFC 7587, 4.1; RFC 7741, 4.1).
 const AUDIO_RATE: u32 = 48_000;
 const VIDEO_RATE: u32 = 90_000;
-// The most bytes of a video packet libwebrtc sends (media_constants.h:25, `kVideoMtu`), less the two an RTX packet adds for the original sequence number (rtp_sender.cc:560, `RtxPacketOverhead`; RFC 4588, 4).
-const MOST_PACKET: usize = 1200;
+// The two bytes an RTX packet adds for the original sequence number, which a video packet leaves room for (rtp_sender.cc:560, `RtxPacketOverhead`; RFC 4588, 4).
 const RTX_MORE: usize = 2;
 // RTCP's schedule: reports each second with video and each 5 s for audio alone (video_send_stream.h:184; audio_send_stream.h:120, which RingRTC keeps, common/mod.rs:882), the first after half of one and each spread over half to one and a half (rtcp_sender.cc:175, 712); transport-wide feedback each 100 ms (transport_sequence_number_feedback_generator.cc:40); NACKs looked at each 20 ms, with 100 ms of round trip until one is known (nack_requester.h:44, nack_requester.cc:36); goog_cc's process interval of 25 ms (goog_cc_factory.cc:114-116).
 const VIDEO_REPORTS: Duration = Duration::from_secs(1);
@@ -60,7 +59,7 @@ pub(crate) struct Encoded<'a> {
 
 // What a datagram that came turns into.
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) enum Taken {
+pub(crate) enum Intake {
     Nothing,
     // An Opus packet by its extended sequence number and its RTP timestamp, and the level a group call's sender told.
     Audio { from: u32, sequence: u64, timestamp: u32, level: Option<AudioLevel>, payload: Vec<u8> },
@@ -74,11 +73,11 @@ pub(crate) enum Taken {
 }
 
 // Told by its kind, sender and sizes, never the sound, pictures or messages it carries.
-impl core::fmt::Debug for Taken {
+impl core::fmt::Debug for Intake {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Taken::Nothing => formatter.write_str("Nothing"),
-            Taken::Audio { from, sequence, timestamp, level, payload } => formatter
+            Intake::Nothing => formatter.write_str("Nothing"),
+            Intake::Audio { from, sequence, timestamp, level, payload } => formatter
                 .debug_struct("Audio")
                 .field("from", from)
                 .field("sequence", sequence)
@@ -86,14 +85,14 @@ impl core::fmt::Debug for Taken {
                 .field("level", level)
                 .field("bytes", &payload.len())
                 .finish(),
-            Taken::Video { from, frames } => {
+            Intake::Video { from, frames } => {
                 formatter.debug_struct("Video").field("from", from).field("frames", &frames.len()).finish()
             }
-            Taken::Data { from, payload, .. } => {
+            Intake::Data { from, payload, .. } => {
                 formatter.debug_struct("Data").field("from", from).field("bytes", &payload.len()).finish()
             }
-            Taken::Server { payload } => formatter.debug_struct("Server").field("bytes", &payload.len()).finish(),
-            Taken::KeyFrame => formatter.write_str("KeyFrame"),
+            Intake::Server { payload } => formatter.debug_struct("Server").field("bytes", &payload.len()).finish(),
+            Intake::KeyFrame => formatter.write_str("KeyFrame"),
         }
     }
 }
@@ -105,6 +104,13 @@ struct Remote {
     receiver: Receiver,
     missing: Missing,
     assembler: Option<Assembler>,
+}
+
+impl Remote {
+    // Whether the NACK look has anything to ask of the stream: a video stream heard within its silence, which may want a key frame, or one that misses packets.
+    fn needs_look(&self, now: Duration) -> bool {
+        self.assembler.as_ref().is_some_and(|assembler| assembler.is_heard(now)) || self.missing.has_gaps()
+    }
 }
 
 // A call's media over its one transport as RTP, RTCP and SRTP: what this side sends, paced at the rate transport-wide feedback allows, what it receives, put together, and the RTCP each side owes; ICE, keys, signalling and frame encryption are the caller's.
@@ -254,7 +260,7 @@ impl Session {
             return false;
         }
         let timestamp = units(frame.sampled, VIDEO_RATE).wrapping_add(self.offsets[1]);
-        let has_turn = frame.is_key || self.turn != Some(frame.orientation) || frame.orientation.turn != Turn::None;
+        let has_turn = frame.is_key || self.turn != Some(frame.orientation) || frame.orientation.quarters != 0;
         let is_group = matches!(self.kind, Kind::Group { .. });
         let descriptor = vp8::Descriptor {
             is_start: true,
@@ -283,7 +289,7 @@ impl Session {
                 }
             }
             let fdiffs = if frame.is_key { Vec::new() } else { vec![1] };
-            let info = Dependent { dtis: vec![Dti::Switch], fdiffs, ..Dependent::default() };
+            let info = Template { dtis: vec![Dti::Switch], fdiffs, ..Template::default() };
             let Some(mut chosen) = Dependency::of(&structure, &info, 0, frame.is_key, None) else {
                 return false;
             };
@@ -333,8 +339,9 @@ impl Session {
             *size = out.len();
         }
         let [middle, first, last, single] = sizes;
+        let descriptor_bytes = descriptor.len();
         let budget = Budget {
-            bytes: (MOST_PACKET - RTX_MORE).saturating_sub(middle + descriptor.len()),
+            bytes: (VIDEO_MTU - RTX_MORE).saturating_sub(middle + descriptor_bytes),
             first_less: first - middle,
             last_less: last - middle,
             single_less: single - middle,
@@ -355,7 +362,7 @@ impl Session {
             }
             vp8::Descriptor { is_start: is_first, ..descriptor }.write(&mut packet);
             packet.extend_from_slice(piece);
-            self.video.note_sent(descriptor.len() + piece.len(), timestamp, frame.sampled);
+            self.video.note_sent(descriptor_bytes + piece.len(), timestamp, frame.sampled);
             self.pacer.push(class, packet, now);
         }
         if is_group {
@@ -366,6 +373,12 @@ impl Session {
         self.picture = self.picture.wrapping_add(1) & PICTURE_BITS;
         self.frame_number = self.frame_number.wrapping_add(1);
         true
+    }
+
+    // Lets go of what a group call's sender that left kept: its streams' SRTP state, reports, missing packets and assembly.
+    pub(crate) fn forget(&mut self, from: u32) {
+        self.remotes.retain(|remote| remote.from != from);
+        self.inbound.forget(|ssrc| ssrc != layout::SERVER && layout::demux_of(ssrc) == from);
     }
 
     // Marks a key frame wanted of a sender, as where a frame of its did not decode.
@@ -381,8 +394,14 @@ impl Session {
             return Some(datagram);
         }
         while let Some((class, mut packet)) = self.pacer.pop(now) {
-            if matches!(class, Class::Video | Class::KeyFrame) {
-                self.history.keep(&packet, now);
+            match class {
+                Class::Video | Class::KeyFrame => self.history.keep(&packet, now),
+                Class::Retransmission => {
+                    if let Some(sequence) = rtx::original_sequence(&packet) {
+                        self.history.note_resent(sequence, now);
+                    }
+                }
+                Class::Unpaced => {}
             }
             let bytes = packet.len() + TAG_BYTES;
             if self.departures.send(&mut packet, bytes, now) {
@@ -395,25 +414,25 @@ impl Session {
         None
     }
 
-    // When `poll` has something to give next; a pass with nothing to do asks for no look: the estimator's goes by the numbered packets this side sent, which are its video's, the feedback's by the arrivals kept, the NACKs' by the far side's video.
+    // When `poll` has something to give next: the estimator's look is asked from this side's first picture sent on, the feedback's while arrivals are kept, the NACKs' while a far video stream is heard or misses packets.
     pub(crate) fn next_time(&self, now: Duration) -> Duration {
         if !self.out.is_empty() {
             return now;
         }
         let tick = self.has_video.then_some(self.next_tick);
         let feedback = self.recorder.has_arrivals().then_some(self.next_feedback);
-        let nack = self.remotes.iter().any(|remote| remote.assembler.is_some()).then_some(self.next_nack);
+        let nack = self.remotes.iter().any(|remote| remote.needs_look(now)).then_some(self.next_nack);
         let schedule = [tick, self.next_report, feedback, nack];
         let next = schedule.into_iter().flatten().chain(self.pacer.next_time(now)).min().unwrap_or(now);
         next.max(now)
     }
 
     // Takes a datagram that came on the call's transport.
-    pub(crate) fn take(&mut self, crypto: &impl Crypto, datagram: &mut [u8], now: Duration) -> Taken {
+    pub(crate) fn take(&mut self, crypto: &impl Crypto, datagram: &mut [u8], now: Duration) -> Intake {
         match demux::kind_of(datagram) {
             Some(Arrival::Rtp { ssrc, payload_type }) => self.take_rtp(crypto, datagram, ssrc, payload_type, now),
             Some(Arrival::Rtcp) => self.take_rtcp(crypto, datagram, now),
-            None => Taken::Nothing,
+            None => Intake::Nothing,
         }
     }
 
@@ -425,12 +444,12 @@ impl Session {
         ssrc: u32,
         payload_type: u8,
         now: Duration,
-    ) -> Taken {
+    ) -> Intake {
         let Some(opened) = self.inbound.unprotect(crypto, datagram) else {
-            return Taken::Nothing;
+            return Intake::Nothing;
         };
         let Some(number) = Packet::read(opened).map(|read| read.extensions.transport_sequence()) else {
-            return Taken::Nothing;
+            return Intake::Nothing;
         };
         if let Some(number) = number {
             self.recorder.note(number, now);
@@ -439,22 +458,22 @@ impl Session {
         let (route, packet) = match self.kind.route(ssrc, payload_type) {
             Some(Route::Rtx { ssrc: original, payload_type: original_type }) => {
                 let Some(unwrapped) = rtx::unwrap(opened, original, original_type) else {
-                    return Taken::Nothing;
+                    return Intake::Nothing;
                 };
                 (self.kind.route(original, original_type), unwrapped)
             }
             route => (route, opened),
         };
         let Some(read) = Packet::read(packet) else {
-            return Taken::Nothing;
+            return Intake::Nothing;
         };
         match route {
             Some(Route::Audio { from }) => {
                 let receiver = &mut self.remote(read.ssrc, from, None).receiver;
                 let Some(sequence) = receiver.receive(read.sequence, read.timestamp, now) else {
-                    return Taken::Nothing;
+                    return Intake::Nothing;
                 };
-                Taken::Audio {
+                Intake::Audio {
                     from,
                     sequence,
                     timestamp: read.timestamp,
@@ -470,7 +489,7 @@ impl Session {
                 let payload = match (is_red, red::primary(read.payload)) {
                     (false, _) => read.payload,
                     (true, Some((layout::VP8, primary))) => primary,
-                    (true, _) => return Taken::Nothing,
+                    (true, _) => return Intake::Nothing,
                 };
                 let incoming = Incoming {
                     sequence: read.sequence,
@@ -482,13 +501,13 @@ impl Session {
                 };
                 let frames =
                     remote.assembler.as_mut().map(|assembler| assembler.take(incoming, now)).unwrap_or_default();
-                if frames.is_empty() { Taken::Nothing } else { Taken::Video { from, frames } }
+                if frames.is_empty() { Intake::Nothing } else { Intake::Video { from, frames } }
             }
             Some(Route::Data { from }) => {
-                Taken::Data { from, timestamp: read.timestamp, payload: read.payload.to_vec() }
+                Intake::Data { from, timestamp: read.timestamp, payload: read.payload.to_vec() }
             }
-            Some(Route::Server) => Taken::Server { payload: read.payload.to_vec() },
-            Some(Route::Rtx { .. }) | None => Taken::Nothing,
+            Some(Route::Server) => Intake::Server { payload: read.payload.to_vec() },
+            Some(Route::Rtx { .. }) | None => Intake::Nothing,
         }
     }
 
@@ -510,9 +529,9 @@ impl Session {
     }
 
     // An RTCP compound: reports, a NACK, a PLI or FIR of this side's video, transport-wide feedback and a REMB.
-    fn take_rtcp(&mut self, crypto: &impl Crypto, datagram: &mut [u8], now: Duration) -> Taken {
+    fn take_rtcp(&mut self, crypto: &impl Crypto, datagram: &mut [u8], now: Duration) -> Intake {
         let Some(compound) = self.inbound.unprotect_rtcp(crypto, datagram) else {
-            return Taken::Nothing;
+            return Intake::Nothing;
         };
         let mut is_key_wanted = false;
         for packet in rtcp::read(compound) {
@@ -551,7 +570,7 @@ impl Session {
                 _ => {}
             }
         }
-        if is_key_wanted { Taken::KeyFrame } else { Taken::Nothing }
+        if is_key_wanted { Intake::KeyFrame } else { Intake::Nothing }
     }
 
     // A report block of this side's stream gives the round trip (RFC 3550, 6.4.1).
@@ -643,7 +662,7 @@ mod tests {
     const DELAY: Duration = Duration::from_millis(20);
     const STEP: Duration = Duration::from_millis(1);
     const FRAME: Duration = Duration::from_millis(33);
-    const UPRIGHT: Orientation = Orientation { turn: Turn::None, is_flipped: false, is_back: false };
+    const UPRIGHT: Orientation = Orientation { quarters: 0, is_flipped: false, is_back: false };
     const LEVEL: AudioLevel = AudioLevel { level: 30, is_voice: true };
 
     // The two sides of a call over the link, and what each took.
@@ -652,7 +671,7 @@ mod tests {
         crypto: Toy,
         now: Duration,
         wire: VecDeque<(Duration, usize, Vec<u8>)>,
-        taken: [Vec<Taken>; 2],
+        taken: [Vec<Intake>; 2],
         sent: Vec<(usize, Vec<u8>)>,
     }
 
@@ -694,7 +713,7 @@ mod tests {
                 }
                 while let Some((_, to, mut datagram)) = self.wire.pop_front_if(|(at, _, _)| *at <= self.now) {
                     let taken = self.sides[to].take(&self.crypto, &mut datagram, self.now);
-                    if taken != Taken::Nothing {
+                    if taken != Intake::Nothing {
                         self.taken[to].push(taken);
                     }
                 }
@@ -719,7 +738,7 @@ mod tests {
 
         fn frames(&self, side: usize) -> Vec<Frame> {
             let taken = self.taken[side].iter().filter_map(|taken| match taken {
-                Taken::Video { frames, .. } => Some(frames.clone()),
+                Intake::Video { frames, .. } => Some(frames.clone()),
                 _ => None,
             });
             taken.flatten().collect()
@@ -752,7 +771,7 @@ mod tests {
         let audio: Vec<(u32, Option<AudioLevel>, Vec<u8>)> = call.taken[1]
             .iter()
             .filter_map(|taken| match taken {
-                Taken::Audio { from, level, payload, .. } => Some((*from, *level, payload.clone())),
+                Intake::Audio { from, level, payload, .. } => Some((*from, *level, payload.clone())),
                 _ => None,
             })
             .collect();
@@ -761,7 +780,7 @@ mod tests {
             (0..frames.len()).step_by(2).map(|number| (from, level, vec![number as u8; 80])).collect();
         assert_eq!(audio, expected, "{kinds:?}: each Opus packet, by its sender, with the level a group call tells");
         assert!(
-            call.taken[1].contains(&Taken::Data { from, timestamp: FIRST_DATA, payload: b"hello".to_vec() }),
+            call.taken[1].contains(&Intake::Data { from, timestamp: FIRST_DATA, payload: b"hello".to_vec() }),
             "{kinds:?}: the data message, the first of its count"
         );
         let sender = &call.sides[0];
@@ -790,11 +809,11 @@ mod tests {
         for frame in &frames[..3] {
             call.frame(frame, &mut none);
         }
-        assert!(!call.taken[0].contains(&Taken::KeyFrame), "frames that decode ask for nothing");
+        assert!(!call.taken[0].contains(&Intake::KeyFrame), "frames that decode ask for nothing");
         call.sides[1].want_key(1000);
         call.run(Duration::from_millis(300), &mut none);
         assert!(
-            call.taken[0].contains(&Taken::KeyFrame),
+            call.taken[0].contains(&Intake::KeyFrame),
             "a frame that did not decode has a PLI sent, once 200 ms passed since the last key frame came"
         );
         call.sides[0].set_bounds(400_000, 500_000);
@@ -804,8 +823,55 @@ mod tests {
     }
 
     #[test]
+    fn nack_look_while_heard() {
+        let mut call = call([Kind::Direct { is_caller: true }, Kind::Direct { is_caller: false }]);
+        for frame in &ivf::frames(CALL)[..3] {
+            call.frame(frame, &mut none);
+        }
+        let now = call.now;
+        assert!(call.sides[1].next_time(now) <= now + NACK_INTERVAL, "a far video stream heard: looked at each 20 ms");
+        call.run(Duration::from_secs(6), &mut none);
+        let now = call.now;
+        assert!(
+            call.sides[1].remotes.iter().all(|remote| !remote.needs_look(now)),
+            "silent past 5 s and missing nothing: no look owed it"
+        );
+    }
+
+    #[test]
     fn group_call_media() {
         audio_and_video([Kind::Group { demux: 0x1230 }, Kind::Group { demux: 0x4560 }], 0x1230);
+    }
+
+    #[test]
+    fn streams_of_departed_freed() {
+        let (crypto, [first, second]) = (Toy::default(), masters());
+        let mut here = Session::new(Kind::Group { demux: 0x10 }, &crypto, &second, &first, 2, BOUNDS, 33).unwrap();
+        let mut server = Outbound::new(&crypto, &first).unwrap();
+        let mut take = |here: &mut Session, ssrc: u32| {
+            let header = Header {
+                marker: false,
+                payload_type: layout::OPUS,
+                sequence: 1,
+                timestamp: 0,
+                ssrc,
+                csrcs: &[],
+                extensions: &[],
+            };
+            let mut packet = Vec::new();
+            assert!(header.write(&mut packet));
+            packet.extend_from_slice(b"opus");
+            assert!(server.protect(&crypto, &mut packet));
+            here.take(&crypto, &mut packet, Duration::ZERO) != Intake::Nothing
+        };
+        assert_eq!(
+            [take(&mut here, 0x20), take(&mut here, 0x30), take(&mut here, 0x40)],
+            [true, true, false],
+            "as many senders' streams as the session takes"
+        );
+        here.forget(0x20);
+        assert!(take(&mut here, 0x40), "a sender that left leaves room for one that comes");
+        assert!(here.remotes.iter().all(|remote| remote.from != 0x20), "and its streams' reports are let go of");
     }
 
     // The RTP payload type and timestamp of a datagram, read in its clear header.
@@ -817,12 +883,13 @@ mod tests {
     fn lost_packet_resent() {
         let mut call = call([Kind::Direct { is_caller: true }, Kind::Direct { is_caller: false }]);
         let frames = ivf::frames(CALL);
-        let mut video = 0;
+        let (mut video, mut copies) = (0, 0);
         let mut is_lost = |side: usize, datagram: &[u8]| {
-            let is_video =
-                side == 0 && demux::kind_of(datagram) == Some(Arrival::Rtp { ssrc: 1003, payload_type: layout::VP8 });
-            video += usize::from(is_video);
-            is_video && video == 3
+            let arrival = demux::kind_of(datagram).filter(|_| side == 0);
+            let is_video = arrival == Some(Arrival::Rtp { ssrc: 1003, payload_type: layout::VP8 });
+            let is_copy = arrival == Some(Arrival::Rtp { ssrc: 1013, payload_type: layout::VP8_RTX });
+            (video, copies) = (video + usize::from(is_video), copies + usize::from(is_copy));
+            (is_video && video == 3) || (is_copy && copies == 1)
         };
         for frame in &frames {
             call.frame(frame, &mut is_lost);
@@ -832,7 +899,11 @@ mod tests {
             .sent
             .iter()
             .filter(|(side, datagram)| *side == 0 && kind(datagram).is_some_and(|(kind, _)| kind == layout::VP8_RTX));
-        assert_eq!(resent.count(), 1, "the packet lost is asked for by a NACK and sent again as RTX");
+        assert_eq!(
+            resent.count(),
+            2,
+            "the packet lost is asked for by a NACK and sent again as RTX, and asked again a round trip after that copy, lost too, went"
+        );
         assert_eq!(decoded(&call.frames(1)), CALL_CRCS, "every frame decodes, the one it completes among them");
     }
 
@@ -855,7 +926,7 @@ mod tests {
             (kind == layout::VP8 || kind == layout::VP8_RTX) && lost_timestamp == Some(timestamp)
         };
         let mut number = 0;
-        while !call.taken[0].contains(&Taken::KeyFrame) && call.now < Duration::from_secs(10) {
+        while !call.taken[0].contains(&Intake::KeyFrame) && call.now < Duration::from_secs(10) {
             let frame = if number < frames.len() { frames[number] } else { frames[1 + number % (frames.len() - 1)] };
             call.frame(frame, &mut is_lost);
             number += 1;
@@ -954,16 +1025,16 @@ mod tests {
         };
         for (at, (marker, payload)) in packets.iter().enumerate().filter(|(at, _)| *at != 1) {
             let taken = send(layout::RED, 1003, *marker, payload, first + at as u16);
-            assert_eq!(taken, Taken::Nothing, "packet {at} in RED: the frame waits for its second packet");
+            assert_eq!(taken, Intake::Nothing, "packet {at} in RED: the frame waits for its second packet");
         }
         let after = first + packets.len() as u16;
         assert_eq!(
             send(layout::RED, 1003, false, &[layout::ULPFEC, 1, 2, 3], after),
-            Taken::Nothing,
+            Intake::Nothing,
             "ULPFEC in RED is dropped"
         );
         let rtx = [&(first + 1).to_be_bytes()[..], &packets[1].1].concat();
-        let Taken::Video { from, frames } = send(layout::RED_RTX, 1013, false, &rtx, 1) else {
+        let Intake::Video { from, frames } = send(layout::RED_RTX, 1013, false, &rtx, 1) else {
             panic!("the frame, completed by the RTX of RED")
         };
         assert_eq!((from, frames.len(), frames[0].join()), (1000, 1, key.to_vec()), "the key frame whole");

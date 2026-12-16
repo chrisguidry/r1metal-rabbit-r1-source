@@ -1,6 +1,6 @@
 use super::dependency::{Descriptor as Dependency, Structure};
 use super::extension::Orientation;
-use super::{FIRST_CYCLE, extend, extend_bits, vp8, vp9};
+use super::{FIRST_CYCLE, VIDEO_MTU, extend_bits, extend_from, vp8, vp9};
 use crate::net::window::Window;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -10,9 +10,8 @@ use core::time::Duration;
 const MOST_PACKETS: usize = 2048;
 const MOST_WAITING: usize = 100;
 const MOST_STASHED: usize = 100;
-// The bytes held at most: as many packets as are kept, each of the most a RingRTC sender puts in one (media_constants.h, `kVideoMtu`).
-const LARGEST_PACKET: usize = 1200;
-const MOST_BYTES: usize = MOST_PACKETS * LARGEST_PACKET;
+// The bytes held at most: as many packets as are kept, each of the most a sender puts in one.
+const MOST_BYTES: usize = MOST_PACKETS * VIDEO_MTU;
 // video_receive_stream2.h: the time a key frame request waits for its key frame before it is asked again, and the time without a frame to hand after which one is asked for; video_receive_stream2.cc: a stream silent this long asks for none.
 const KEY_WAIT: Duration = Duration::from_millis(200);
 const FRAME_WAIT: Duration = Duration::from_secs(3);
@@ -170,6 +169,13 @@ fn is_after(timestamp: u32, other: u32) -> bool {
     (timestamp.wrapping_sub(other) as i32) > 0
 }
 
+// Takes every entry under a key out of a map, the lowest first; a map that holds none there is left as it is.
+fn take_below<V>(map: &mut BTreeMap<u64, V>, below: u64) -> impl Iterator<Item = (u64, V)> {
+    core::iter::from_fn(move || {
+        map.first_entry().filter(|entry| *entry.key() < below).map(|entry| entry.remove_entry())
+    })
+}
+
 impl Assembler {
     pub(super) fn new(codec: Codec) -> Assembler {
         Assembler {
@@ -199,7 +205,7 @@ impl Assembler {
     }
 
     // Takes a packet of the stream received now; the pictures it lets be handed over, in their order.
-    pub(crate) fn take(&mut self, packet: Incoming<'_>, now: Duration) -> Vec<Frame> {
+    pub(super) fn take(&mut self, packet: Incoming<'_>, now: Duration) -> Vec<Frame> {
         self.heard = Some(now);
         self.progress.get_or_insert(now);
         let mut frames = Vec::new();
@@ -213,7 +219,7 @@ impl Assembler {
 
     // Whether to ask the sender for a key frame now, by a PLI: once one is wanted, a frame came that leans on none handed over yet, nothing could be handed over for three seconds while packets came, or the buffers overflowed; asked again each 200 ms while none comes, not while one is arriving (video_receive_stream2.cc, `OnDecodableFrameTimeout`, `HandleKeyFrameGeneration`).
     pub(super) fn needs_key(&mut self, now: Duration) -> bool {
-        let is_heard = self.heard.is_some_and(|heard| now.saturating_sub(heard) < SILENCE);
+        let is_heard = self.is_heard(now);
         if is_heard && self.progress.is_some_and(|progress| now.saturating_sub(progress) >= FRAME_WAIT) {
             self.wants_key = true;
         }
@@ -224,6 +230,11 @@ impl Assembler {
             return true;
         }
         false
+    }
+
+    // Whether a packet came within the silence after which the stream asks for no key frame.
+    pub(super) fn is_heard(&self, now: Duration) -> bool {
+        self.heard.is_some_and(|heard| now.saturating_sub(heard) < SILENCE)
     }
 
     // Marks a key frame wanted, as where a frame handed over did not decode.
@@ -316,7 +327,7 @@ impl Assembler {
     fn parse_dependency<'p>(&mut self, packet: Incoming<'p>, bytes: &[u8]) -> Option<Parsed<'p>> {
         let Some((descriptor, frame)) = Dependency::read(bytes, self.structure.as_ref()) else {
             let (_, _, _, number) = Dependency::mandatory(bytes)?;
-            let id = self.frame_number.map_or(u64::from(number), |highest| extend(number, highest));
+            let id = extend_from(number, self.frame_number);
             if self.structure_frame.is_none_or(|kept| id > kept) {
                 if self.stash.len() == MOST_STASHED {
                     self.stash.clear();
@@ -362,8 +373,7 @@ impl Assembler {
     }
 
     fn unwrap_frame(&mut self, number: u16) -> u64 {
-        let id =
-            self.frame_number.map_or(FIRST_CYCLE << u16::BITS | u64::from(number), |highest| extend(number, highest));
+        let id = extend_from(number, self.frame_number);
         self.frame_number = Some(self.frame_number.map_or(id, |highest| highest.max(id)));
         id
     }
@@ -382,8 +392,7 @@ impl Assembler {
 
     // Keeps a packet by its extended sequence number; none for one handed over or dropped already, one again, or one past a bound, which clears all.
     fn store(&mut self, sequence: u16, timestamp: u32, parsed: &Parsed<'_>) -> Option<u64> {
-        let at =
-            self.sequence.map_or(FIRST_CYCLE << u16::BITS | u64::from(sequence), |highest| extend(sequence, highest));
+        let at = extend_from(sequence, self.sequence);
         if self.cleared.is_some_and(|cleared| at <= cleared) || self.packets.contains_key(&at) {
             return None;
         }
@@ -394,9 +403,7 @@ impl Assembler {
             return self.store(sequence, timestamp, parsed);
         }
         if let Some(oldest) = at.checked_sub(MOST_PACKETS as u64) {
-            let kept = self.packets.split_off(&oldest);
-            self.bytes -= self.packets.values().map(|stored| stored.payload.len()).sum::<usize>();
-            self.packets = kept;
+            self.bytes -= take_below(&mut self.packets, oldest).map(|(_, stored)| stored.payload.len()).sum::<usize>();
         }
         if self.packets.len() == MOST_PACKETS || self.bytes + parsed.media.len() > MOST_BYTES {
             // packet_buffer.cc, `InsertPacket`: a full buffer is cleared and a key frame asked for.
@@ -479,25 +486,17 @@ impl Assembler {
     }
 
     fn drop_waiting(&mut self, below: u64) {
-        let kept = self.waiting.split_off(&below);
-        self.bytes -= self.waiting.values().map(|waiting| waiting.bytes.len()).sum::<usize>();
-        self.waiting = kept;
+        self.bytes -= take_below(&mut self.waiting, below).map(|(_, waiting)| waiting.bytes.len()).sum::<usize>();
     }
 
     // Hands over each picture whose frames are all whole and lean only on frames handed over or of the picture itself, the first such in order of frame ids, dropping every frame before it (frame_buffer.cc, `FindNextAndLastDecodableTemporalUnit`): a picture ends at its last frame, or where the frame of the next id is of another timestamp.
     fn hand(&mut self, now: Duration, frames: &mut Vec<Frame>) {
         while let Some((first, last)) = self.decodable() {
             self.drop_waiting(first);
-            let unit = self.waiting.split_off(&(last + 1));
-            let unit = core::mem::replace(&mut self.waiting, unit);
-            let mut picture = Frame {
-                codec: self.codec,
-                is_key: false,
-                layers: Vec::with_capacity(unit.len()),
-                orientation: self.orientation,
-            };
+            let mut picture =
+                Frame { codec: self.codec, is_key: false, layers: Vec::new(), orientation: self.orientation };
             let mut end = 0;
-            for (id, waiting) in unit {
+            for (id, waiting) in take_below(&mut self.waiting, last + 1) {
                 self.handed.take(id);
                 self.bytes -= waiting.bytes.len();
                 picture.is_key |= waiting.label.is_key && picture.layers.is_empty();
@@ -505,9 +504,7 @@ impl Assembler {
                 self.last_handed = Some((id, waiting.timestamp));
                 end = end.max(waiting.last);
             }
-            let kept = self.packets.split_off(&(end + 1));
-            self.bytes -= self.packets.values().map(|stored| stored.payload.len()).sum::<usize>();
-            self.packets = kept;
+            self.bytes -= take_below(&mut self.packets, end + 1).map(|(_, stored)| stored.payload.len()).sum::<usize>();
             self.cleared = Some(self.cleared.map_or(end, |cleared| cleared.max(end)));
             self.progress = Some(now);
             if picture.is_key {
@@ -571,7 +568,7 @@ mod tests {
     use crate::codec::vp8::tests::{
         ALTREF, ALTREF_CRCS, BILINEAR, BILINEAR_CRCS, CALL, CALL_CRCS, VERSIONS, VERSIONS_CRCS, decode_frames,
     };
-    use crate::net::rtp::dependency::{Dti, Frame as Dependent, Template};
+    use crate::net::rtp::dependency::{Dti, Template};
     use crate::net::rtp::packet::Packet;
     use crate::net::rtp::vp8::{Budget, Picture};
     use alloc::vec;
@@ -617,7 +614,7 @@ mod tests {
             let picture = (!is_group).then_some(Picture { id, is_long: true });
             let descriptor = vp8::Descriptor { picture, ..vp8::Descriptor::default() };
             let fdiffs = if is_key { Vec::new() } else { vec![1] };
-            let info = Dependent { dtis: vec![Dti::Switch], fdiffs, ..Dependent::default() };
+            let info = Template { dtis: vec![Dti::Switch], fdiffs, ..Template::default() };
             let pieces = vp8::split(frame.len(), Budget { bytes: PIECE, ..Budget::default() });
             let mut rest = *frame;
             for (at, &size) in pieces.iter().enumerate() {
@@ -823,13 +820,7 @@ mod tests {
         };
         let packet = |number: u16, template: usize, active: Option<u32>, data: &[u8]| {
             let chosen = &structure.templates[template];
-            let frame = Dependent {
-                spatial: chosen.spatial,
-                dtis: chosen.dtis.clone(),
-                fdiffs: chosen.fdiffs.clone(),
-                ..Dependent::default()
-            };
-            let mut descriptor = Dependency::of(&structure, &frame, 0, number == 0, active).unwrap();
+            let mut descriptor = Dependency::of(&structure, chosen, 0, number == 0, active).unwrap();
             (descriptor.is_start, descriptor.is_end, descriptor.frame) = (true, true, number);
             let mut dependency = Vec::new();
             assert!(descriptor.write(&structure, &mut dependency));

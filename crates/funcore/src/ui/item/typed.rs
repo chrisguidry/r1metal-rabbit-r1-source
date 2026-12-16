@@ -1,18 +1,17 @@
-use super::{Form, Item, before_blocks, paint_blocks, paint_sample};
-use crate::base::math::round;
+use super::{Form, Item, before_blocks, paint_blocks, paint_sample, split_room};
 use crate::base::pixel::Color;
 use crate::gfx::font::Font;
-use crate::gfx::measures::PHI;
 use crate::gfx::palette::{self, Roles};
 use crate::gfx::pen::Pen;
 use crate::gfx::{Lettering, Rect, Surface};
-use crate::ui::field::{cells, cut, paint_field};
+use crate::ui::field::{cut, paint_field};
 use crate::ui::gauge::Sweep;
 use crate::ui::kit::Kit;
+use crate::ui::words::{LENGTH, UNWRITTEN_SMALL, WHAT, WHEN};
 use alloc::borrow::Cow;
 use alloc::string::String;
 
-const LEAD_MARK: &str = "\u{203A}";
+pub(super) const LEAD_MARK: &str = "\u{203A}";
 const DOTS: &str = "................................";
 const OPEN: &str = "[ ";
 const CLOSE: &str = " ]";
@@ -21,13 +20,9 @@ const RECORDING_MARK: &str = "[ REC ]";
 const BRIEF_CELLS: i32 = 12;
 const LENGTH_CELLS: i32 = 5;
 const COLUMN_GAP_CELLS: i32 = 2;
-const WHEN: &str = "WHEN";
-const LENGTH: &str = "LEN";
-const WHAT: &str = "WHAT";
 const TIMED_COLUMNS: [(&str, i32); 3] =
     [(WHEN, 0), (LENGTH, BRIEF_CELLS + COLUMN_GAP_CELLS), (WHAT, BRIEF_CELLS + LENGTH_CELLS + 2 * COLUMN_GAP_CELLS)];
 const PLAIN_COLUMNS: [(&str, i32); 2] = [(WHEN, 0), (WHAT, BRIEF_CELLS + COLUMN_GAP_CELLS)];
-const UNWRITTEN: &str = "not written down yet";
 
 fn paint_ground(plate: &mut Surface<'_>, roles: &Roles, is_reversed: bool, is_faint: bool) -> (Color, Color, Color) {
     let (ground, colours) = if is_reversed {
@@ -75,12 +70,7 @@ fn typed_rooms(kit: &Kit<'_>, (name, detail): (&str, &str), right: i32) -> (i32,
         return (right - left, 0);
     }
     let room = (right - left - ruler.cell() - 2 * ruler.small_cell()).max(0);
-    let (name_width, detail_width) = (ruler.heading.text_width(name), ruler.body.text_width(detail));
-    if name_width + detail_width <= room {
-        return (name_width, detail_width);
-    }
-    let name = (room - detail_width).max(name_width.min(round(room as f32 / PHI)));
-    (name, room - name)
+    split_room(room, (ruler.heading.text_width(name), ruler.body.text_width(detail)))
 }
 
 fn end_of(font: &Font, x: i32, text: &str, room: i32) -> i32 {
@@ -147,9 +137,9 @@ pub(super) fn paint_typed(kit: &Kit<'_>, plate: &mut Surface<'_>, item: &Item, i
     if detail.is_empty() {
         return;
     }
-    let detail = if is_text { cut(detail, cells(room, &ruler.body)) } else { detail };
+    let detail = if is_text { cut(detail, ruler.body.cells(room)) } else { detail };
     let start = detail_start(kit, detail, (right, room));
-    let mut dots = cells(start - name_end - cell - small_cell, &ruler.body);
+    let mut dots = ruler.body.cells(start - name_end - cell - small_cell);
     let mut x = name_end + cell + small_cell / 2;
     while dots > 0 {
         let run = dots.min(DOTS.len());
@@ -235,10 +225,10 @@ pub(super) fn paint_entry_typed(kit: &Kit<'_>, plate: &mut Surface<'_>, item: &I
     }
     let room = plate.width() - 2 * when;
     if item.text.is_empty() {
-        paint_field(kit, plate, &ruler.body, (when, top + small), UNWRITTEN, room, dim);
+        paint_field(kit, plate, &ruler.body, (when, top + small), UNWRITTEN_SMALL, room, dim);
     } else {
         let colour = if is_reversed { ink } else { roles.content };
-        let text = cut(&item.text, cells(room, &ruler.body));
+        let text = cut(&item.text, ruler.body.cells(room));
         plate.text(whole, &ruler.body, (when, top + small), text, colour, 1, plain);
     }
 }
@@ -257,7 +247,7 @@ pub(in crate::ui) fn caret_of(
         Rect::new(end_of(font, x, text, room), y, font.width as i32, font.height as i32)
     };
     Some(match form {
-        Form::PaletteTyped | Form::PaletteCard(_) => return None,
+        Form::PaletteTyped | Form::PaletteCard(_) | Form::Pad(_) | Form::Cap => return None,
         Form::FigureTyped => {
             caret_after(&ruler.body, left, &item.name, typed_edge(kit, item, width) - left, ruler.gap / 2)
         }

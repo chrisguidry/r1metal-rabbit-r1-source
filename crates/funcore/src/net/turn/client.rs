@@ -3,9 +3,9 @@ use super::auth::{Auth, is_downgraded};
 use crate::base::bytes::be16;
 use crate::net::stun::{
     ALLOCATE, ALLOCATION_MISMATCH, Attribute, BAD_REQUEST, CHANNEL_BIND, CHANNEL_HEAD, CREATE_PERMISSION, Class,
-    Crypto, DATA_METHOD, DONT_FRAGMENT, FAMILY_UNSUPPORTED, INSUFFICIENT_CAPACITY, IPV4, Message, REFRESH, RTO, SEND,
-    SERVER_ERROR, STALE_NONCE, STREAM_WAIT, TRANSMISSIONS, TRY_ALTERNATE, Transaction, Transport, UDP, UNAUTHENTICATED,
-    UNKNOWN_ATTRIBUTE, WORD, Writer, family_of, new_transaction, resend_at,
+    Crypto, DATA_METHOD, DONT_FRAGMENT, Due, FAMILY_UNSUPPORTED, INSUFFICIENT_CAPACITY, IPV4, Message, REFRESH, RTO,
+    SEND, SERVER_ERROR, STALE_NONCE, TRY_ALTERNATE, Timer, Transaction, Transport, UDP, UNAUTHENTICATED,
+    UNKNOWN_ATTRIBUTE, WORD, Writer, family_of, new_transaction,
 };
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -28,8 +28,6 @@ const MOST_RETRIES: u8 = 4;
 const SERVER_ERRORS: core::ops::Range<u16> = SERVER_ERROR..600;
 // Client transport addresses tried, and servers a redirect leads to, at the most (RFC 8656, 7.4).
 const MOST_TRIES: u8 = 3;
-// As many permissions as ICE has pairs (RFC 8445, 6.1.2.5).
-const MOST_PERMISSIONS: usize = 100;
 
 // What the client has its owner do, or tells it.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -89,9 +87,7 @@ struct Request {
     ask: Ask,
     bytes: Vec<u8>,
     is_signed: bool,
-    first: Duration,
-    next: Duration,
-    sent: u32,
+    timer: Timer,
     retries: u8,
     // An answer to it was discarded, as its integrity did not hold.
     is_forged: bool,
@@ -145,14 +141,15 @@ pub(crate) struct Client {
     state: State,
     requests: Vec<Request>,
     permissions: Vec<Permission>,
+    most_permissions: usize,
     channels: Vec<Channel>,
     tried: Vec<SocketAddr>,
     rebinds: u8,
 }
 
 impl Client {
-    // A client of a relay that asks for a relayed address of the family `family` (RFC 8656, 18.6).
-    pub(crate) fn new(server: Server, family: u8) -> Client {
+    // A client of a relay that asks for a relayed address of the family `family` (RFC 8656, 18.6), and keeps `most_permissions` permissions at the most.
+    pub(crate) fn new(server: Server, family: u8, most_permissions: usize) -> Client {
         Client {
             address: server.address,
             name: server.name.clone(),
@@ -163,6 +160,7 @@ impl Client {
             state: State::Idle,
             requests: Vec::new(),
             permissions: Vec::new(),
+            most_permissions,
             channels: Vec::new(),
             tried: Vec::new(),
             rebinds: 0,
@@ -232,16 +230,13 @@ impl Client {
         }
         let bytes = writer.finish(true);
         events.push(Event::Send(bytes.clone()));
-        let next = now + if self.is_stream() { STREAM_WAIT } else { RTO };
         let is_signed = self.auth.is_some();
         self.requests.push(Request {
             transaction,
             ask,
             bytes,
             is_signed,
-            first: now,
-            next,
-            sent: 1,
+            timer: Timer::new(now, RTO, self.is_stream()),
             retries,
             is_forged: false,
             discarded: None,
@@ -284,10 +279,10 @@ impl Client {
         let Some(message) = Message::parse(bytes) else { return events };
         match message.class {
             Class::Indication if message.method == DATA_METHOD => {
-                if let (Some(peer), Some(data)) = (message.peers.first(), message.data)
+                if let (Some(peer), Some(data)) = (message.peer, message.data)
                     && self.is_permitted(peer.ip(), now)
                 {
-                    events.push(Event::Data(*peer, data.to_vec()));
+                    events.push(Event::Data(peer, data.to_vec()));
                 }
             }
             Class::Success | Class::Error => self.answer(crypto, &message, now, &mut events),
@@ -444,7 +439,7 @@ impl Client {
     fn permission_at(&mut self, ip: IpAddr) -> Option<usize> {
         match self.permissions.iter().position(|permission| permission.ip == ip) {
             Some(at) => Some(at),
-            None if self.permissions.len() < MOST_PERMISSIONS => {
+            None if self.permissions.len() < self.most_permissions => {
                 self.permissions.push(Permission {
                     ip,
                     until: None,
@@ -602,23 +597,22 @@ impl Client {
     // Does what is due: retransmissions, timeouts, refreshes, and permissions and channels kept or let go.
     pub(crate) fn tick(&mut self, crypto: &impl Crypto, now: Duration) -> Vec<Event> {
         let mut events = Vec::new();
-        let is_stream = self.is_stream();
         let mut index = 0;
         while index < self.requests.len() {
             let request = &mut self.requests[index];
-            if now < request.next {
-                index += 1;
-            } else if is_stream || request.sent >= TRANSMISSIONS {
-                let request = self.requests.remove(index);
-                self.timed_out(request.ask, request.is_forged, &mut events);
-                if self.state == State::Ended {
-                    return events;
+            match request.timer.take(now) {
+                Due::Wait => index += 1,
+                Due::Resend => {
+                    events.push(Event::Send(request.bytes.clone()));
+                    index += 1;
                 }
-            } else {
-                events.push(Event::Send(request.bytes.clone()));
-                request.sent += 1;
-                request.next = request.first + resend_at(RTO, request.sent);
-                index += 1;
+                Due::End => {
+                    let request = self.requests.remove(index);
+                    self.timed_out(request.ask, request.is_forged, &mut events);
+                    if self.state == State::Ended {
+                        return events;
+                    }
+                }
             }
         }
         let State::Allocated { expires, .. } = self.state else { return events };
@@ -701,7 +695,7 @@ impl Client {
     // How long from `now` until something is due; none while nothing is.
     pub(crate) fn next_wait(&self, now: Duration) -> Option<Duration> {
         let State::Allocated { expires, .. } = self.state else {
-            return self.requests.iter().map(|request| request.next).min().map(|due| due.saturating_sub(now));
+            return self.requests.iter().map(|request| request.timer.next).min().map(|due| due.saturating_sub(now));
         };
         let refresh = (!self.requests.iter().any(|request| request.ask == Ask::Refresh(false)))
             .then(|| expires.saturating_sub(AHEAD));
@@ -721,7 +715,7 @@ impl Client {
         });
         self.requests
             .iter()
-            .map(|request| request.next)
+            .map(|request| request.timer.next)
             .chain(refresh)
             .chain(Some(expires))
             .chain(permissions)

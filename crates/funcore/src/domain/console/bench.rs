@@ -8,7 +8,7 @@ use crate::base::sampling::Turn;
 use crate::base::simd::{self, BLOCK, PAIR, Sample, plain};
 use crate::base::ycbcr::{Chroma, Colours, WEIGHTS_601};
 use crate::codec::picture::Picture;
-use crate::codec::vp8::frame::{MACROBLOCK, SUBBLOCK};
+use crate::codec::vp8::frame::{MACROBLOCK, QUARTER, SUBBLOCK};
 use crate::codec::vp8::inter::{AFTER, BEFORE, HALF_EIGHTHS};
 use crate::codec::vp8::tables::SIXTAP_FILTERS;
 use crate::codec::vp8::{self, Encoder, Laps, Request, Step};
@@ -18,9 +18,9 @@ use crate::domain::camera::{CALL_SIZE, Viewfinder};
 use crate::domain::gallery::Kind;
 use crate::gfx::{self, bands, to_fill, turned_size};
 use crate::hw::camera::exposure::Auto;
+use crate::hw::camera::finder::Finder;
 use crate::hw::camera::measure::Measure;
 use crate::hw::camera::mode::Mode;
-use crate::hw::camera::raw::Finder;
 use crate::hw::camera::recording;
 use crate::hw::camera::swivel::{Facing, viewfinder_turn};
 use crate::hw::camera::tone::Tone;
@@ -41,8 +41,6 @@ const FRAMES: usize = 60;
 pub const WAKES: usize = FRAMES;
 // The quantizer at which the bench's scene codes to a call's rate, 300 kbit/s at 30 pictures a second: the bytes the bench tells for its codings show it.
 const QUANTIZER: u8 = 28;
-// The quarter of a macroblock a split's search takes.
-const QUARTER: usize = MACROBLOCK / 2;
 // VP8's six taps of half a pixel, which reach BEFORE pixels before a block's first and AFTER after its last.
 const TAPS: [i32; 6] = SIXTAP_FILTERS[HALF_EIGHTHS];
 // The hundredths a speed-up is told in.
@@ -101,7 +99,6 @@ pub enum Scene {
 pub const SCENES: [Scene; 2] = [Scene::Clean, Scene::Noisy];
 
 impl Scene {
-    // The planes of its picture `index`.
     fn picture(self, index: usize) -> [Vec<u8>; 3] {
         match self {
             Scene::Clean => scene(index),
@@ -192,7 +189,6 @@ struct Kernel {
 }
 
 impl Kernel {
-    // What its line calls it.
     fn to_name(&self) -> String {
         let ([before, after], sides) = (self.name, self.size.iter().map(|side| format!("{side}")));
         format!("{before}{}{after}", sides.collect::<Vec<String>>().join("x"))
@@ -616,7 +612,6 @@ const NOISE: (i64, i64, i64) = (6, 2, 4);
 const NORMAL: (usize, i64, i64) = (4, 510, 148);
 const NOISE_SEED: u32 = 0x9E37_79B9;
 
-// The planes of picture `index` of the scene with the modelled noise.
 fn noisy(index: usize) -> [Vec<u8>; 3] {
     let [mut luma, mut blue, mut red] = scene(index);
     let ((dark, light, colour), (bytes, middle, deviation)) = (NOISE, NORMAL);
@@ -818,71 +813,39 @@ impl Bench {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::base::crew::on_threads;
 
     #[test]
-    #[ignore = "times the cases on the host: run in an optimized build"]
-    fn bench_on_host() {
-        extern crate std;
-        let mut bench = Bench::default();
-        let timings: Vec<Timing> = cases()
-            .map(|case| {
-                let start = std::time::Instant::now();
-                bench.run(case);
-                Timing { time: start.elapsed(), place: Place::default() }
-            })
+    fn lines_by_case() {
+        // Each case took a time of its own: as many microseconds a picture as its place among the cases.
+        let timings: Vec<Timing> = (1..=cases().count() as u64)
+            .map(|at| Timing { time: Duration::from_micros(at * FRAMES as u64), ..Timing::default() })
             .collect();
-        // Each step's parts and rows on threads of their own, where the device's crew runs them on four cores.
-        let crewed: Vec<(Timing, Laps)> = SCENES
-            .iter()
-            .map(|&scene| {
-                let mut laps = Laps::default();
-                let start = std::time::Instant::now();
-                bench.code_on(scene, |step, work| {
-                    let begun = std::time::Instant::now();
-                    on_threads(work);
-                    laps.add(step, begun.elapsed());
-                });
-                (Timing { time: start.elapsed(), place: Place::default() }, laps)
-            })
-            .collect();
-        let parted: Vec<Timing> = CONVERSIONS
-            .iter()
-            .map(|&conversion| {
-                let start = std::time::Instant::now();
-                bench.make_on(conversion, |parts| {
-                    std::thread::scope(|scope| {
-                        parts.into_iter().for_each(|part| {
-                            scope.spawn(part);
-                        });
-                    });
-                });
-                Timing { time: start.elapsed(), place: Place::default() }
-            })
-            .collect();
-        // Two threads taking turns at parking until the other wakes it, as the shell's two of the crew do.
-        let (turn, threads) =
-            (core::sync::atomic::AtomicUsize::new(0), [std::sync::OnceLock::new(), std::sync::OnceLock::new()]);
-        let take_turns = |side: usize| {
-            let _ = threads[side].set(std::thread::current());
-            for _ in 0..WAKES {
-                while turn.load(core::sync::atomic::Ordering::Acquire) % threads.len() != side {
-                    std::thread::park();
-                }
-                turn.fetch_add(1, core::sync::atomic::Ordering::Release);
-                if let Some(other) = threads[1 - side].get() {
-                    other.unpark();
-                }
-            }
-        };
-        let start = std::time::Instant::now();
-        std::thread::scope(|scope| {
-            scope.spawn(|| take_turns(1));
-            take_turns(0);
+        let crewed = SCENES.map(|_| (Timing::default(), Laps::default()));
+        let parted = CONVERSIONS.map(|_| Timing::default());
+        let lines = Bench::default().to_lines(&timings, &crewed, &parted, Timing::default());
+        let codings = SCENES.iter().zip([2, 1]).flat_map(|(scene, at)| {
+            let name = scene.name();
+            [(format!("encode {name}: "), format!(" {at} us each, ")), (format!("encode {name} on "), String::new())]
         });
-        let woken = Timing { time: start.elapsed(), place: Place::default() };
-        for line in bench.to_lines(&timings, &crewed, &parted, woken) {
-            std::println!("{line}");
+        let told = |start: &str, at: usize| (String::from(start), format!(" {at} us each"));
+        let single = [
+            (String::from("a parked thread woken: "), String::new()),
+            told("decode VP8 ", 3),
+            told("decode VP9 ", 4),
+            told("call picture ", 5),
+            told("photo viewfinder ", 6),
+            told("recording ", 7),
+        ];
+        let fars = (0..FAR_CASES.len()).map(|index| told("far picture ", 8 + index));
+        let first = 8 + FAR_CASES.len();
+        let kernels = KERNELS.iter().enumerate().map(|(index, kernel)| {
+            let (plain, vector) = (first + 2 * index, first + 2 * index + 1);
+            (format!("{}: ", kernel.to_name()), format!("plain {plain} us, NEON {vector} us a picture"))
+        });
+        let expected: Vec<(String, String)> = codings.chain(single).chain(fars).chain(kernels).collect();
+        assert_eq!(lines.len(), expected.len(), "a line each");
+        for (line, (start, time)) in lines.iter().zip(&expected) {
+            assert!(line.starts_with(start.as_str()) && line.contains(time.as_str()), "{line}: {start}..{time}");
         }
     }
 

@@ -1,9 +1,11 @@
 //! A conversation's messages and state, read and written one message a line.
 
+use super::account::Notify;
 use super::address::{Address, Peer, ServiceId};
 use super::attachment::Attachment;
-use super::content::{Mention, Placeholder, Quote, Text};
+use super::content::{Mention, Quote, Text};
 use super::group::Group;
+use super::placeholder::Placeholder;
 use crate::base::code::base64_onto;
 use crate::base::code::unbase64;
 use crate::base::proto::Message;
@@ -112,12 +114,41 @@ const DELETERS: [Deleter; 2] = [Deleter::Author, Deleter::Admin];
 // Who an owner's message is found by: the owner, and no group member.
 pub(super) const OWN: (bool, Option<ServiceId>) = (true, None);
 
-fn to_number<T: PartialEq>(list: &[T], value: &T) -> u64 {
-    list.iter().position(|item| item == value).expect("every one is listed") as u64
+// Each kind's number in a conversation's file: a variant without one does not compile.
+const fn status_number(status: Status) -> u64 {
+    match status {
+        Status::Received => 0,
+        Status::Sending => 1,
+        Status::Sent => 2,
+        Status::Failed => 3,
+        Status::Delivered => 4,
+        Status::Read => 5,
+    }
 }
 
-fn from_number<T: Copy>(list: &[T], number: u64) -> Option<T> {
-    list.get(usize::try_from(number).ok()?).copied()
+const fn placeholder_number(placeholder: Placeholder) -> u64 {
+    match placeholder {
+        Placeholder::Photo => 0,
+        Placeholder::Video => 1,
+        Placeholder::VoiceNote => 2,
+        Placeholder::File => 3,
+        Placeholder::Sticker => 4,
+        Placeholder::Contact => 5,
+        Placeholder::Poll => 6,
+        Placeholder::Unsupported => 7,
+    }
+}
+
+const fn deleter_number(deleter: Deleter) -> u64 {
+    match deleter {
+        Deleter::Author => 0,
+        Deleter::Admin => 1,
+    }
+}
+
+// The one of `list` written as `number`.
+fn from_number<T: Copy>(list: &[T], to_number: fn(T) -> u64, number: u64) -> Option<T> {
+    list.iter().copied().find(|value| to_number(*value) == number)
 }
 
 impl Entry {
@@ -207,7 +238,7 @@ impl Entry {
             .varint(2, self.at)
             .bool(3, self.is_owner)
             .text(4, &self.body)
-            .varint(6, to_number(&STATUSES, &self.status))
+            .varint(6, status_number(self.status))
             .varint(7, u64::from(self.expire))
             .bool(8, self.is_read)
             .bool(9, self.is_edited)
@@ -223,9 +254,9 @@ impl Entry {
                     w.message(14, message)
                 }
             }))
-            .maybe(self.deleter.map(|deleter| move |w: Writer| w.varint(15, to_number(&DELETERS, &deleter))));
+            .maybe(self.deleter.map(|deleter| move |w: Writer| w.varint(15, deleter_number(deleter))));
         for placeholder in &self.placeholders {
-            writer = writer.varint(5, to_number(&PLACEHOLDERS, placeholder));
+            writer = writer.varint(5, placeholder_number(*placeholder));
         }
         for attachment in &self.attachments {
             writer = writer.message(16, attachment.write_line());
@@ -260,7 +291,7 @@ impl Entry {
             placeholders: message
                 .varints(5)
                 .into_iter()
-                .filter_map(|number| from_number(&PLACEHOLDERS, number))
+                .filter_map(|number| from_number(&PLACEHOLDERS, placeholder_number, number))
                 .collect(),
             attachments: message
                 .repeated(16)
@@ -284,8 +315,8 @@ impl Entry {
                     text: String::from(quote.text(3).unwrap_or_default()),
                 })
             }),
-            deleter: message.varint(15).and_then(|number| from_number(&DELETERS, number)),
-            status: from_number(&STATUSES, message.varint(6)?)?,
+            deleter: message.varint(15).and_then(|number| from_number(&DELETERS, deleter_number, number)),
+            status: from_number(&STATUSES, status_number, message.varint(6)?)?,
             expire,
             // A line that names no start was kept counting from when the message was taken in.
             started: message.varint(12).or((expire > 0).then_some(at)),
@@ -374,8 +405,8 @@ pub(crate) struct Conversation {
     pub(super) archived: Mark,
     pub(super) marked_unread: Mark,
     pub(super) muted_until: u64,
-    // Whether it tells mentions, replies and calls while muted, where its record says.
-    pub(super) notify: (Option<bool>, Option<bool>, Option<bool>),
+    // Whether it tells each while muted, where its record says.
+    pub(super) notify: Notify<Option<bool>>,
 }
 
 impl Conversation {
@@ -392,7 +423,7 @@ impl Conversation {
             archived: Mark::default(),
             marked_unread: Mark::default(),
             muted_until: 0,
-            notify: (None, None, None),
+            notify: Notify::default(),
         }
     }
 
@@ -415,7 +446,7 @@ impl Conversation {
             };
             (conversation.archived, conversation.marked_unread) = (mark(7, 8), mark(9, 10));
             conversation.muted_until = head.varint(11).unwrap_or(0);
-            conversation.notify = (head.bool(12), head.bool(13), head.bool(14));
+            conversation.notify = Notify { mentions: head.bool(12), replies: head.bool(13), calls: head.bool(14) };
         }
         conversation.entries = lines.filter_map(Entry::from_line).collect();
         conversation
@@ -437,9 +468,9 @@ impl Conversation {
                     .bool(9, self.marked_unread.is_set)
                     .bool(10, self.marked_unread.is_recorded)
                     .varint(11, self.muted_until)
-                    .maybe(self.notify.0.map(|mentions| move |w: Writer| w.bool(12, mentions)))
-                    .maybe(self.notify.1.map(|replies| move |w: Writer| w.bool(13, replies)))
-                    .maybe(self.notify.2.map(|calls| move |w: Writer| w.bool(14, calls))),
+                    .maybe(self.notify.mentions.map(|mentions| move |w: Writer| w.bool(12, mentions)))
+                    .maybe(self.notify.replies.map(|replies| move |w: Writer| w.bool(13, replies)))
+                    .maybe(self.notify.calls.map(|calls| move |w: Writer| w.bool(14, calls))),
                 |writer, queued| writer.message(6, queued.write()),
             )
             .finish();
@@ -595,7 +626,7 @@ impl Conversation {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::super::group::{GroupUpdate, State};
+    use super::super::group::{State, Update};
     use super::*;
 
     fn text(timestamp: u64, body: &str) -> Text {
@@ -623,6 +654,21 @@ pub(crate) mod tests {
         let mut corrupt = conversation.write();
         corrupt.push_str("not a message\n");
         assert_eq!(Conversation::read(conversation.peer, &corrupt).entries.len(), 2);
+    }
+
+    #[test]
+    fn kept_numbers() {
+        assert_eq!(
+            (STATUSES.map(status_number), DELETERS.map(deleter_number)),
+            ([0, 1, 2, 3, 4, 5], [0, 1]),
+            "each status and deleter as the file has kept it"
+        );
+        assert_eq!(PLACEHOLDERS.map(placeholder_number), [0, 1, 2, 3, 4, 5, 6, 7], "and each placeholder");
+        assert_eq!(
+            (from_number(&STATUSES, status_number, 2), from_number(&STATUSES, status_number, 6)),
+            (Some(Status::Sent), None),
+            "read back by its number, and a number of none is none"
+        );
     }
 
     #[test]
@@ -654,7 +700,7 @@ pub(crate) mod tests {
         let (anna, boris) = (ServiceId::Aci([1; 16]), ServiceId::Aci([2; 16]));
         let mut conversation = Conversation::new(Peer::Group([7; 32]));
         let mut group = Group::new([4; 32]);
-        group.apply(GroupUpdate::State(State {
+        group.apply(Update::State(State {
             revision: 3,
             title: Some("Climbing".into()),
             members: alloc::vec![anna, boris],
@@ -741,7 +787,8 @@ pub(crate) mod tests {
         assert_eq!(conversation.own_timestamps().count(), 0, "nor counts as the owner's to send again");
         conversation.archived.apply_record(true);
         conversation.marked_unread.apply_record(true);
-        (conversation.muted_until, conversation.notify) = (5_000, (Some(false), None, Some(true)));
+        conversation.muted_until = 5_000;
+        conversation.notify = Notify { mentions: Some(false), replies: None, calls: Some(true) };
         let parsed = Conversation::read(conversation.peer, &conversation.write());
         assert_eq!(
             parsed, conversation,

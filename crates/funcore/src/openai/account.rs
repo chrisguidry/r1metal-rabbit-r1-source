@@ -1,10 +1,10 @@
 //! The state every thread that asks a service shares.
 
+use super::background::Jobs;
 use super::fault::Fault;
 use super::ledger::Ledger;
 use super::models::{Task, Thinking};
 use super::money::MICROS_PER_DOLLAR;
-use super::summary::Jobs;
 use crate::base::handoff::Loan;
 
 /// What the owner has set for asking the services: the model and effort of each use, and the most a month may cost, in dollars.

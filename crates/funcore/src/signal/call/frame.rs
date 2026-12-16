@@ -106,28 +106,42 @@ impl Outbound {
 
 // A secret a far device sent, as far as its ratchet was followed, and where it stood before the last frame that moved it.
 #[derive(Clone)]
-struct Kept {
+struct Chain {
     keys: Keys,
     moved_at: u64,
     old: Secret,
     old_ratchet: u8,
+    // The keys the last frame that did not open had the secret stepped to, by whether the steps began where it stands: the frame's ratchet counter is its sender's to name, and a run of frames no secret opens steps once.
+    missed: Option<(bool, Keys)>,
 }
 
-impl Kept {
-    // The secret stepped to a frame's ratchet counter: from where it stands for a later frame, from where it stood for one that lies behind.
-    fn stepped(&self, crypto: &impl Crypto, ratchet: u8, counter: u64) -> Option<Kept> {
+impl Chain {
+    // The keys of the secret stepped to a frame's ratchet counter: from where it stands for a later frame, from where it stood for one that lies behind.
+    fn keys_at(&mut self, crypto: &impl Crypto, ratchet: u8, counter: u64) -> Option<Keys> {
         let is_later = counter > self.moved_at;
+        if let Some((_, keys)) =
+            self.missed.as_ref().filter(|(from, keys)| *from == is_later && keys.ratchet == ratchet)
+        {
+            return Some(keys.clone());
+        }
         let (mut at, mut secret) =
             if is_later { (self.keys.ratchet, self.keys.secret) } else { (self.old_ratchet, self.old) };
         while at != ratchet {
             (at, secret) = (at.wrapping_add(1), advance(crypto, &secret)?);
         }
+        let keys = Keys::new(crypto, ratchet, secret)?;
+        self.missed = Some((is_later, keys.clone()));
+        Some(keys)
+    }
+
+    // The secret moved to the keys a frame opened under.
+    fn moved(&self, keys: Keys, counter: u64) -> Chain {
         let (old, old_ratchet) = if counter.wrapping_sub(self.moved_at) > LATE_FRAMES {
             (self.keys.secret, self.keys.ratchet)
         } else {
             (self.old, self.old_ratchet)
         };
-        Some(Kept { keys: Keys::new(crypto, ratchet, secret)?, moved_at: counter, old, old_ratchet })
+        Chain { keys, moved_at: counter, old, old_ratchet, missed: None }
     }
 
     // Brings what is kept for late frames within its reach of the ratchet.
@@ -142,7 +156,7 @@ impl Kept {
 // What opens the frames of one far device: the secrets it sent, the newest first; it has no `Debug`.
 #[derive(Default)]
 pub(crate) struct Inbound {
-    secrets: Vec<Kept>,
+    secrets: Vec<Chain>,
 }
 
 impl Inbound {
@@ -150,7 +164,7 @@ impl Inbound {
     pub(crate) fn add(&mut self, crypto: &impl Crypto, ratchet: u8, secret: Secret) -> bool {
         let Some(keys) = Keys::new(crypto, ratchet, secret) else { return false };
         self.secrets.truncate(MOST_SECRETS - 1);
-        self.secrets.insert(0, Kept { keys, moved_at: 0, old: secret, old_ratchet: ratchet });
+        self.secrets.insert(0, Chain { keys, moved_at: 0, old: secret, old_ratchet: ratchet, missed: None });
         true
     }
 
@@ -159,16 +173,22 @@ impl Inbound {
         let (cipher, tail) = sealed.split_at_checked(sealed.len().checked_sub(TAIL_BYTES)?)?;
         let (ratchet, counter, mac) = (tail[0], u64::from(be32(tail, 1)?), &tail[1 + COUNTER_BYTES..]);
         let holds = |keys: &Keys| same(&keys.mac(crypto, counter, cipher)[..MAC_BYTES], mac);
-        if let Some(kept) = self.secrets.iter().find(|kept| kept.keys.ratchet == ratchet && holds(&kept.keys)) {
-            return kept.keys.crypt(crypto, counter, cipher);
+        if let Some(chain) = self.secrets.iter().find(|chain| chain.keys.ratchet == ratchet && holds(&chain.keys)) {
+            return chain.keys.crypt(crypto, counter, cipher);
         }
-        for kept in &mut self.secrets {
-            let Some(mut stepped) = kept.stepped(crypto, ratchet, counter) else { continue };
-            if holds(&stepped.keys) {
-                stepped.trim(crypto)?;
-                *kept = stepped;
-                return kept.keys.crypt(crypto, counter, cipher);
+        for chain in &mut self.secrets {
+            let Some(keys) = chain.keys_at(crypto, ratchet, counter) else { continue };
+            if !holds(&keys) {
+                continue;
             }
+            // A frame behind the one that last moved the secret opens where it stood, and moves it nowhere.
+            if counter <= chain.moved_at {
+                return keys.crypt(crypto, counter, cipher);
+            }
+            let mut moved = chain.moved(keys, counter);
+            moved.trim(crypto)?;
+            *chain = moved;
+            return chain.keys.crypt(crypto, counter, cipher);
         }
         None
     }
@@ -287,6 +307,64 @@ mod tests {
         }
         assert_eq!(early.secrets.len(), MOST_SECRETS, "the newest five");
         assert_eq!(early.open(&crypto, &renewed), None, "the oldest let go");
+    }
+
+    #[test]
+    fn late_frames_between_steps() {
+        let crypto = Exact::default();
+        let mut outbound = Outbound::new(&crypto, [7; 32]).unwrap();
+        let seal_at = |outbound: &mut Outbound, counter| {
+            outbound.next = counter;
+            outbound.seal(&crypto, PLAIN).unwrap()
+        };
+        let (first_late, second_late) = (seal_at(&mut outbound, 8), seal_at(&mut outbound, 9));
+        assert!(outbound.advance(&crypto));
+        let (first, second) = (seal_at(&mut outbound, 10), seal_at(&mut outbound, 11));
+        let mut inbound = Inbound::default();
+        inbound.add(&crypto, 0, [7; 32]);
+        for sealed in [first, first_late, second, second_late] {
+            assert_eq!(
+                inbound.open(&crypto, &sealed).as_deref(),
+                Some(PLAIN),
+                "frames of the step before come late between those of the next, as sound and pictures share a counter"
+            );
+        }
+        let chain = &inbound.secrets[0];
+        assert_eq!(
+            (chain.keys.ratchet, chain.old_ratchet, chain.moved_at),
+            (1, 0, 10),
+            "the late ones move the secret nowhere: it stands where the next step's first frame moved it"
+        );
+    }
+
+    #[test]
+    fn unopened_run_steps_once() {
+        let crypto = Exact::default();
+        let mut outbound = Outbound::new(&crypto, [7; 32]).unwrap();
+        let mut inbound = Inbound::default();
+        inbound.add(&crypto, 0, [7; 32]);
+        for _ in 0..200 {
+            assert!(outbound.advance(&crypto));
+        }
+        let sealed = outbound.seal(&crypto, PLAIN).unwrap();
+        let mut forged = sealed.clone();
+        *forged.last_mut().unwrap() ^= 1;
+        assert_eq!(inbound.open(&crypto, &forged), None, "a frame 200 steps on whose MAC does not hold");
+        let missed = inbound.secrets[0].missed.as_ref().map(|(is_later, keys)| (*is_later, keys.ratchet));
+        assert_eq!(missed, Some((true, 200)), "the keys its steps came to are kept, by where the steps began");
+        // With the secret the steps began at gone, a frame opens only under the keys kept.
+        inbound.secrets[0].keys.secret = [0; 32];
+        assert_eq!(
+            inbound.open(&crypto, &sealed).as_deref(),
+            Some(PLAIN),
+            "the next frame at that step is checked against them, and no step is made again"
+        );
+        let chain = &inbound.secrets[0];
+        assert!(chain.missed.is_none() && chain.keys.ratchet == 200, "a frame that opens moves the secret there");
+        let mut behind = sealed.clone();
+        behind[PLAIN.len()] = 199;
+        assert_eq!(inbound.open(&crypto, &behind), None, "a frame that names another step has its own steps made");
+        assert_eq!(inbound.secrets[0].missed.as_ref().map(|(_, keys)| keys.ratchet), Some(199));
     }
 
     #[test]

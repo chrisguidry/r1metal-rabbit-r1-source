@@ -1,5 +1,6 @@
 //! The safe's key, the files that hold it sealed under the passphrase, and passphrases.
 
+use super::Kind;
 use crate::base::code::{hex, unhex};
 use crate::fs::f2fs::{BLOCK_SIZE, BLOCKS_PER_SEGMENT, UUID_SIZE};
 use crate::fs::fscrypt::KEY_SIZE;
@@ -172,25 +173,6 @@ pub fn needs_rewrite(slots: &[Slot], opened: &Slot) -> bool {
 /// Whether a passphrase for the open safe has a slot to be tried on: with none it is refused as `Failed`, which `NO_KEY_FILE_LINE` tells.
 pub const fn check_slots(slots: &[Slot]) -> Result<(), Refusal> {
     if slots.is_empty() { Err(Refusal::Failed) } else { Ok(()) }
-}
-
-/// The kind of a tree's entry.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Kind {
-    Directory,
-    File,
-    Other,
-}
-
-impl Kind {
-    /// The kind of an entry the filesystem tells to be a directory, a file or neither.
-    pub const fn from_type(is_directory: bool, is_file: bool) -> Kind {
-        match (is_directory, is_file) {
-            (true, _) => Kind::Directory,
-            (false, true) => Kind::File,
-            (false, false) => Kind::Other,
-        }
-    }
 }
 
 /// The bytes of a file compared with its copy at a time: a segment of the filesystem.
@@ -455,15 +437,6 @@ mod tests {
         assert_eq!(compare(&with_copy(&[&copy[..], &[file("new/more", b"")]].concat()), None), Ok(false));
         let unlike = [directory("new/notes"), file("new/notes/1.txt", b"one"), directory("new/key")];
         assert_eq!(compare(&with_copy(&unlike), None), Err(()), "an entry that cannot be read as its original is");
-    }
-
-    #[test]
-    fn entry_kinds() {
-        assert_eq!(
-            [Kind::from_type(true, false), Kind::from_type(false, true), Kind::from_type(false, false)],
-            [Kind::Directory, Kind::File, Kind::Other],
-            "a link, a socket or a device is neither"
-        );
     }
 
     #[test]

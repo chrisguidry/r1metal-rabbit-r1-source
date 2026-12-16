@@ -217,6 +217,10 @@ pub(super) mod tests {
         let past = request(14, 5, 0x1001, &[b"x\0"]).remove(0);
         assert_eq!(slots.take(&past, 14, 4096), Err(Flaw::Slot(5)));
         assert_eq!(slots.take(&fragment, 14, 4), Err(Flaw::Overflow));
+    }
+
+    #[test]
+    fn drop_line() {
         assert_eq!(to_drop_line(14, Flaw::Slot(5)), "cell: a packet on channel 14 was dropped: Slot(5)");
     }
 

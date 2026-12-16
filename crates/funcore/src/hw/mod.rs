@@ -1,9 +1,10 @@
 //! The device's hardware as data: register blocks and what is decided about each part.
 
+pub mod backlight;
 pub mod camera;
+pub mod jpeg;
 pub mod power;
 pub mod projector;
-pub mod rate;
 pub mod slots;
 pub mod sound;
 pub mod uevent;
@@ -32,6 +33,8 @@ pub const FRAME_PARTS: usize = SMALL;
 pub const FULL_LOAD: u32 = 1024;
 /// No load asked of a core: its clock is the governor's.
 pub const GOVERNED: u32 = 0;
+/// The least load the camera's threads ask of their cores: a small core stays at 745 MHz or more (`CPU_DVFS_FREQ11_LL_C65X`), where the governor alone leaves it at 400 MHz.
+pub const CAMERA_LOAD: u32 = 262;
 // The large cores' top clock in kHz, by the kernel's table for the R1's MT6765X (`CPU_DVFS_FREQ0_L_C65X`).
 const LARGE_TOP_KHZ: u64 = 2_200_000;
 // schedutil asks a quarter more clock than a load takes, in 1024ths: MediaTek's `capacity_margin` (`map_util_freq_with_margin`).
@@ -100,19 +103,22 @@ pub trait Hardware {
     }
 }
 
-fn poll<H: Hardware>(
+// The reading that is done, or as an error the last one once `pauses` pauses have passed.
+fn poll<H: Hardware, T>(
     hw: &mut H,
-    (block, offset): (Block, usize),
     (pauses, pause): (u32, u32),
-    is_done: impl Fn(u32) -> bool,
-) -> bool {
+    read: impl Fn(&mut H) -> T,
+    is_done: impl Fn(&T) -> bool,
+) -> Result<T, T> {
     for _ in 0..pauses {
-        if is_done(hw.read(block, offset)) {
-            return true;
+        let state = read(hw);
+        if is_done(&state) {
+            return Ok(state);
         }
         hw.pause(pause);
     }
-    is_done(hw.read(block, offset))
+    let state = read(hw);
+    if is_done(&state) { Ok(state) } else { Err(state) }
 }
 
 #[cfg(test)]

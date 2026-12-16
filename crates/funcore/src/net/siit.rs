@@ -1,8 +1,9 @@
 use super::dns::nat64::Prefix;
 use super::{
-    Address, DESTINATION, DONT_FRAGMENT, FRAGMENT_AT, FRAGMENT_BITS, ICMP, ID_AT, IP_HEAD, LENGTH_AT, MORE_FRAGMENTS,
-    SOURCE, TCP, TTL_AT, UDP, icmp, ipv4_head, parse_ipv4_head, set_ipv4_checksum, sum, to_udp_sum, to_updated_sum,
-    to_whole_ipv4,
+    Address, DESTINATION, DONT_FRAGMENT, FRAGMENT_AT, FRAGMENT_BITS, HOPS_AT, ICMP, ID_AT, IP_HEAD, IPV6, IPV6_FROM,
+    IPV6_HEAD, IPV6_TO, LENGTH_AT, MORE_FRAGMENTS, NEXT_AT, PAYLOAD_AT, SOURCE, TCP, TCP_CHECKSUM_AT, TTL_AT, UDP,
+    UDP_CHECKSUM_AT, VERSION_SHIFT, icmp, ipv4_head, parse_ipv4_head, set_ipv4_checksum, sum, to_udp_sum,
+    to_updated_sum, to_whole_ipv4,
 };
 use crate::base::bytes::{be16, be32};
 use alloc::vec::Vec;
@@ -14,20 +15,10 @@ pub(crate) const ADDRESS: Ipv4Addr = Ipv4Addr::new(192, 0, 0, 1);
 pub(crate) const GROWTH: usize = IPV6_HEAD - IP_HEAD;
 // The bytes of an address that number its interface within its network.
 pub(crate) const NUMBER_BYTES: usize = 8;
-const IPV6: u8 = 6;
-const IPV6_HEAD: usize = 40;
-const VERSION_SHIFT: u8 = 4;
 const TOS_AT: usize = 1;
-const PAYLOAD_AT: usize = 4;
-const NEXT_AT: usize = 6;
-const HOPS_AT: usize = 7;
-const FROM: core::ops::Range<usize> = 8..24;
-const TO: core::ops::Range<usize> = 24..40;
 const FRAGMENT: u8 = 44;
 const FRAGMENT_HEAD: usize = 8;
 const ICMPV6: u8 = 58;
-const TCP_CHECKSUM_AT: usize = 16;
-const UDP_CHECKSUM_AT: usize = 6;
 const ECHO_REQUEST: u8 = 128;
 const ECHO_REPLY: u8 = 129;
 const UNREACHABLE: u8 = 1;
@@ -133,8 +124,8 @@ impl Translator {
         (head[0], head[1]) = (IPV6 << VERSION_SHIFT | packet[TOS_AT] >> 4, packet[TOS_AT] << 4);
         head[PAYLOAD_AT..PAYLOAD_AT + 2].copy_from_slice(&(length as u16).to_be_bytes());
         (head[NEXT_AT], head[HOPS_AT]) = (next, packet[TTL_AT]);
-        head[FROM].copy_from_slice(&self.map_out(packet[SOURCE].try_into().expect("four bytes of a head")));
-        head[TO].copy_from_slice(&self.map_out(packet[DESTINATION].try_into().expect("four bytes of a head")));
+        head[IPV6_FROM].copy_from_slice(&self.map_out(packet[SOURCE].try_into().expect("four bytes of a head")));
+        head[IPV6_TO].copy_from_slice(&self.map_out(packet[DESTINATION].try_into().expect("four bytes of a head")));
         head
     }
 
@@ -154,7 +145,7 @@ impl Translator {
     fn quote_to_ipv4(&self, quoted: &[u8]) -> Option<Vec<u8>> {
         let head = quoted.get(..IPV6_HEAD)?;
         let protocol = if head[NEXT_AT] == ICMPV6 { ICMP } else { head[NEXT_AT] };
-        let (source, target) = (self.map_in(&head[FROM])?, self.map_in(&head[TO])?);
+        let (source, target) = (self.map_in(&head[IPV6_FROM])?, self.map_in(&head[IPV6_TO])?);
         let mut packet = ipv4_head(protocol, source, target, usize::from(be16(head, PAYLOAD_AT)?)).to_vec();
         packet[TTL_AT] = head[HOPS_AT];
         set_ipv4_checksum(&mut packet);
@@ -222,7 +213,7 @@ impl Translator {
         translated.extend_from_slice(payload);
         if place == 0 {
             let (head, rest) = translated.split_at_mut(IPV6_HEAD);
-            let (addresses, payload) = (&head[FROM.start..TO.end], &mut rest[extra..]);
+            let (addresses, payload) = (&head[IPV6_FROM.start..IPV6_TO.end], &mut rest[extra..]);
             match protocol {
                 TCP | UDP => {
                     let at = if protocol == TCP { TCP_CHECKSUM_AT } else { UDP_CHECKSUM_AT };
@@ -249,10 +240,10 @@ impl Translator {
     pub(crate) fn to_ipv4(self, packet: &[u8]) -> Option<Vec<u8>> {
         let head = packet.get(..IPV6_HEAD).filter(|head| head[0] >> VERSION_SHIFT == IPV6)?;
         let mut payload = packet.get(IPV6_HEAD..IPV6_HEAD + usize::from(be16(head, PAYLOAD_AT)?))?;
-        if head[TO] != self.own.octets() {
+        if head[IPV6_TO] != self.own.octets() {
             return None;
         }
-        let source = self.prefix.extract(Ipv6Addr::from(<[u8; 16]>::try_from(&head[FROM]).ok()?))?.octets();
+        let source = self.prefix.extract(Ipv6Addr::from(<[u8; 16]>::try_from(&head[IPV6_FROM]).ok()?))?.octets();
         let (mut next, mut place, mut follows, mut number) = (head[NEXT_AT], 0, false, 0);
         let is_piece = next == FRAGMENT;
         if is_piece {
@@ -282,7 +273,8 @@ impl Translator {
         if place == 0 && protocol != ICMP {
             let at = IP_HEAD + if protocol == TCP { TCP_CHECKSUM_AT } else { UDP_CHECKSUM_AT };
             let old = be16(&translated, at)?;
-            let new = to_updated_sum(old, &head[FROM.start..TO.end], &translated[SOURCE.start..DESTINATION.end]);
+            let new =
+                to_updated_sum(old, &head[IPV6_FROM.start..IPV6_TO.end], &translated[SOURCE.start..DESTINATION.end]);
             let new = if protocol == UDP { to_udp_sum(new) } else { new };
             translated[at..at + 2].copy_from_slice(&new.to_be_bytes());
         }
@@ -349,7 +341,7 @@ mod tests {
     fn is_sound_ipv6(packet: &[u8]) -> bool {
         let payload = &packet[IPV6_HEAD..];
         usize::from(be16(packet, PAYLOAD_AT).unwrap()) == payload.len()
-            && pseudo_sum(&packet[FROM], &packet[TO], packet[NEXT_AT], payload) == u16::MAX
+            && pseudo_sum(&packet[IPV6_FROM], &packet[IPV6_TO], packet[NEXT_AT], payload) == u16::MAX
     }
 
     fn is_sound_ipv4(packet: &[u8]) -> bool {
@@ -369,7 +361,7 @@ mod tests {
         let translator = translator();
         let out = translator.to_ipv6(&udp(ADDRESS.octets(), FAR, b"question")).expect("a packet of this end");
         assert_eq!(
-            (&out[..8], &out[FROM], &out[TO]),
+            (&out[..8], &out[IPV6_FROM], &out[IPV6_TO]),
             (&[0x60, 0, 0, 0, 0, 16, 17, 64][..], &own()[..], &far()[..]),
             "IPv6's head: the payload's length, UDP, the hops it had; from this end's address to the far end's behind the NAT64"
         );
@@ -381,17 +373,17 @@ mod tests {
         unsummed[IP_HEAD + 6..IP_HEAD + 8].fill(0);
         assert!(is_sound_ipv6(&translator.to_ipv6(&unsummed).unwrap()), "one sent without a checksum is given one");
         let mut answer = out.clone();
-        answer[FROM].copy_from_slice(&far());
-        answer[TO].copy_from_slice(&own());
+        answer[IPV6_FROM].copy_from_slice(&far());
+        answer[IPV6_TO].copy_from_slice(&own());
         let back = translator.to_ipv4(&answer).expect("the far end's answer");
         assert_eq!((&back[SOURCE], &back[DESTINATION], back[TTL_AT]), (&FAR[..], &ADDRESS.octets()[..], 64));
         assert!(is_sound_ipv4(&back) && back.ends_with(b"question"));
         assert_eq!(translator.to_ipv6(&udp([192, 0, 0, 2], FAR, b"x")), None, "a packet from another address");
         let mut elsewhere = answer.clone();
-        elsewhere[TO.start] ^= 1;
+        elsewhere[IPV6_TO.start] ^= 1;
         assert_eq!(translator.to_ipv4(&elsewhere), None, "one for another address");
         let mut outside = answer.clone();
-        outside[FROM.start + 3] ^= 1;
+        outside[IPV6_FROM.start + 3] ^= 1;
         assert_eq!(translator.to_ipv4(&outside), None, "one from outside the NAT64's prefix");
         assert_eq!(
             (translator.to_ipv4(&answer[..47]), translator.to_ipv4(&back)),
@@ -421,8 +413,8 @@ mod tests {
         );
         let data = [&b"question"[..], &filling(&ADDRESS.octets(), &FAR, b"question")].concat();
         let mut answer = translator.to_ipv6(&udp(ADDRESS.octets(), FAR, &data)).unwrap();
-        answer[FROM].copy_from_slice(&far());
-        answer[TO].copy_from_slice(&own());
+        answer[IPV6_FROM].copy_from_slice(&far());
+        answer[IPV6_TO].copy_from_slice(&own());
         let back = translator.to_ipv4(&answer).unwrap();
         assert_eq!(
             (be16(&back, IP_HEAD + UDP_CHECKSUM_AT), is_sound_ipv4(&back)),
@@ -441,8 +433,8 @@ mod tests {
         );
         assert!(is_sound_ipv6(&out), "ICMPv6 counts the addresses in, as ICMP of IPv4 does not");
         let mut answer = out.clone();
-        answer[FROM].copy_from_slice(&far());
-        answer[TO].copy_from_slice(&own());
+        answer[IPV6_FROM].copy_from_slice(&far());
+        answer[IPV6_TO].copy_from_slice(&own());
         answer[IPV6_HEAD] = ECHO_REPLY;
         let back = translator.to_ipv4(&answer).unwrap();
         assert_eq!((back[PROTOCOL_AT], back[IP_HEAD]), (ICMP, icmp::REPLY));
@@ -536,8 +528,8 @@ mod tests {
         let joined = [&first[IPV6_HEAD + 8..], &later[IPV6_HEAD + 8..]].concat();
         assert_eq!(pseudo_sum(&own(), &far(), UDP, &joined), u16::MAX, "the first piece's checksum holds for all");
         let mut answer = later.clone();
-        answer[FROM].copy_from_slice(&far());
-        answer[TO].copy_from_slice(&own());
+        answer[IPV6_FROM].copy_from_slice(&far());
+        answer[IPV6_TO].copy_from_slice(&own());
         let back = translator.to_ipv4(&answer).unwrap();
         assert_eq!((be16(&back, FRAGMENT_AT), be16(&back, ID_AT), back.len()), (Some(4), Some(0x1234), IP_HEAD + 32));
         let mut unsummed = piece(0..32, MORE_FRAGMENTS);
@@ -549,8 +541,8 @@ mod tests {
         assert_eq!(translator.to_ipv6(&echo_piece), None, "nor an echo in pieces be summed anew");
         let large = translator.to_ipv6(&udp(ADDRESS.octets(), FAR, &[7u8; 1300])).unwrap();
         let mut answer = large.clone();
-        answer[FROM].copy_from_slice(&far());
-        answer[TO].copy_from_slice(&own());
+        answer[IPV6_FROM].copy_from_slice(&far());
+        answer[IPV6_TO].copy_from_slice(&own());
         assert_eq!(
             be16(&translator.to_ipv4(&answer).unwrap(), FRAGMENT_AT),
             Some(DONT_FRAGMENT),

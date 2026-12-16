@@ -2,11 +2,11 @@ use super::action::Action;
 use super::cost;
 use super::pin::write_tries;
 use super::tree::{Content, Node, holds};
+use crate::base::language::Language;
 use crate::base::time::SECONDS_PER_MINUTE;
 use crate::cell::modem::Status;
 use crate::domain::chat::tools::Destination;
 use crate::domain::device::Part;
-use crate::domain::pokedex::Language;
 use crate::domain::router::{Report, Standing};
 use crate::domain::settings::{Setting, Settings, Tool, Value};
 use crate::domain::uses::Use;
@@ -26,7 +26,7 @@ const NO_LIMIT: &str = "NONE";
 const PIN_KEPT: &str = "KEPT ON THE DEVICE";
 const PIN_TYPED: &str = "TYPED AT EACH START";
 const DRIVE_SHOWN: &str = "SHOWS THE FILES TO A COMPUTER";
-const TUNNEL_ALONE: &str = "ALL THROUGH THE TUNNEL";
+const TUNNEL_ALONE: &str = "MODEM THROUGH THE TUNNEL";
 const ONLINE: &str = "ONLINE";
 
 // What the modem lent to a computer on the cable is at, in as many letters as a line of the narrowest theme holds beside its name.
@@ -60,11 +60,13 @@ const fn tool_word(tool: Tool) -> &'static str {
         Tool::News => "READS THE EDITIONS",
         Tool::Camera => "SEES THE PHOTOS YOU SHOW IT",
         Tool::Signal => "READS AND DRAFTS MESSAGES",
+        Tool::Hue => "STEERS HUE LIGHTS",
+        Tool::Pictures => "DRAWS AND FETCHES PICTURES",
     }
 }
 
 // A language as it names itself.
-const fn language_word(language: Language) -> &'static str {
+pub(super) const fn language_word(language: Language) -> &'static str {
     match language {
         Language::English => "ENGLISH",
         Language::German => "DEUTSCH",
@@ -161,8 +163,10 @@ impl Ui {
     pub fn take_router_report(&mut self, report: &Report, now_ns: u64) -> bool {
         let is_standing_new = report.standing.is_some_and(|standing| self.router.replace(standing) != Some(standing));
         let is_config_new = report.has_config.is_some_and(|has_config| self.set_tunnel_kept(has_config));
-        let is_kept =
-            report.store.as_ref().is_some_and(|(asker, result)| self.note_config_kept(*asker, result, now_ns));
+        let mut is_kept = false;
+        for (asker, result) in &report.store {
+            is_kept |= self.note_config_kept(*asker, result, now_ns);
+        }
         if is_standing_new || is_config_new {
             self.deal_menu();
         }

@@ -169,6 +169,11 @@ pub fn partition_node<'a>(name: &str, entry: &str, uevent: &'a str, link: &str) 
     Some((value(uevent, NAME_KEY)?, major, minor))
 }
 
+/// True where the `/sys/dev` link of a block device is a partition's own or that of the disk it lies on.
+pub fn holds_partition(device: &str, partition: &str) -> bool {
+    device == partition || partition.rsplit_once('/').is_some_and(|(disk, _)| disk == device)
+}
+
 /// The error text of a partition without a node.
 pub fn to_no_partition_text(name: &str) -> String {
     format!("no partition named {name} on the boot device")
@@ -293,5 +298,15 @@ mod tests {
         assert_eq!(partition_node("para", "garbage", UEVENT, BOOT), None);
         assert_eq!(partition_node("para", "179:2", "PARTNAME=para\n", BOOT), None, "no node's name");
         assert_eq!(to_no_partition_text("para"), "no partition named para on the boot device");
+    }
+
+    #[test]
+    fn partition_and_its_disk() {
+        const DISK: &str = "../../devices/bootdevice/block/mmcblk0";
+        const DATA: &str = "../../devices/bootdevice/block/mmcblk0/mmcblk0p63";
+        assert!(holds_partition(DATA, DATA) && holds_partition(DISK, DATA), "the partition and the disk it lies on");
+        assert!(!holds_partition("../../devices/bootdevice/block/mmcblk0/mmcblk0p6", DATA), "another partition");
+        assert!(!holds_partition("../../devices/card/block/mmcblk1", DATA), "another disk");
+        assert!(!holds_partition(DATA, DISK), "a disk lies on none of its partitions");
     }
 }

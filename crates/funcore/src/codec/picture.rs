@@ -11,8 +11,8 @@ const MACROBLOCK: usize = 16;
 // A decoded picture, lent until the decoder's next call.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Picture<'a> {
-    /// Visible pixels across.
-    pub width: usize,
+    // Visible pixels across.
+    pub(crate) width: usize,
     // Visible lines.
     pub(crate) height: usize,
     // The Y plane and the U and V planes of half the width and height, rounded up, each from its first visible pixel.
@@ -62,9 +62,9 @@ pub(super) struct Frame {
 }
 
 impl Frame {
+    // Gives each plane its geometry's room, whatever it holds: a codec writes every sample it reads or shows.
     pub(super) fn allocate(&mut self, geometries: &[Geometry; 3]) {
         for (plane, geometry) in self.planes.iter_mut().zip(geometries) {
-            plane.clear();
             plane.resize(geometry.bytes(), 0);
         }
     }

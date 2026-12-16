@@ -1,9 +1,13 @@
-//! The rundowns the daily edition makes, as the owner keeps them: each with its name, whether it is made, what it is about, its icon and its feeds.
+//! The rundowns the daily edition makes, as the owner keeps them: each with its name, whether it is made, the language it is written in, what it is about, its icon and its feeds.
 
 use super::feed::{self, Feed};
+use super::stories::to_input;
+use crate::base::language::Language;
 use crate::base::lines::values;
 use crate::base::text::{parse_switch, switch_word, to_one_line};
 use crate::domain::paper::names::is_name;
+use crate::openai::background;
+use crate::openai::models::Thinking;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
@@ -12,6 +16,7 @@ use core::fmt::Write;
 pub const FILE: &str = "rundowns";
 // The key the settings' file of an earlier firmware keeps each of the two rundowns' switch by, too.
 const KEY_RUNDOWN: &str = "rundown";
+const KEY_LANGUAGE: &str = "language";
 const KEY_ABOUT: &str = "about";
 const KEY_ICON: &str = "icon";
 pub(super) const KEY_FEED: &str = "feed";
@@ -26,6 +31,7 @@ const FINANCE_TASK: &str = include_str!("../../../assets/news/finance.txt");
 const TOPIC_TASK: &str = include_str!("../../../assets/news/topic.txt");
 const NAME_MARK: &str = "{NAME}";
 const ABOUT_MARK: &str = "{ABOUT}";
+const LANGUAGE_MARK: &str = "{LANGUAGE}";
 
 macro_rules! icons {
     ($($name:literal),* $(,)?) => {
@@ -140,6 +146,12 @@ pub(super) fn split_named(line: &str) -> Option<(&str, &str)> {
     is_name(name).then_some((name, rest.trim()))
 }
 
+// True where a text's lines give the rundown of that name a language.
+pub(super) fn names_language(text: &str, name: &str) -> bool {
+    let mut named = values(text, KEY_LANGUAGE).filter_map(split_named);
+    named.any(|(rundown, word)| rundown == name && Language::parse(word).is_some())
+}
+
 fn standard_feeds(name: &str) -> &'static str {
     match name {
         NEWS => NEWS_FEEDS,
@@ -154,6 +166,8 @@ pub struct Topic {
     /// Its word in file names and lines of its files.
     pub name: String,
     pub(crate) is_on: bool,
+    // The language it is written in, whatever language its stories are in.
+    pub(crate) language: Language,
     // What it is about, in the owner's words; none for the two a new device has, whose instructions say it.
     pub(crate) about: String,
     // The name of its icon among `ICONS`; none where it goes by the icon of its name.
@@ -164,7 +178,8 @@ pub struct Topic {
 
 impl Topic {
     pub(crate) fn named(name: &str, is_on: bool) -> Topic {
-        Topic { name: name.into(), is_on, about: String::new(), icon: "", feeds: Vec::new() }
+        let language = Language::default();
+        Topic { name: name.into(), is_on, language, about: String::new(), icon: "", feeds: Vec::new() }
     }
 
     // The drawing of the icon it goes by.
@@ -184,13 +199,19 @@ impl Topic {
         self.feed_lines().into_iter().map(Feed::parse).collect()
     }
 
-    /// The model's instructions for its stories: the firmware's for the two a new device has, while the owner says nothing of them, else the instructions of a rundown the owner tells about.
-    pub fn task(&self) -> String {
-        match self.name.as_str() {
-            NEWS if self.about.is_empty() => NEWS_TASK.into(),
-            FINANCE if self.about.is_empty() => FINANCE_TASK.into(),
+    /// The request that has it written of the report of its stories, on that day, written `yyyy-mm-dd`.
+    pub fn to_request(&self, thinking: Thinking, day: &str, report: &str) -> String {
+        background::request(thinking, &self.task(), &to_input(day, report))
+    }
+
+    // The model's instructions for its stories, which name the language it is written in: the firmware's for the two a new device has, while the owner says nothing of them, else the instructions of a rundown the owner tells about.
+    fn task(&self) -> String {
+        let task = match self.name.as_str() {
+            NEWS if self.about.is_empty() => String::from(NEWS_TASK),
+            FINANCE if self.about.is_empty() => String::from(FINANCE_TASK),
             name => TOPIC_TASK.replace(NAME_MARK, name).replace(ABOUT_MARK, &self.about),
-        }
+        };
+        task.replace(LANGUAGE_MARK, self.language.english_name())
     }
 }
 
@@ -213,6 +234,12 @@ impl Topics {
             match topics.iter_mut().find(|topic| topic.name == name) {
                 Some(topic) => topic.is_on = is_on,
                 None => topics.push(Topic::named(name, is_on)),
+            }
+        }
+        for (name, word) in values(text, KEY_LANGUAGE).filter_map(split_named) {
+            let topic = topics.iter_mut().find(|topic| topic.name == name);
+            if let (Some(topic), Some(language)) = (topic, Language::parse(word)) {
+                topic.language = language;
             }
         }
         for (name, about) in values(text, KEY_ABOUT).filter_map(split_named) {
@@ -238,6 +265,10 @@ impl Topics {
         for topic in &self.0 {
             let name = &topic.name;
             let _ = writeln!(text, "{KEY_RUNDOWN} {name} {}", switch_word(topic.is_on));
+            // A rundown without the line is written in English, as every file kept before the line was.
+            if topic.language != Language::default() {
+                let _ = writeln!(text, "{KEY_LANGUAGE} {name} {}", topic.language.code());
+            }
             if !topic.about.is_empty() {
                 let _ = writeln!(text, "{KEY_ABOUT} {name} {}", topic.about);
             }
@@ -323,6 +354,12 @@ impl Topics {
         topic.is_some_and(|topic| core::mem::replace(&mut topic.is_on, is_on) != is_on)
     }
 
+    // Steps a rundown's language on to the next; true where there is one of that name.
+    pub(crate) fn step_language(&mut self, name: &str) -> bool {
+        let topic = self.0.iter_mut().find(|topic| topic.name == name);
+        topic.map(|topic| topic.language = topic.language.next()).is_some()
+    }
+
     // Keeps a rundown in the place of the one of its name, or behind the others; true where that changed them.
     pub(crate) fn put(&mut self, topic: Topic) -> bool {
         match self.0.iter_mut().find(|kept| kept.name == topic.name) {
@@ -362,9 +399,25 @@ mod tests {
 
     #[test]
     fn file_round_trip() {
-        let text = "rundown news on\nrundown finance off\nrundown motorsport on\nabout motorsport Formula 1 and MotoGP: races and results\nicon motorsport sports_motorsports\nfeed motorsport https://www.autosport.example/rss/f1\nfeed motorsport motogp.example https://news.example/search?q=motogp\n";
+        let text = "rundown news on\nrundown finance off\nrundown motorsport on\nlanguage motorsport de\nabout motorsport Formula 1 and MotoGP: races and results\nicon motorsport sports_motorsports\nfeed motorsport https://www.autosport.example/rss/f1\nfeed motorsport motogp.example https://news.example/search?q=motogp\n";
         let topics = Topics::parse(text);
         assert_eq!(topics.to_text(), text);
+        assert_eq!(
+            topics.all().iter().map(|topic| topic.language).collect::<Vec<_>>(),
+            [Language::English, Language::English, Language::German],
+            "English where a rundown has no line, as every file kept before the line was"
+        );
+        assert_eq!(
+            Topics::parse("rundown news on\nlanguage news it\nlanguage news xx\nlanguage news\nlanguage sport de\n")
+                .to_text(),
+            "rundown news on\nlanguage news it\n",
+            "its last language that reads, and none for a rundown that is not there"
+        );
+        assert_eq!(
+            Topics::parse("rundown news on\nlanguage news de\nlanguage news en\n").to_text(),
+            "rundown news on\n",
+            "English is told by no line"
+        );
         assert_eq!(
             topics.all().iter().map(|topic| (topic.name.as_str(), topic.is_on)).collect::<Vec<_>>(),
             [("news", true), ("finance", false), ("motorsport", true)]
@@ -450,6 +503,17 @@ mod tests {
         );
         for task in tasks.iter().chain([&task]) {
             assert!(task.contains("No title, no tables, no links, no code, no emoji"));
+            assert!(
+                task.contains("\nWrite in English, whatever language a story is in") && !task.contains(LANGUAGE_MARK),
+                "written in English where nothing else is set: {task}"
+            );
+        }
+        let german = |topic: &Topic| Topic { language: Language::German, ..topic.clone() }.task();
+        for task in [german(&topics.all()[0]), german(&topics.all()[1]), german(&own)] {
+            assert!(
+                task.contains("\nWrite in German, whatever language a story is in") && !task.contains("English"),
+                "the language set is the one the rundown is written in: {task}"
+            );
         }
         let told = Topic { about: "only chips".into(), ..Topic::named("news", true) };
         assert!(told.task().contains("says of it: only chips"), "one of the two the owner tells about is told so");
@@ -481,6 +545,18 @@ mod tests {
         assert!(
             !topics.remove_feed("sport", 0) && topics.get("sport").unwrap().feeds().len() == 1,
             "a rundown keeps its last feed"
+        );
+        assert!(topics.step_language("sport") && !topics.step_language("weather"));
+        assert_eq!(topics.get("sport").map(|topic| topic.language), Some(Language::German), "a step on from English");
+        for _ in 1..Language::ALL.len() {
+            assert!(topics.step_language("sport"));
+        }
+        assert_eq!(topics.get("sport").map(|topic| topic.language), Some(Language::English), "and round to it again");
+        let reply = "rundown sport on\nlanguage sport fr\nlanguage news xx\nlanguage\n";
+        assert!(names_language(reply, "sport"), "a line that gives it a language");
+        assert!(
+            !names_language(reply, "news") && !names_language(reply, "finance"),
+            "none in a word that is no language, nor without a line"
         );
     }
 

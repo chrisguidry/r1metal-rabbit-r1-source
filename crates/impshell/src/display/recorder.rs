@@ -46,9 +46,8 @@ fn send(board: &Board<Pages>, (width, height): (usize, usize), format: PixelForm
                 totals.frame(skips);
                 (record, None)
             }
-            Job::End(at_us) => {
-                // An end is sent whatever ran before it, so that a host that asked for one is never left waiting.
-                if stream.is_none() {
+            Job::End(at_us, is_opened) => {
+                if is_opened {
                     stream = Stream::open(depth).inspect_err(|e| log!("recording: the frames endpoint: {e}")).ok();
                 }
                 (coder.end(at_us, 0), Some(at_us))

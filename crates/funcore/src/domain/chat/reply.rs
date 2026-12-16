@@ -1,13 +1,37 @@
 //! A turn's reply across its rounds with the model.
 
-use super::calls::continues_turn;
 use super::passage::Passages;
 use super::tools::{Act, ToolCall};
-use super::transcript::{Entry, EntryKind};
+use super::transcript::{Entry, EntryKind, to_source_line};
+use crate::domain::voice::Phase;
 use crate::openai::chat::answer::{Answer, Call, Event};
 use crate::openai::output::strip_citations;
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+
+/// The entries an answer writes into the day's file, in order.
+pub fn to_entries(answer: &Answer) -> Vec<(EntryKind, String)> {
+    let (terms, text) = (answer.search_terms(), answer.text());
+    let sources: Vec<String> =
+        answer.sources().iter().map(|source| to_source_line(&source.title, &source.url)).collect();
+    let mut entries = Vec::new();
+    if !terms.is_empty() {
+        entries.push((EntryKind::Searches, terms.join("\n")));
+    }
+    if !text.is_empty() {
+        entries.push((EntryKind::Robot, text));
+    }
+    if !sources.is_empty() {
+        entries.push((EntryKind::Sources, sources.join("\n")));
+    }
+    entries
+}
+
+/// The log line of an answer the model did not finish.
+pub fn to_cut_line(answer: &Answer) -> Option<String> {
+    answer.cut_reason().map(|reason| format!("chat: the answer was cut short: {reason}"))
+}
 
 /// The effect of an event of the model's answer.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -16,6 +40,17 @@ pub enum Update {
     Text(Entry),
     Search,
     Nothing,
+}
+
+impl Update {
+    /// The phase the screen shows from this update on; none where it changes none.
+    pub const fn phase(&self) -> Option<Phase> {
+        match self {
+            Update::Text(_) => Some(Phase::Thinking),
+            Update::Search => Some(Phase::Searching),
+            Update::Nothing => None,
+        }
+    }
 }
 
 /// A turn's text, passages and acts so far.
@@ -102,7 +137,7 @@ impl Reply {
 
     /// Takes an answer and its handled calls; true where the model is asked again.
     pub fn next_round(&mut self, answer: &Answer, calls: &[Call]) -> bool {
-        let is_continued = continues_turn(answer, calls, self.needs_answer);
+        let is_continued = self.needs_answer || (!calls.is_empty() && answer.text().is_empty());
         (self.is_first, self.needs_answer) = (false, false);
         if is_continued {
             self.text.push('\n');
@@ -148,6 +183,16 @@ mod tests {
     }
 
     #[test]
+    fn update_phases() {
+        let words = Update::Text(Entry { kind: EntryKind::Robot, time: "12:00".into(), text: "Ja.".into() });
+        assert_eq!(
+            [words.phase(), Update::Search.phase(), Update::Nothing.phase()],
+            [Some(Phase::Thinking), Some(Phase::Searching), None],
+            "the words show it thinking, a search searching, anything else as it was"
+        );
+    }
+
+    #[test]
     fn call_continues_turn() {
         let mut reply = Reply::new(false);
         assert!(reply.is_first());
@@ -160,6 +205,33 @@ mod tests {
         reply.note_call(None);
         assert!(reply.next_round(&answer(), &[]), "a call of no function of its own is answered so");
         assert!(reply.take_passages(true).is_empty(), "a reply without its voice");
+    }
+
+    #[test]
+    fn answer_entries() {
+        let search = r#"{"type":"web_search_call","status":"completed","action":{"type":"search","query":"Wetter Wien","sources":[{"type":"url","url":"https://wetter.at/wien"}]}}"#;
+        let message = r#"{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Regen.","annotations":[]}]}"#;
+        let answer = |output: &[&str]| Answer {
+            output: output.iter().map(|item| (*item).into()).collect(),
+            ..Answer::default()
+        };
+        assert_eq!(
+            to_entries(&answer(&[search, message])),
+            [
+                (EntryKind::Searches, "Wetter Wien".into()),
+                (EntryKind::Robot, "Regen.".into()),
+                (EntryKind::Sources, to_source_line("", "https://wetter.at/wien")),
+            ],
+            "what was searched for, the words, then the pages they rest on"
+        );
+        assert_eq!(to_entries(&answer(&[message])), [(EntryKind::Robot, "Regen.".into())], "words alone");
+        assert!(to_entries(&Answer::default()).is_empty(), "an answer of calls alone writes nothing");
+    }
+
+    #[test]
+    fn cut_line() {
+        let cut = Answer { status: "incomplete".into(), reason: Some("max_output_tokens".into()), ..Answer::default() };
+        assert_eq!(to_cut_line(&cut).as_deref(), Some("chat: the answer was cut short: max_output_tokens"));
     }
 
     #[test]

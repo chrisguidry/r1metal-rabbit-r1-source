@@ -1,4 +1,4 @@
-use super::header::{COMPOUND_REFERENCE, Compressed, Header, REFERENCE_MODE_SELECT};
+use super::header::{COMPOUND_REFERENCE, CompressedHeader, Header, REFERENCE_MODE_SELECT};
 use super::probs::{Counts, MvProbs, Probs};
 use super::tables::{
     ALTREF_FRAME, B_HEIGHT_LOG2, B_WIDTH_LOG2, BLOCK_8X8, COUNTER_TO_CONTEXT, DC_PRED, GOLDEN_FRAME,
@@ -83,7 +83,7 @@ impl Info {
 // What reading a block's mode info takes of its frame and tile.
 pub(super) struct Scope<'a> {
     pub(super) header: &'a Header,
-    pub(super) compressed: &'a Compressed,
+    pub(super) compressed: &'a CompressedHeader,
     pub(super) probs: &'a Probs,
     pub(super) previous: Option<&'a [Motion]>,
     pub(super) previous_segments: &'a [u8],

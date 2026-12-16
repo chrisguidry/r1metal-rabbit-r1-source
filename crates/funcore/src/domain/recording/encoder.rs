@@ -2,7 +2,7 @@ use super::{
     BLOCK, BLOCK_BYTES, CHROMA, COUNT_AT, HEAD_BYTES, Head, Kind, LENGTH_AT, START_BYTES, is_recordable, largest_record,
 };
 use crate::base::pixel::PixelFormat;
-use crate::base::ycbcr::{CHROMA_MIDDLE, LUMA_FLOOR, Matrix, WEIGHTS_709};
+use crate::base::ycbcr::{CHROMA_MIDDLE, LUMA_FLOOR, Matrix, WEIGHTS_709, weigh};
 use crate::gfx::refresh::REFRESH_HZ;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -11,8 +11,9 @@ const FRACTION: u32 = 16;
 const HALF: i32 = 1 << (FRACTION - 1);
 const BT709: Matrix = Matrix::new(WEIGHTS_709, 1 << FRACTION, false);
 
-const fn sample(from: i32, weights: [i32; 3], [r, g, b]: [i32; 3]) -> u8 {
-    (from + ((weights[0] * r + weights[1] * g + weights[2] * b + HALF) >> FRACTION)) as u8
+#[inline(always)]
+fn sample(from: i32, weights: [i32; 3], rgb: [i32; 3]) -> u8 {
+    (from + ((weigh(weights, rgb) + HALF) >> FRACTION)) as u8
 }
 
 /// Encodes frames as records of changed blocks, the first after a start whole.

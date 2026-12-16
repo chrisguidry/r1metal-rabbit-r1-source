@@ -32,7 +32,6 @@ pub(super) fn messages(output: &str, seen: &mut HashSet<String>) -> Vec<Message>
         .collect()
 }
 
-// A message as its object in the JSON holds it.
 fn message(object: &str) -> Option<Message> {
     let text = |path: &[&str]| json::text_at(object, path).map(json::unescape);
     let children = json::items(object, &["children"])
@@ -47,7 +46,6 @@ fn message(object: &str) -> Option<Message> {
     })
 }
 
-// The places an object of a message names.
 fn spans(object: &str) -> Vec<Span> {
     json::items(object, &["spans"])
         .filter_map(|span| {

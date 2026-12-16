@@ -1,5 +1,6 @@
 //! The modem's drives: their letters, their folders in the private directory, and their first filling from the factory's partitions.
 
+use crate::storage::NVRAM;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -16,8 +17,8 @@ pub(super) const DRIVES: &[u8] = b"ZXYWVUTSRQ";
 pub(super) const EMPTY_DRIVES: [u8; 2] = *b"UQ";
 // The drives filled from the factory's partitions, each with the partition and the folder there, as Rabbit OS's `fstab` mounts them.
 const FACTORY_DRIVES: [(u8, &str, &str); 5] = [
-    (b'Z', "nvdata", "md"),
-    (b'V', "nvdata", "md_cmn"),
+    (b'Z', NVRAM, "md"),
+    (b'V', NVRAM, "md_cmn"),
     (b'X', "protect1", "md"),
     (b'Y', "protect2", "md"),
     (b'S', "nvcfg", ""),
@@ -83,18 +84,30 @@ mod tests {
             [b'Z', b'S'],
             "a letter of no drive, or more than one, is passed over"
         );
+    }
+
+    #[test]
+    fn unseeded_drives() {
         let drives: Vec<u8> = to_seeds(b"ZX").iter().map(|seed| seed.0).collect();
         assert_eq!(drives, [b'V', b'Y', b'S'], "the drives not filled yet");
+    }
+
+    #[test]
+    fn drive_paths() {
         assert_eq!(to_drive_folders(b'Z'), [(NVRAM_DIRECTORY, "Z".into()), (FACTORY_DIRECTORY, "Z".into())]);
         assert_eq!(to_seed_directory(NVRAM_DIRECTORY, b'Z', ""), format!("{NVRAM_DIRECTORY}/Z"));
         assert_eq!(
             to_seed_directory(FACTORY_DIRECTORY, b'Z', "NVRAM/NVD_DATA"),
             format!("{FACTORY_DIRECTORY}/Z/NVRAM/NVD_DATA")
         );
-        assert_eq!(to_seeded_line(b'Z', "nvdata", "md", 12), "cell: drive Z: filled with 12 files from nvdata/md");
         assert_eq!(
             (join_path("md", "NVRAM"), join_path("", "APCFG"), join_path("md", "")),
             ("md/NVRAM".into(), "APCFG".into(), "md".into())
         );
+    }
+
+    #[test]
+    fn seeded_line() {
+        assert_eq!(to_seeded_line(b'Z', "nvdata", "md", 12), "cell: drive Z: filled with 12 files from nvdata/md");
     }
 }

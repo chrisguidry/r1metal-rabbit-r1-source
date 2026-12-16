@@ -4,10 +4,11 @@ use super::account::{Account, Identity, Listing, derive_master_key};
 use super::address::{parse_uuid, uuid_to_text};
 use super::curve::Pair;
 use super::device::Device;
+use super::hosts::basic_auth;
 use super::keys::{self, Ring};
 use super::message::{decode_key, encode_key};
 use super::service::{self, Frame};
-use super::{Crypto, hkdf};
+use super::{Crypto, hkdf, to_tagged_line};
 use crate::base::bytes::same;
 use crate::base::code::{base64, base64_unpadded, percent_encoded};
 use crate::base::json;
@@ -29,17 +30,17 @@ pub const NO_KEY: &str = "no key for a link code";
 
 /// The log's line on the answer to the link request.
 pub fn to_answered_line(status: u16) -> String {
-    format!("signal: the link request answered {status}")
+    to_tagged_line(&format!("the link request answered {status}"))
 }
 
 /// The log's line on the device the link made.
 pub fn to_linked_line(id: u32) -> String {
-    format!("signal: linked as device {id}")
+    to_tagged_line(&format!("linked as device {id}"))
 }
 
 /// The log's line on the answer to an upload of one-time keys.
 pub fn to_uploaded_line(status: u16) -> String {
-    format!("signal: one-time keys uploaded: {status}")
+    to_tagged_line(&format!("one-time keys uploaded: {status}"))
 }
 
 /// The codes of a link, one after another while the phone takes none, timed by the paced clock in ms.
@@ -229,8 +230,8 @@ pub fn read_frame(crypto: &impl Crypto, private: &[u8; 32], frame: &Frame) -> (P
 }
 
 /// The link request as a frame of the unauthenticated socket.
-pub fn request_frame(provision: &Provision, request: &LinkRequest) -> Vec<u8> {
-    let authorization = service::basic_auth(&uuid_to_text(&provision.account.aci), &request.password);
+pub fn request_frame(provision: &Provision, request: &Request) -> Vec<u8> {
+    let authorization = basic_auth(&uuid_to_text(&provision.account.aci), &request.password);
     let headers = [("Authorization", authorization.as_str()), ("Content-Type", "application/json; charset=utf-8")];
     service::write_request(0, PUT, service::LINK, &headers, request.body.as_bytes())
 }
@@ -263,7 +264,7 @@ pub fn parse_upload_status(frame: &Frame, count: usize) -> Option<u16> {
 }
 
 /// The R1 as the device the link made, the request's keys confirmed as Signal-Desktop confirms them once linked.
-pub fn make_device(provision: &Provision, request: LinkRequest, id: u32) -> Device {
+pub fn make_device(provision: &Provision, request: Request, id: u32) -> Device {
     let account = Account {
         device: id,
         password: request.password,
@@ -294,7 +295,7 @@ pub fn first_uploads(device: &Device) -> Vec<Vec<u8>> {
 }
 
 /// What a link makes before it asks: the password, the registration ids, each identity's keys and the body.
-pub struct LinkRequest {
+pub struct Request {
     password: String,
     registration: u32,
     pni_registration: u32,
@@ -303,7 +304,7 @@ pub struct LinkRequest {
 }
 
 /// Makes what linking the account the phone handed over needs.
-pub fn prepare(crypto: &impl Crypto, provision: &Provision, now: u64) -> Option<LinkRequest> {
+pub fn prepare(crypto: &impl Crypto, provision: &Provision, now: u64) -> Option<Request> {
     let password = generate_password(crypto)?;
     let (aci_id, pni_id) = (generate_registration(crypto)?, generate_registration(crypto)?);
     let mut rings = BTreeMap::new();
@@ -315,7 +316,7 @@ pub fn prepare(crypto: &impl Crypto, provision: &Provision, now: u64) -> Option<
     let name = seal_name(crypto, DEVICE_NAME, &account.aci_identity.public)?;
     let pni = rings.get(&Identity::Pni).map(|ring| (pni_id, ring));
     let body = write_request_body(&provision.code, &name, (aci_id, &rings[&Identity::Aci]), pni);
-    Some(LinkRequest { password, registration: aci_id, pni_registration: pni_id, rings, body })
+    Some(Request { password, registration: aci_id, pni_registration: pni_id, rings, body })
 }
 
 #[cfg(test)]
@@ -401,7 +402,7 @@ mod tests {
         let mut rings = BTreeMap::new();
         rings.insert(Identity::Aci, Ring::default());
         let request =
-            LinkRequest { password: "secret".into(), registration: 7, pni_registration: 8, rings, body: String::new() };
+            Request { password: "secret".into(), registration: 7, pni_registration: 8, rings, body: String::new() };
         let mut device = make_device(&provision, request, 3);
         let account = &device.account;
         assert_eq!(

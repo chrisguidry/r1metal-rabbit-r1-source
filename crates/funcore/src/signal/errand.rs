@@ -104,6 +104,16 @@ fn set_aside(device: &mut Device, account: ServiceId, mismatch: &service::Mismat
 
 type KeyDistribution = (Box<Errand>, Vec<(ServiceId, u32, u32)>);
 
+// What the service answered of one sending, a recipient's or a group's, which the log tells of an errand not sent: the pre-keys, the submission, the devices the pre-keys named and those with a session, and how often a mismatch was put right.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct Answers {
+    keys: Option<u16>,
+    submission: Option<u16>,
+    devices: usize,
+    ready: usize,
+    tries: u32,
+}
+
 #[derive(Clone, PartialEq, Eq, Default)]
 struct GroupSend {
     rounds: u32,
@@ -127,7 +137,6 @@ pub(super) struct Errand {
     needs_keys: bool,
     has_fetched_keys: bool,
     trust: Trust,
-    tries: u32,
     is_failed_over: bool,
     is_asked_sealed: bool,
     pub(super) sealed_recipients: Vec<ServiceId>,
@@ -137,10 +146,9 @@ pub(super) struct Errand {
     accepted_recipients: Vec<ServiceId>,
     is_stopped: bool,
     untrusted_recipients: Vec<ServiceId>,
-    keys_status: Option<u16>,
-    submit_status: Option<u16>,
-    device_count: usize,
-    ready_count: usize,
+    // The answers of the sending under way, and those of the last that ended unsent.
+    answers: Answers,
+    told: Answers,
     group_send: Option<Box<GroupSend>>,
 }
 
@@ -173,7 +181,6 @@ impl Errand {
             needs_keys: false,
             has_fetched_keys: false,
             trust: Trust::Trusted,
-            tries: 0,
             is_failed_over: false,
             is_asked_sealed: false,
             sealed_recipients: Vec::new(),
@@ -183,10 +190,8 @@ impl Errand {
             accepted_recipients: Vec::new(),
             is_stopped: false,
             untrusted_recipients: Vec::new(),
-            keys_status: None,
-            submit_status: None,
-            device_count: 0,
-            ready_count: 0,
+            answers: Answers::default(),
+            told: Answers::default(),
         }
     }
 
@@ -199,13 +204,11 @@ impl Errand {
         };
         let answer =
             |status: Option<u16>| status.map_or_else(|| String::from("not asked"), |status| format!("{status}"));
+        let Answers { keys, submission, devices, ready, tries } = self.told;
         Some(format!(
-            "{kind} not sent, {outcome:?}: pre-keys {}, {} of {} devices with a session, submission {}, put right {} times",
-            answer(self.keys_status),
-            self.ready_count,
-            self.device_count,
-            answer(self.submit_status),
-            self.tries
+            "{kind} not sent, {outcome:?}: pre-keys {}, {ready} of {devices} devices with a session, submission {}, put right {tries} times",
+            answer(keys),
+            answer(submission)
         ))
     }
 
@@ -239,12 +242,14 @@ impl Errand {
             Outcome::Unregistered => self.has_unregistered = true,
             Outcome::Failed => self.has_refused = true,
         }
+        self.close_answers(outcome != Outcome::Sent);
         self.next_account(device);
     }
 
     fn defer_account(&mut self, device: &mut Device) {
         let recipient = self.order.recipients[self.at];
         self.untrusted_recipients.push(recipient);
+        self.close_answers(true);
         self.next_account(device);
     }
 
@@ -252,13 +257,27 @@ impl Errand {
         if self.is_failed_over {
             device.note_sealed_refused(self.order.recipients[self.at]);
         }
-        (self.at, self.needs_keys, self.has_fetched_keys, self.trust, self.tries) =
-            (self.at + 1, false, false, Trust::Trusted, 0);
+        (self.at, self.needs_keys, self.has_fetched_keys, self.trust) = (self.at + 1, false, false, Trust::Trusted);
         (self.is_failed_over, self.is_asked_sealed) = (false, false);
     }
 
+    // Ends a sending's answers, kept for the log where it ended unsent.
+    fn close_answers(&mut self, is_unsent: bool) {
+        let answers = core::mem::take(&mut self.answers);
+        if is_unsent {
+            self.told = answers;
+        }
+    }
+
+    // The group's sending ends: its recipients left go one to one.
+    fn end_group_send(&mut self, is_unsent: bool) {
+        self.group_send = None;
+        self.close_answers(is_unsent);
+    }
+
     fn stop(&mut self, outcome: Outcome) {
-        (self.outcome, self.is_stopped, self.group_send) = (Some(outcome), true, None);
+        (self.outcome, self.is_stopped) = (Some(outcome), true);
+        self.end_group_send(true);
     }
 
     pub(super) fn note_lost(&mut self, device: &mut Device) {
@@ -289,6 +308,18 @@ impl Errand {
         Some(Order { is_message: false, is_group_send: false, is_addressed: true, recipients, ..self.order.clone() })
     }
 
+    // What is still to go of an errand its stay ends before: the whole order of one tried again later, the rest of one that ended, else the order to the recipients that have not taken it; none where nothing is.
+    pub(super) fn unsent(mut self) -> Option<Order> {
+        match self.outcome {
+            Some(Outcome::Later) => Some(self.order),
+            Some(_) => self.rest(),
+            None => {
+                self.order.recipients.retain(|recipient| !self.accepted_recipients.contains(recipient));
+                (!self.order.is_addressed || !self.order.recipients.is_empty()).then_some(self.order)
+            }
+        }
+    }
+
     pub(super) fn next(&mut self, device: &mut Device, crypto: &impl Crypto, now: u64) -> Step {
         if !self.is_addressed {
             (self.order.recipients, self.is_addressed) = (device.recipients(&self.order.peer, now), true);
@@ -309,7 +340,7 @@ impl Errand {
             // libsignal seals only to a session whose identity key is trusted (`message_encrypt`); Signal-Desktop then sets every session with the account aside (`doSendMessage`), and the R1 asks its pre-keys anew once.
             let trust = targets.iter().map(|target| device.session_trust(target, now)).max().unwrap_or(Trust::Trusted);
             if trust != Trust::Trusted && !self.order.is_plain {
-                device.archive_sessions(recipient);
+                device.archive_sessions(recipient, None);
                 if self.has_fetched_keys {
                     self.trust = self.trust.max(trust);
                 } else {
@@ -424,7 +455,7 @@ impl Errand {
                 }
             }
             let Some(key) = device.sender_key(crypto, &peer, now).filter(|_| group_send.rounds <= MAX_ROUNDS) else {
-                self.group_send = None;
+                self.end_group_send(false);
                 return None;
             };
             if !device.has_endorsements(&peer, now) && !self.is_refreshed && device.can_refresh(&peer) {
@@ -483,7 +514,7 @@ impl Errand {
                 })
                 .collect();
             if members.len() < MIN_SENDER_KEY_MEMBERS {
-                self.group_send = None;
+                self.end_group_send(false);
                 return None;
             }
             let devices: Vec<(ServiceId, u32, u32)> = members
@@ -504,7 +535,7 @@ impl Errand {
                 devices.iter().filter(|entry| !key.devices.contains(entry)).copied().collect();
             if !new_devices.is_empty() {
                 let Some(distribution) = device.own_distribution(crypto, &key.distribution) else {
-                    self.group_send = None;
+                    self.end_group_send(false);
                     return None;
                 };
                 let mut accounts: Vec<ServiceId> = Vec::new();
@@ -535,7 +566,7 @@ impl Errand {
             let token = device.group_token(crypto, &peer, &members, now);
             let certificate = device.certificate(false, now).map(<[u8]>::to_vec);
             let (Some(token), Some(certificate)) = (token, certificate) else {
-                self.group_send = None;
+                self.end_group_send(false);
                 return None;
             };
             let plain = content::pad(&self.order.content);
@@ -573,7 +604,7 @@ impl Errand {
                     group_send.rounds += 1;
                 }
                 Err(None) => {
-                    self.group_send = None;
+                    self.end_group_send(false);
                     return None;
                 }
             }
@@ -600,8 +631,8 @@ impl Errand {
             }
             Pending::GroupKeys => return self.take_group_keys(device, crypto, status, document, now),
             Pending::Multi => return self.take_multi_answer(device, status, document, now),
-            Pending::Keys => self.keys_status = Some(status),
-            Pending::Submission => self.submit_status = Some(status),
+            Pending::Keys => self.answers.keys = Some(status),
+            Pending::Submission => self.answers.submission = Some(status),
             Pending::Nothing => return,
         }
         let Some(&recipient) = self.order.recipients.get(self.at) else { return };
@@ -619,7 +650,7 @@ impl Errand {
                 None
             }
             (Pending::Keys, NOT_FOUND) => {
-                device.archive_sessions(recipient);
+                device.archive_sessions(recipient, None);
                 device.note_unregistered(recipient, now);
                 Some(Outcome::Unregistered)
             }
@@ -635,8 +666,8 @@ impl Errand {
                 }
                 Some(Outcome::Sent)
             }
-            (Pending::Submission, CONFLICT | GONE) if self.tries < MAX_TRIES => {
-                self.tries += 1;
+            (Pending::Submission, CONFLICT | GONE) if self.answers.tries < MAX_TRIES => {
+                self.answers.tries += 1;
                 self.needs_keys = set_aside(device, recipient, &service::parse_mismatch(document));
                 None
             }
@@ -648,7 +679,7 @@ impl Errand {
     }
 
     fn take_group_keys(&mut self, device: &mut Device, crypto: &impl Crypto, status: u16, document: &str, now: u64) {
-        self.keys_status = Some(status);
+        self.answers.keys = Some(status);
         let Some(member) = self.group_send.as_ref().and_then(|group_send| group_send.fetch_queue.first().copied())
         else {
             return;
@@ -677,7 +708,7 @@ impl Errand {
                 }
             }
             NOT_FOUND => {
-                device.archive_sessions(member);
+                device.archive_sessions(member, None);
                 device.note_unregistered(member, now);
                 (true, false)
             }
@@ -701,7 +732,7 @@ impl Errand {
     }
 
     fn take_multi_answer(&mut self, device: &mut Device, status: u16, document: &str, now: u64) {
-        self.submit_status = Some(status);
+        self.answers.submission = Some(status);
         let peer = self.order.peer;
         let Some(group_send) = self.group_send.as_mut() else { return };
         let recipients = core::mem::take(&mut group_send.recipients);
@@ -710,9 +741,10 @@ impl Errand {
                 let unregistered = service::parse_not_on_signal(document);
                 for account in &unregistered {
                     device.note_unregistered(*account, now);
-                    device.archive_sessions(*account);
+                    device.archive_sessions(*account, None);
                 }
-                self.has_unregistered |= recipients.iter().any(|recipient| unregistered.contains(recipient));
+                let is_unsent = recipients.iter().any(|recipient| unregistered.contains(recipient));
+                self.has_unregistered |= is_unsent;
                 for recipient in recipients.iter().filter(|recipient| !unregistered.contains(recipient)) {
                     self.log_sent(device, *recipient, now);
                     device.note_sealed_delivered(*recipient);
@@ -720,7 +752,7 @@ impl Errand {
                     self.accepted_recipients.push(*recipient);
                 }
                 self.order.recipients.retain(|recipient| !recipients.contains(recipient));
-                self.group_send = None;
+                self.end_group_send(is_unsent);
             }
             CONFLICT | GONE => {
                 let mut stale = Vec::new();
@@ -733,13 +765,13 @@ impl Errand {
                 device.drop_sender_devices(&peer, &stale);
                 group_send.rounds += 1;
             }
-            UNAUTHORIZED | NOT_FOUND => self.group_send = None,
+            UNAUTHORIZED | NOT_FOUND => self.end_group_send(false),
             _ => match halt_of(status) {
                 Some(outcome) => self.stop(outcome),
                 None => {
                     self.has_refused = true;
                     self.order.recipients.retain(|recipient| !recipients.contains(recipient));
-                    self.group_send = None;
+                    self.end_group_send(true);
                 }
             },
         }
@@ -760,16 +792,16 @@ impl Errand {
         document: &str,
         now: u64,
     ) {
-        (self.device_count, self.ready_count) = (0, 0);
+        (self.answers.devices, self.answers.ready) = (0, 0);
         let is_own = recipient == device.account.aci();
         for (id, bundle) in service::parse_devices(document) {
             let address = Address { service: recipient, device: id };
             if is_own && id == device.account.device {
                 continue;
             }
-            self.device_count += 1;
+            self.answers.devices += 1;
             if device.sends_to(&address, now) {
-                self.ready_count += 1;
+                self.answers.ready += 1;
                 continue;
             }
             if device.trust(&recipient, &bundle.identity, now) != Trust::Trusted {
@@ -784,7 +816,7 @@ impl Errand {
             };
             device.begin_session(address, state);
             device.save_identity(recipient, bundle.identity, Some(id), now);
-            self.ready_count += 1;
+            self.answers.ready += 1;
         }
     }
 }
@@ -1090,6 +1122,8 @@ mod tests {
 
     #[test]
     fn failure_lines() {
+        use super::super::call::Signal;
+        use super::super::command::{Outbound, Target};
         let (mut device, recipient, crypto) = (Device::unkeyed(), ServiceId::Aci([4; 16]), Standin::default());
         let mut challenged = Errand::begin(Order::message(Peer::Contact(recipient), vec![1], 5, true));
         assert!(
@@ -1113,13 +1147,56 @@ mod tests {
             "a message not sent, Failed: pre-keys 200, 0 of 0 devices with a session, submission not asked, put right 0 times",
             "the pre-keys answered and named no device to send to"
         );
-        let mut receipt = Errand::begin(Order::new(recipient, vec![1], 5, false));
-        (receipt.outcome, receipt.keys_status, receipt.submit_status, receipt.tries) =
-            (Some(Outcome::Failed), Some(200), Some(409), 3);
+        let other = ServiceId::Aci([5; 16]);
+        session_with(&mut device, &crypto, Address { service: recipient, device: 1 }, 7);
+        let mut receipt =
+            Errand::begin(Order { recipients: vec![other, recipient], ..Order::new(recipient, vec![1], 5, false) });
+        assert!(matches!(receipt.next(&mut device, &crypto, 5), Step::Keys { .. }), "no session with the first");
+        receipt.take_answer(&mut device, &crypto, 404, b"", 5);
+        while let Step::Submit { .. } = receipt.next(&mut device, &crypto, 5) {
+            receipt.take_answer(&mut device, &crypto, 409, br#"{"missingDevices":[],"extraDevices":[]}"#, 5);
+        }
         assert_eq!(
             receipt.failure_line().expect("ended"),
-            "a receipt or a sync not sent, Failed: pre-keys 200, 0 of 0 devices with a session, submission 409, put right 3 times"
+            "a receipt or a sync not sent, Failed: pre-keys not asked, 0 of 0 devices with a session, submission 409, put right 3 times",
+            "the answers of the last recipient refused alone, its mismatches put right as often as they may be"
         );
+        let busy = Outbound { target: Target::Contact(CAROL), device: None, signal: Signal::Busy { call: 1 } };
+        let mut signal = Errand::begin(device.signal_orders(busy, 5).remove(0));
+        assert!(matches!(signal.next(&mut device, &crypto, 5), Step::Keys { .. }), "no session: the pre-keys first");
+        signal.take_answer(&mut device, &crypto, 404, b"", 5);
+        assert_eq!(signal.next(&mut device, &crypto, 5), Step::Done(Outcome::Unregistered));
+        assert_eq!(
+            signal.failure_line().expect("ended"),
+            "a call's signal not sent, Unregistered: pre-keys 404, 0 of 0 devices with a session, submission not asked, put right 0 times",
+            "told by its kind"
+        );
+    }
+
+    #[test]
+    fn unsent_of_an_errand_cut_short() {
+        let (mut device, crypto) = (Device::unkeyed(), Standin::default());
+        session_with(&mut device, &crypto, Address { service: ANNA, device: 1 }, 7);
+        session_with(&mut device, &crypto, Address { service: BORIS, device: 1 }, 8);
+        let order = Order { recipients: vec![ANNA, BORIS], ..Order::new(ANNA, vec![1], 5, false) };
+        let mut errand = Errand::begin(order.clone());
+        assert_eq!(errand.clone().unsent(), Some(order.clone()), "not begun: all of it");
+        assert!(matches!(errand.next(&mut device, &crypto, 5), Step::Submit { .. }));
+        assert_eq!(errand.clone().unsent(), Some(order.clone()), "asked and not answered: all of it");
+        errand.take_answer(&mut device, &crypto, 200, b"", 5);
+        assert!(matches!(errand.next(&mut device, &crypto, 5), Step::Submit { .. }));
+        assert_eq!(
+            errand.clone().unsent().map(|order| order.recipients),
+            Some(vec![BORIS]),
+            "Anna took it: to Boris alone"
+        );
+        let mut later = errand.clone();
+        later.take_answer(&mut device, &crypto, 429, b"", 5);
+        assert_eq!(later.next(&mut device, &crypto, 5), Step::Done(Outcome::Later));
+        assert_eq!(later.unsent(), Some(order), "a wait asked: the order as its putting off takes it");
+        errand.take_answer(&mut device, &crypto, 200, b"", 5);
+        assert_eq!(errand.next(&mut device, &crypto, 5), Step::Done(Outcome::Sent));
+        assert_eq!(errand.unsent(), None, "both took it: nothing");
     }
 
     #[test]

@@ -7,7 +7,7 @@ use crate::base::math::{atan2_turns, dot, next_random, pow2_f64, sqrt};
 use crate::codec::opus::range::{FRACTION_BITS, RangeCoder, ilog};
 use core::f32::consts::{FRAC_1_SQRT_2, SQRT_2};
 
-// The bits of a split's angle are offset by these in eighths, in a stereo band of two bins and in any other (QTHETA_OFFSET).
+// The bits of a split's angle are offset by these in eighths: in a band, and in a stereo band of two bins (QTHETA_OFFSET).
 const QTHETA_OFFSET: i32 = 4;
 const QTHETA_OFFSET_TWOPHASE: i32 = 16;
 // The angle of a split runs from all mid at nought to all side at a quarter turn, in Q14.
@@ -34,7 +34,7 @@ const STEP_WEIGHT: u32 = 3;
 const REBALANCE_FLOOR: i32 = 3 * BIT;
 // The bits of an angle's distribution checked before a stereo band's inversion is read, in eighths.
 const INVERSION_FLOOR: i32 = 2 * BIT;
-// The tf_change flag's logp in the first band and the others, in a transient frame and in another (4.3.4.5).
+// The tf_change flag's logp in the first band and the others, in a frame that is no transient and in a transient one (4.3.4.5).
 const TF_LOGP: [[u32; 2]; 2] = [[4, 5], [2, 4]];
 // The noise of a band filled from nothing takes the generator's top 12 bits.
 const NOISE_SHIFT: u32 = 20;
@@ -129,12 +129,7 @@ fn interleave(x: &mut [f32], len: usize, stride: usize, is_hadamard: bool) {
 
 // The left and right channels of a band from its mid at `mid` and its side (stereo_merge).
 fn merge(x: &mut [f32], y: &mut [f32], mid: f32) {
-    let (mut product, mut side) = (0.0f32, 0.0f32);
-    for (&a, &b) in x.iter().zip(y.iter()) {
-        product += a * b;
-        side += b * b;
-    }
-    product *= mid;
+    let (product, side) = (mid * dot(x, y), dot(y, y));
     let left = mid * mid + side - 2.0 * product;
     let right = mid * mid + side + 2.0 * product;
     if right < MERGE_FLOOR || left < MERGE_FLOOR {
@@ -844,7 +839,7 @@ mod tests {
 
     #[test]
     fn shapes_written_and_read() {
-        use super::super::allocation::{Choice, allocate, caps};
+        use super::super::allocation::{allocate, caps};
         use crate::codec::opus::range::{RangeDecoder, RangeEncoder};
         use alloc::vec;
         use alloc::vec::Vec;
@@ -859,16 +854,15 @@ mod tests {
             let tf_res = if is_transient { [-1; BANDS] } else { [0; BANDS] };
             let frame = Frame { start: 0, end: BANDS, lm, channels: 1, is_transient, spread: 2, tf_res };
             let cap = caps(lm, 1);
-            let choice = Choice { last_coded: 0, signal_end: BANDS - 1 };
             let total = (len * 8) as i32 * BIT;
             let mut encoder = RangeEncoder::new(len);
-            let written = allocate(&mut encoder, &frame, &[0; BANDS], &cap, 5, total - 9, &choice);
+            let written = allocate(&mut encoder, &frame, &[0; BANDS], &cap, 5, total - 9, 0);
             let (mut x, mut norm, mut seed) = (shapes.clone(), vec![0.0; 1600], 0);
             code(&mut encoder, &frame, &written, total, &mut x, &mut norm, &mut seed);
             let range = encoder.range();
             let bytes = encoder.finish().expect("the shapes fit the frame");
             let mut decoder = RangeDecoder::new(bytes);
-            let read = allocate(&mut decoder, &frame, &[0; BANDS], &cap, 5, total - 9, &Choice::default());
+            let read = allocate(&mut decoder, &frame, &[0; BANDS], &cap, 5, total - 9, 0);
             let case = alloc::format!("transient {is_transient}, {len} bytes");
             assert_eq!(read.coded_bands, written.coded_bands, "{case}: the allocation as written");
             let (mut y, mut norm, mut seed) = (vec![0.0; n], vec![0.0; 1600], 0);

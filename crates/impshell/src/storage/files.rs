@@ -1,7 +1,8 @@
 use crate::{log, sys};
 use r1_funcore::base::file_names::{self, Names};
+use r1_funcore::storage::Kind;
 use r1_funcore::storage::paths::{self, Listed, NO_NAME};
-use r1_funcore::storage::safe::{Kind, to_trim_line};
+use r1_funcore::storage::safe::to_trim_line;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;

@@ -2,7 +2,7 @@ use super::Surface;
 use crate::base::pixel::Color;
 use crate::gfx::Rect;
 use crate::gfx::emoji::Emoji;
-use crate::gfx::font::{self, Font};
+use crate::gfx::font::{self, Font, row_bits, runs};
 use crate::gfx::glyph::{self, Glyph};
 use crate::gfx::unifont::{self, Drawing};
 
@@ -10,28 +10,6 @@ use crate::gfx::unifont::{self, Drawing};
 pub(crate) struct Lettering {
     pub(crate) is_strong: bool,
     pub(crate) is_stressed: bool,
-}
-
-#[inline(always)]
-fn row_bits(bits: &[u8], cell: i32) -> u64 {
-    let lit = bits
-        .iter()
-        .take(size_of::<u64>())
-        .enumerate()
-        .fold(0u64, |lit, (at, byte)| lit | u64::from(*byte) << (u64::BITS as usize - 8 * (at + 1)));
-    lit & !(u64::MAX >> cell)
-}
-
-#[inline(always)]
-fn runs(mut lit: u64) -> impl Iterator<Item = (u32, u32)> {
-    core::iter::from_fn(move || {
-        let first = lit.leading_zeros();
-        (lit != 0).then(|| {
-            let run = (!(lit << first)).leading_zeros();
-            lit &= u64::MAX.checked_shr(first + run).unwrap_or(0);
-            (first, run)
-        })
-    })
 }
 
 fn text_box(font: &Font, x: i32, y: i32, text_width: i32, lettering: Lettering) -> Rect {
@@ -73,10 +51,13 @@ impl Surface<'_> {
         let rows = (visible.y - y).max(0) as usize..(visible.bottom() - y).min(font.height as i32).max(0) as usize;
         let mut pen = x;
         for (glyph, character, _) in glyph::glyphs(text.chars()) {
+            // No glyph lights a pixel further left of its pen than a letter leans, so none from here on lights one.
+            if pen - middle / font::LEAN > visible.right() {
+                break;
+            }
             let width = glyph.cells() as i32 * cell_width;
             // A letter whose cell, leaning or stronger, lies outside what is visible lights nothing there.
-            let is_outside =
-                pen + cell_width + middle / font::LEAN + 1 < visible.x || pen - middle / font::LEAN > visible.right();
+            let is_outside = pen + cell_width + middle / font::LEAN + 1 < visible.x;
             let place = Rect::new(pen, y, width, font.height as i32);
             if let Glyph::Emoji(emoji) = glyph {
                 self.emoji_within(visible, place, &emoji);
@@ -158,6 +139,11 @@ impl Surface<'_> {
     // A drawing grown as tall as its cells, `scale` screen pixels to each of its own.
     fn drawing_within(&mut self, within: Rect, place: Rect, drawing: &Drawing, ink: Color, scale: i32) {
         let side = (place.h / scale.max(1)).clamp(0, unifont::GROWN_ROWS as i32) as usize;
+        // A grown row is a word: what it lights lies within that many columns of the drawing's rows.
+        let drawn = Rect::new(place.x, place.y, u32::BITS as i32 * scale, side as i32 * scale);
+        if drawn.clip(within).is_none() {
+            return;
+        }
         for (row, bits) in drawing.grown(side).into_iter().take(side).enumerate() {
             for (first, run) in runs(u64::from(bits) << (u64::BITS - u32::BITS)) {
                 let square =
@@ -175,6 +161,9 @@ impl Surface<'_> {
         let scale = (place.w / side as i32).min(place.h / side as i32).max(1);
         let left = place.x + (place.w - side as i32 * scale) / 2;
         let top = place.y + (place.h - side as i32 * scale) / 2;
+        if Rect::new(left, top, side as i32 * scale, side as i32 * scale).clip(within).is_none() {
+            return;
+        }
         for row in 0..side {
             let mut first = 0;
             while first < side {
@@ -387,6 +376,32 @@ mod tests {
             (0..24 * 24).all(|at| is_within(at) || memory[at] == 0) && memory.iter().any(|pixel| *pixel != 0),
             "and no further than where it may be drawn"
         );
+    }
+
+    #[test]
+    fn cut_text_as_whole() {
+        let text = "a\u{1F600}b\u{4E2D}c\u{1F600}\u{5D0}";
+        for (font, scale) in [(font::spleen_12x24(), 1), (font::spleen_16x32(), 1), (font::spleen_12x24(), 2)] {
+            let cell = font.width as i32 * scale;
+            let (width, height) = (24 * cell, font.height as i32 * scale);
+            let within = Rect::new(3 * cell, 0, 2 * cell + 5, height);
+            for x in (-12 * cell..width).step_by(7) {
+                let draw = |area: Option<Rect>| {
+                    let mut memory = vec![0u32; (width * height) as usize];
+                    let mut surface =
+                        Surface::new(&mut memory, width as u32, height as u32, width as usize, RGBX).unwrap();
+                    let area = area.unwrap_or(surface.bounds());
+                    surface.text(area, &font, (x, 0), text, WHITE, scale, Lettering::default());
+                    memory
+                };
+                let (whole, cut) = (draw(None), draw(Some(within)));
+                let is_within = |at: usize| within.contains(at as i32 % width, at as i32 / width);
+                assert!(
+                    (0..whole.len()).all(|at| cut[at] == if is_within(at) { whole[at] } else { 0 }),
+                    "letters, emoji and drawings at {x}, {scale} a pixel: within the area as drawn whole, nothing outside"
+                );
+            }
+        }
     }
 
     #[test]

@@ -3,8 +3,10 @@ use crate::openai::{Account, write};
 use crate::sys;
 use crate::voiced::{ChoreRunner, Part, Shared, Worker};
 use crate::wifi::radio::{Hold, NetworkDown};
+use r1_funcore::domain::bell;
 use r1_funcore::domain::bell::state::{self, PROMPT};
-use r1_funcore::domain::voice::{Phase, Query};
+use r1_funcore::domain::voice::{Query, Voice};
+use r1_funcore::openai::background::Work;
 use r1_funcore::openai::fault::Fault;
 use r1_funcore::openai::transcript::Subject;
 use std::ffi::CStr;
@@ -23,13 +25,15 @@ impl Setter {
     }
 }
 
-// Writes a request said down, and has the language model read it into the calls that change the bell.
-fn read(shared: &Shared<Taker>, query: Query, down: &NetworkDown) -> Result<String, Fault> {
+// Writes a request said down, and has the language model read it into the calls that change the bell, in the stay `stay` keeps, which the model's step lets go of where it waits long.
+fn read(shared: &Shared<Taker>, query: Query, stay: &mut Option<Hold>) -> Result<String, Fault> {
+    let down = shared.account.keep_hold(stay)?;
     let subject = (Subject::BellRequest, PROMPT);
-    let request = shared.write_down(query, down, subject, "bell: the request said is not written down", None)?;
-    shared.set_phase(Phase::Thinking);
+    let request = shared.write_down(query, &down, subject, "bell: the request said is not written down", None)?;
+    shared.board.tell(Voice::begin_reading);
     let input = shared.board.lock().to_input(&request, sys::realtime_seconds());
-    write::write_bell_calls(&shared.account, &mut None, &input)
+    write::write_text(&shared.account, stay, Work::BellCalls, &input, bell::to_request)
+        .map(|reply| reply.text)
         .inspect_err(|fault| log!("bell: the request is not read: {fault}"))
 }
 
@@ -46,10 +50,10 @@ impl Worker for Taker {
         shared.account.hold()
     }
 
-    fn turn(&self, shared: &Shared<Self>, hold: &mut Hold, queries: Vec<Query>) {
+    fn turn(&self, shared: &Shared<Self>, stay: &mut Option<Hold>, queries: Vec<Query>) {
         for query in queries {
-            let reply = read(shared, query, hold.down());
-            shared.tell(|state| state.take_reply(reply));
+            let reply = read(shared, query, stay);
+            shared.board.tell(|state| state.take_reply(reply));
         }
     }
 }
@@ -58,13 +62,13 @@ impl Worker for Taker {
 mod tests {
     use super::*;
     use crate::storage::Data;
+    use crate::sync::tests::wait_until;
     use crate::sys::Epoll;
     use crate::wifi::radio::tests::without_networks;
     use r1_funcore::domain::bell::Bell;
     use r1_funcore::domain::bell::state::Standing;
     use r1_funcore::domain::cause::Cause;
-    use r1_funcore::domain::voice::Bid;
-    use std::thread;
+    use r1_funcore::domain::voice::{Bid, Phase};
     use std::time::Duration;
 
     #[test]
@@ -80,9 +84,7 @@ mod tests {
             assert_eq!(epoll.wait(Some(Duration::from_secs(10))).unwrap(), vec![7], "the screen is told");
             phase = setter.latest().phase;
         }
-        while !setter.is_off() {
-            thread::yield_now();
-        }
+        wait_until(|| setter.is_off());
         assert_eq!(
             setter.latest().phase,
             Phase::Failed(Cause::NoAnswer),

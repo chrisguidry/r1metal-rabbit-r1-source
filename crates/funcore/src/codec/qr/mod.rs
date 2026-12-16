@@ -7,7 +7,7 @@ mod scan;
 
 pub use make::make;
 pub use read::read;
-pub use scan::{Scanner, to_luma};
+pub use scan::Scanner;
 
 use alloc::vec;
 use alloc::vec::Vec;

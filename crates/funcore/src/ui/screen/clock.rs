@@ -1,17 +1,17 @@
 use super::View;
 use super::action::Action;
 use super::bar::BarWords;
+use super::tree::CLOCK_ICON;
 use crate::base::time::offset::{self, OFFSETS, to_local};
 use crate::base::time::setting::{Part, step_local_part};
 use crate::base::time::{Moment, SECONDS_PER_MINUTE};
 use crate::domain::clock::TimeAnswer;
 use crate::domain::scene::CLOCK;
-use crate::gfx::icon::Icon;
 use crate::gfx::motion::{Edge, NUDGE_SPEED};
 use crate::ui::Ui;
 use crate::ui::gauge::{Glow, Scale};
 use crate::ui::item::Item;
-use crate::ui::kit::read_icon;
+use crate::ui::kit::find_glyph;
 use crate::ui::robot::Reaction;
 use crate::ui::screen::Screen;
 use crate::ui::words::{CLOCK_RIGHT, CLOCK_SET, NO_TIME, cause_word};
@@ -34,27 +34,14 @@ const fn part_name(part: Part) -> &'static str {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct Face {
-    icon: Icon,
     pub(crate) mark: Edge,
     pub(super) is_asking: bool,
     setting: Option<Part>,
     date: String,
     // Where the day, the month and the year stand in the date, each from one byte to another.
     date_spans: [(usize, usize); 3],
-}
-
-impl Face {
-    pub(crate) fn new() -> Face {
-        Face {
-            icon: read_icon(icon!("schedule")),
-            mark: Edge::still(0.0),
-            is_asking: false,
-            setting: None,
-            date: String::new(),
-            date_spans: [(0, 0); 3],
-        }
-    }
 }
 
 fn write_speech(ui: &Ui, text: &mut String) {
@@ -200,7 +187,7 @@ impl Ui {
         if self.utc.replace(seconds).map(minute) == Some(minute(seconds)) {
             return has_bell_change;
         }
-        let does_show = self.does_time_show() || self.screen == Some(Screen::Clock);
+        let does_show = self.does_time_show() || self.does_display_show() || self.screen == Some(Screen::Clock);
         self.update_clock() && does_show || has_bell_change
     }
 
@@ -234,7 +221,7 @@ impl Ui {
             Part::Year => Glow::Date(year),
         });
         let scale = Scale {
-            icon: &self.face.icon,
+            icon: find_glyph(&self.glyphs, CLOCK_ICON).expect("the clock's icon stands among the glyphs (`TREE`)"),
             ticks: &OFFSETS,
             mark: self.face.mark.at,
             glow,

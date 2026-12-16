@@ -2,6 +2,7 @@ use super::field::{add_ticking_key, draw_field, draw_field_within};
 use super::kit::{Canvas, Kit, draw_plate, draw_rule};
 use super::ruler::RULE;
 use crate::base::pixel::Color;
+use crate::gfx::font::Font;
 use crate::gfx::key::Key;
 use crate::gfx::pen::Pen;
 use crate::gfx::refresh::REFRESH_NS;
@@ -43,6 +44,18 @@ pub(super) struct WordPlace<P> {
     pub(super) may_unfold: bool,
 }
 
+// What parts the lines of a word of several lines.
+pub(super) const LINE_END: char = '\n';
+
+// A line of a word: its writing, where it stands, its room and its colour.
+#[derive(Clone, Copy)]
+pub(super) struct WordLine<'a> {
+    pub(super) font: &'a Font,
+    pub(super) at: (i32, i32),
+    pub(super) room: i32,
+    pub(super) colour: Color,
+}
+
 #[derive(Default)]
 pub(super) struct BarWord<P> {
     pub(super) current: String,
@@ -62,28 +75,34 @@ impl<P: Copy + PartialEq> BarWord<P> {
         self.place == Some(place.place) && place.may_unfold && self.unfold.is_whole() && is_new_word
     }
 
-    fn draw(
+    // Draws the word, a line of it in each of `lines`: the lines unfold as one where the word is another.
+    pub(super) fn draw(
         &self,
         pen: &mut Pen<'_, '_>,
         kit: &Kit<'_>,
-        (at, room, colour): ((i32, i32), i32, Color),
+        lines: &[WordLine<'_>],
         text: &str,
         place: WordPlace<P>,
     ) {
-        let ruler = kit.ruler;
         self.is_drawn.set(true);
-        if place.is_beneath || self.place != Some(place.place) {
-            return draw_field(kit, pen, &ruler.body, at, text, room, colour);
-        }
-        if !self.unfold.is_whole() {
-            let field = Rect::new(at.0, at.1, room.max(0), ruler.small());
-            draw_field_within(kit, pen, at, &self.previous, room, colour, field);
+        let is_placed = !place.is_beneath && self.place == Some(place.place);
+        let is_unfolding = is_placed && !self.unfold.is_whole();
+        let is_held_back = is_placed && !is_unfolding && self.does_unfold(text, place);
+        let word = if is_held_back { self.current.as_str() } else { text };
+        let mut previous = self.previous.split(LINE_END);
+        for (line, part) in lines.iter().zip(word.split(LINE_END)) {
+            let WordLine { font, at, room, colour } = *line;
+            let before = previous.next().unwrap_or("");
+            if !is_unfolding {
+                draw_field(kit, pen, font, at, part, room, colour);
+                continue;
+            }
+            let field = Rect::new(at.0, at.1, room.max(0), font.height as i32);
+            draw_field_within(kit, pen, (font, at), before, room, colour, field);
             let open_area = self.unfold.open_area(field);
             pen.fill(open_area, kit.roles.background);
-            return draw_field_within(kit, pen, at, text, room, colour, open_area);
+            draw_field_within(kit, pen, (font, at), part, room, colour, open_area);
         }
-        let word = if self.does_unfold(text, place) { self.current.as_str() } else { text };
-        draw_field(kit, pen, &ruler.body, at, word, room, colour);
     }
 
     pub(super) fn note_written(&mut self, text: &str, place: WordPlace<P>) {
@@ -135,8 +154,10 @@ impl Bar<'_> {
                 draw_rule(pen, kit, ruler.bar() - RULE);
             }
             (BarText::Speech, Some(typing)) => draw_field(kit, pen, &ruler.body, at, typing, room, roles.content),
-            (BarText::Speech, None) => word.draw(pen, kit, (at, room, roles.content), self.text, place),
-            (BarText::Plain, _) => word.draw(pen, kit, (at, room, roles.text_dim), self.text, place),
+            (BarText::Speech, None) | (BarText::Plain, _) => {
+                let colour = if style == BarText::Speech { roles.content } else { roles.text_dim };
+                word.draw(pen, kit, &[WordLine { font: &ruler.body, at, room, colour }], self.text, place);
+            }
         }
     }
 }
@@ -161,6 +182,20 @@ pub(super) fn draw_turned_bar(
         plate.text(plate.bounds(), &ruler.heading, (gap, top), name, roles.text, 1, Lettering::default());
         draw_field(kit, plate, &ruler.body, (gap, text_top), text, room, roles.text_dim);
     });
+}
+
+// Draws the display's small line: a name, and at the right the time where it tells one; where what stands between them begins and ends.
+pub(super) fn draw_small_line(pen: &mut Pen<'_, '_>, kit: &Kit<'_>, name: &str, time: Option<&str>) -> (i32, i32) {
+    let (ruler, roles) = (kit.ruler, kit.roles);
+    let (inset, top, cell) = (ruler.display_inset(), ruler.display_top(), ruler.small_cell());
+    let mut right = ruler.width - inset;
+    if let Some(time) = time {
+        right -= ruler.body.text_width(time);
+        pen.text(None, &ruler.body, (right, top), time, roles.text, 1);
+        right -= cell;
+    }
+    let name_end = pen.text(None, &ruler.body, (inset, top), name, roles.text, 1);
+    (name_end + 2 * cell, right)
 }
 
 pub(super) struct Status<'a> {

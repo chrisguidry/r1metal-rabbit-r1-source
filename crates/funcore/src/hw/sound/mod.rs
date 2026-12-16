@@ -13,7 +13,6 @@ pub mod volume;
 
 use crate::base::math::log2;
 use crate::base::time::MICROS_PER_SECOND;
-use crate::base::time::NANOS_PER_SECOND;
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
@@ -49,11 +48,6 @@ fn decibels(power: f32) -> f32 {
 
 fn samples_in(span: Duration, rate: u32) -> u64 {
     span.as_micros() as u64 * u64::from(rate) / MICROS_PER_SECOND
-}
-
-pub(crate) fn to_span(samples: u64, rate: u32) -> Duration {
-    let rate = u64::from(rate.max(1));
-    Duration::from_secs(samples / rate) + Duration::from_nanos(samples % rate * NANOS_PER_SECOND / rate)
 }
 
 fn missed_samples(span: Duration, rate: u32, count: u64) -> u64 {
@@ -112,11 +106,7 @@ mod tests {
     }
 
     #[test]
-    fn spans_and_missed() {
-        assert_eq!(to_span(4800, 48_000), Duration::from_millis(100));
-        assert_eq!(to_span(1, 48_000), Duration::from_nanos(20_833), "a sample is the part of a second its rate says");
-        assert_eq!(to_span(172_800_000, 48_000), Duration::from_secs(3600), "an hour does not run over");
-        assert_eq!((to_span(0, 48_000), to_span(7, 0)), (Duration::ZERO, Duration::from_secs(7)));
+    fn missed_of_a_span() {
         assert_eq!(missed_samples(Duration::from_millis(100), 48_000, 4000), 800);
         assert_eq!(missed_samples(Duration::from_millis(100), 48_000, 5000), 0, "more came than the span holds: none");
     }
@@ -129,6 +119,10 @@ mod tests {
         assert_eq!(intake.take_lost(Duration::from_millis(100)), 0, "which counts as come from then on");
         intake.add(4800);
         assert_eq!(intake.take_lost(Duration::from_millis(250)), 2400, "the next gap alone");
+    }
+
+    #[test]
+    fn lost_line() {
         assert_eq!(to_lost_line(800), "sound: 800 samples of the microphone came and went unheard");
     }
 

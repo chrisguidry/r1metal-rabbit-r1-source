@@ -4,7 +4,8 @@ use super::bell::Bell;
 use super::flash::Flash;
 use super::news::topics::Topics;
 use super::settings::Settings;
-use crate::base::handoff::{Orders, Step};
+use super::signal::spellings::Spellings;
+use crate::base::handoff::{Asks, Orders, Step};
 use crate::wifi::known::{Change, Entry, Known};
 use crate::wifi::places::{Place, Places};
 use crate::wifi::station::SECRET_BYTES;
@@ -58,6 +59,7 @@ pub enum Order {
     Keep(Settings),
     Bell(Bell),
     Rundowns(Topics),
+    Spellings(Spellings),
     Networks(Change, Option<Place>),
     Place(Place),
     Use(&'static str, u64),
@@ -72,6 +74,7 @@ pub struct StoredSettings {
     pub key: Option<String>,
     pub bell: Bell,
     pub topics: Topics,
+    pub spellings: Spellings,
 }
 
 /// What the settings thread, the readers of what it stores and the main loop share.
@@ -83,15 +86,18 @@ pub struct State {
     pub places: Places,
     orders: Orders<Order>,
     forget_outcomes: BTreeMap<u64, Result<(), String>>,
-    order_count: u64,
-    done_count: u64,
+    order_asks: Asks,
     is_serving: bool,
 }
 
 impl State {
-    /// The stored settings are read: from now on orders are served, and waited for.
-    pub fn begin_serving(&mut self, places: Places, stored: StoredSettings) {
-        self.places = places;
+    /// The stored settings are read, with the device's secret and the known networks and their places, which whoever joins finds at one stroke: from now on orders are served, and waited for.
+    pub fn begin_serving(
+        &mut self,
+        (known, secret, places): (Known, Option<[u8; SECRET_BYTES]>, Places),
+        stored: StoredSettings,
+    ) {
+        (self.known, self.secret, self.places) = (known, secret, places);
         self.report = Some(stored);
         self.is_serving = true;
     }
@@ -102,14 +108,14 @@ impl State {
     }
 
     pub fn add_order(&mut self, order: Order) {
-        self.order_count += 1;
+        self.order_asks.ask();
         self.orders.add(order);
     }
 
     /// Queues the forgetting of an event's uses, and gives its number.
     pub fn ask_forget(&mut self, event: &'static str) -> u64 {
-        self.add_order(Order::ForgetUses(event, self.order_count + 1));
-        self.order_count
+        self.add_order(Order::ForgetUses(event, self.order_asks.last() + 1));
+        self.order_asks.last()
     }
 
     /// The thread's next step, none while it has only to wait.
@@ -119,7 +125,7 @@ impl State {
 
     /// The order taken last is done.
     pub const fn end_order(&mut self) {
-        self.done_count += 1;
+        self.order_asks.end_next();
     }
 
     /// Takes the outcome of the forgetting of that number.
@@ -134,12 +140,12 @@ impl State {
 
     /// The number of the last order, for whoever waits for all that was handed over: none while orders are not served.
     pub const fn settle_mark(&self) -> Option<u64> {
-        if self.is_serving && !self.orders.is_closed() { Some(self.order_count) } else { None }
+        if self.is_serving && !self.orders.is_closed() { Some(self.order_asks.last()) } else { None }
     }
 
     /// True once the orders up to that number are done.
     pub const fn is_settled(&self, mark: u64) -> bool {
-        self.done_count >= mark
+        self.order_asks.is_done(mark)
     }
 
     /// Makes a change to the known networks, and gives them as they are now.
@@ -169,6 +175,7 @@ mod tests {
             key: None,
             bell: Bell::default(),
             topics: Topics::default(),
+            spellings: Spellings::default(),
         }
     }
 
@@ -177,8 +184,9 @@ mod tests {
         let mut state = State::default();
         state.add_order(Order::FlashKept);
         assert_eq!(state.settle_mark(), None, "nothing is waited for before the stored settings are read");
-        state.begin_serving(Places::default(), stored());
+        state.begin_serving((Known::default(), Some([7; SECRET_BYTES]), Places::default()), stored());
         assert!(state.report.is_some(), "what was stored is the report");
+        assert_eq!(state.secret, Some([7; SECRET_BYTES]), "and whoever joins a network finds what it joins by");
         assert_eq!(state.settle_mark(), Some(1), "an order handed over before counts");
         state.add_order(Order::Keep(Settings::default()));
         assert_eq!(state.settle_mark(), Some(2));

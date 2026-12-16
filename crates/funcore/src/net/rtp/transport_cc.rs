@@ -256,7 +256,7 @@ impl Recorder {
     }
 
     // Appends one feedback message of the arrivals kept, the earliest sequence number its base, as many as one message carries: up to the status count's 16 bits, a delta too wide or the server's bound on its bytes; false where none are kept.
-    pub(crate) fn write(&mut self, out: &mut Vec<u8>, sender: u32, media: u32) -> bool {
+    pub(super) fn write(&mut self, out: &mut Vec<u8>, sender: u32, media: u32) -> bool {
         let Some(&(base, first)) = self.arrivals.front() else {
             return false;
         };
@@ -306,7 +306,7 @@ impl Recorder {
 
 impl Departures {
     // Writes the next number into a packet that carries the element for it as the packet leaves, and keeps its departure of `bytes` on the wire; false where it carries none.
-    pub(crate) fn send(&mut self, packet: &mut [u8], bytes: usize, now: Duration) -> bool {
+    pub(super) fn send(&mut self, packet: &mut [u8], bytes: usize, now: Duration) -> bool {
         if !set_transport_sequence(packet, self.next as u16) {
             return false;
         }

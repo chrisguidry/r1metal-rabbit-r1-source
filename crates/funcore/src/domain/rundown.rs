@@ -54,9 +54,16 @@ pub enum Switch {
 /// What the rundown's thread and the main loop share.
 #[derive(Default)]
 pub struct State {
-    pub is_wanted: bool,
+    is_wanted: bool,
     is_running: bool,
     report: Report,
+}
+
+/// What a stay in the network does next.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Round {
+    Echo,
+    Leave,
 }
 
 impl State {
@@ -77,6 +84,11 @@ impl State {
     pub const fn note_no_thread(&mut self) {
         self.is_running = false;
         self.report.status = Some(Status::Offline);
+    }
+
+    /// The stay's next round: another echo while the switch is on, else the network let go.
+    pub const fn next_round(&self) -> Round {
+        if self.is_wanted { Round::Echo } else { Round::Leave }
     }
 
     // True where the thread ends, false where the switch is on.
@@ -278,11 +290,6 @@ mod tests {
         pings.note_sent(true, &mut run);
         assert_eq!(pings.end_round(&mut run), RoundEnd { status: Some(Status::Unanswered), change: Some(None) });
         assert_eq!((run.sent_count, run.answered_count), (3, 2));
-        assert_eq!(
-            [Some(Some(DELAY)), Some(None), None].map(|change| RoundEnd { status: None, change }.to_log_line()),
-            [Some("1.1.1.1 answers, after 12 ms".into()), Some("1.1.1.1 does not answer".into()), None],
-            "the log hears whether the address answers where that changed, and nothing where it did not"
-        );
     }
 
     #[test]
@@ -300,6 +307,11 @@ mod tests {
         let end = RoundEnd { status: None, change: Some(None) };
         assert_eq!(end.to_rundown_line().as_deref(), Some("rundown: 1.1.1.1 does not answer"));
         assert_eq!(RoundEnd { status: None, change: None }.to_rundown_line(), None);
+        assert_eq!(
+            [Some(Some(DELAY)), Some(None), None].map(|change| RoundEnd { status: None, change }.to_log_line()),
+            [Some("1.1.1.1 answers, after 12 ms".into()), Some("1.1.1.1 does not answer".into()), None],
+            "the log hears whether the address answers where that changed, and nothing where it did not"
+        );
     }
 
     #[test]
@@ -351,5 +363,20 @@ mod tests {
         assert_eq!(run.next_step(&mut state), Step::End, "switched off, it ends without a wait");
         assert!(state.is_off());
         assert_eq!(state.set_wanted(true), Switch::Start, "and the switch starts a thread anew");
+    }
+
+    #[test]
+    fn stay_rounds() {
+        let mut state = State::default();
+        assert_eq!(state.next_round(), Round::Leave, "off");
+        state.set_wanted(true);
+        assert_eq!(state.next_round(), Round::Echo, "on, a stay pings");
+        state.set_wanted(false);
+        assert_eq!(state.next_round(), Round::Leave, "switched off, it lets the network go");
+        assert_eq!(
+            (state.set_wanted(true), state.next_round()),
+            (Switch::Nothing, Round::Echo),
+            "switched on again before the thread took the stop, the stay goes on"
+        );
     }
 }

@@ -1,7 +1,7 @@
 extern crate std;
 
 use super::super::packet::{Bandwidth, LARGEST_FRAME, Mode, Packet};
-use super::super::support::{read_demo, read_packets, read_samples};
+use super::super::support::{agreement, read_demo, read_packets, read_samples};
 use super::*;
 use crate::base::math::{to_sample, xorshift32};
 use alloc::collections::BTreeSet;
@@ -87,8 +87,8 @@ fn vectors_hold_final_range() {
 
 // The most any sample lay from libopus's in any fixture, measured at 1; the bound is twice that.
 const NEAREST: i32 = 2;
-// The decibels of a fixture's samples above their difference from libopus's, measured at 86.9 at least (2.5 ms frames); the bound is 6 dB under it.
-const AGREEMENT: f64 = 80.9;
+// The decibels of a fixture's samples above their difference from libopus's, measured at 105.2 at least (two channels); the bound is 6 dB under it.
+const AGREEMENT: f64 = 99.2;
 
 #[test]
 fn fixtures_match_libopus() {
@@ -102,10 +102,7 @@ fn fixtures_match_libopus() {
         let ours: Vec<i16> = out.iter().map(|&value| to_sample(value)).collect();
         let worst = ours.iter().zip(&reference).map(|(&one, &other)| (i32::from(one) - i32::from(other)).abs()).max();
         assert!(worst <= Some(NEAREST), "{name}: up to {worst:?} from libopus's samples");
-        let signal: f64 = reference.iter().map(|&sample| f64::from(sample).powi(2)).sum();
-        let noise: f64 =
-            ours.iter().zip(&reference).map(|(&one, &other)| (f64::from(one) - f64::from(other)).powi(2)).sum();
-        let ratio = 10.0 * (signal / noise.max(1.0)).log10();
+        let ratio = agreement(&ours, &reference);
         assert!(ratio > AGREEMENT, "{name}: {ratio} dB");
         assert!(ours.iter().any(|&sample| sample.unsigned_abs() > 5_000), "{name}: and there is sound in them");
     }
@@ -236,7 +233,7 @@ fn hostile_frames_decode() {
     for case in 0..20_000 {
         bytes_of(&mut state, &frames, &mut bytes);
         state = xorshift32(state);
-        let size = SHORT << (state % 4);
+        let size = CELT_SHORTEST << (state % 4);
         let bandwidth = bandwidths[(state >> 2) as usize % bandwidths.len()];
         let (is_hybrid, is_stereo) = (state >> 5 & 3 == 0, state >> 7 & 1 == 1);
         let mut range = RangeDecoder::new(&bytes);

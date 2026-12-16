@@ -1,6 +1,6 @@
 //! What the sources of a crate say of visibility: every visibility token with the item it opens and the module it lies in, what is compiled on some platforms alone, the names the traits' methods take, and the paths a `use` takes.
 
-use super::syntax::{self, Leaf, pieces, use_leaves};
+use super::syntax::{self, Leaf, closing, fields, impl_header, opening, pieces, text_at, use_leaves};
 use std::ops::Range;
 
 // The words of a `cfg` that name the platform a build is for: what such a `cfg` holds is compiled on some platforms alone.
@@ -116,97 +116,64 @@ pub(super) struct Scanned {
     pub(super) trait_methods: Vec<String>,
 }
 
-// A source as its code alone: every comment and the content of every literal blanked, each byte where it was and every line end kept.
-pub(super) fn code_of(source: &str) -> Vec<u8> {
-    let mut code = source.as_bytes().to_vec();
-    for (kind, range, content) in pieces(source) {
-        let blanked = match kind {
-            syntax::Kind::Comment => range,
-            syntax::Kind::Text | syntax::Kind::Character => content,
-            _ => continue,
-        };
-        code[blanked].iter_mut().filter(|byte| **byte != b'\n').for_each(|byte| *byte = b' ');
+// A piece of a source's code: what it is, its text and where it lies.
+struct Token<'a> {
+    kind: syntax::Kind,
+    text: &'a str,
+    range: Range<usize>,
+}
+
+impl AsRef<str> for Token<'_> {
+    fn as_ref(&self) -> &str {
+        self.text
     }
-    code
 }
 
-// True for a byte a name holds.
-const fn in_name(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80
+// A source's code in its tokens, its comments left out.
+fn tokens(source: &str) -> Vec<Token<'_>> {
+    let pieces = pieces(source).into_iter().filter(|(kind, _)| *kind != syntax::Kind::Comment);
+    pieces.map(|(kind, range)| Token { kind, text: &source[range.clone()], range }).collect()
 }
 
-// The name at `at` after the blanks before it, and the place behind it; none where no name stands there.
-fn name_at(code: &[u8], at: usize) -> Option<(String, usize)> {
-    let start = at + code[at.min(code.len())..].iter().take_while(|byte| byte.is_ascii_whitespace()).count();
-    let wide = code[start.min(code.len())..].iter().take_while(|byte| in_name(**byte)).count();
-    (wide > 0).then(|| (String::from_utf8_lossy(&code[start..start + wide]).into_owned(), start + wide))
-}
-
-// The first byte after the blanks from `at` on.
-fn next_byte(code: &[u8], at: usize) -> Option<(u8, usize)> {
-    code[at.min(code.len())..]
+// Every name and number the code of `source` holds within `ranges`, what its strings and characters hold left out.
+pub(super) fn names_in(source: &str, ranges: &[Range<usize>]) -> Vec<String> {
+    let is_within = |token: &Token| ranges.iter().any(|range| range.contains(&token.range.start));
+    let is_literal = |token: &Token| matches!(token.kind, syntax::Kind::Text | syntax::Kind::Character);
+    tokens(source)
         .iter()
-        .position(|byte| !byte.is_ascii_whitespace())
-        .map(|skip| (code[at + skip], at + skip))
+        .filter(|token| !is_literal(token) && is_within(token))
+        .flat_map(|token| token.text.split(|c: char| !(c.is_alphanumeric() || c == '_')))
+        .filter(|name| !name.is_empty())
+        .map(String::from)
+        .collect()
 }
 
-// True where the word `word` stands at `at`, a name of its own.
-fn word_at(code: &[u8], at: usize, word: &[u8]) -> bool {
-    code[at..].starts_with(word)
-        && (at == 0 || !(in_name(code[at - 1]) || code[at - 1] == b'$' || code[at - 1] == b'#'))
-        && code.get(at + word.len()).is_none_or(|byte| !in_name(*byte))
-}
-
-// Where the delimiter that closes the one at `open` stands; the end of the code where none does.
-fn closing(code: &[u8], open: usize) -> usize {
-    let (opens, closes) = (
-        code[open],
-        match code[open] {
-            b'(' => b')',
-            b'[' => b']',
-            _ => b'}',
-        },
-    );
-    let mut depth = 0usize;
-    for (at, byte) in code.iter().enumerate().skip(open) {
-        if *byte == opens {
-            depth += 1;
-        } else if *byte == closes {
-            depth -= 1;
-            if depth == 0 {
-                return at;
-            }
-        }
+// The token behind the attributes that begin at `at`, `#[…]` and `#![…]`.
+fn past_attributes(tokens: &[Token], mut at: usize) -> usize {
+    while text_at(tokens, at) == "#" {
+        at = closing(tokens, at + 1 + usize::from(text_at(tokens, at + 1) == "!")) + 1;
     }
-    code.len()
+    at
 }
 
-// The text without its attributes, `#[…]` and `#![…]`.
-fn without_attributes(text: &[u8]) -> String {
-    let mut kept = Vec::new();
-    let mut at = 0;
-    while at < text.len() {
-        if text[at] == b'#' && (text.get(at + 1) == Some(&b'[') || text[at + 1..].starts_with(b"![")) {
-            let open = at + text[at..].iter().position(|byte| *byte == b'[').unwrap_or(0);
-            at = closing(text, open) + 1;
-        } else {
-            kept.push(text[at]);
-            at += 1;
-        }
+// How far an item reaches by the visibility token at `at`, none for one that is left as it is, and the token behind it.
+fn visibility(tokens: &[Token], at: usize) -> (Option<Vis>, usize) {
+    if text_at(tokens, at + 1) != "(" {
+        return (Some(Vis::Pub), at + 1);
     }
-    String::from_utf8_lossy(&kept).trim().to_string()
-}
-
-// The text without the visibility it begins with.
-fn without_visibility(text: &str) -> &str {
-    let Some(rest) = text.strip_prefix("pub") else {
-        return text;
+    let close = closing(tokens, at + 1);
+    let vis = match tokens[at + 2..close] {
+        [Token { text: "crate", .. }] => Some(Vis::Crate),
+        [Token { text: "super", .. }] => Some(Vis::Super),
+        _ => None,
     };
-    let rest = rest.trim_start();
-    match rest.strip_prefix('(') {
-        Some(inside) => inside.split_once(')').map_or(rest, |(_, after)| after.trim_start()),
-        None => rest,
-    }
+    (vis, close + 1)
+}
+
+// What an item begins with behind its attributes and its visibility.
+fn head_of<'a, 'b>(tokens: &'a [Token<'b>]) -> &'a [Token<'b>] {
+    let at = past_attributes(tokens, 0);
+    &tokens[if text_at(tokens, at) == "pub" { visibility(tokens, at).1 } else { at }..]
 }
 
 // The name of a type as a path writes it: its last part, without its parameters.
@@ -215,7 +182,7 @@ pub(super) fn type_name(path: &str) -> String {
     bare.rsplit("::").next().unwrap_or_default().trim().to_string()
 }
 
-// What a block opened by a brace or a parenthesis is, by the text before it.
+// What a block opened by a brace or a parenthesis is, by what stands before it.
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Block {
     Impl { owner: String, of_trait: bool },
@@ -226,70 +193,55 @@ enum Block {
     Other,
 }
 
-// What a brace opens, by the text since the statement before it.
-fn braced(header: &[u8]) -> Block {
-    let text = without_attributes(header).split_whitespace().collect::<Vec<&str>>().join(" ");
-    let text = without_visibility(&text);
-    if let Some(implemented) = text.strip_prefix("unsafe ").unwrap_or(text).strip_prefix("impl") {
-        let mut rest = implemented.trim_start();
-        if rest.starts_with('<') {
-            let mut depth = 0usize;
-            let end = rest.char_indices().find_map(|(at, character)| {
-                depth = match character {
-                    '<' => depth + 1,
-                    '>' => depth - 1,
-                    _ => depth,
-                };
-                (depth == 0).then_some(at + 1)
-            });
-            rest = &rest[end.unwrap_or(rest.len())..];
+// What a brace opens, by the tokens since the statement before it.
+fn braced(before: &[Token]) -> Block {
+    let head = head_of(before);
+    let at = usize::from(text_at(head, 0) == "unsafe");
+    match (text_at(head, at), text_at(head, at + 1)) {
+        ("impl", _) => {
+            let (owner, of_trait, _) = impl_header(head, at);
+            Block::Impl { owner, of_trait: of_trait.is_some() }
         }
-        let rest = rest.split(" where").next().unwrap_or_default();
-        let parted = rest.match_indices(" for ").find(|(at, _)| !rest[at + 5..].trim_start().starts_with('<'));
-        return match parted {
-            Some((at, _)) => Block::Impl { owner: type_name(&rest[at + 5..]), of_trait: true },
-            None => Block::Impl { owner: type_name(rest), of_trait: false },
-        };
-    }
-    let words: Vec<&str> = text.split_whitespace().collect();
-    match words.as_slice() {
-        ["trait" | "unsafe", ..] if words.contains(&"trait") => Block::Trait,
-        ["mod", name] => Block::Mod((*name).to_string()),
-        ["struct" | "union", name, ..] => Block::Struct(name.split('<').next().unwrap_or_default().to_string()),
+        ("trait", _) => Block::Trait,
+        ("mod", name) => Block::Mod(name.to_string()),
+        ("struct" | "union", name) => Block::Struct(name.to_string()),
         _ => Block::Other,
     }
 }
 
-// What a parenthesis opens: the fields of a tuple struct, by the text since the statement before it.
-fn parenthesised(header: &[u8]) -> Block {
-    let text = without_attributes(header);
-    let text = without_visibility(&text);
-    match text.split_whitespace().collect::<Vec<&str>>().as_slice() {
-        ["struct", name, ..] => Block::Tuple(name.split('<').next().unwrap_or_default().to_string()),
+// What a parenthesis opens: the fields of a tuple struct, by the tokens since the statement before it.
+fn parenthesised(before: &[Token]) -> Block {
+    match head_of(before) {
+        [Token { text: "struct", .. }, name, ..] => Block::Tuple(name.text.to_string()),
         _ => Block::Other,
     }
 }
 
-// What a module's or an `impl`'s item behind a visibility token is: its kind and its name, a `use` its tree without blanks.
-fn item_at(code: &[u8], from: usize) -> Option<(Kind, String)> {
-    let mut at = from;
+// The tree of the `use` whose tokens these are, each run of blanks in it one.
+fn tree_of(tokens: &[Token]) -> String {
+    let (mut tree, mut end) = (String::new(), None);
+    for token in tokens {
+        if end.is_some_and(|end| end < token.range.start) {
+            tree.push(' ');
+        }
+        tree.push_str(token.text);
+        end = Some(token.range.end);
+    }
+    tree
+}
+
+// What a module's or an `impl`'s item behind a visibility token is: its kind and its name, a `use` its tree.
+fn item_at(tokens: &[Token], mut at: usize) -> Option<(Kind, String)> {
     loop {
-        let (word, behind) = name_at(code, at)?;
-        at = behind;
-        let kind = match word.as_str() {
+        let (word, next) = (text_at(tokens, at), text_at(tokens, at + 1));
+        at += 1;
+        let kind = match word {
             "async" | "unsafe" | "default" => continue,
             "extern" => {
-                if let Some((b'"', quote)) = next_byte(code, at) {
-                    at = quote + 1 + code[quote + 1..].iter().position(|byte| *byte == b'"').unwrap_or(0) + 1;
-                }
+                at += usize::from(tokens.get(at).is_some_and(|token| token.kind == syntax::Kind::Text));
                 continue;
             }
-            "const"
-                if name_at(code, at)
-                    .is_some_and(|(next, _)| matches!(next.as_str(), "fn" | "unsafe" | "async" | "extern")) =>
-            {
-                continue;
-            }
+            "const" if matches!(next, "fn" | "unsafe" | "async" | "extern") => continue,
             "fn" => Kind::Fn,
             "struct" => Kind::Struct,
             "enum" => Kind::Enum,
@@ -300,144 +252,97 @@ fn item_at(code: &[u8], from: usize) -> Option<(Kind, String)> {
             "static" => Kind::Static,
             "mod" => Kind::Mod,
             "use" => {
-                let end = code[at..].iter().position(|byte| *byte == b';').map_or(code.len(), |found| at + found);
-                let tree = String::from_utf8_lossy(&code[at..end]).split_whitespace().collect::<Vec<&str>>().join(" ");
-                return Some((Kind::Use, tree));
+                let end = tokens[at..].iter().position(|token| token.text == ";").map_or(tokens.len(), |end| at + end);
+                return Some((Kind::Use, tree_of(&tokens[at..end])));
             }
             _ => return None,
         };
-        let (mut name, behind) = name_at(code, at)?;
-        if name == "mut" {
-            name = name_at(code, behind)?.0;
-        }
-        return Some((kind, name));
+        let name = if next == "mut" { tokens.get(at + 1)? } else { tokens.get(at)? };
+        return Some((kind, name.text.to_string()));
     }
 }
 
-// Where the item that begins at or after `from` ends: past its closing brace, or its semicolon.
-fn item_end(code: &[u8], from: usize) -> usize {
-    let mut at = from;
-    while let Some((byte, place)) = next_byte(code, at) {
-        if byte == b'#' && code.get(place + 1) == Some(&b'[') {
-            at = closing(code, place + 1) + 1;
-        } else {
-            break;
-        }
-    }
-    let mut depth = 0usize;
-    while at < code.len() {
-        match code[at] {
-            b'(' | b'[' => depth += 1,
-            b')' | b']' => depth = depth.saturating_sub(1),
-            b'{' if depth == 0 => return closing(code, at) + 1,
-            b';' if depth == 0 => return at + 1,
-            _ => {}
-        }
-        at += 1;
-    }
-    code.len()
+// The last token of the item that begins at or after `from`: its closing brace or its semicolon.
+fn item_end(tokens: &[Token], from: usize) -> usize {
+    let open = opening(tokens, past_attributes(tokens, from));
+    if text_at(tokens, open) == "{" { closing(tokens, open) } else { open.min(tokens.len().saturating_sub(1)) }
 }
 
 // The module a place lies in: the file's, and the modules written inline around the place.
-fn module_here(module: &[String], open: &[(u8, Block, usize)]) -> Vec<String> {
-    let inline = open.iter().filter_map(|(_, block, _)| match block {
+fn module_here(module: &[String], open: &[(Block, Vec<usize>)]) -> Vec<String> {
+    let inline = open.iter().filter_map(|(block, _)| match block {
         Block::Mod(name) => Some(name.clone()),
         _ => None,
     });
     module.iter().cloned().chain(inline).collect()
 }
 
-// True for an attribute that compiles what it stands on for some platforms alone.
-fn for_platforms(attribute: &str) -> bool {
-    attribute.starts_with("#[cfg(")
-        && attribute.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|part| PLATFORM.contains(&part))
+// True for an attribute, its tokens from `#` on, that compiles what it stands on for some platforms alone.
+fn for_platforms(attribute: &[Token]) -> bool {
+    matches!(attribute, [_, _, Token { text: "cfg", .. }, Token { text: "(", .. }, predicate @ ..]
+        if predicate.iter().any(|token| token.kind == syntax::Kind::Word && PLATFORM.contains(&token.text)))
 }
 
 // Everything a file says, its module being `module`.
 pub(super) fn scan(source: &str, module: &[String]) -> Scanned {
-    let code = code_of(source);
+    let tokens = tokens(source);
     let mut scanned = Scanned::default();
-    // Each delimiter that is open: which it is, what it opens, and for a tuple's fields how many commas came.
-    let mut open: Vec<(u8, Block, usize)> = Vec::new();
+    // What each bracket that is open opens, and for a tuple's fields where each begins.
+    let mut open: Vec<(Block, Vec<usize>)> = Vec::new();
     // Where the statement or the part being read began, at every depth.
     let mut began = vec![0usize];
     let mut at = 0;
-    while at < code.len() {
-        let byte = code[at];
-        match byte {
-            b'#' if code.get(at + 1) == Some(&b'[') => {
-                let close = closing(&code, at + 1).min(code.len() - 1);
-                let attribute = String::from_utf8_lossy(&code[at..=close]).into_owned();
-                if for_platforms(&attribute) {
-                    let end = item_end(&code, close + 1);
-                    scanned.gated.push(at..end);
-                    let item =
-                        without_attributes(&code[close + 1..end]).split_whitespace().collect::<Vec<&str>>().join(" ");
-                    if let Some(name) =
-                        without_visibility(&item).strip_prefix("mod ").and_then(|rest| rest.strip_suffix(';'))
-                    {
+    while at < tokens.len() {
+        let text = tokens[at].text;
+        match text {
+            "#" if text_at(&tokens, at + 1) == "[" => {
+                let close = closing(&tokens, at + 1);
+                if for_platforms(&tokens[at..=close]) {
+                    let end = item_end(&tokens, close + 1);
+                    scanned.gated.push(tokens[at].range.start..tokens[end].range.end);
+                    if let [Token { text: "mod", .. }, name, Token { text: ";", .. }] = head_of(&tokens[at..=end]) {
                         let mut path = module_here(module, &open);
-                        path.push(name.trim().to_string());
+                        path.push(name.text.to_string());
                         scanned.gated_modules.push(path);
                     }
                 }
             }
-            b'(' | b'[' | b'{' => {
-                let header = &code[*began.last().unwrap_or(&0)..at];
-                let block = match byte {
-                    b'{' => braced(header),
-                    b'(' => parenthesised(header),
+            "(" | "[" | "{" => {
+                let before = &tokens[*began.last().unwrap_or(&0)..at];
+                let block = match text {
+                    "{" => braced(before),
+                    "(" => parenthesised(before),
                     _ => Block::Other,
                 };
-                open.push((byte, block, 0));
+                let starts = if matches!(block, Block::Tuple(_)) {
+                    let parts = fields(&tokens, at..closing(&tokens, at) + 1, false);
+                    parts.into_iter().map(|(_, part)| part.start).collect()
+                } else {
+                    Vec::new()
+                };
+                open.push((block, starts));
                 began.push(at + 1);
             }
-            b')' | b']' | b'}' => {
-                if let Some((opened, _, _)) = open.pop() {
+            ")" | "]" | "}" => {
+                if open.pop().is_some() {
                     began.pop();
-                    if let (b'{', Some(last)) = (opened, began.last_mut()) {
+                    if let ("}", Some(last)) = (text, began.last_mut()) {
                         *last = at + 1;
                     }
                 }
             }
-            b';' => {
-                if let Some(last) = began.last_mut() {
-                    *last = at + 1;
-                }
+            ";" => began.last_mut().into_iter().for_each(|last| *last = at + 1),
+            "," if !open.is_empty() => began.last_mut().into_iter().for_each(|last| *last = at + 1),
+            "fn" if matches!(open.last(), Some((Block::Trait, _))) => {
+                let name = tokens.get(at + 1).filter(|name| name.kind == syntax::Kind::Word);
+                scanned.trait_methods.extend(name.map(|name| name.text.to_string()));
             }
-            b',' if !open.is_empty() => {
-                if let Some(last) = began.last_mut() {
-                    *last = at + 1;
-                }
-                if let Some((_, _, commas)) = open.last_mut() {
-                    *commas += 1;
-                }
-            }
-            _ if word_at(&code, at, b"fn") && matches!(open.last(), Some((b'{', Block::Trait, _))) => {
-                if let Some((name, _)) = name_at(&code, at + 2) {
-                    scanned.trait_methods.push(name);
-                }
-            }
-            _ if word_at(&code, at, b"pub") => {
-                let (vis, end) = match next_byte(&code, at + 3) {
-                    Some((b'(', paren)) => {
-                        let close = paren + code[paren..].iter().position(|byte| *byte == b')').unwrap_or(0);
-                        let inside: String =
-                            String::from_utf8_lossy(&code[paren + 1..close]).split_whitespace().collect();
-                        let vis = match inside.as_str() {
-                            "crate" => Some(Vis::Crate),
-                            "super" => Some(Vis::Super),
-                            _ => None,
-                        };
-                        (vis, close + 1)
-                    }
-                    _ => (Some(Vis::Pub), at + 3),
-                };
-                let item = match (vis, open.last()) {
-                    (None, _) => None,
-                    (_, None | Some((b'{', Block::Mod(_), _))) => item_at(&code, end),
-                    (_, Some((b'{', Block::Impl { of_trait: false, .. }, _))) => {
-                        item_at(&code, end).and_then(|(kind, name)| {
+            "pub" => {
+                let (vis, behind) = visibility(&tokens, at);
+                let item = match open.last() {
+                    None | Some((Block::Mod(_), _)) => item_at(&tokens, behind),
+                    Some((Block::Impl { of_trait: false, .. }, _)) => {
+                        item_at(&tokens, behind).and_then(|(kind, name)| {
                             let kind = match kind {
                                 Kind::Fn => Kind::Method,
                                 Kind::Const => Kind::AssocConst,
@@ -447,22 +352,25 @@ pub(super) fn scan(source: &str, module: &[String]) -> Scanned {
                             Some((kind, name))
                         })
                     }
-                    (_, Some((b'{', Block::Struct(_), _))) => name_at(&code, end)
-                        .filter(|(_, behind)| next_byte(&code, *behind).is_some_and(|(byte, _)| byte == b':'))
-                        .map(|(name, _)| (Kind::Field, name)),
-                    (_, Some((b'(', Block::Tuple(_), commas))) => Some((Kind::TupleField, commas.to_string())),
+                    Some((Block::Struct(_), _)) => {
+                        (text_at(&tokens, behind + 1) == ":").then(|| (Kind::Field, tokens[behind].text.to_string()))
+                    }
+                    Some((Block::Tuple(_), starts)) => {
+                        let place = starts.iter().filter(|start| **start <= at).count().saturating_sub(1);
+                        Some((Kind::TupleField, place.to_string()))
+                    }
                     _ => None,
                 };
                 if let (Some(vis), Some((kind, name))) = (vis, item) {
                     let owner = match open.last() {
-                        Some((_, Block::Impl { owner, .. } | Block::Struct(owner) | Block::Tuple(owner), _)) => {
+                        Some((Block::Impl { owner, .. } | Block::Struct(owner) | Block::Tuple(owner), _)) => {
                             Some(owner.clone())
                         }
                         _ => None,
                     };
                     scanned.items.push(Item {
-                        offset: at,
-                        end,
+                        offset: tokens[at].range.start,
+                        end: tokens[behind - 1].range.end,
                         vis,
                         kind,
                         name,
@@ -470,7 +378,7 @@ pub(super) fn scan(source: &str, module: &[String]) -> Scanned {
                         module: module_here(module, &open),
                     });
                 }
-                at = end;
+                at = behind;
                 continue;
             }
             _ => {}
@@ -482,7 +390,7 @@ pub(super) fn scan(source: &str, module: &[String]) -> Scanned {
 
 // Every path a `use` tree takes, as its parts, the name it takes last, `*` for a glob and `self` for the module before it.
 pub(super) fn use_paths(tree: &str) -> Vec<Vec<String>> {
-    let tokens: Vec<&str> = pieces(tree).into_iter().map(|(_, range, _)| &tree[range]).collect();
+    let tokens: Vec<&str> = tokens(tree).into_iter().map(|token| token.text).collect();
     let ended = |(mut path, leaf, _): (Vec<String>, Leaf, Option<String>)| {
         path.push(match leaf {
             Leaf::Name(name) => name,
@@ -572,14 +480,26 @@ mod serial;
     }
 
     #[test]
-    fn code_blanks_comments_and_literals() {
-        let source = "a /* b /* c */ d */ \"e\\\"f\" 'g' '\\n' 'é' b'h' x<'a> r#\"i\"j\"# // k\nl";
-        let code = code_of(source);
-        assert_eq!(code.len(), source.len());
-        let kept = String::from_utf8(code).unwrap();
+    fn impl_owner_past_arrows() {
         assert_eq!(
-            kept.split_whitespace().collect::<Vec<_>>(),
-            ["a", "\"", "\"", "'", "'", "'", "'", "'", "'", "b'", "'", "x<'a>", "r#\"", "\"#", "l"]
+            braced(&tokens("impl<W: Write, F: FnMut(&u8) -> io::Result<W>> Video<W, F>")),
+            Block::Impl { owner: "Video".into(), of_trait: false },
+            "a closure's bound in the parameters ends them nowhere: the type behind them owns the block"
+        );
+        assert_eq!(
+            braced(&tokens("impl<F: Fn() -> u8> Told for Word<F>")),
+            Block::Impl { owner: "Word".into(), of_trait: true }
+        );
+    }
+
+    #[test]
+    fn names_within_ranges() {
+        let source = "fn a() {} // b\nfn c() { d(self.0.1, \"e\", 'f') }";
+        let second = source.find("fn c").expect("the second function")..source.len();
+        assert_eq!(
+            names_in(source, std::slice::from_ref(&second)),
+            ["fn", "c", "d", "self", "0", "1"],
+            "a tuple's fields by their places, and nothing of a comment or a literal"
         );
     }
 

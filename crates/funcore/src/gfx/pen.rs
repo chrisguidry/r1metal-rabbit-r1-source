@@ -456,7 +456,7 @@ impl Pen<'_, '_> {
                 list.strips.extend_from_slice(&list.last_strips[last.strips.0..last.strips.1]);
                 last.bounds
             }
-            None => list.mask.strips(&mut list.strips).unwrap_or_default(),
+            None => list.mask.take_strips(&mut list.strips).unwrap_or_default(),
         };
         list.ops.push(Op { bounds, key, strips: (start, list.strips.len()) });
         bounds
@@ -624,6 +624,26 @@ mod tests {
                 "frame {step}: where the square's edge lies over the bar the two mix, and nothing of the ground shows: {edge:?}"
             );
         });
+    }
+
+    #[test]
+    fn covers_meeting_on_a_row() {
+        let (ground, gold, ember) = (Color(0x10_2030), Color(0xFF_E47A), Color(0xF0_6A00));
+        let mut page = whole(|pen| {
+            pen.fill(pen.bounds(), ground);
+            pen.cover(gold, ground, |mask| {
+                mask.outline([(2.0, 2.0), (10.0, 2.0), (10.0, 10.0), (2.0, 10.0)].into_iter());
+            });
+            pen.cover(ember, ground, |mask| {
+                mask.outline([(10.0, 9.0), (18.0, 9.0), (18.0, 17.0), (10.0, 17.0)].into_iter());
+            });
+        });
+        let surface = Surface::new(&mut page, WIDTH as u32, HEIGHT as u32, WIDTH, PixelFormat::XRGB8888).unwrap();
+        assert_eq!(
+            [surface.pixel(9, 9), surface.pixel(10, 9), surface.pixel(17, 9), surface.pixel(10, 16)],
+            [Some(gold), Some(ember), Some(ember), Some(ember)],
+            "an outline that begins on the row and at the column where the one before it ended is drawn whole"
+        );
     }
 
     #[test]

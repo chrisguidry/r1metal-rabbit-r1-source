@@ -1,15 +1,15 @@
 // An attachment's transfer, step by step as Signal Desktop takes them (`uploadAttachment`, `tusUpload`, `putEncryptedAttachment`, `getAttachment`).
 
-use super::seal::{DIGEST, IV, KEYS, Sealed, decrypt, encrypt, sealed_size};
+use super::seal::{Ciphertext, DIGEST, IV, KEYS, decrypt, encrypt, sealed_size};
 use crate::base::code::base64;
 use crate::base::json;
 use crate::codec::http::{
     CLIENT_ERRORS, FORBIDDEN, GET, HEAD, Head, NOT_FOUND, PATCH, POST, PUT, REQUEST_TIMEOUT, SUCCESSFUL,
     TOO_MANY_REQUESTS, UNAUTHORIZED,
 };
-use crate::signal::Crypto;
 use crate::signal::address::{Peer, ServiceId};
-use crate::signal::service::{self, Request};
+use crate::signal::hosts::{self, Request};
+use crate::signal::{Crypto, to_tagged_line};
 use crate::storage::paths::split_file;
 use alloc::borrow::Cow;
 use alloc::format;
@@ -99,9 +99,9 @@ impl Job {
     }
 }
 
-/// An attachment that went up: to the CDN of that number under that key, encrypted to that digest from a plaintext of that size, which the R1 keeps in that file.
+/// Where an attachment that went up lies: at the CDN of that number under that key, encrypted to that digest from a plaintext of that size, which the R1 keeps in that file.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Uploaded {
+pub struct Placement {
     pub(in crate::signal) cdn: u32,
     pub(in crate::signal) key: String,
     pub(in crate::signal) digest: [u8; DIGEST],
@@ -109,16 +109,16 @@ pub struct Uploaded {
     pub(in crate::signal) file: String,
 }
 
-impl core::fmt::Debug for Uploaded {
+impl core::fmt::Debug for Placement {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Uploaded").field("cdn", &self.cdn).field("size", &self.size).finish_non_exhaustive()
+        f.debug_struct("Placement").field("cdn", &self.cdn).field("size", &self.size).finish_non_exhaustive()
     }
 }
 
 /// How a transfer ended: it went up, or was fetched, checked and kept; it was refused, which ends its message's sending or has its fetching wait for the next stay; its CDN holds it no more, which ends its fetching for good; or the network or the storage broke on the way, and it is tried again later.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Finish {
-    Uploaded(Uploaded),
+    Uploaded(Placement),
     Fetched,
     Refused,
     Gone,
@@ -138,7 +138,7 @@ pub fn to_finished_line(job: &Job, finish: &Finish) -> String {
         Finish::Gone => "was at its CDN no more",
         Finish::Broke => "broke",
     };
-    format!("signal: {what} {how}")
+    to_tagged_line(&format!("{what} {how}"))
 }
 
 /// What a transfer has the shell do next: read a file, by its directory and name; ask a request; keep bytes in a file; or nothing more.
@@ -150,7 +150,7 @@ pub enum Step<'a> {
 }
 
 /// What came of a step: what a file held, none where it could not be read; an answer's head and body; that none came; whether bytes are kept.
-pub enum Took {
+pub enum Outcome {
     Read(Option<Vec<u8>>),
     Answered(Head, Vec<u8>),
     Broke,
@@ -168,10 +168,8 @@ struct Form {
 
 fn form(document: &str) -> Option<Form> {
     let text = |name| json::text_at(document, &[name]).map(json::unescape);
-    let headers = json::members(document, &["headers"]).filter_map(|(name, value)| {
-        let value = value.strip_prefix('"')?.strip_suffix('"')?;
-        Some((json::unescape(name), json::unescape(value)))
-    });
+    let headers = json::members(document, &["headers"])
+        .filter_map(|(name, value)| Some((json::unescape(name), json::unescape(json::text_at(value, &[])?))));
     Some(Form {
         cdn: json::number_at(document, &["cdn"])?,
         key: text("key")?,
@@ -199,7 +197,7 @@ enum Stage {
 pub struct Transfer {
     job: Job,
     stage: Stage,
-    sealed: Sealed,
+    sealed: Ciphertext,
     plain: Vec<u8>,
     size: u32,
     form: Option<Form>,
@@ -212,8 +210,7 @@ impl Transfer {
             Job::Up(_) => Stage::Read,
             Job::Down(_) => Stage::Fetch,
         };
-        let sealed = Sealed { blob: Vec::new(), digest: [0; DIGEST] };
-        Transfer { job, stage, sealed, plain: Vec::new(), size: 0, form: None, tries: 0 }
+        Transfer { job, stage, sealed: Ciphertext::default(), plain: Vec::new(), size: 0, form: None, tries: 0 }
     }
 
     /// What the shell does next.
@@ -239,7 +236,7 @@ impl Transfer {
                 Step::Read(directory, name)
             }
             (Job::Up(upload), Stage::Form) => {
-                let url = service::url(&format!("{FORM}?uploadLength={length}"));
+                let url = hosts::url(&format!("{FORM}?uploadLength={length}"));
                 ask(GET, url, alloc::vec![(String::from("Authorization"), upload.authorization.clone())], &[])
             }
             (Job::Up(_), Stage::Create) => {
@@ -294,14 +291,14 @@ impl Transfer {
     // A CDN tells by a 404 that it holds an attachment no more, and the first CDN by a 403 too (Signal Desktop's `downloadAttachment`).
     fn is_gone(&self, status: u16) -> bool {
         let Job::Down(download) = &self.job else { return false };
-        status == NOT_FOUND || (status == FORBIDDEN && download.cdn == service::CDNS[0].0)
+        status == NOT_FOUND || (status == FORBIDDEN && download.cdn == hosts::CDNS[0].0)
     }
 
     // Every byte is at the CDN: the plaintext is kept in its message's own file where that is another than the one it went up from, else the upload is over.
     fn whole(&mut self) {
         let Job::Up(upload) = &self.job else { return };
         let Some(form) = &self.form else { return };
-        let uploaded = Uploaded {
+        let uploaded = Placement {
             cdn: form.cdn,
             key: form.key.clone(),
             digest: self.sealed.digest,
@@ -316,12 +313,12 @@ impl Transfer {
     }
 
     /// Takes what came of the step the shell took.
-    pub fn take(&mut self, crypto: &impl Crypto, took: Took) {
+    pub fn take(&mut self, crypto: &impl Crypto, took: Outcome) {
         match took {
-            Took::Read(held) => self.take_file(crypto, held),
-            Took::Answered(head, body) => self.take_answer(crypto, &head, &body),
-            Took::Broke => self.take_break(),
-            Took::Kept(is_kept) => self.take_kept(is_kept),
+            Outcome::Read(held) => self.take_file(crypto, held),
+            Outcome::Answered(head, body) => self.take_answer(crypto, &head, &body),
+            Outcome::Broke => self.take_break(),
+            Outcome::Kept(is_kept) => self.take_kept(is_kept),
         }
     }
 
@@ -423,7 +420,7 @@ impl Transfer {
         let Stage::Keep(finish) = &self.stage else { return };
         self.stage = match (finish.clone(), &self.job) {
             (Finish::Uploaded(uploaded), Job::Up(upload)) if is_kept => {
-                Stage::End(Finish::Uploaded(Uploaded { file: upload.kept.clone(), ..uploaded }))
+                Stage::End(Finish::Uploaded(Placement { file: upload.kept.clone(), ..uploaded }))
             }
             (finish, _) if is_kept || matches!(finish, Finish::Uploaded(_)) => Stage::End(finish),
             _ => Stage::End(Finish::Broke),
@@ -434,11 +431,11 @@ impl Transfer {
 
 #[cfg(test)]
 pub(crate) mod samples {
-    use super::Uploaded;
+    use super::Placement;
 
     // An attachment that went up to the third CDN, its plaintext kept in `file`.
-    pub(crate) fn uploaded(file: &str) -> Uploaded {
-        Uploaded { cdn: 3, key: "k".into(), digest: [5; 32], size: 15, file: file.into() }
+    pub(crate) fn uploaded(file: &str) -> Placement {
+        Placement { cdn: 3, key: "k".into(), digest: [5; 32], size: 15, file: file.into() }
     }
 }
 
@@ -667,10 +664,10 @@ mod tests {
                 (request.method, request.url.as_str(), request.headers.len(), request.most),
                 ("GET", "https://cdn3.signal.org/attachments/k", 0, sealed_size(15))
             );
-            transfer.take(&crypto, Took::Answered(head(status, ""), body.to_vec()));
+            transfer.take(&crypto, Outcome::Answered(head(status, ""), body.to_vec()));
             if let Step::Keep(directory, name, bytes) = transfer.next() {
                 assert_eq!((format!("{directory}/{name}"), bytes), (download.file.clone(), &plain[..]));
-                transfer.take(&crypto, Took::Kept(keep));
+                transfer.take(&crypto, Outcome::Kept(keep));
             }
             match transfer.next() {
                 Step::Finished(finish) => finish,
@@ -692,7 +689,7 @@ mod tests {
     #[test]
     fn end_lines_tell_no_secret() {
         let up = Job::Up(upload());
-        let uploaded = Uploaded { cdn: 3, key: "ab/c".into(), digest: [5; 32], size: 15, file: "x".into() };
+        let uploaded = Placement { cdn: 3, key: "ab/c".into(), digest: [5; 32], size: 15, file: "x".into() };
         assert_eq!(to_finished_line(&up, &Finish::Uploaded(uploaded)), "signal: an upload went up");
         assert_eq!(to_finished_line(&up, &Finish::Broke), "signal: an upload broke");
         let down = Job::Down(Download {

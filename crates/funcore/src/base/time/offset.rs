@@ -81,13 +81,21 @@ mod tests {
             [step(100, 1), step(100, -1), step(-5000, 1), step(5000, -1), step(100, 0)],
             [120, 60, -660, 840, 100]
         );
-        assert_eq!(
-            [0, 120, -210, 345, -660, 840, 5].map(to_text),
-            ["UTC+00:00", "UTC+02:00", "UTC-03:30", "UTC+05:45", "UTC-11:00", "UTC+14:00", "UTC+00:05"]
-        );
+    }
+
+    #[test]
+    fn offset_bounds() {
         assert_eq!(
             [-661, -660, 0, 5, 840, 841, i64::MAX].map(checked),
             [None, Some(-660), Some(0), Some(5), Some(840), None, None]
+        );
+    }
+
+    #[test]
+    fn offset_text() {
+        assert_eq!(
+            [0, 120, -210, 345, -660, 840, 5].map(to_text),
+            ["UTC+00:00", "UTC+02:00", "UTC-03:30", "UTC+05:45", "UTC-11:00", "UTC+14:00", "UTC+00:05"]
         );
         assert!(OFFSETS.iter().all(|offset| parse_text(&to_text(*offset)) == Some(*offset)), "as it is written");
         assert_eq!(

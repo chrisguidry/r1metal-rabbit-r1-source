@@ -140,7 +140,8 @@ impl Host {
     }
 
     fn is_offered(&self) -> bool {
-        self.board.lock().is_offered(usb::is_configured())
+        let is_configured = usb::is_configured();
+        self.board.lock().is_offered(is_configured)
     }
 
     fn wait_change(&self) -> bool {

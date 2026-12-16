@@ -1,13 +1,12 @@
 use super::bar::BarWords;
-use super::input::Touch;
 use super::typing::KeyboardId;
 use super::{View, WindowContent};
 use crate::domain::device::Part;
 use crate::domain::scene::{CHECKING, OPEN, PASSPHRASE, SafeStep};
 use crate::hw::power::Power;
 use crate::input::Event;
-use crate::storage::progress::Progress;
 use crate::storage::safe::{ATTEMPTS, MAX_LENGTH, MIN_LENGTH, Passphrase, Refusal, Request};
+use crate::storage::state::Progress;
 use crate::ui::Ui;
 use crate::ui::keys::Keyboard;
 use crate::ui::robot::Reaction;
@@ -54,7 +53,7 @@ pub(crate) struct Safe {
     number: u32,
     failure: Option<&'static str>,
     wrong_count: u32,
-    pub(super) is_shut: bool,
+    pub(in crate::ui) is_shut: bool,
     is_changing: bool,
     current: Option<Passphrase>,
     is_shown: bool,
@@ -312,8 +311,7 @@ impl Ui {
         let (is_typing, size) = (self.safe.is_typing(), (self.ruler.width, self.ruler.height));
         match event {
             Event::TouchAt { x, y } => {
-                let touch = self.touch.get_or_insert(Touch::down((x, y), now_ns, size));
-                touch.at = (x, y);
+                let touch = self.track_touch((x, y), now_ns);
                 let (start_y, is_swiped) = (touch.start.1, !touch.is_spent && touch.is_swiped(size));
                 if let Some(id) = self.on_keys(start_y).filter(|_| is_typing) {
                     self.keyboard_mut(id).touch(x, y, now_ns);
@@ -323,9 +321,7 @@ impl Ui {
             }
             Event::TouchUp => match self.touch.take() {
                 Some(touch) if let Some(id) = self.on_keys(touch.start.1).filter(|_| is_typing) => {
-                    if self.keyboard_mut(id).lift() {
-                        self.end_typing(id, now_ns);
-                    }
+                    self.lift_keys(id, now_ns);
                 }
                 Some(touch) if !touch.is_spent && self.is_on_eye((touch.start, touch.at)) => {
                     self.safe.is_shown = !self.safe.is_shown;
@@ -333,7 +329,7 @@ impl Ui {
                 _ => {}
             },
             Event::Wheel(detents) if is_typing => self.safe.keys.wheel(detents),
-            Event::PttUp if is_typing && self.safe.keys.ask_done() => self.enter_passphrase(),
+            Event::PttUp if is_typing => self.finish_keys(KeyboardId::Passphrase, now_ns),
             _ => {}
         }
     }

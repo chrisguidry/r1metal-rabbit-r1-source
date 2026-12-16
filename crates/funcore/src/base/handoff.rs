@@ -129,7 +129,6 @@ impl<T> Default for Orders<T> {
 }
 
 impl<T> Orders<T> {
-    /// Queues an order.
     pub fn add(&mut self, order: T) {
         self.queue.push_back(order);
     }
@@ -146,6 +145,45 @@ impl<T> Orders<T> {
     /// The thread's next step, none while it waits.
     pub fn next_step(&mut self) -> Option<Step<T>> {
         self.queue.pop_front().map(Step::Serve).or(self.is_closed.then_some(Step::End))
+    }
+}
+
+// Asks numbered as they come and done in their order.
+#[derive(Default)]
+pub(crate) struct Asks {
+    last: u64,
+    done: u64,
+}
+
+impl Asks {
+    // Begins an ask: its number.
+    pub(crate) const fn ask(&mut self) -> u64 {
+        self.last += 1;
+        self.last
+    }
+
+    // The number of the last ask.
+    pub(crate) const fn last(&self) -> u64 {
+        self.last
+    }
+
+    // The number of the last ask, while it is not done.
+    pub(crate) const fn due(&self) -> Option<u64> {
+        if self.is_done(self.last) { None } else { Some(self.last) }
+    }
+
+    // Has every ask up to that number done.
+    pub(crate) const fn end(&mut self, number: u64) {
+        self.done = number;
+    }
+
+    // Has the next ask done, of a thread that does them one by one.
+    pub(crate) const fn end_next(&mut self) {
+        self.done += 1;
+    }
+
+    pub(crate) const fn is_done(&self, number: u64) -> bool {
+        self.done >= number
     }
 }
 
@@ -168,7 +206,6 @@ impl<R, A> Fetch<R, A> {
         self.answer.replace(answer)
     }
 
-    /// Takes the newest answer.
     pub const fn take_answer(&mut self) -> Option<A> {
         self.answer.take()
     }
@@ -195,6 +232,57 @@ impl Ticket {
 
     pub(crate) fn answer(&mut self, number: u32) {
         self.0 = self.0.filter(|out| *out != number);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Holding {
+    #[default]
+    Free,
+    Asked,
+    Held,
+}
+
+// A hold its owner asks for on a thread beside its own, which answers by the asking's number, so that the answer of an asking let go of is nobody's.
+#[derive(Default)]
+pub(crate) struct Hold {
+    state: Holding,
+    // The askings so far: the last one's number.
+    askings: u32,
+}
+
+impl Hold {
+    // Begins an asking in place of any before it: its number.
+    pub(crate) fn ask(&mut self) -> u32 {
+        (self.state, self.askings) = (Holding::Asked, self.askings.wrapping_add(1));
+        self.askings
+    }
+
+    // True while the asking of that number is the one whose answer is waited for.
+    pub(crate) fn is_asking(&self, number: u32) -> bool {
+        self.state == Holding::Asked && number == self.askings
+    }
+
+    // Takes whether the asking of that number came to a hold; false for an asking let go of, whose hold is nobody's.
+    pub(crate) fn take(&mut self, number: u32, is_held: bool) -> bool {
+        let is_asking = self.is_asking(number);
+        if is_asking {
+            self.state = if is_held { Holding::Held } else { Holding::Free };
+        }
+        is_asking
+    }
+
+    pub(crate) fn is_free(&self) -> bool {
+        self.state == Holding::Free
+    }
+
+    pub(crate) fn is_held(&self) -> bool {
+        self.state == Holding::Held
+    }
+
+    // Lets go of the hold, and of an asking not yet answered; true where there was either.
+    pub(crate) fn release(&mut self) -> bool {
+        core::mem::take(&mut self.state) != Holding::Free
     }
 }
 
@@ -239,8 +327,8 @@ impl<T: Copy + PartialEq> Request<T> {
         self.target.is_none() && target.is_some()
     }
 
-    /// `set` for a thread that takes each request at once: busy from the request, so the part stays on until the take.
-    pub fn claim(&mut self, target: Option<T>) -> bool {
+    // `set` for a thread that takes each request at once: busy from the request, so the part stays on until the take.
+    pub(crate) fn claim(&mut self, target: Option<T>) -> bool {
         let is_new = self.set(target);
         self.is_busy |= is_new && target.is_some();
         is_new
@@ -251,15 +339,14 @@ impl<T: Copy + PartialEq> Request<T> {
         self.target
     }
 
-    /// The target, unless the thread began it last; without one the thread is no longer busy.
-    pub fn next_new(&mut self) -> Option<T> {
+    // The target, unless the thread began it last; without one the thread is no longer busy.
+    pub(crate) fn next_new(&mut self) -> Option<T> {
         let next = self.target.filter(|request| self.current != Some(*request));
         self.is_busy &= next.is_some();
         next
     }
 
-    /// Notes that the thread begins `request`.
-    pub fn begin(&mut self, request: T) {
+    pub(crate) fn begin(&mut self, request: T) {
         self.current = Some(request);
         self.is_busy = true;
     }
@@ -369,6 +456,18 @@ mod tests {
     }
 
     #[test]
+    fn asks_done_in_order() {
+        let mut asks = Asks::default();
+        assert_eq!((asks.due(), asks.last(), asks.is_done(0)), (None, 0, true), "none asked for, none due");
+        assert_eq!((asks.ask(), asks.due(), asks.is_done(1)), (1, Some(1), false));
+        assert_eq!((asks.ask(), asks.due(), asks.last()), (2, Some(2), 2), "the last asked is the one due");
+        asks.end(1);
+        assert_eq!((asks.is_done(1), asks.is_done(2), asks.due()), (true, false, Some(2)), "done up to a number");
+        asks.end_next();
+        assert_eq!((asks.is_done(2), asks.due()), (true, None), "or one by one");
+    }
+
+    #[test]
     fn fetch_queues_new_requests() {
         let mut fetch = Fetch::<u8, &str>::default();
         assert!(fetch.want(Some(1)) && !fetch.want(Some(1)), "a request is queued once");
@@ -390,6 +489,21 @@ mod tests {
         ticket.answer(3);
         assert!(ticket.want(Some(3)));
         assert!(ticket.want(None));
+    }
+
+    #[test]
+    fn hold_by_last_asking() {
+        let mut hold = Hold::default();
+        assert!(hold.is_free() && !hold.release(), "nothing asked: nothing to let go of");
+        assert_eq!(hold.ask(), 1);
+        assert!(hold.is_asking(1) && !hold.is_free() && !hold.is_held());
+        assert!(hold.take(1, true) && hold.is_held() && !hold.is_asking(1), "its answer makes the hold, once");
+        assert!(hold.release() && hold.is_free());
+        assert_eq!((hold.ask(), hold.ask()), (2, 3), "an asking anew takes the place of the one before");
+        assert!(!hold.take(2, true) && !hold.is_held(), "the answer of an asking let go of is nobody's");
+        assert!(hold.take(3, false) && hold.is_free(), "an asking refused leaves no hold");
+        assert_eq!(hold.ask(), 4);
+        assert!(hold.release() && !hold.take(4, true), "nor is the answer of one released");
     }
 
     #[test]

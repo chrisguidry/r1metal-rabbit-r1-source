@@ -92,7 +92,7 @@ fn entry_label(kind: EntryKind) -> Option<&'static str> {
         EntryKind::User(InputKind::Voice) => Some("the user said"),
         EntryKind::User(InputKind::Text) => Some("the user typed"),
         EntryKind::Robot => Some("you said"),
-        EntryKind::Shown | EntryKind::Searches | EntryKind::Sources => None,
+        EntryKind::Shown | EntryKind::Searches | EntryKind::Sources | EntryKind::Picture(_) => None,
     }
 }
 

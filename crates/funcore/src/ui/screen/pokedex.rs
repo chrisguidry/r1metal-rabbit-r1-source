@@ -1,27 +1,25 @@
-use super::bar::BarWords;
-use super::typing::KeyboardId;
-use super::voice::{PageId, ScreenPage};
-use super::{Screen, View};
+use super::Screen;
+use super::voice::{PageId, PageWords, ScreenPage};
+use crate::base::language::Language;
 use crate::base::math::round;
 use crate::base::text::to_capitalized;
 use crate::domain::chat::tools::Destination;
-use crate::domain::pokedex::Language;
 use crate::domain::pokedex::entry::Entry;
 use crate::domain::pokedex::state::Article;
-use crate::domain::scene::{KEYS, POKEDEX};
+use crate::domain::scene::POKEDEX;
 use crate::domain::uses::Use;
 use crate::domain::voice::{Bid, Phase};
 use crate::gfx::measures::PHI;
 use crate::ui::Ui;
 use crate::ui::keys::take_typed;
-use crate::ui::words::{HOLD_TO_TALK, VOICE};
+
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::{Display, Write};
 
-const TYPE_A_NAME: &str = "TYPE A NAME";
-const SAY_OR_TYPE: &str = "SAY OR TYPE A NAME";
+pub(super) const WORDS: PageWords =
+    PageWords { name: POKEDEX, line: "SAY OR TYPE A NAME", typing: "TYPE A NAME", start: None };
 const TENTHS: u32 = 10;
 
 // The words of an entry's text, and the sign of its decimals, in the language it is written in.
@@ -155,11 +153,7 @@ fn to_page(article: Article) -> ScreenPage {
 impl Ui {
     /// True while the Pokédex shows and the device is awake.
     pub fn is_pokedex_wanted(&self) -> bool {
-        self.is_awake() && self.does_pokedex_show()
-    }
-
-    pub(crate) fn does_pokedex_show(&self) -> bool {
-        self.screen == Some(Screen::Pokedex)
+        self.is_awake() && self.does_paged_show(PageId::Pokedex)
     }
 
     /// The bids the Pokédex's screen made since this was last taken.
@@ -186,7 +180,7 @@ impl Ui {
             self.show_page(PageId::Pokedex, to_page(article), now_ns);
         }
         let is_line = has_article && self.redeal_lines(&[Use::Open(Destination::Pokedex)]);
-        (has_new_phase || has_article) && self.does_pokedex_show() || is_line
+        (has_new_phase || has_article) && self.does_paged_show(PageId::Pokedex) || is_line
     }
 
     pub(super) fn press_pokedex(&mut self, now_ns: u64) {
@@ -194,13 +188,11 @@ impl Ui {
             self.hold_start = Some(now_ns);
             return;
         }
-        self.pokedex.voice.is_talking = true;
-        self.pokedex.bids.push(Bid::Listen);
+        self.pokedex.voice.listen(&mut self.pokedex.bids);
     }
 
     pub(super) fn release_pokedex(&mut self, now_ns: u64) {
-        if core::mem::take(&mut self.pokedex.voice.is_talking) {
-            self.pokedex.bids.push(Bid::Send);
+        if self.pokedex.voice.send(&mut self.pokedex.bids) {
             return;
         }
         if self.pokedex.is_typing && self.hold_start.take().is_some() && self.pokedex.keys.ask_done() {
@@ -213,36 +205,6 @@ impl Ui {
             self.pokedex.bids.push(Bid::Text(text));
             self.toggle_paged_keys(PageId::Pokedex, now_ns);
         }
-    }
-
-    pub(in crate::ui) fn leave_pokedex(&mut self) {
-        if self.does_pokedex_show() {
-            self.pokedex.keys.release();
-            self.let_go_pokedex();
-        }
-    }
-
-    pub(crate) fn let_go_pokedex(&mut self) {
-        self.pokedex.voice.is_talking = false;
-    }
-
-    pub(super) fn pokedex_word(&self) -> &str {
-        self.pokedex.page.as_ref().map_or(SAY_OR_TYPE, |page| page.title.as_str())
-    }
-
-    pub(super) fn view_pokedex<'a>(&'a self, word: &'a mut String, now_ns: u64) -> View<'a> {
-        if !self.pokedex.voice.write_word(now_ns, word) && self.pokedex.page.is_none() {
-            word.push_str(if self.pokedex.is_typing { TYPE_A_NAME } else { HOLD_TO_TALK });
-        }
-        let status: &'a str = word;
-        let words = BarWords {
-            status: Some(status).filter(|status| !status.is_empty()),
-            subject: self.pokedex.page.as_ref().map(|page| page.title.as_str()),
-            state: Some(if self.pokedex.is_typing { KEYS } else { VOICE }),
-            ..BarWords::default()
-        };
-        let keys = Some((KeyboardId::Pokedex, self.pokedex.band.at));
-        View::Text { name: POKEDEX, words, room: self.pokedex.room.plate.as_room(), keys }
     }
 }
 

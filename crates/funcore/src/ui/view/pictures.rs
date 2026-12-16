@@ -95,7 +95,7 @@ impl Ui {
             let mut time = self.run_time.borrow_mut();
             time.clear();
             write_duration(&mut time, seconds_since(start_ns, now_ns));
-            draw_run_time(pen, &kit, &self.disc, &time, (area, quarters));
+            draw_run_time(pen, &kit, self.disc(), &time, (area, quarters));
         }
         if let Some((note, _)) = &self.note {
             draw_note(pen, &kit, note, (Rect::new(area.x, room.y, area.w, room.h), quarters), self.slide.at);

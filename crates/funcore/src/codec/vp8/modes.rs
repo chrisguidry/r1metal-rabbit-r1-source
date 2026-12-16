@@ -1,14 +1,16 @@
-use super::cost::{bool_cost, tree_cost};
+use super::cost;
 use super::frame::{MACROBLOCK, SUBBLOCKS, SUBBLOCKS_ACROSS};
 use super::header::{Header, State};
 use super::tables::{
-    ABOVE4X4, B_DC_PRED, B_HE_PRED, B_PRED, B_TM_PRED, B_VE_PRED, BMODE_PROB, BMODE_TREE, H_PRED, KF_BMODE_PROB,
-    KF_UV_MODE_PROB, KF_YMODE_PROB, KF_YMODE_TREE, LEFT4X4, MB_SEGMENT_TREE, MODE_CONTEXTS, MV_16, MV_LEFT_RIGHT,
-    MV_PARTITION_COUNTS, MV_PARTITIONS, MV_QUARTERS, MV_REF_TREE, MV_TOP_BOTTOM, MVP_BITS, MVP_COUNT, MVP_IS_SHORT,
-    MVP_SHORT, MVP_SIGN, MVPARTITION_PROBS, MVPARTITION_TREE, NEARESTMV, NEARMV, NEW4X4, NEWMV, SMALL_MVTREE, SPLITMV,
-    SUB_MV_REF_PROB, SUB_MV_REF_TREE, TM_PRED, UV_MODE_TREE, V_PRED, YMODE_TREE, ZERO4X4, ZEROMV,
+    ABOVE4X4, B_DC_PRED, B_HE_PRED, B_PRED, B_TM_PRED, B_VE_PRED, BMODE_PATHS, BMODE_PROB, BMODE_TREE, H_PRED,
+    KF_BMODE_PROB, KF_UV_MODE_PROB, KF_YMODE_PATHS, KF_YMODE_PROB, KF_YMODE_TREE, LEFT4X4, MB_SEGMENT_PATHS,
+    MB_SEGMENT_TREE, MODE_CONTEXTS, MV_16, MV_LEFT_RIGHT, MV_PARTITION_COUNTS, MV_PARTITIONS, MV_QUARTERS,
+    MV_REF_PATHS, MV_REF_TREE, MV_TOP_BOTTOM, MVP_BITS, MVP_COUNT, MVP_IS_SHORT, MVP_SHORT, MVP_SIGN,
+    MVPARTITION_PATHS, MVPARTITION_PROBS, MVPARTITION_TREE, NEARESTMV, NEARMV, NEW4X4, NEWMV, SMALL_MV_PATHS,
+    SMALL_MVTREE, SPLITMV, SUB_MV_REF_PATHS, SUB_MV_REF_PROB, SUB_MV_REF_TREE, TM_PRED, UV_MODE_PATHS, UV_MODE_TREE,
+    V_PRED, YMODE_PATHS, YMODE_TREE, ZERO4X4, ZEROMV,
 };
-use crate::codec::boolean::{BoolDecoder, BoolEncoder, path};
+use crate::codec::boolean::{BoolDecoder, BoolEncoder};
 use alloc::vec::Vec;
 
 // The frame a macroblock is predicted from (RFC 6386, 16.2).
@@ -17,7 +19,7 @@ pub(super) const LAST_FRAME: u8 = 1;
 pub(super) const GOLDEN_FRAME: u8 = 2;
 const ALTREF_FRAME: u8 = 3;
 // A vector counts quarters of a pixel (RFC 6386, 5); a macroblock is the margin it is clamped to past each edge (16.3).
-const QUARTERS: i32 = 4;
+pub(super) const QUARTERS: i32 = 4;
 const MACROBLOCK_QUARTERS: i32 = MACROBLOCK as i32 * QUARTERS;
 // The weights of the macroblock above and the one to the left, and of the one above and to the left (RFC 6386, 16.3).
 const NEAR_WEIGHT: u8 = 2;
@@ -81,6 +83,11 @@ impl Macroblock {
         self.mvs[SUBBLOCKS - 1]
     }
 
+    // Whether the luma's DCs are coded in a block of their own, Y2, as a macroblock predicted whole has them (RFC 6386, 13).
+    pub(super) const fn has_y2(&self) -> bool {
+        !matches!(self.y_mode, B_PRED | SPLITMV)
+    }
+
     // What the row below reads of the record, as `from_handed` takes it.
     pub(super) fn to_handed(self) -> [u8; HANDED_BYTES] {
         let mut bytes = [0; HANDED_BYTES];
@@ -104,15 +111,15 @@ impl Macroblock {
 
 // The bounds a vector is clamped to: one macroblock past each edge of the frame, in quarters of a pixel.
 #[derive(Clone, Copy)]
-struct Bounds {
-    left: i32,
-    right: i32,
-    top: i32,
-    bottom: i32,
+pub(super) struct Bounds {
+    pub(super) left: i32,
+    pub(super) right: i32,
+    pub(super) top: i32,
+    pub(super) bottom: i32,
 }
 
 impl Bounds {
-    fn new((row, column): (usize, usize), (rows, columns): (usize, usize)) -> Bounds {
+    pub(super) fn new((row, column): (usize, usize), (rows, columns): (usize, usize)) -> Bounds {
         let quarters = |count: usize| count as i32 * MACROBLOCK_QUARTERS;
         Bounds {
             left: -quarters(column + 1),
@@ -173,11 +180,8 @@ impl Grid {
         let (stride, here) = (self.columns + 1, self.index(row, column));
         let bounds = Bounds::new((row, column), (self.rows, self.columns));
         let (before, rest) = self.records.split_at_mut(here);
-        let (Some(this), Some(left), Some(above), Some(above_left)) =
-            (rest.first_mut(), before.get(here - 1), before.get(here - stride), before.get(here - stride - 1))
-        else {
-            return;
-        };
+        let (left, above, above_left) = (&before[here - 1], &before[here - stride], &before[here - stride - 1]);
+        let this = &mut rest[0];
         let segmentation = &state.segmentation;
         if segmentation.update_map {
             this.segment = decoder.tree(&MB_SEGMENT_TREE, &segmentation.tree_probs);
@@ -248,7 +252,7 @@ impl Grid {
         let (this, neighbours) = (&self.records[here], self.neighbours(here));
         let segmentation = &state.segmentation;
         if segmentation.update_map {
-            encoder.tree(&MB_SEGMENT_TREE, &segmentation.tree_probs, this.segment);
+            encoder.tree(MB_SEGMENT_PATHS.to(this.segment), &segmentation.tree_probs);
         }
         if let Some(probability) = header.skip_prob {
             encoder.write(probability, this.skip);
@@ -263,13 +267,13 @@ impl Grid {
             write_inter_modes(encoder, header, &state.probabilities.mv, this, &neighbours, bounds);
             return;
         }
-        encoder.tree(&YMODE_TREE, &state.probabilities.y_mode, this.y_mode);
+        encoder.tree(YMODE_PATHS.to(this.y_mode), &state.probabilities.y_mode);
         if this.y_mode == B_PRED {
             for mode in this.modes {
-                encoder.tree(&BMODE_TREE, &BMODE_PROB, mode);
+                encoder.tree(BMODE_PATHS.to(mode), &BMODE_PROB);
             }
         }
-        encoder.tree(&UV_MODE_TREE, &state.probabilities.uv_mode, this.uv_mode);
+        encoder.tree(UV_MODE_PATHS.to(this.uv_mode), &state.probabilities.uv_mode);
     }
 }
 
@@ -516,8 +520,8 @@ fn component_bools(value: i16, mut bool: impl FnMut(usize, bool)) {
             bool(MVP_BITS + IMPLIED_BIT, magnitude >> IMPLIED_BIT & 1 == 1);
         }
     } else {
-        let (steps, depth) = path(&SMALL_MVTREE, magnitude as u8);
-        for &(node, bit) in &steps[..depth] {
+        let (steps, depth) = SMALL_MV_PATHS.to(magnitude as u8);
+        for &(node, bit) in &steps[..*depth] {
             bool(MVP_SHORT + node / 2, bit);
         }
     }
@@ -542,12 +546,12 @@ pub(super) type MvCosts = [Vec<u32>; 2];
 pub(super) fn mv_costs(probabilities: &[[u8; MVP_COUNT]; 2]) -> MvCosts {
     core::array::from_fn(|component| {
         let values = -(MOST_MAGNITUDE as i16)..=MOST_MAGNITUDE as i16;
-        let cost = |value: i16| {
+        let of_value = |value: i16| {
             let mut sum = 0;
-            component_bools(value, |index, bit| sum += bool_cost(probabilities[component][index], bit));
+            component_bools(value, |index, bit| sum += cost::of_bool(probabilities[component][index], bit));
             sum
         };
-        values.map(cost).collect()
+        values.map(of_value).collect()
     })
 }
 
@@ -628,15 +632,15 @@ fn write_inter_modes(
         encoder.write(header.prob_golden, this.reference == ALTREF_FRAME);
     }
     let context = Context::new(neighbours, bounds, this.reference, header);
-    encoder.tree(&MV_REF_TREE, &context.probabilities, this.y_mode);
+    encoder.tree(MV_REF_PATHS.to(this.y_mode), &context.probabilities);
     match this.y_mode {
         NEWMV => write_mv(encoder, probabilities, this.mv().minus(context.best)),
         SPLITMV => {
             let (partitioning, labels) = split(this, neighbours);
-            encoder.tree(&MVPARTITION_TREE, &MVPARTITION_PROBS, partitioning);
+            encoder.tree(MVPARTITION_PATHS.to(partitioning), &MVPARTITION_PROBS);
             for (first, label) in firsts(partitioning).zip(labels) {
                 let (left, above) = sub_neighbours(this, neighbours, first);
-                encoder.tree(&SUB_MV_REF_TREE, &SUB_MV_REF_PROB[sub_mv_context(left, above)], label);
+                encoder.tree(SUB_MV_REF_PATHS.to(label), &SUB_MV_REF_PROB[sub_mv_context(left, above)]);
                 if label == NEW4X4 {
                     write_mv(encoder, probabilities, this.mvs[first].minus(context.best));
                 }
@@ -655,27 +659,27 @@ pub(super) fn split_cost(
 ) -> u32 {
     let neighbours = Neighbours { above, left, above_left: above };
     let (partitioning, labels) = split(this, &neighbours);
-    let mut cost = tree_cost(&MVPARTITION_TREE, &MVPARTITION_PROBS, partitioning);
+    let mut sum = cost::of_path(MVPARTITION_PATHS.to(partitioning), &MVPARTITION_PROBS);
     for (first, label) in firsts(partitioning).zip(labels) {
         let (left, above) = sub_neighbours(this, &neighbours, first);
-        cost += tree_cost(&SUB_MV_REF_TREE, &SUB_MV_REF_PROB[sub_mv_context(left, above)], label);
+        sum += cost::of_path(SUB_MV_REF_PATHS.to(label), &SUB_MV_REF_PROB[sub_mv_context(left, above)]);
         if label == NEW4X4 {
-            cost += mv_cost(costs, this.mvs[first].minus(best));
+            sum += mv_cost(costs, this.mvs[first].minus(best));
         }
     }
-    cost
+    sum
 }
 
 // A key frame's modes, as read_key_modes reads them.
 fn write_key_modes(encoder: &mut BoolEncoder, this: &Macroblock, left: &Macroblock, above: &Macroblock) {
-    encoder.tree(&KF_YMODE_TREE, &KF_YMODE_PROB, this.y_mode);
+    encoder.tree(KF_YMODE_PATHS.to(this.y_mode), &KF_YMODE_PROB);
     if this.y_mode == B_PRED {
         for subblock in 0..SUBBLOCKS {
             let [above_mode, left_mode] = key_contexts(this, left, above, subblock);
-            encoder.tree(&BMODE_TREE, &KF_BMODE_PROB[above_mode][left_mode], this.modes[subblock]);
+            encoder.tree(BMODE_PATHS.to(this.modes[subblock]), &KF_BMODE_PROB[above_mode][left_mode]);
         }
     }
-    encoder.tree(&UV_MODE_TREE, &KF_UV_MODE_PROB, this.uv_mode);
+    encoder.tree(UV_MODE_PATHS.to(this.uv_mode), &KF_UV_MODE_PROB);
 }
 
 // The modes above a key frame's subblock and to its left, which its mode is coded in the context of (RFC 6386, 11.3).
@@ -695,7 +699,7 @@ pub(super) fn key_contexts(this: &Macroblock, left: &Macroblock, above: &Macrobl
 
 #[cfg(test)]
 mod tests {
-    use super::super::tables::{B_HU_PRED, DC_PRED, DEFAULT_MV_CONTEXT, NUM_INTRA_BMODES, YMODE_PROB};
+    use super::super::tables::{B_HU_PRED, DEFAULT_MV_CONTEXT, NUM_INTRA_BMODES};
     use super::*;
 
     fn inter(reference: u8, mv: Mv, y_mode: u8) -> Macroblock {
@@ -881,44 +885,21 @@ mod tests {
 
     #[test]
     fn tree_paths() {
-        let tree = &BMODE_TREE;
-        let (steps, depth) = path(tree, B_HU_PRED);
+        let &(steps, depth) = BMODE_PATHS.to(B_HU_PRED);
         assert_eq!(depth, steps.len(), "the deepest leaf fills the path's room");
         let expected = [(0, true), (2, true), (4, true), (6, true), (12, true), (14, true), (16, true)];
         assert_eq!(steps[..depth], expected, "B_HU_PRED's nodes and branches from the root");
-        let (steps, depth) = path(&MB_SEGMENT_TREE, 0);
+        let &(steps, depth) = MB_SEGMENT_PATHS.to(0);
         assert_eq!(steps[..depth], [(0, false), (2, false)], "a leaf of value nought below the root");
+        let &(steps, depth) = MV_REF_PATHS.to(NEARESTMV);
+        assert_eq!(steps[..depth], [(0, true), (2, false)], "a tree whose first leaf is not nought");
         for value in 0..10u8 {
             let mut encoder = BoolEncoder::new();
-            encoder.tree(tree, &BMODE_PROB, value);
+            encoder.tree(BMODE_PATHS.to(value), &BMODE_PROB);
             let bytes = encoder.finish();
-            let read = BoolDecoder::new(&bytes).tree(tree, &BMODE_PROB);
+            let read = BoolDecoder::new(&bytes).tree(&BMODE_TREE, &BMODE_PROB);
             assert_eq!(read, value, "subblock mode {value} written and read down its path");
         }
-    }
-
-    #[test]
-    fn signed_values_and_trees() {
-        let mut encoder = BoolEncoder::new();
-        for (flag, magnitude, sign) in [(1, 0b0101, 1), (0, 0, 0), (1, 0b0011, 0)] {
-            encoder.literal(flag, 1);
-            if flag == 1 {
-                encoder.literal(magnitude, 4);
-                encoder.literal(sign, 1);
-            }
-        }
-        // DC_PRED is "0" in the luma tree of an interframe and B_PRED is "111".
-        encoder.write(112, false);
-        encoder.write(112, true);
-        encoder.write(86, true);
-        encoder.write(37, true);
-        let bytes = encoder.finish();
-        let mut decoder = BoolDecoder::new(&bytes);
-        assert_eq!(decoder.delta(4), -5, "a flag, the magnitude 0101 and a set sign");
-        assert_eq!(decoder.delta(4), 0, "a clear flag and nothing after it");
-        assert_eq!(decoder.delta(4), 3, "the magnitude 0011 and a clear sign");
-        assert_eq!(decoder.tree(&YMODE_TREE, &YMODE_PROB), DC_PRED, "a leaf at the first node");
-        assert_eq!(decoder.tree(&YMODE_TREE, &YMODE_PROB), B_PRED, "a leaf three nodes down");
     }
 
     #[test]

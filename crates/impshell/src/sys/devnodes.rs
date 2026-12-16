@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 pub const DEV: &str = "/dev";
 const CHAR_INDEX: &str = "/sys/dev/char";
-const BLOCK_INDEX: &str = "/sys/dev/block";
+pub const BLOCK_INDEX: &str = "/sys/dev/block";
 
 /// Creates /dev/`name` unless it exists; true if this call made the node.
 pub fn make_node(name: &str, kind: libc::mode_t, major: u32, minor: u32) -> io::Result<bool> {

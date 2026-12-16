@@ -1,6 +1,7 @@
 use super::{files, safe};
 use crate::log;
 use r1_funcore::domain::backup::{self, Found, Step};
+use r1_funcore::storage::paths::staging;
 use r1_funcore::storage::{PRIVATE, RESTORE};
 use std::fs::{self, File};
 use std::io;
@@ -39,7 +40,7 @@ fn run(root: &Path, steps: &[Step]) -> io::Result<()> {
 
 pub(super) fn stage(root: &Path) -> io::Result<()> {
     run(root, &backup::stage_steps())?;
-    fs::create_dir(root.join(backup::staging()))?;
+    fs::create_dir(root.join(staging()))?;
     for directory in backup::staged_enclosed() {
         safe::make_enclosed(root, &root.join(directory))?;
     }
@@ -66,7 +67,7 @@ fn names(directory: &Path) -> io::Result<Option<Vec<String>>> {
 
 fn find(root: &Path) -> io::Result<Found> {
     Ok(Found {
-        is_staging: root.join(backup::staging()).try_exists()?,
+        is_staging: root.join(staging()).try_exists()?,
         staged: names(&root.join(RESTORE))?,
         has_private: root.join(PRIVATE).try_exists()?,
         ..Found::default()

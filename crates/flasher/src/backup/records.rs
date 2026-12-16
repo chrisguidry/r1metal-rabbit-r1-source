@@ -19,7 +19,7 @@ const DAMAGED: &str = "the backup's records are damaged";
 pub struct Writer<W: Write>(age::Writer<W>);
 
 impl<W: Write> Writer<W> {
-    pub fn new(mut file: age::Writer<W>) -> Result<Writer<W>> {
+    pub(super) fn new(mut file: age::Writer<W>) -> Result<Writer<W>> {
         file.write(HEAD)?;
         Ok(Writer(file))
     }
@@ -82,7 +82,7 @@ pub(super) struct Reader<R: Read> {
 }
 
 impl<R: Read> Reader<R> {
-    pub fn new(file: age::Reader<R>) -> Result<Reader<R>> {
+    pub(super) fn new(file: age::Reader<R>) -> Result<Reader<R>> {
         let mut reader = Reader { file, held: Vec::new(), at: 0, is_in_file: false, is_ended: false };
         if reader.take(HEAD.len()).ok().as_deref() != Some(HEAD) {
             return Err(NO_RECORDS.into());

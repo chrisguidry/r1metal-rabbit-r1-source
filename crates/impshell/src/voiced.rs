@@ -26,7 +26,8 @@ pub trait Worker: Send + Sync + Sized + 'static {
     // The end of the stay in the network a stay of the job's stands in.
     const DOWN: fn(&Self::Stay) -> &NetworkDown;
     fn stay(&self, shared: &Shared<Self>, needs_key: bool) -> Result<Self::Stay, Fault>;
-    fn turn(&self, shared: &Shared<Self>, stay: &mut Self::Stay, inputs: Vec<Input<Self>>);
+    // A turn in the stay taken for it, which is the slot a model's step keeps and lets go of where it waits long: what the turn leaves there serves the next.
+    fn turn(&self, shared: &Shared<Self>, stay: &mut Option<Self::Stay>, inputs: Vec<Input<Self>>);
 }
 
 type Chore<J> = <<J as Worker>::State as voice::Job>::Chore;
@@ -49,21 +50,14 @@ impl<J: Worker> Shared<J> {
         self.board.raise();
     }
 
-    /// Has the state take something under its lock, and tells the main loop where that is news.
-    pub fn tell(&self, take: impl FnOnce(&mut Voice<J::State>) -> bool) {
-        if take(&mut self.board.lock()) {
-            self.board.raise();
-        }
-    }
-
     /// Tells the screen what the turn thread is at.
     pub fn set_phase(&self, phase: Phase) {
-        self.tell(|state| state.set_phase(phase));
+        self.board.tell(|state| state.set_phase(phase));
     }
 
     /// Tells the screen why a turn came to nothing.
     pub fn fail(&self, fault: &Fault) {
-        self.tell(|state| state.fail(fault));
+        self.board.tell(|state| state.fail(fault));
     }
 
     /// The words a job is asked in: those typed, or those the speech model writes down of what was said, as `subject` under its prompt, handed to `on_words` as they come where it is given; `unwritten` begins the log line of a recording that is not written down.
@@ -71,15 +65,15 @@ impl<J: Worker> Shared<J> {
         &self,
         query: Query,
         down: &NetworkDown,
-        subject: (Subject, &str),
+        (subject, prompt): (Subject, &str),
         unwritten: &str,
         on_words: Option<&mut dyn FnMut(&str)>,
     ) -> Result<String, Fault> {
         match query {
             Query::Text(words) => Ok(words),
             Query::Voice { sound, seconds } => {
-                self.set_phase(Phase::Writing);
-                openai::transcript::transcribe(&self.account, down, (&sound, seconds), subject, on_words)
+                self.board.tell(Voice::begin_writing);
+                openai::transcript::transcribe(&self.account, down, (&sound, seconds), (subject, prompt, &[]), on_words)
                     .inspect_err(|fault| log!("{unwritten}: {fault}"))
             }
         }
@@ -87,7 +81,7 @@ impl<J: Worker> Shared<J> {
 
     /// Tells the screen why nothing could be saved or recorded.
     pub fn fail_saving(&self, fault: SaveFault) {
-        self.tell(|state| state.fail_saving(fault));
+        self.board.tell(|state| state.fail_saving(fault));
     }
 
     fn begin_recording(&self, is_claimed: bool) -> Result<Memo, SaveFault> {
@@ -141,7 +135,7 @@ impl<J: Worker> Shared<J> {
     fn take_bid(&self, bid: Bid<Chore<J>>, is_wanted: bool, memo: &mut Option<Memo>) {
         match voice::to_action(bid, is_wanted, memo.is_some()) {
             Action::Record => {
-                self.tell(Voice::hush);
+                self.board.tell(Voice::hush);
                 match self.begin_recording(true) {
                     Ok(recording) => *memo = Some(recording),
                     Err(fault) => self.fail_saving(fault),
@@ -213,9 +207,10 @@ fn work<J: Worker>(shared: &Shared<J>) -> ! {
                 held.map(|held| (held, inputs))
             });
             match held {
-                Ok(((mut current, has_key), inputs)) => {
+                Ok(((current, has_key), inputs)) => {
+                    let mut current = Some(current);
                     shared.job.turn(shared, &mut current, inputs);
-                    stay = Some((current, has_key));
+                    stay = current.map(|current| (current, has_key));
                 }
                 Err(fault) => shared.fail(&fault),
             }
@@ -338,6 +333,7 @@ impl<J: Worker> Part<J> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync::tests::wait_until;
     use crate::sys::lock;
     use crate::wifi::radio::tests::up;
     use r1_funcore::domain::cause::Cause;
@@ -366,6 +362,8 @@ mod tests {
         events: Events,
         is_keyless: bool,
         is_offline: bool,
+        // Each turn lets its stay go, as a model's step that waits long does.
+        is_releasing: bool,
         gate: Mutex<Receiver<()>>,
         downs: Downs,
     }
@@ -373,7 +371,7 @@ mod tests {
     impl Tokens {
         fn new(events: &Events, is_keyless: bool, gate: Receiver<()>) -> Tokens {
             let (events, gate) = (Arc::clone(events), Mutex::new(gate));
-            Tokens { events, is_keyless, is_offline: false, gate, downs: Downs::default() }
+            Tokens { events, is_keyless, is_offline: false, is_releasing: false, gate, downs: Downs::default() }
         }
     }
 
@@ -399,7 +397,10 @@ mod tests {
             Ok(Token { has_key: needs_key, events: Arc::clone(&self.events), down })
         }
 
-        fn turn(&self, _: &Shared<Self>, _: &mut Token, _: Vec<Query>) {
+        fn turn(&self, _: &Shared<Self>, stay: &mut Option<Token>, _: Vec<Query>) {
+            if self.is_releasing {
+                *stay = None;
+            }
             let _ = lock(&self.gate).recv();
         }
     }
@@ -450,11 +451,31 @@ mod tests {
         let part = Part::spawn(job, true, crate::openai::tests::unusable()).unwrap();
         part.ask(vec![Bid::Text("mew".into())]);
         wait_events(&events, 1);
-        while !part.is_off() {
-            std::thread::yield_now();
-        }
+        wait_until(|| part.is_off());
         assert_eq!(part.latest().phase, Phase::Failed(Cause::NoNetwork), "the name typed fails by the refusal");
         assert_eq!(*lock(&events), ["refused"], "a network just refused is not asked for again for the same name");
+    }
+
+    #[test]
+    fn stay_let_go_in_turn_taken_anew() {
+        let (events, (gate, receiver)) = (Events::default(), mpsc::channel());
+        let job = Tokens { is_releasing: true, ..Tokens::new(&events, false, receiver) };
+        let part = Part::spawn(job, true, crate::openai::tests::unusable()).unwrap();
+        part.ask(vec![Bid::Text("mew".into())]);
+        assert_eq!(
+            wait_events(&events, 2),
+            ["keyless taken", "keyless let go"],
+            "a turn that lets its stay go holds the network no longer, though it goes on"
+        );
+        part.ask(vec![Bid::Text("mewtwo".into())]);
+        wait_until(|| part.shared.board.lock().has_inputs());
+        gate.send(()).unwrap();
+        assert_eq!(
+            wait_events(&events, 4),
+            ["keyless taken", "keyless let go", "keyless taken", "keyless let go"],
+            "and the next turn, left none, takes one anew"
+        );
+        gate.send(()).unwrap();
     }
 
     #[test]
@@ -466,9 +487,7 @@ mod tests {
         part.ask(vec![Bid::Text("mew".into())]);
         assert_eq!(wait_events(&events, 1), ["keyless taken"]);
         part.ask(vec![Bid::Text("mewtwo".into())]);
-        while !part.shared.board.lock().has_inputs() {
-            std::thread::yield_now();
-        }
+        wait_until(|| part.shared.board.lock().has_inputs());
         lock(&downs)[0].raise();
         gate.send(()).unwrap();
         assert_eq!(

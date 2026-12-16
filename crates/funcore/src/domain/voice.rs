@@ -2,7 +2,7 @@
 
 use super::cause::Cause;
 use crate::base::time::NANOS_PER_SECOND;
-use crate::openai::fault::Fault;
+use crate::openai::fault::{Ending, Fault};
 use crate::storage::SaveFault;
 use alloc::collections::VecDeque;
 use alloc::format;
@@ -31,8 +31,9 @@ pub fn to_recorded_line(name: &str, bytes: Option<usize>) -> String {
 }
 
 /// How a job of the voice stands.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Phase {
+    #[default]
     Idle,
     Connecting,
     Waking,
@@ -40,22 +41,27 @@ pub enum Phase {
     Writing,
     Thinking,
     Searching,
+    // The image model draws a picture.
+    Drawing,
     Speaking,
     Failed(Cause),
 }
 
 impl Phase {
     pub(crate) const fn is_working(self) -> bool {
-        matches!(self, Phase::Waking | Phase::Writing | Phase::Thinking | Phase::Searching | Phase::Speaking)
+        matches!(
+            self,
+            Phase::Waking | Phase::Writing | Phase::Thinking | Phase::Searching | Phase::Drawing | Phase::Speaking
+        )
     }
 
     pub(crate) const fn is_session_up(self) -> bool {
         matches!(self, Phase::Listening | Phase::Speaking)
     }
 
-    /// The phase of a session that ended: letting go of it is no failure.
-    pub const fn from_ending(cause: Option<Cause>, is_wanted: bool) -> Phase {
-        match cause {
+    // The phase of a session that ended so: letting go of it is no failure.
+    pub(super) const fn from_ending(ending: &Ending, is_wanted: bool) -> Phase {
+        match Cause::from_ending(ending) {
             Some(cause) if is_wanted => Phase::Failed(cause),
             _ => Phase::Idle,
         }
@@ -375,6 +381,21 @@ impl<J: Job> Voice<J> {
         core::mem::replace(&mut self.phase, phase) != phase
     }
 
+    /// The speech model is asked for a recording's words; true where that is news.
+    pub fn begin_writing(&mut self) -> bool {
+        self.set_phase(Phase::Writing)
+    }
+
+    /// The language model is asked to read a request; true where that is news.
+    pub fn begin_reading(&mut self) -> bool {
+        self.set_phase(Phase::Thinking)
+    }
+
+    /// The device fetches from the web what a request asks; true where that is news.
+    pub fn begin_search(&mut self) -> bool {
+        self.set_phase(Phase::Searching)
+    }
+
     /// The turn failed; true where that is news.
     pub fn fail(&mut self, fault: &Fault) -> bool {
         self.set_phase(Phase::Failed(Cause::from_fault(fault, Cause::NoAnswer)))
@@ -544,10 +565,26 @@ mod tests {
         assert!(!voice.sends_on_end());
         voice.end_recording();
         assert!(voice.is_off());
+    }
+
+    #[test]
+    fn phase_news() {
+        let mut voice = Voice::<Seconds>::new(true);
         assert!(voice.set_phase(Phase::Failed(Cause::NoNetwork)) && !voice.set_phase(Phase::Failed(Cause::NoNetwork)));
         assert_eq!(voice.take_report(), Phase::Failed(Cause::NoNetwork));
         assert!(voice.fail_saving(SaveFault::Full) && !voice.fail_saving(SaveFault::Full));
         assert_eq!(voice.take_report(), Phase::Failed(Cause::StorageFull));
+    }
+
+    #[test]
+    fn stage_phases() {
+        let mut voice = Voice::<Seconds>::new(true);
+        assert!(voice.begin_writing() && !voice.begin_writing(), "news once");
+        assert_eq!(voice.take_report(), Phase::Writing);
+        assert!(voice.begin_reading());
+        assert_eq!(voice.take_report(), Phase::Thinking);
+        assert!(voice.begin_search());
+        assert_eq!(voice.take_report(), Phase::Searching);
     }
 
     #[test]
@@ -730,8 +767,10 @@ mod tests {
     #[test]
     fn phase_predicates() {
         assert!(Phase::Speaking.is_working() && !Phase::Listening.is_working() && Phase::Listening.is_session_up());
-        assert_eq!(Phase::from_ending(Some(Cause::NoNetwork), true), Phase::Failed(Cause::NoNetwork));
-        assert_eq!(Phase::from_ending(Some(Cause::NoNetwork), false), Phase::Idle);
-        assert_eq!(Phase::from_ending(None, true), Phase::Idle);
+        assert!(Phase::Drawing.is_working(), "a picture being drawn is work as a search is");
+        let offline = Ending::Failed(Fault::Offline(String::new()));
+        assert_eq!(Phase::from_ending(&offline, true), Phase::Failed(Cause::NoNetwork));
+        assert_eq!(Phase::from_ending(&offline, false), Phase::Idle, "a session let go of is no failure");
+        assert_eq!(Phase::from_ending(&Ending::Done, true), Phase::Idle);
     }
 }

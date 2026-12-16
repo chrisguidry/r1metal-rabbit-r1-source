@@ -108,12 +108,12 @@ impl LowPass {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct PoseDebounce {
+struct Debounce {
     pose: Pose,
     candidate: Option<(Pose, u32)>,
 }
 
-impl PoseDebounce {
+impl Debounce {
     fn update(&mut self, x: i32, y: i32) -> Option<Pose> {
         let reading = Pose::from_gravity(x, y).filter(|&pose| pose != self.pose);
         self.candidate = match (reading, self.candidate) {
@@ -130,7 +130,7 @@ impl PoseDebounce {
 /// What the accelerometer's readings tell: pose, lift, smoothed gravity; a new sensor starts upright and not yet lying still, so a lift is told only after two seconds of still readings.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Posture {
-    debounce: PoseDebounce,
+    debounce: Debounce,
     lift: Lift,
     low_pass: LowPass,
     gravity: (i32, i32),
@@ -252,7 +252,7 @@ mod tests {
     #[test]
     fn steady_pose() {
         assert_eq!(u64::from(STEADY_READINGS) * PERIOD_NS, STEADY_NS, "as many readings as come in 240 ms");
-        let mut debounce = PoseDebounce::default();
+        let mut debounce = Debounce::default();
         assert_eq!(debounce.pose, Pose::Upright);
         let wobble = |at: u32| [0, 100, -50][at as usize % 3];
         let poses: Vec<Option<Pose>> = (0..STEADY_READINGS).map(|at| debounce.update(G, wobble(at))).collect();
@@ -275,7 +275,7 @@ mod tests {
 
     #[test]
     fn shakes_keep_pose() {
-        let mut debounce = PoseDebounce::default();
+        let mut debounce = Debounce::default();
         for _ in 0..STEADY_READINGS {
             debounce.update(-G, 0);
         }

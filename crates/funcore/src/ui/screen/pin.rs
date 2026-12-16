@@ -61,6 +61,6 @@ impl Ui {
 
     pub(super) fn view_pin(&self) -> View<'_> {
         let words = BarWords { speech: Some(write_speech), ..BarWords::default() };
-        View::Password { name: SIM_PIN, words, keys: KeyboardId::Pin, is_shown: self.pin.is_shown }
+        View::Typed { name: SIM_PIN, words, keys: KeyboardId::Pin, secret: Some(self.pin.is_shown) }
     }
 }

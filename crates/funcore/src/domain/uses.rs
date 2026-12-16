@@ -21,7 +21,6 @@ fn is_of(word: &str, event: &str) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Use {
     Open(Destination),
-    Robot,
     Chat,
     // The conversation's thread forgotten.
     Forget,
@@ -31,7 +30,6 @@ impl Use {
     /// The word it is kept under.
     pub const fn to_word(self) -> &'static str {
         match self {
-            Use::Robot => "robot",
             Use::Chat => "chat",
             Use::Forget => "forget",
             Use::Open(destination) => match destination {
@@ -43,6 +41,7 @@ impl Use {
                 Destination::Translations => "translator",
                 Destination::News => "news",
                 Destination::Rundowns => "rundowns",
+                Destination::Spellings => "spellings",
                 Destination::Web => "web",
                 Destination::Signal => SIGNAL_USE,
                 Destination::Calls => CALLS_USE,

@@ -1,6 +1,6 @@
 //! What the device has used since a cable last went in or came out, its draw off the cable, and the time to empty.
 
-use super::battery::{Charger, PERCENT, Sample};
+use super::{Charger, PERCENT, Sample};
 use crate::base::lines::numbers;
 use crate::base::math::pow2_f64;
 use crate::base::time::MILLIS_PER_SECOND;
@@ -195,7 +195,7 @@ mod tests {
     }
 
     fn sample(at_ms: u64, suspend_ms: u64, charger: Charger) -> Sample {
-        Sample { suspend_ms, ..crate::hw::power::battery::tests::sample(at_ms, 3900, -1000, 0, charger) }
+        Sample { suspend_ms, ..super::super::tests::sample(at_ms, 3900, -1000, 0, charger) }
     }
 
     fn hour_off(usage: &mut Usage, at_ms: u64, charge: i32, tenths: i32, asleep_ms: u64) -> (u64, i32) {

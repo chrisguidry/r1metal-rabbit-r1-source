@@ -38,14 +38,9 @@ pub(super) const LOOK: Look = Look {
     roll: RollStyle { form: RollForm::Cells, is_cut: false },
     motion: Motion::Slide,
     corner: CornerStyle::Foot,
-    home: HomeStyle {
-        is_suggested: false,
-        has_stages: true,
-        has_hero: false,
-        words: HomeWords::Nothing,
-        seat: HomeSeat::Flight,
-    },
+    home: HomeStyle { is_suggested: false, has_stages: true, words: HomeWords::Nothing, seat: HomeSeat::Flight },
     has_rail: false,
+    has_display: false,
 };
 
 pub(super) struct StageLayout;

@@ -16,11 +16,10 @@ use crate::hw::camera::RED;
 use crate::hw::camera::UNITY;
 use crate::hw::camera::frame::Frame;
 use crate::hw::camera::frame::RAW_CODES;
-use crate::hw::camera::shading::Axis;
+use crate::hw::camera::shading::Correction;
 use crate::hw::camera::shading::Lens;
 use crate::hw::camera::shading::Profile;
 use crate::hw::camera::shading::Shading;
-use crate::hw::camera::shading::Span;
 use crate::hw::camera::tone::Tone;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -71,7 +70,7 @@ pub struct Planes {
     // The share of red, green and blue in the luma, in 10000ths.
     weights: [i64; 3],
     shares: Shares,
-    correction: Option<(Lens, Span)>,
+    correction: Option<Correction>,
 }
 
 impl Planes {
@@ -112,13 +111,11 @@ impl Planes {
 
     /// The same planes, making up for the lens's shading in every sample before it is turned into shares.
     pub fn with_lens(mut self, lens: Lens) -> Planes {
-        let (width, area) = (self.frame.width(), lens.area);
-        let span = Span::evenly(Axis::Horizontal, area.left, area.scale * width, width as usize / 2, false);
-        self.correction = Some((lens, span));
+        let (width, lines) = (self.frame.width(), self.frame.lines);
+        self.correction = Some(lens.quad_rows((0, width), width as usize / 2, (0..lines).step_by(2)));
         self
     }
 
-    /// Takes the recipe of `tone` from now on.
     pub fn set_tone(&mut self, tone: &Tone) {
         let (codes, mix, weights) = (&tone.codes, tone.recipe.matrix, self.weights);
         let unit = i64::from(UNITY);
@@ -155,10 +152,10 @@ impl Planes {
     }
 
     fn profile<'a>(&self, y: usize, cached: &'a mut Option<(&'static Shading, u32, Profile)>) -> Option<&'a Profile> {
-        let (lens, _) = self.correction.as_ref()?;
-        let row = lens.area.top + lens.area.scale * (y as u32 | 1);
-        if cached.as_ref().is_none_or(|(shading, at, _)| !core::ptr::eq(*shading, lens.shading) || *at != row) {
-            *cached = Some((lens.shading, row, lens.shading.profile(Axis::Horizontal, row)));
+        let correction = self.correction.as_ref()?;
+        let (shading, row) = (correction.shading, correction.lines[y / 2]);
+        if cached.as_ref().is_none_or(|(held, at, _)| !core::ptr::eq(*held, shading) || *at != row) {
+            *cached = Some((shading, row, shading.profile(correction.axis, row)));
         }
         cached.as_ref().map(|(_, _, profile)| profile)
     }
@@ -181,9 +178,9 @@ impl Planes {
         for ((even, odd), pair) in even.iter_mut().zip(odd.iter_mut()).zip(codes.as_chunks::<2>().0) {
             (*even, *odd) = (pair[0], pair[1]);
         }
-        if let (Some((_, span)), Some(profile)) = (&self.correction, profile) {
-            span.lift(&profile[first], 0, even);
-            span.lift(&profile[second], 0, odd);
+        if let (Some(correction), Some(profile)) = (&self.correction, profile) {
+            correction.span.lift(&profile[first], 0, even);
+            correction.span.lift(&profile[second], 0, odd);
         }
         let shares = &self.shares;
         let (luma, to_blue, to_red) = (

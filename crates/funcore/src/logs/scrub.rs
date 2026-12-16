@@ -1,7 +1,8 @@
 //! The traces of Signal in a day's files, and their removal once the phone unlinks the R1.
 
-use super::records::parse_record;
+use super::records;
 use super::{CRASH, LOG, is_archive_name};
+use crate::base::bytes::contains;
 use crate::base::time::stamp::is_compact_day;
 use crate::storage::paths::is_half_written;
 use alloc::vec::Vec;
@@ -60,10 +61,6 @@ pub fn is_mark_spent(scrubbed: &str, boot: Option<&str>, are_copies_taken: bool)
     are_copies_taken && boot.is_some_and(|boot| boot != scrubbed)
 }
 
-fn contains(line: &[u8], part: &[u8]) -> bool {
-    line.windows(part.len()).any(|at| at == part)
-}
-
 fn has_thread_tag(line: &[u8], name: &str) -> bool {
     line.iter().enumerate().filter(|(_, byte)| **byte == b'[').any(|(at, _)| {
         let rest = &line[at + 1..];
@@ -80,20 +77,20 @@ fn is_signal_line(line: &[u8], threads: &[&str]) -> bool {
 fn record_head(line: &[u8]) -> Option<&[u8]> {
     let text = core::str::from_utf8(line).ok()?;
     let (stamp, record) = text.split_once(' ')?;
-    parse_record(record)?;
+    records::parse(record)?;
     Some(&line[..stamp.len() + 1 + record.find(';')? + 1])
 }
 
 /// A day's log taken as it is read, in pieces of any length, without the traces of Signal: it holds no more of the log than a line.
 #[derive(Default)]
-pub struct LogScrub {
+pub struct Filter {
     // The beginning of a line whose end is still to come.
     line: Vec<u8>,
     is_dropping: bool,
     is_changed: bool,
 }
 
-impl LogScrub {
+impl Filter {
     /// Takes the log's next bytes, and adds to `kept` what stays of the lines that end in them.
     pub fn add(&mut self, bytes: &[u8], threads: &[&str], kept: &mut Vec<u8>) {
         for part in bytes.split_inclusive(|byte| *byte == b'\n') {
@@ -168,7 +165,7 @@ mod tests {
 
     fn scrub_log(log: &[u8]) -> Option<Vec<u8>> {
         let scrubbed = [log.len().max(1), 7, 1].map(|size| {
-            let (mut scrub, mut kept) = (LogScrub::default(), Vec::new());
+            let (mut scrub, mut kept) = (Filter::default(), Vec::new());
             log.chunks(size).for_each(|piece| scrub.add(piece, &THREADS, &mut kept));
             scrub.finish(&THREADS, &mut kept);
             scrub.is_changed().then_some(kept)

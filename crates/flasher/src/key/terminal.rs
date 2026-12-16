@@ -62,6 +62,7 @@ pub(super) fn room_for(side: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use r1_funcore::base::pixel::PixelFormat;
 
     // A key as OpenAI's look, made up.
     const KEY: &str = "sk-proj-Fake0Key_-9abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
@@ -115,17 +116,19 @@ mod tests {
         const DOWN: usize = 36;
         const MARGIN: usize = 200;
         let ((dark, light), grey) = ((62, 236), 76);
+        let word = |light: u32| light << 16 | light << 8 | light;
         let rows = characters(&code(KEY).expect("a code").0);
         let (wide, tall) = (rows[0].len() * ACROSS + 2 * MARGIN, rows.len() * DOWN + 2 * MARGIN);
-        let mut picture = vec![grey; wide * tall];
+        let mut picture = vec![word(grey); wide * tall];
         for (line, row) in rows.iter().enumerate() {
             for (at, &shown) in row.iter().enumerate() {
                 for down in 0..DOWN {
                     let start = (MARGIN + line * DOWN + down) * wide + MARGIN + at * ACROSS;
-                    picture[start..start + ACROSS].fill(if shown { dark } else { light });
+                    picture[start..start + ACROSS].fill(word(if shown { dark } else { light }));
                 }
             }
         }
-        assert_eq!(qr::Scanner::default().scan(&picture, wide).as_deref(), Some(KEY.as_bytes()));
+        let read = qr::Scanner::default().scan(&picture, wide, PixelFormat::XRGB8888);
+        assert_eq!(read.as_deref(), Some(KEY.as_bytes()));
     }
 }

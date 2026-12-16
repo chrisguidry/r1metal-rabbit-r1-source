@@ -28,14 +28,14 @@ pub(super) fn sealed_size(size: u64) -> u64 {
 }
 
 // An attachment as the CDN holds it: the IV, the ciphertext and the MAC one after the other, and the digest of all.
-#[derive(Clone, PartialEq, Eq)]
-pub(super) struct Sealed {
+#[derive(Clone, PartialEq, Eq, Default)]
+pub(super) struct Ciphertext {
     pub(super) blob: Vec<u8>,
     pub(super) digest: [u8; DIGEST],
 }
 
 // Signal Desktop's encryptAttachmentV2: padded with noughts, AES-256-CBC under PKCS #7, the IV before and the HMAC-SHA256 of both behind.
-pub(super) fn encrypt(crypto: &impl Crypto, plain: &[u8], keys: &[u8; KEYS], iv: &[u8; IV]) -> Option<Sealed> {
+pub(super) fn encrypt(crypto: &impl Crypto, plain: &[u8], keys: &[u8; KEYS], iv: &[u8; IV]) -> Option<Ciphertext> {
     let (aes, mac) = keys.split_at(AES_KEY);
     let length = usize::try_from(padded(plain.len() as u64)).ok()?;
     let mut padding = Vec::with_capacity(length);
@@ -48,7 +48,7 @@ pub(super) fn encrypt(crypto: &impl Crypto, plain: &[u8], keys: &[u8; KEYS], iv:
     let tag = crypto.hmac_sha256(mac, &[&blob]);
     blob.extend_from_slice(&tag);
     let digest = crypto.sha256(&[&blob]);
-    Some(Sealed { blob, digest })
+    Some(Ciphertext { blob, digest })
 }
 
 // Signal Desktop's decryptAttachmentV2ToSink: whole blocks, then the MAC and the digest, both compared without stopping at the first difference, then the plaintext cut to its size.

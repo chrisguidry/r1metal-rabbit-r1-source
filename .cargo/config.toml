@@ -1,13 +1,20 @@
 [build]
 # Every build records sources by paths that name nothing of the computer it ran on.
 rustc-wrapper = "tools/rustc-remap"
+# No build keeps an incremental cache: cargo keeps one for each set of flags a crate is built with and prunes none.
+incremental = false
 
 [target.aarch64-unknown-linux-musl]
 linker = "rust-lld"
-rustflags = ["-C", "link-self-contained=yes", "-C", "target-cpu=cortex-a53"]
+# Rust leaves its bitcode to the linker, which optimizes it with AWS-LC's C as one program, both in ThinLTO as the release profile's is, and folds functions of the same code that nothing tells apart by their address.
+rustflags = ["-C", "link-self-contained=yes", "-C", "target-cpu=cortex-a53", "-C", "linker-plugin-lto", "-C", "link-arg=--icf=safe"]
 
 [env]
 CC_aarch64_unknown_linux_musl = { value = "tools/cc-aarch64-musl", relative = true }
+# A static function's name in a profile holds its file's name alone, not the path of the computer that built, so that a profile in the repository names nothing of it and builds anywhere take it.
+CFLAGS_aarch64_unknown_linux_musl = "-flto=thin -mllvm -static-func-full-module-prefix=false"
+# AWS-LC's bindings name each function as written: a name under `\u{1}` is another symbol to the LTO's index than the C's own, which then drops the C's definitions as unused.
+AWS_LC_SYS_NO_U1_BINDINGS = "1"
 AR_aarch64_unknown_linux_musl = "llvm-ar"
 
 [alias]

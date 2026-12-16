@@ -1,9 +1,9 @@
 //! What the device tells of itself, read from what the kernel and the factory left.
 
-use crate::base::text::{parse_number, to_gib_text, to_tenths};
+use crate::base::text::{TENTHS_PER_WHOLE, cmdline_value, parse_number, to_gib_text, to_tenths};
 use crate::input::to_names_text;
 use crate::logs::writer::Status;
-use crate::storage::progress;
+use crate::storage::state;
 use crate::wifi::station::ADDRESS_BYTES;
 use crate::wifi::wmt::WIFI_AT;
 use alloc::format;
@@ -19,7 +19,6 @@ const ARM: u64 = 0x41;
 const CORTEX_A53: u64 = 0xd03;
 const KHZ_PER_TENTH_GHZ: u32 = 100_000;
 const KB_PER_GIB: u64 = 1 << 20;
-const TENTHS_PER_WHOLE: u64 = 10;
 const MEMORY_KEY: &str = "MemTotal:";
 const IMEI_KEY: &str = "androidboot.lk_imei=";
 const SERIAL_KEY: &str = "androidboot.serialno=";
@@ -27,8 +26,6 @@ const IDENTITY_KEYS: [&str; 5] =
     [IMEI_KEY, SERIAL_KEY, "androidboot.lk_barcode=", "androidboot.lk_bt_mac=", "androidboot.lk_wifi_mac="];
 const REDACTED: &str = "(left out)";
 const ABSENT: &str = "absent";
-/// The partition of MediaTek's NVRAM files.
-pub const NVRAM: &str = "nvdata";
 pub const BLUETOOTH_FILE: &str = "APCFG/APRDEB/BT_Addr";
 const BLUETOOTH_AT: usize = 0;
 pub(crate) const FIRMWARE: &str = "R1METAL";
@@ -81,7 +78,7 @@ pub fn start_facts(
         (Part::Kernel, kernel),
         (Part::Screen, screen),
         (Part::Input, Some(to_names_text(inputs))),
-        (Part::Data, Some(progress::State::default().progress().to_word())),
+        (Part::Data, Some(state::State::default().progress().to_word())),
         (Part::Logs, Some(Status::Undecided.to_word())),
         (Part::Usb, usb),
         (Part::Modem, None),
@@ -242,10 +239,6 @@ fn parse_memory(meminfo: &str) -> Option<u64> {
     let line = meminfo.lines().find_map(|line| line.strip_prefix(MEMORY_KEY))?;
     let kb: u64 = line.split_whitespace().next()?.parse().ok()?;
     Some((kb * TENTHS_PER_WHOLE + KB_PER_GIB / 2) / KB_PER_GIB)
-}
-
-pub(super) fn cmdline_value<'a>(cmdline: &'a str, key: &str) -> Option<&'a str> {
-    cmdline.split_whitespace().find_map(|word| word.strip_prefix(key))
 }
 
 fn parse_imei(cmdline: &str) -> Option<&str> {

@@ -4,7 +4,7 @@ use r1_funcore::net::MTU;
 use r1_funcore::net::tls::Purpose;
 use rustls::ClientConnection;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::os::fd::{AsRawFd, RawFd};
 
 // A stream of the call's agent toward a relay or the calling server: TCP, under TLS where the server is named. None of its calls waits.
@@ -17,10 +17,10 @@ pub(super) struct Stream {
 }
 
 impl Stream {
-    // Begins a connection to an address, to be greeted as `name` under TLS where one is given.
-    pub(super) fn begin(far: &SocketAddr, name: Option<&str>) -> io::Result<Stream> {
+    // Begins a connection from a local address to a far one, to be greeted as `name` under TLS where one is given.
+    pub(super) fn begin(local: IpAddr, far: &SocketAddr, name: Option<&str>) -> io::Result<Stream> {
         let session = name.map(|name| tls::session(name, Purpose::Relay)).transpose()?;
-        let tcp = TcpStream::from(sys::begin_connect(far)?);
+        let tcp = TcpStream::from(sys::begin_connect(Some(local), far)?);
         // A call's packets wait for no more to fill a segment.
         tcp.set_nodelay(true)?;
         Ok(Stream { tcp, session: session.map(Box::new), is_connected: false, unsent: Vec::new() })
@@ -134,10 +134,13 @@ mod tests {
     #[test]
     fn plain_stream() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let mut stream = Stream::begin(&listener.local_addr().unwrap(), None).unwrap();
+        // An address of the loopback's other than the one the kernel picks for its own.
+        let local = IpAddr::from(Ipv4Addr::new(127, 0, 0, 2));
+        let mut stream = Stream::begin(local, &listener.local_addr().unwrap(), None).unwrap();
         let mut epoll = Epoll::with_fd(stream.fd());
         epoll.set_writable(stream.fd(), TOKEN, true).unwrap();
         let (mut far, from) = listener.accept().unwrap();
+        assert_eq!(from.ip(), local, "connected from the local address asked for");
         assert_eq!(epoll.wait(PATIENCE).unwrap(), [TOKEN], "writable once the connection has come");
         assert_eq!(stream.take_connected().unwrap(), Some(from), "connected from the address the far side sees");
         assert_eq!(stream.take_connected().unwrap(), None, "told once");
@@ -152,7 +155,7 @@ mod tests {
         assert!(!stream.read(&mut Vec::new()).unwrap(), "the far side's end is told");
         let refused = listener.local_addr().unwrap();
         drop(listener);
-        let mut stream = Stream::begin(&refused, None).unwrap();
+        let mut stream = Stream::begin(local, &refused, None).unwrap();
         let mut epoll = Epoll::with_fd(stream.fd());
         epoll.set_writable(stream.fd(), TOKEN, true).unwrap();
         assert_eq!(epoll.wait(PATIENCE).unwrap(), [TOKEN]);
@@ -171,7 +174,8 @@ mod tests {
             (asked, end)
         });
         let far = SocketAddr::from((Ipv4Addr::LOCALHOST, target.port));
-        let mut stream = Stream::begin(&far, Some(&target.host)).unwrap();
+        let local = IpAddr::from(Ipv4Addr::LOCALHOST);
+        let mut stream = Stream::begin(local, &far, Some(&target.host)).unwrap();
         let mut epoll = Epoll::with_fd(stream.fd());
         epoll.set_writable(stream.fd(), TOKEN, true).unwrap();
         assert_eq!(epoll.wait(PATIENCE).unwrap(), [TOKEN]);
@@ -181,6 +185,6 @@ mod tests {
         assert_eq!(read_bytes(&mut stream, &mut epoll, 8), b"answered", "opened under the session's keys");
         stream.close();
         assert_eq!(server.join().unwrap(), (*b"asked", 0), "what was asked came, and then the stream's end, told");
-        assert!(Stream::begin(&far, Some("not a name!")).is_err(), "what is no name of a server is refused");
+        assert!(Stream::begin(local, &far, Some("not a name!")).is_err(), "what is no name of a server is refused");
     }
 }

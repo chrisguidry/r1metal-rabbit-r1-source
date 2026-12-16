@@ -685,11 +685,13 @@ impl Handles {
         }
     }
 
+    // Lets go of a search; a handle of any other kind is none of a search's and stays, as a file's close alone writes what it holds.
     fn find_close(&mut self, handle: Option<u32>) -> i32 {
-        match handle.and_then(|handle| self.0.remove(&handle)) {
-            Some(_) => NO_ERROR,
-            None => INVALID_HANDLE,
-        }
+        let Some(handle) = handle.filter(|handle| matches!(self.0.get(handle), Some(Handle::Search(_)))) else {
+            return INVALID_HANDLE;
+        };
+        self.0.remove(&handle);
+        NO_ERROR
     }
 
     fn compact_read<F: Files>(
@@ -1098,10 +1100,22 @@ fn rename<F: Files>(disk: &mut Disk<F>, from: &Place, to: &Place) -> i32 {
             Err(GENERAL_FAILURE)
         }
         (Kind::Folder, _) if to.is_within(from) => Err(GENERAL_FAILURE),
-        _ => discard(disk, to, to_kind).and_then(|()| copy(disk, from, to)).and_then(|()| {
-            disk.opens.follow(from, to);
-            discard(disk, from, from_kind)
-        }),
+        _ => {
+            let placed = match to_kind {
+                // As `rename(2)` replaces a file: it stands until its replacement is written whole, and a handle open on it keeps its bytes.
+                Kind::File => read_file(disk, from).and_then(|content| {
+                    let (directory, name) = to.split();
+                    disk.put(&directory, &name, &content).ok_or(GENERAL_FAILURE)?;
+                    disk.opens.detach(to);
+                    Ok(())
+                }),
+                _ => discard(disk, to, to_kind).and_then(|()| copy(disk, from, to)),
+            };
+            placed.and_then(|()| {
+                disk.opens.follow(from, to);
+                discard(disk, from, from_kind)
+            })
+        }
     };
     outcome.map_or_else(|error| error, |()| NO_ERROR)
 }
@@ -1575,6 +1589,22 @@ mod tests {
     }
 
     #[test]
+    fn find_close_of_file_handle() {
+        let (mut service, mut store) = (Service::default(), store());
+        let path = wide("Z:\\NVRAM\\NVD_DATA\\MP0B_001");
+        let file = (result(&ask(&mut service, &mut store, OPEN, &[&path, &0u32.to_le_bytes()])) as u32).to_le_bytes();
+        ask(&mut service, &mut store, WRITE, &[&file, b"F", &1u32.to_le_bytes()]);
+        assert_eq!(
+            result(&ask(&mut service, &mut store, FIND_CLOSE, &[&file])),
+            INVALID_HANDLE,
+            "a file's handle is no search's, and stays open"
+        );
+        assert_eq!(result(&ask(&mut service, &mut store, CLOSE, &[&file])), 0);
+        assert_eq!(stored(&store, "MP0B_001"), Some(&b"Factory"[..]), "its close writes what it holds");
+        assert!(service.opens.files.is_empty(), "and lets go of its bytes");
+    }
+
+    #[test]
     fn traces() {
         let (mut service, mut store) = (Service::default(), store());
         let mut serve = |operation: u32, params: &[&[u8]]| {
@@ -1670,6 +1700,39 @@ mod tests {
         );
         assert_eq!(result(&ask(&mut service, &mut store, MOVE, &[&to, &to, &copy])), PARAM_ERROR);
         assert_eq!(result(&ask(&mut service, &mut store, MOVE, &[&to, &from, &0x8u32.to_le_bytes()])), PARAM_ERROR);
+    }
+
+    #[test]
+    fn rename_over_file() {
+        let (mut service, mut store) = (Service::default(), store());
+        let file = |name: &str| wide(&format!("Z:\\NVRAM\\NVD_DATA\\{name}"));
+        let (small, large) = (file("MP0B_001"), file("MP0C_001"));
+        store.unwritable = Some("MP0C_001".into());
+        let fragments = request(CHANNEL, 1, RENAME, &[&small, &large]);
+        let request = Slots::default().take(&fragments[0], CHANNEL, CAPACITY).unwrap().unwrap();
+        let (reply, lines, _) = service.serve(&mut store, &request);
+        assert_eq!(
+            (reply, lines[0].as_str()),
+            (vec![word(GENERAL_FAILURE)], "cell: the file service's operation 0x100b: MP0C_001 is not written")
+        );
+        assert_eq!(
+            (stored(&store, "MP0B_001"), stored(&store, "MP0C_001").map(<[u8]>::len)),
+            (Some(&b"factory"[..]), Some(5000)),
+            "a replacement not written leaves both files as they were"
+        );
+        store.unwritable = None;
+        let held = (result(&ask(&mut service, &mut store, OPEN, &[&large, &0u32.to_le_bytes()])) as u32).to_le_bytes();
+        ask(&mut service, &mut store, WRITE, &[&held, b"x", &1u32.to_le_bytes()]);
+        assert_eq!(result(&ask(&mut service, &mut store, RENAME, &[&small, &large])), 0);
+        assert_eq!(
+            (stored(&store, "MP0B_001"), stored(&store, "MP0C_001")),
+            (None, Some(&b"factory"[..])),
+            "the file takes the other's place"
+        );
+        let reply = ask(&mut service, &mut store, READ, &[&held, &2u32.to_le_bytes()]);
+        assert_eq!(&reply[2][..], [7, 7], "a handle open on the file replaced keeps its bytes");
+        assert_eq!(result(&ask(&mut service, &mut store, CLOSE, &[&held])), 0);
+        assert_eq!(stored(&store, "MP0C_001"), Some(&b"factory"[..]), "and writes none over its replacement");
     }
 
     #[test]
@@ -1918,6 +1981,10 @@ mod tests {
             (16, 16 & 0x0F, 2025 - 1980),
             "the day twice, as ccci_fsd packs it"
         );
+    }
+
+    #[test]
+    fn wide_names() {
         assert_eq!(to_wide("a/b", 10), [b'a', 0, b'\\', 0, b'b', 0, 0, 0]);
         assert_eq!(to_wide("abcd", 3), [b'a', 0, b'b', 0, 0, 0], "cut to the most with its end");
         assert!(to_wide("abc", 0).is_empty());

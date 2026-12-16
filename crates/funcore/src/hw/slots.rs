@@ -2,6 +2,7 @@
 
 use crate::base::bytes::le32;
 use crate::base::checksum::crc32;
+use crate::base::text::cmdline_value;
 use alloc::format;
 use alloc::string::String;
 
@@ -90,7 +91,7 @@ pub fn to_unknown_text(suffix: &str) -> String {
 
 /// The booted slot's suffix from the kernel command line.
 pub fn suffix(cmdline: &str) -> Option<&str> {
-    cmdline.split_whitespace().find_map(|word| word.strip_prefix(SUFFIX_KEY))
+    cmdline_value(cmdline, SUFFIX_KEY)
 }
 
 /// The slot number of a suffix such as `_b`.

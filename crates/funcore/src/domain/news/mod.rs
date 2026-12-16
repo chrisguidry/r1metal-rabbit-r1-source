@@ -17,7 +17,7 @@ use alloc::format;
 use alloc::string::String;
 
 const HOUR: u8 = 8;
-/// The directory of the last day tried and the pending rundowns.
+/// The directory of the last day tried, the pending rundowns and the feeds that gave no story.
 pub const STATE_DIR: &str = ".r1metal/news";
 /// The log line of a device with no partition.
 pub const NO_PARTITION_LINE: &str = "news: no data partition to keep an edition on";

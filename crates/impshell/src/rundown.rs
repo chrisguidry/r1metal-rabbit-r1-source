@@ -4,7 +4,7 @@ use crate::sync::Board;
 use crate::sys::{self, Wake};
 use crate::wifi::radio::{Hold, Online};
 use r1_funcore::domain::rundown::{
-    self, JOINED_LINE, Pings, Report, Run, State, Status, Step, Switch, TARGET, round_wait,
+    self, JOINED_LINE, Pings, Report, Round, Run, State, Status, Step, Switch, TARGET, round_wait,
 };
 use r1_funcore::net::MTU;
 use std::io;
@@ -38,7 +38,7 @@ fn rest(shared: &Shared, wait: Duration) {
 fn ping(shared: &Shared, hold: &Hold, run: &mut Run) -> io::Result<()> {
     let socket = sys::socket(libc::AF_INET, libc::SOCK_RAW | libc::SOCK_NONBLOCK, libc::IPPROTO_ICMP)?;
     let (mut pings, mut packet) = (Pings::default(), [0u8; MTU]);
-    while shared.board.lock().is_wanted {
+    while shared.board.lock().next_round() == Round::Echo {
         let echo = pings.echo();
         let send_time = Instant::now();
         let result = sys::send_to(&socket, &SocketAddr::from((TARGET, 0)), &echo);
@@ -54,7 +54,7 @@ fn ping(shared: &Shared, hold: &Hold, run: &mut Run) -> io::Result<()> {
             }
             if fds[2].revents != 0 {
                 shared.stop.clear();
-                if !shared.board.lock().is_wanted {
+                if shared.board.lock().next_round() == Round::Leave {
                     return Ok(());
                 }
             }
@@ -165,6 +165,7 @@ impl Rundown {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync::tests::wait_until;
     use crate::sys::Epoll;
     use crate::wifi::radio::tests::without_networks;
     use r1_funcore::domain::rundown::PERIOD;
@@ -180,7 +181,7 @@ mod tests {
         assert!(!rundown.is_off(), "switched on, a thread runs");
         let mut statuses = Vec::new();
         while statuses.last() != Some(&Status::Offline) {
-            assert_eq!(epoll.wait(None).unwrap(), vec![7]);
+            assert_eq!(epoll.wait(Some(Duration::from_secs(10))).unwrap(), vec![7]);
             statuses.extend(rundown.latest().status);
         }
         assert!(
@@ -199,8 +200,6 @@ mod tests {
         rundown.want(true);
         assert!(!rundown.is_off(), "and on again, it runs again");
         rundown.want(false);
-        while !rundown.is_off() {
-            thread::yield_now();
-        }
+        wait_until(|| rundown.is_off());
     }
 }

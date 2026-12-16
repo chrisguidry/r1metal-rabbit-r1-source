@@ -3,6 +3,8 @@
 use crate::hw::camera::exposure::FRAMES_PER_SECOND;
 use crate::hw::camera::exposure::Pace;
 use crate::hw::camera::genlock::Genlock;
+use alloc::format;
+use alloc::string::String;
 use core::time::Duration;
 
 const UNSETTLED_FRAMES: u64 = 3;
@@ -69,6 +71,11 @@ pub const fn timeout(frame_micros: u64) -> Duration {
     Duration::from_micros(TIMEOUT_FRAMES * frame_micros)
 }
 
+/// The error text of a stream whose frame did not come within its timeout of `ms`.
+pub fn to_no_frame_text(ms: u32) -> String {
+    format!("no frame for {ms} ms")
+}
+
 pub(crate) const fn is_settled(frames: u64) -> bool {
     frames > SETTLE_FRAMES
 }
@@ -124,6 +131,11 @@ mod tests {
     }
 
     #[test]
+    fn no_frame_text() {
+        assert_eq!(to_no_frame_text(66), "no frame for 66 ms");
+    }
+
+    #[test]
     fn when_pictures_show() {
         let mut alone = FrameSync::new(Pace::LIVE, 0);
         assert_eq!((alone.update(1_000, 0, 0), alone.is_showing()), (None, false), "the frame a mode passes over");
@@ -149,6 +161,10 @@ mod tests {
             "a click on a frame a mode passes over waits"
         );
         assert_eq!((1..=u64::from(FRAMES_PER_SECOND)).filter(|&frames| is_look_frame(frames)).count(), 2);
+    }
+
+    #[test]
+    fn burst_slot_order() {
         assert_eq!(
             burst_slots(3).collect::<alloc::vec::Vec<_>>(),
             [0, 0, 1, 2],

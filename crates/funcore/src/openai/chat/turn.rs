@@ -2,6 +2,7 @@
 
 use super::answer::Answer;
 use super::request::response_create;
+use crate::base::checksum::crc32_from;
 use crate::openai::fault::Fault;
 use crate::openai::models::Thinking;
 use crate::openai::refusal::Refusal;
@@ -10,20 +11,28 @@ use alloc::string::String;
 pub(super) const PREVIOUS_NOT_FOUND: &str = "previous_response_not_found";
 const CONNECTION_LIMIT: &str = "websocket_connection_limit_reached";
 
+// The instructions and items an answer the socket holds stands on, by the items' count and a checksum of them all: a thread that differs in any of them, as where a message is kept without the photo it was sent with or the instructions were rebuilt, goes whole.
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct ThreadMark {
     count: usize,
-    last: Option<String>,
+    sum: u32,
+}
+
+// The checksum of items in their order, each ended by a line break, on from `sum`.
+fn sum_of<'a>(sum: u32, items: impl IntoIterator<Item = &'a str>) -> u32 {
+    items.into_iter().fold(sum, |sum, item| crc32_from(crc32_from(sum, item.as_bytes()), b"\n"))
 }
 
 impl ThreadMark {
-    fn new(items: &[&str], output: &[String]) -> ThreadMark {
-        let last = output.last().map(String::as_str).or(items.last().copied()).map(String::from);
-        ThreadMark { count: items.len() + output.len(), last }
+    fn new(instructions: &str, items: &[&str], output: &[String]) -> ThreadMark {
+        let held = sum_of(0, core::iter::once(instructions).chain(items.iter().copied()));
+        ThreadMark { count: items.len() + output.len(), sum: sum_of(held, output.iter().map(String::as_str)) }
     }
 
-    fn is_prefix_of(&self, items: &[&str]) -> bool {
-        self.count <= items.len() && self.count.checked_sub(1).map(|at| items[at]) == self.last.as_deref()
+    fn is_prefix_of(&self, instructions: &str, items: &[&str]) -> bool {
+        items
+            .get(..self.count)
+            .is_some_and(|held| sum_of(0, core::iter::once(instructions).chain(held.iter().copied())) == self.sum)
     }
 }
 
@@ -62,15 +71,15 @@ impl SocketThread {
         thinking: Thinking,
         is_full: bool,
     ) -> (String, bool, usize) {
-        let previous = self.previous.take().filter(|(_, mark)| !is_full && mark.is_prefix_of(items));
+        let previous = self.previous.take().filter(|(_, mark)| !is_full && mark.is_prefix_of(instructions, items));
         let (id, start) = previous.map_or((None, 0), |(id, mark)| (Some(id), mark.count));
         let request = response_create(thinking, instructions, &items[start..], tools, id.as_deref());
         (request, id.is_some(), start)
     }
 
-    /// Takes the end of a turn's answer to the thread `items`: the socket holds it by its id, with the items and those it added.
-    pub fn note_answer(&mut self, items: &[&str], answer: &Answer) {
-        self.previous = answer.id.clone().map(|id| (id, ThreadMark::new(items, &answer.output)));
+    /// Takes the end of a turn's answer to the thread `items` under `instructions`: the socket holds it by its id, with them and the items it added.
+    pub fn note_answer(&mut self, instructions: &str, items: &[&str], answer: &Answer) {
+        self.previous = answer.id.clone().map(|id| (id, ThreadMark::new(instructions, items, &answer.output)));
     }
 }
 
@@ -83,13 +92,24 @@ mod tests {
     #[test]
     fn thread_mark_prefix() {
         let (a, b, c) = ("{\"n\":1}", "{\"n\":2}", "{\"n\":3}");
-        let mark = ThreadMark::new(&[a], &[b.into()]);
-        assert_eq!(mark, ThreadMark { count: 2, last: Some(b.into()) });
-        assert!(mark.is_prefix_of(&[a, b]) && mark.is_prefix_of(&[a, b, c]), "the thread as it was kept, and grown");
-        assert!(!mark.is_prefix_of(&[a]) && !mark.is_prefix_of(&[a, c, b]), "a shorter thread, or another one");
-        assert!(!mark.is_prefix_of(&["{\"type\":\"compaction\"}", c]), "nor one that was folded");
-        let empty = ThreadMark::new(&[], &[]);
-        assert!(empty.is_prefix_of(&[]) && empty.is_prefix_of(&[a]), "what went ahead of a thread with nothing in it");
+        let mark = ThreadMark::new("x", &[a], &[b.into()]);
+        assert_eq!(mark.count, 2);
+        assert!(
+            mark.is_prefix_of("x", &[a, b]) && mark.is_prefix_of("x", &[a, b, c]),
+            "the thread as it was kept, and grown"
+        );
+        assert!(
+            !mark.is_prefix_of("x", &[a]) && !mark.is_prefix_of("x", &[a, c, b]),
+            "a shorter thread, or another one"
+        );
+        assert!(!mark.is_prefix_of("x", &[c, b]), "nor one whose earlier item is another, its last the same");
+        assert!(!mark.is_prefix_of("x", &["{\"type\":\"compaction\"}", c]), "nor one that was folded");
+        assert!(!mark.is_prefix_of("y", &[a, b]), "nor the same under instructions rebuilt");
+        let empty = ThreadMark::new("x", &[], &[]);
+        assert!(
+            empty.is_prefix_of("x", &[]) && empty.is_prefix_of("x", &[a]),
+            "what went ahead of a thread with nothing in it"
+        );
     }
 
     fn done(id: &str) -> Answer {
@@ -105,17 +125,30 @@ mod tests {
             |thread: &mut SocketThread, items: &[&str], is_full| thread.next_turn(("x", items, "[]"), chat, is_full);
         let (request, is_continued, start) = next_turn(&mut thread, &[a], false);
         assert_eq!((is_continued, start), (false, 0), "a socket that keeps nothing is sent the thread whole");
-        assert!(request.contains("\"input\":[{\"n\":1}]") && !request.contains("previous_response_id"));
+        assert!(
+            request.contains("\"input\":[{\"type\":\"message\",\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"x\"}]},{\"n\":1}]")
+                && !request.contains("previous_response_id"),
+            "the instructions ahead of it: {request}"
+        );
         let answer = Answer { output: vec![b.into()], ..done("resp_1") };
-        thread.note_answer(&[a], &answer);
+        thread.note_answer("x", &[a], &answer);
         let (request, is_continued, start) = next_turn(&mut thread, &[a, b, c], false);
         assert_eq!((is_continued, start), (true, 2), "the next carries what is new to the answer and its items");
         assert!(request.contains("\"previous_response_id\":\"resp_1\"") && request.contains("\"input\":[{\"n\":3}]"));
         assert!(!next_turn(&mut thread, &[a, b, c], false).1, "the answer a request went on from is kept no more");
-        thread.note_answer(&[a], &answer);
+        thread.note_answer("x", &[a], &answer);
         assert!(!next_turn(&mut thread, &[a, b, c], true).1, "a thread that goes whole");
-        thread.note_answer(&[a], &answer);
+        thread.note_answer("x", &[a], &answer);
         assert!(!next_turn(&mut thread, &[a], false).1, "and one that does not begin with what is kept");
+        thread.note_answer("y", &[a], &answer);
+        assert!(!next_turn(&mut thread, &[a, b, c], false).1, "and one under instructions rebuilt since");
+        thread.note_answer("x", &[c], &answer);
+        assert!(next_turn(&mut thread, &[c, b], false).1, "a round of the turn a photo went in goes on with it");
+        thread.note_answer("x", &[c], &answer);
+        assert!(
+            !next_turn(&mut thread, &[a, b, c], false).1,
+            "the turn after, whose thread keeps that message without its photo, goes whole"
+        );
     }
 
     #[test]

@@ -1,15 +1,14 @@
 use super::Shared;
 use super::files::{trim, write_over};
 use crate::{crypto, log, sys};
-use r1_funcore::domain::backup::PUBLIC_ROOTS;
 use r1_funcore::fs::f2fs::UUID_SIZE;
 use r1_funcore::fs::fscrypt::{self, KEY_SIZE, Key};
-use r1_funcore::storage::progress::Progress;
 use r1_funcore::storage::safe::{
-    self, CLEARED_LINE, KEY_FILES, Kind, NEW_KEY_LINE, NO_KEY, NO_KEY_FILE_LINE, NO_SAFE, OTHER_KEY, OTHER_POLICY,
+    self, CLEARED_LINE, KEY_FILES, NEW_KEY_LINE, NO_KEY, NO_KEY_FILE_LINE, NO_SAFE, OTHER_KEY, OTHER_POLICY,
     Passphrase, REMADE_LINE, Refusal, Slot, Source, Tree, UNLIKE_COPY,
 };
-use r1_funcore::storage::{MOUNT_POINT, PRIVATE, paths};
+use r1_funcore::storage::state::Progress;
+use r1_funcore::storage::{Kind, MOUNT_POINT, PRIVATE, PUBLIC_ROOTS, paths};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};

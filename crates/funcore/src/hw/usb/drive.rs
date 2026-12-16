@@ -216,6 +216,10 @@ mod tests {
         );
         medium.set_loaded(false);
         assert!(!medium.should_eject(false, true) && medium.should_load(true));
+    }
+
+    #[test]
+    fn volume_serial() {
         let id = [0x6f, 0x1d, 0x8a, 0x52, 0x3c, 0x4b, 0x4e, 0x7a, 0x9b, 0x21, 0x0f, 0x5e, 0x6d, 0x7c, 0x8a, 0x90];
         assert_eq!(serial(id), 0x528a_1d6f, "the first four bytes of the filesystem's id, the low one first");
     }

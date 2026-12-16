@@ -6,7 +6,7 @@ use crate::cell::{self, Cellular};
 use crate::crypto;
 use crate::log;
 use crate::storage::settings::Networks;
-use crate::sync::Board;
+use crate::sync::Mailbox;
 use crate::sys::{self, Epoll, Wake};
 use crate::wifi::association::Association;
 use crate::wifi::iface::NAME;
@@ -22,7 +22,7 @@ use r1_funcore::wifi::known::Change;
 use r1_funcore::wifi::netlink::NO_QUALITY_LINE;
 use r1_funcore::wifi::radio::{Report, Request, Rounds, Shut, Step, UNWATCHED, Way};
 use r1_funcore::wifi::search::{hear_known, survey};
-use r1_funcore::wifi::to_wifi_line;
+use r1_funcore::wifi::to_tagged_line;
 use r1_funcore::wifi::wmt::Setup;
 use search::Scans;
 use std::fs::File;
@@ -37,32 +37,16 @@ const REQUEST: u64 = 0;
 const LINK_EVENTS: u64 = 1;
 const LINK_FRAMES: u64 = 2;
 
-pub(super) struct Grant {
-    stay: u64,
-    down: NetworkDown,
-}
-
-pub(super) type State = r1_funcore::wifi::radio::State<Grant>;
+pub(super) type State = r1_funcore::wifi::radio::State<NetworkDown>;
 
 /// Runs in a holder's thread beside every hold, given the hold and whether it is quiet.
 pub type HoldHook = Arc<dyn Fn(&Hold, bool) + Send + Sync>;
-
-struct Shared {
-    board: Board<State>,
-    nudge: Wake,
-}
-
-impl Shared {
-    fn preempt(&self, urgent_count: usize) -> Preempt<'_> {
-        Preempt { nudge: &self.nudge, board: &self.board, urgent_count }
-    }
-}
 
 fn leave(association: Association, is_lost: bool) {
     if !is_lost {
         association.leave();
     }
-    address::clear_address();
+    address::clear();
 }
 
 // What a stay is in a network by: an association of the WiFi core, or the modem's data connection, as it is or routed through the router's forwarder.
@@ -75,13 +59,11 @@ enum Link {
 struct Stay {
     link: Link,
     down: NetworkDown,
-    number: u64,
 }
 
 impl Stay {
-    fn grant(&self, shared: &Shared, number: u64) {
-        let grant = Grant { stay: self.number, down: self.down.clone() };
-        shared.board.lock().answer(number, Ok(grant));
+    fn grant(&self, shared: &Mailbox<State>, number: u64) {
+        shared.board.lock().answer(number, Ok(self.down.clone()));
         shared.board.notify();
     }
 
@@ -121,7 +103,6 @@ impl Stay {
     }
 }
 
-// Takes the device's own packets off the router's way, then lets go of the modem's data connection.
 fn release_routed(epoll: &mut Epoll, cellular: &Cellular, link: &cell::Link) {
     if let Err(e) = link.unroute() {
         log!("cell: taking the device's own packets off the router's way: {e}");
@@ -129,7 +110,6 @@ fn release_routed(epoll: &mut Epoll, cellular: &Cellular, link: &cell::Link) {
     release(epoll, cellular, link);
 }
 
-// Lets go of the modem's data connection and of its watch.
 fn release(epoll: &mut Epoll, cellular: &Cellular, link: &cell::Link) {
     if let Err(e) = epoll.remove(link.fd()) {
         log!("cell: ending the connection's watch: {e}");
@@ -137,7 +117,7 @@ fn release(epoll: &mut Epoll, cellular: &Cellular, link: &cell::Link) {
     cellular.release();
 }
 
-fn refuse(shared: &Shared, waiting: Vec<u64>, reason: &str) {
+fn refuse(shared: &Mailbox<State>, waiting: Vec<u64>, reason: &str) {
     let mut state = shared.board.lock();
     waiting.into_iter().for_each(|number| state.answer(number, Err(reason.to_string())));
     drop(state);
@@ -145,7 +125,7 @@ fn refuse(shared: &Shared, waiting: Vec<u64>, reason: &str) {
 }
 
 struct Worker<'a> {
-    shared: &'a Shared,
+    shared: &'a Mailbox<State>,
     networks: &'a Networks,
     cellular: &'a Cellular,
     epoll: Epoll,
@@ -158,9 +138,9 @@ struct Worker<'a> {
 }
 
 impl<'a> Worker<'a> {
-    fn new(shared: &'a Shared, networks: &'a Networks, cellular: &'a Cellular) -> io::Result<Worker<'a>> {
+    fn new(shared: &'a Mailbox<State>, networks: &'a Networks, cellular: &'a Cellular) -> io::Result<Worker<'a>> {
         let mut epoll = Epoll::new()?;
-        epoll.add(shared.nudge.fd(), REQUEST)?;
+        epoll.add(shared.nudge_fd(), REQUEST)?;
         Ok(Worker {
             shared,
             networks,
@@ -177,11 +157,11 @@ impl<'a> Worker<'a> {
 
     fn scans(&mut self) -> Scans<'_> {
         let link = self.stay.as_mut().and_then(Stay::association);
-        Scans { shared: self.shared, networks: self.networks, urgent_count: self.rounds.urgent_count(), link }
+        Scans { shared: self.shared, networks: self.networks, intake: self.rounds.intake(), link }
     }
 
     fn serve(&mut self, ready: &[u64]) {
-        let requests = self.shared.board.lock().take_requests();
+        let requests = self.shared.take(State::take_requests);
         self.rounds.begin(requests);
         self.read_stay(ready);
         let (known, places) = (self.networks.known(), self.networks.places());
@@ -206,7 +186,10 @@ impl<'a> Worker<'a> {
                     let cellular = self.cellular;
                     self.stay.take().into_iter().for_each(|stay| stay.end(&mut self.epoll, cellular, false));
                 }
-                Step::LowBand => search::prefer_low_band(&mut self.scans()),
+                Step::LowBand => {
+                    let looked = search::prefer_low_band(&mut self.scans());
+                    self.rounds.end_low_band(looked);
+                }
                 Step::PowerUp => self.power_up(),
                 Step::PowerDown => self.driver.take().into_iter().for_each(driver::power_down),
                 Step::Survey => self.listen(),
@@ -247,7 +230,7 @@ impl<'a> Worker<'a> {
     }
 
     fn prove(&mut self, change: &Change) {
-        let look = (self.rounds.urgent_count(), self.rounds.is_look_narrow(Purpose::Trial));
+        let look = (self.rounds.intake(), self.rounds.is_look_narrow(Purpose::Trial));
         let limits = self.rounds.join_limits(Purpose::Trial);
         let end =
             connect::run_trial(self.shared, self.networks, change, look, limits, &mut self.leases, &mut self.keys);
@@ -263,7 +246,7 @@ impl<'a> Worker<'a> {
     }
 
     fn join(&mut self) {
-        let look = (self.rounds.urgent_count(), self.rounds.is_look_narrow(Purpose::Stay));
+        let look = (self.rounds.intake(), self.rounds.is_look_narrow(Purpose::Stay));
         let known = self.rounds.to_joinable(self.networks.known());
         let limits = self.rounds.join_limits(Purpose::Stay);
         match connect::join(self.shared, self.networks, &known, look, limits, &mut self.leases, &mut self.keys) {
@@ -277,8 +260,10 @@ impl<'a> Worker<'a> {
                 {
                     Ok(down) => {
                         let number = self.rounds.begin_stay(Way::Wifi);
-                        let down = NetworkDown::new(down, number, NAME.to_string_lossy().into_owned(), None, None);
-                        self.stay = Some(Stay { link: Link::Wifi(association), down, number });
+                        let (interface, access_point) =
+                            (NAME.to_string_lossy().into_owned(), Some(association.access_point()));
+                        let down = NetworkDown::new(down, number, interface, access_point, None, None);
+                        self.stay = Some(Stay { link: Link::Wifi(association), down });
                     }
                     Err(e) => {
                         log!("wifi: watching the link: {e}");
@@ -289,7 +274,7 @@ impl<'a> Worker<'a> {
             }
             Err(StayEnd::GaveWay) => {}
             Err(StayEnd::Failed(reason, culprit)) => {
-                log!("{}", to_wifi_line(&reason));
+                log!("{}", to_tagged_line(&reason));
                 let passed = culprit.and_then(|network| self.rounds.pass_over(network));
                 passed.into_iter().for_each(|line| log!("{line}"));
                 self.rounds.fail_join(reason);
@@ -307,8 +292,8 @@ impl<'a> Worker<'a> {
     }
 
     fn join_cell(&mut self) {
-        let preempt = self.shared.preempt(self.rounds.urgent_count());
-        let answer = match self.cellular.join(self.shared.nudge.fd(), || preempt.should_yield()) {
+        let preempt = Preempt { mailbox: self.shared, intake: self.rounds.intake() };
+        let answer = match self.cellular.join(self.shared.nudge_fd(), || preempt.should_yield()) {
             Ok(Some(answer)) => answer,
             Ok(None) => return,
             Err(e) => {
@@ -331,15 +316,15 @@ impl<'a> Worker<'a> {
         let (interface, resolvers) = (String::from(link.interface()), link.nat64().map(<[IpAddr]>::to_vec));
         if !self.rounds.is_routed() {
             let number = self.rounds.begin_stay(Way::Cell);
-            let down = NetworkDown::new(end, number, interface, resolvers, None);
-            self.stay = Some(Stay { link: Link::Cell(link), down, number });
+            let down = NetworkDown::new(end, number, interface, None, resolvers, None);
+            self.stay = Some(Stay { link: Link::Cell(link), down });
             return;
         }
         match link.route() {
             Ok(routed) => {
                 let number = self.rounds.begin_stay(Way::Cell);
-                let down = NetworkDown::new(end, number, interface, resolvers, Some(routed));
-                self.stay = Some(Stay { link: Link::Routed(link), down, number });
+                let down = NetworkDown::new(end, number, interface, None, resolvers, Some(routed));
+                self.stay = Some(Stay { link: Link::Routed(link), down });
             }
             Err(e) => {
                 // What the routing changed before it failed is put back, so that a stay made anew finds the interfaces as the modem's thread left them.
@@ -356,7 +341,7 @@ impl<'a> Worker<'a> {
     }
 }
 
-fn work(shared: &Shared, networks: &Networks, cellular: &Cellular) {
+fn work(shared: &Mailbox<State>, networks: &Networks, cellular: &Cellular) {
     let mut worker = match Worker::new(shared, networks, cellular) {
         Ok(worker) => worker,
         Err(e) => return log!("radio: the thread cannot wait for wishes: {e}"),
@@ -370,32 +355,18 @@ fn work(shared: &Shared, networks: &Networks, cellular: &Cellular) {
                 return worker.end();
             }
         };
-        shared.nudge.clear();
         worker.serve(&ready);
     }
 }
 
 #[derive(Clone)]
 struct Asker {
-    shared: Arc<Shared>,
+    shared: Arc<Mailbox<State>>,
     hook: HoldHook,
 }
 
-impl Asker {
-    fn ask(&self, request: Request<u64>) {
-        self.shared.board.lock().ask(request);
-        self.shared.nudge.raise();
-    }
-
-    fn tell(&self, wish: impl FnOnce(&mut State) -> bool) {
-        if wish(&mut self.shared.board.lock()) {
-            self.shared.nudge.raise();
-        }
-    }
-}
-
 /// Proof that the radio's rest is lifted, for a part that goes on while the device sleeps.
-pub struct RadioGrant(());
+pub struct Grant(());
 
 /// The main loop's handle of the radio's thread.
 pub struct Radio {
@@ -405,13 +376,14 @@ pub struct Radio {
 impl Radio {
     /// Starts the thread, which starts the drivers on first use and joins the default of `networks`, else asks the modem for its connection; `hook` runs beside every hold.
     pub fn start(networks: Networks, hook: HoldHook, cellular: Cellular) -> io::Result<Radio> {
-        let shared = Arc::new(Shared { board: Board::new(State::default())?, nudge: Wake::new()? });
+        let shared = Arc::new(Mailbox::new(State::default())?);
         let worker = Arc::clone(&shared);
         thread::Builder::new().name("radio".into()).spawn(move || {
             work(&worker, &networks, &cellular);
-            worker.board.lock().end_thread();
-            worker.board.notify();
-            worker.board.raise();
+            let board = &worker.board;
+            board.lock().end_thread();
+            board.notify();
+            board.raise();
         })?;
         Ok(Radio { asker: Asker { shared, hook } })
     }
@@ -423,28 +395,28 @@ impl Radio {
 
     /// Asks for the core by the console's ask of that number, or for none; the thread follows, and a core that did not come on stays off until the next ask.
     pub fn want(&self, ask: Option<u32>) {
-        self.asker.tell(|state| state.want_power(ask));
+        self.asker.shared.tell(|state| state.want_power(ask));
     }
 
     /// Asks for a network by the console's ask of that number, or for none; a failed or lost link stays off until the next ask.
     pub fn want_link(&self, ask: Option<u32>) {
-        self.asker.tell(|state| state.want_link(ask));
+        self.asker.shared.tell(|state| state.want_link(ask));
     }
 
     /// Sets whether every stay is to be in the modem's network alone, WiFi passed over.
     pub fn want_cell(&self, is_wanted: bool) {
-        self.asker.tell(|state| state.want_cell(is_wanted));
+        self.asker.shared.tell(|state| state.want_cell(is_wanted));
     }
 
     /// Sets whether every stay is to be over the modem and routed through the router's forwarder, which a host on the cable asks.
     pub fn want_route(&self, is_wanted: bool) {
-        self.asker.tell(|state| state.want_route(is_wanted));
+        self.asker.shared.tell(|state| state.want_route(is_wanted));
     }
 
     /// Sets whether the device sleeps, in no network and with holds refused; a lifted rest returns the grant.
-    pub fn set_resting(&self, is_resting: bool) -> Option<RadioGrant> {
-        self.asker.tell(|state| state.set_resting(is_resting));
-        (!is_resting).then_some(RadioGrant(()))
+    pub fn set_resting(&self, is_resting: bool) -> Option<Grant> {
+        self.asker.shared.tell(|state| state.set_resting(is_resting));
+        (!is_resting).then_some(Grant(()))
     }
 
     /// Ends every use of the radio and waits until it has left its network and has no power, or until `deadline`.
@@ -477,12 +449,12 @@ impl Radio {
 
     /// Asks for a scan pass by number, once per pass, or for none; `latest` hands over the result.
     pub fn want_scan(&self, pass: Option<u32>) {
-        self.asker.tell(|state| state.want_pass(pass));
+        self.asker.shared.tell(|state| state.want_pass(pass));
     }
 
     /// Asks for a trial join by number, with the change that waits for it, or for none; `latest` hands over the result.
     pub fn want_trial(&self, trial: Option<(u32, &Change)>) {
-        self.asker.tell(|state| state.want_trial(trial));
+        self.asker.shared.tell(|state| state.want_trial(trial));
     }
 
     /// Takes the thread's report; an ended pass or trial is asked again if still wanted.
@@ -512,17 +484,30 @@ impl Online {
     }
 
     fn request_hold(&self, is_quiet: bool) -> Result<Hold, Fault> {
-        let board = &self.0.shared.board;
-        let number = board.lock().ask_hold();
-        self.0.shared.nudge.raise();
-        match board.wait(|state| state.take_answer(number)) {
-            Ok(grant) => {
-                let hold = Hold(Arc::new(Held { asker: self.0.clone(), stay: grant.stay, down: grant.down }));
+        let number = self.0.shared.hand(State::ask_hold);
+        match self.0.shared.board.wait(|state| state.take_answer(number)) {
+            Ok(down) => {
+                let hold = Hold(Arc::new(Held { asker: self.0.clone(), down }));
                 (self.0.hook)(&hold, is_quiet);
                 Ok(hold)
             }
             Err(reason) => Err(Fault::Offline(reason)),
         }
+    }
+
+    /// Asks for a hold on a thread of that name beside the caller's, which runs `tell` once the radio has answered and what every hold has done beside it is done; `Asking::take` then gives what came of it, and an asking dropped lets go of its hold.
+    pub fn ask(&self, name: &str, tell: impl FnOnce() + Send + 'static) -> io::Result<Asking> {
+        let online = self.clone();
+        let asked = thread::Builder::new().name(name.into()).spawn(move || {
+            // The wait is no real-time work, which its starter's priority would make it.
+            if let Err(e) = sys::reset_scheduling() {
+                log!("radio: an asking's scheduling: {e}");
+            }
+            let held = online.hold();
+            tell();
+            held
+        })?;
+        Ok(Asking(asked))
     }
 
     /// `hold` into `slot`, keeping a live hold and dropping an ended one; returns the stay's end.
@@ -536,13 +521,22 @@ impl Online {
     }
 }
 
+/// A hold asked for on a thread beside its asker's, which goes on meanwhile.
+pub struct Asking(thread::JoinHandle<Result<Hold, Fault>>);
+
+impl Asking {
+    /// What the asking came to, once it has told of its answer: the hold, or why there is none.
+    pub fn take(self) -> Result<Hold, Fault> {
+        self.0.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+}
+
 /// The device's stay in a network, held while this or a share of it lives.
 pub struct Hold(Arc<Held>);
 
 // What the radio counts as one holder of a stay, however many jobs share it.
 struct Held {
     asker: Asker,
-    stay: u64,
     down: NetworkDown,
 }
 
@@ -560,31 +554,38 @@ impl Hold {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.asker.ask(Request::Release(self.stay));
+        self.asker.shared.hand(|state| state.ask(Request::Release(self.down.stay())));
     }
 }
 
-/// A stay's end, which holders and connections wait on and the radio's thread alone raises, with what the stay's connections need of it: its number, its interface, in a network of IPv6 alone the search for its NAT64, and of a routed stay what the router's forwarder took over.
+/// A stay's end, which holders and connections wait on and the radio's thread alone raises, with what the stay's connections need of it: its number, its interface, on WiFi its access point, in a network of IPv6 alone the search for its NAT64, and of a routed stay what the router's forwarder took over.
 #[derive(Clone)]
 pub struct NetworkDown {
     end: Arc<Wake>,
     stay: u64,
     interface: Arc<str>,
+    access_point: Option<[u8; 6]>,
     nat64: Option<Arc<Mutex<Search<Arc<Wake>>>>>,
     routed: Option<Routed>,
 }
 
 impl NetworkDown {
-    // The end of the stay of that number on the interface of that name, in a network of IPv6 alone where the resolvers that tell its NAT64 are given, routed where what was taken off the kernel is.
+    // The end of the stay of that number on the interface of that name, with that access point where it is on WiFi, in a network of IPv6 alone where the resolvers that tell its NAT64 are given, routed where what was taken off the kernel is.
     fn new(
         end: Wake,
         stay: u64,
         interface: String,
+        access_point: Option<[u8; 6]>,
         resolvers: Option<Vec<IpAddr>>,
         routed: Option<Routed>,
     ) -> NetworkDown {
         let nat64 = resolvers.map(|resolvers| Arc::new(Mutex::new(Search::new(resolvers))));
-        NetworkDown { end: Arc::new(end), stay, interface: interface.into(), nat64, routed }
+        NetworkDown { end: Arc::new(end), stay, interface: interface.into(), access_point, nat64, routed }
+    }
+
+    /// The address of the access point a stay on WiFi is with, by which its network is known again; none over the modem.
+    pub fn access_point(&self) -> Option<[u8; 6]> {
+        self.access_point
     }
 
     /// What a routed stay took off the modem's interface for the router's forwarder; none of a stay that is not routed.
@@ -602,12 +603,10 @@ impl NetworkDown {
         self.end.is_raised()
     }
 
-    /// The number of the stay.
     pub fn stay(&self) -> u64 {
         self.stay
     }
 
-    /// The name of the interface the stay is on.
     pub fn interface(&self) -> &str {
         &self.interface
     }
@@ -646,13 +645,13 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn up() -> NetworkDown {
-        NetworkDown::new(Wake::new().unwrap(), STAYS.fetch_add(1, Ordering::Relaxed), LOOPBACK.into(), None, None)
+        NetworkDown::new(Wake::new().unwrap(), STAYS.fetch_add(1, Ordering::Relaxed), LOOPBACK.into(), None, None, None)
     }
 
     // A stay in a network of IPv6 alone, whose resolvers are those given.
     pub(crate) fn up_ipv6_alone(resolvers: Vec<IpAddr>) -> NetworkDown {
         let stay = STAYS.fetch_add(1, Ordering::Relaxed);
-        NetworkDown::new(Wake::new().unwrap(), stay, LOOPBACK.into(), Some(resolvers), None)
+        NetworkDown::new(Wake::new().unwrap(), stay, LOOPBACK.into(), None, Some(resolvers), None)
     }
 
     impl NetworkDown {
@@ -662,7 +661,13 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn hold(online: &Online) -> Hold {
-        Hold(Arc::new(Held { asker: online.0.clone(), stay: 9, down: up() }))
+        Hold(Arc::new(Held { asker: online.0.clone(), down: up() }))
+    }
+
+    // A way to the network no radio's thread answers on.
+    pub(crate) fn unanswered() -> Online {
+        let shared = Arc::new(Mailbox::new(State::default()).unwrap());
+        Online(Asker { shared, hook: Arc::new(|_, _| {}) })
     }
 
     fn radio_and_epoll() -> (Radio, Epoll) {
@@ -673,7 +678,11 @@ pub(crate) mod tests {
 
     fn run_until_off(radio: &Radio, epoll: &mut Epoll, mut check: impl FnMut()) {
         while !radio.is_off() {
-            assert_eq!(epoll.wait(None).unwrap(), vec![7], "the thread tells when it has seen wishes through");
+            assert_eq!(
+                epoll.wait(Some(Duration::from_secs(10))).unwrap(),
+                vec![7],
+                "the thread tells when it has seen wishes through"
+            );
             radio.asker.shared.board.clear();
             check();
         }
@@ -775,17 +784,62 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn asking_beside_its_asker() {
+        let (radio, mut epoll) = radio_and_epoll();
+        let told = Arc::new(Wake::new().unwrap());
+        let (mut answered, teller) = (Epoll::with_fd(told.fd()), Arc::clone(&told));
+        let asking = radio.online().ask("test hold", move || teller.raise()).unwrap();
+        assert_eq!(
+            answered.wait(Some(Duration::from_secs(10))).unwrap(),
+            vec![7],
+            "the asker is told once the radio has answered"
+        );
+        assert_eq!(
+            asking.take().err(),
+            Some(Fault::Offline(UNKNOWN.into())),
+            "and takes the answer, here that no network is known"
+        );
+        run_until_off(&radio, &mut epoll, || {});
+        let online = unanswered();
+        let shared = Arc::clone(&online.0.shared);
+        let mut nudged = Epoll::with_fd(shared.nudge_fd());
+        let asking = online.ask("test hold", || {}).unwrap();
+        assert_eq!(
+            nudged.wait(Some(Duration::from_secs(10))).unwrap(),
+            vec![7],
+            "the asking reaches the radio from its own thread"
+        );
+        assert_eq!(shared.take(State::take_requests), [Request::Hold(1)]);
+        drop(asking);
+        let down = up();
+        shared.board.lock().answer(1, Ok(down.clone()));
+        shared.board.notify();
+        assert_eq!(nudged.wait(Some(Duration::from_secs(10))).unwrap(), vec![7]);
+        assert_eq!(
+            shared.board.lock().take_requests(),
+            [Request::Release(down.stay())],
+            "an asking let go of before its answer lets go of the hold it comes to"
+        );
+    }
+
+    #[test]
     fn shared_hold_let_go_once() {
-        let shared = Arc::new(Shared { board: Board::new(State::default()).unwrap(), nudge: Wake::new().unwrap() });
+        let shared = Arc::new(Mailbox::new(State::default()).unwrap());
+        let mut nudged = Epoll::with_fd(shared.nudge_fd());
         let asker = Asker { shared: Arc::clone(&shared), hook: Arc::new(|_, _| {}) };
-        let first = Hold(Arc::new(Held { asker, stay: 9, down: up() }));
+        let down = up();
+        let first = Hold(Arc::new(Held { asker, down: down.clone() }));
         let share = first.share();
         drop(first);
         assert!(shared.board.lock().take_requests().is_empty(), "a share holds the stay on");
-        assert!(!shared.nudge.is_raised(), "and the thread is told nothing");
+        assert!(nudged.wait(Some(Duration::ZERO)).unwrap().is_empty(), "and the thread is told nothing");
         drop(share);
-        assert_eq!(shared.board.lock().take_requests(), [Request::Release(9)], "the last to let go releases it, once");
-        assert!(shared.nudge.is_raised());
+        assert_eq!(
+            shared.board.lock().take_requests(),
+            [Request::Release(down.stay())],
+            "the last to let go releases it, once"
+        );
+        assert_eq!(nudged.wait(Some(Duration::ZERO)).unwrap(), vec![7]);
     }
 
     #[test]
@@ -793,7 +847,7 @@ pub(crate) mod tests {
         let (radio, mut epoll) = radio_and_epoll();
         let online = radio.online();
         let down = up();
-        let mut slot = Some(Hold(Arc::new(Held { asker: online.0.clone(), stay: 9, down: down.clone() })));
+        let mut slot = Some(Hold(Arc::new(Held { asker: online.0.clone(), down: down.clone() })));
         assert!(online.keep(&mut slot).is_ok_and(|stay_end| stay_end == down), "a stay that stands serves again");
         assert!(radio.is_off() && slot.is_some(), "and the thread is asked nothing");
         down.raise();

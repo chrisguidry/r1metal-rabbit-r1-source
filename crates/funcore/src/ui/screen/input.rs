@@ -1,5 +1,6 @@
 use super::Screen;
 use super::action::Action;
+use super::typing::KeyboardId;
 use super::voice::RequestList;
 use crate::domain::gallery::{Kind, Stamp};
 use crate::input::{self, Event};
@@ -14,9 +15,9 @@ const SWIPE_EDGE_DIVISOR: i32 = 16;
 const SWIPE_TRAVEL_DIVISOR: i32 = 8;
 pub(super) const STEP_LINES: i32 = 4;
 
-/// The screen that follows the device's pose.
+// The screen that follows the device's pose.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum PoseScreen {
+pub(in crate::ui) enum PoseScreen {
     Viewfinder,
     Videos,
 }
@@ -108,11 +109,31 @@ impl Ui {
         input::write_event_line(line, event, self.is_typing());
     }
 
-    fn touch_at(&mut self, x: i32, y: i32, now_ns: u64) -> bool {
+    // The touch that goes on, its finger now at `(x, y)`: a new one where none does.
+    pub(super) fn track_touch(&mut self, (x, y): (i32, i32), now_ns: u64) -> &mut Touch {
         let size = (self.ruler.width, self.ruler.height);
         let touch = self.touch.get_or_insert(Touch::down((x, y), now_ns, size));
         touch.at = (x, y);
-        let start_y = touch.start.1;
+        touch
+    }
+
+    // A finger lifted off a keyboard's keys: the typing ends where the keys say it is done.
+    pub(super) fn lift_keys(&mut self, id: KeyboardId, now_ns: u64) {
+        if self.keyboard_mut(id).lift() {
+            self.end_typing(id, now_ns);
+        }
+    }
+
+    // The button let go over a keyboard: the typing ends where the keys say it is done.
+    pub(super) fn finish_keys(&mut self, id: KeyboardId, now_ns: u64) {
+        if self.keyboard_mut(id).ask_done() {
+            self.end_typing(id, now_ns);
+        }
+    }
+
+    fn touch_at(&mut self, x: i32, y: i32, now_ns: u64) -> bool {
+        let size = (self.ruler.width, self.ruler.height);
+        let start_y = self.track_touch((x, y), now_ns).start.1;
         if let Some(id) = self.on_keys(start_y) {
             self.keyboard_mut(id).touch(x, y, now_ns);
             return true;
@@ -191,13 +212,7 @@ impl Ui {
             _ if self.is_on_battery(span) => return Some(Action::Charge),
             Some(Screen::Grid(kind)) => self.tap(kind, &touch, armed, now_ns),
             Some(Screen::Roll(Kind::Photo)) => self.tap_large(&touch, armed, now_ns),
-            _ if self.on_keys(touch.start.1).is_some() => {
-                if let Some(id) = self.on_keys(touch.start.1)
-                    && self.keyboard_mut(id).lift()
-                {
-                    self.end_typing(id, now_ns);
-                }
-            }
+            _ if let Some(id) = self.on_keys(touch.start.1) => self.lift_keys(id, now_ns),
             Some(Screen::Keyboard) if self.is_on_eye(span) => self.networks.is_shown = !self.networks.is_shown,
             Some(Screen::Pin) if self.is_on_eye(span) => self.pin.is_shown = !self.pin.is_shown,
             _ => {}
@@ -207,7 +222,7 @@ impl Ui {
 
     fn press(&mut self, now_ns: u64) {
         self.hold_start = Some(now_ns);
-        if let Some(voice) = self.talk_screen() {
+        if let Some(voice) = self.talk_voice() {
             self.press_home(voice, now_ns);
         }
         self.squeeze(true, now_ns);
@@ -230,13 +245,7 @@ impl Ui {
             return None;
         }
         match screen {
-            _ if self.keys_up().is_some() => {
-                if let Some(id) = self.keys_up()
-                    && self.keyboard_mut(id).ask_done()
-                {
-                    self.end_typing(id, now_ns);
-                }
-            }
+            _ if let Some(id) = self.keys_up() => self.finish_keys(id, now_ns),
             Some(Screen::Debug) => return self.pick_debug(),
             Some(Screen::Talk) => self.click_talk(),
             Some(
@@ -247,7 +256,9 @@ impl Ui {
                 | Screen::Safe
                 | Screen::Link
                 | Screen::Keyboard
-                | Screen::Pin,
+                | Screen::Pin
+                | Screen::Spelling
+                | Screen::CallSearch,
             ) => {}
             Some(Screen::Signal) => self.pick_signal(),
             Some(Screen::Calls) => self.pick_call(),
@@ -265,7 +276,7 @@ impl Ui {
                 }
                 return Some(Action::Shoot);
             }
-            Some(Screen::Grid(kind)) => self.view_item(kind),
+            Some(Screen::Grid(kind)) => self.open_item(kind),
             Some(Screen::Networks) => self.pick_network(),
             Some(Screen::Known) => self.act_on_known(now_ns),
             Some(Screen::Cost) => self.pick_cost(),
@@ -284,6 +295,7 @@ impl Ui {
             Some(Screen::Ring) => self.close_ring(),
             Some(Screen::Rundowns) => self.pick_rundown(now_ns),
             Some(Screen::Rundown) => self.act_on_rundown(now_ns),
+            Some(Screen::Spellings) => self.pick_spelling(now_ns),
             Some(Screen::Volume) => self.choose_next_channel(),
             Some(Screen::Roll(Kind::Photo) | Screen::Brightness) => self.go_back(now_ns),
             Some(Screen::Reader) => self.reader.room.scroll.speed -= SCROLLING.launch_speed(self.ruler.gap as f32),
@@ -304,12 +316,10 @@ impl Ui {
                 }
             }
             Some(Screen::Networks) => self.wheel_networks(detents),
-            Some(Screen::Power) => self.wheel_power(detents),
             Some(Screen::Themes) => self.wheel_themes(detents),
             Some(Screen::Colours) => self.wheel_colours(detents),
             Some(Screen::Memos) => self.wheel_memos(detents),
             Some(Screen::Memo) => self.wheel_memo(detents),
-            Some(Screen::Rundown) => self.wheel_rundown(detents),
             Some(Screen::Key) => self.wheel_key(detents),
             Some(Screen::Link | Screen::Safe) => {}
             Some(Screen::Brightness | Screen::Volume) => self.adjust(-detents.signum()),

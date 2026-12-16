@@ -4,10 +4,13 @@ use crate::storage::nvram;
 use crate::storage::settings::Networks;
 use crate::sync::Fetcher;
 use crate::sys;
-use r1_funcore::domain::device::{self, BLUETOOTH_FILE, Fact, NVRAM, Sources};
+use r1_funcore::domain::device::{self, BLUETOOTH_FILE, Fact, Sources};
+use r1_funcore::storage::NVRAM;
 use r1_funcore::wifi::station::{self, ADDRESS_BYTES};
 use r1_funcore::wifi::wmt::WIFI_FILE;
 use std::io;
+
+const TAG: &str = "about";
 
 fn read_factory_files() -> io::Result<(Vec<u8>, Vec<u8>)> {
     let mut files = nvram::files(NVRAM)?;
@@ -24,12 +27,12 @@ fn read_sources(
     read_station: &impl Fn() -> Option<([u8; ADDRESS_BYTES], String)>,
     read_storage: &impl Fn() -> io::Result<(u64, u64)>,
 ) -> Sources {
-    let nvram = read_factory_files().inspect_err(|e| log!("about: the factory's addresses on {NVRAM}: {e}")).ok();
+    let nvram = read_factory_files().inspect_err(|e| log!("{TAG}: the factory's addresses on {NVRAM}: {e}")).ok();
     Sources {
-        cmdline: sys::read_text(sys::CMDLINE, "the kernel's command line").unwrap_or_default(),
+        cmdline: sys::read_text(sys::CMDLINE, TAG, "the kernel's command line").unwrap_or_default(),
         nvram,
         station: read_station(),
-        ..sys::read_sources(read_storage)
+        ..sys::read_sources(TAG, read_storage)
     }
 }
 

@@ -13,7 +13,6 @@ pub(crate) struct Encoder {
     celt: celt::Encoder,
     toc: Toc,
     level: f32,
-    final_range: u32,
 }
 
 impl Encoder {
@@ -24,13 +23,12 @@ impl Encoder {
             celt: celt::Encoder::new(bandwidth),
             toc: Toc { mode: Mode::Celt, bandwidth, frame: FRAME, is_stereo: false },
             level: 0.0,
-            final_range: 0,
         }
     }
 
     #[cfg(test)]
     pub(super) const fn final_range(&self) -> u32 {
-        self.final_range
+        self.celt.final_range()
     }
 
     // Encodes `pcm`, 1 to 6 frames of 20 ms, into one packet that fills `packet`, its frames all of one size, the largest that fits; the bytes written.
@@ -46,7 +44,7 @@ impl Encoder {
                 *value = sample - self.level;
                 self.level = POLE_STEP * sample + (1.0 - POLE_STEP) * self.level;
             }
-            self.final_range = self.celt.encode(&input, &mut packet[at + frame * size..][..size])?;
+            self.celt.encode(&input, &mut packet[at + frame * size..][..size])?;
         }
         Ok(packet.len())
     }

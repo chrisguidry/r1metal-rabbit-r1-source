@@ -3,12 +3,16 @@
 use super::command::{Command, READ_MOST};
 use super::wire::Reply;
 use crate::base::handoff::Orders;
-use crate::domain::{backup, router};
+use crate::cell::{self, sim};
+use crate::domain::{hue, router};
+use crate::hw::uevent::holds_partition;
 use crate::net::wireguard::config::{Config, Flaw};
+use crate::openai::key;
 use crate::signal::device;
-use crate::storage::paths::new_name;
+use crate::storage::paths::{new_name, staging};
 use crate::storage::safe::{ATTEMPTS, KEY_FILES, Refusal};
-use crate::storage::{MOUNT_POINT, RESTORE};
+use crate::storage::{MOUNT_POINT, OPENAI, RESTORE};
+use crate::wifi;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -16,7 +20,7 @@ use alloc::vec::Vec;
 const DIRECTORY_MARK: char = '/';
 const LINK_MARK: char = '@';
 /// The answer to a verb on a denied path.
-pub const DENIAL: &str = "the shell reaches neither Signal's files, the tunnel's config, the safe's key files nor a restore's before the safe's passphrase is given, nor what is held in memory alone, nor climbs where nothing is yet";
+pub const DENIAL: &str = "the shell reaches neither Signal's files, the tunnel's config, the OpenAI key, the Hue bridge's key, the known networks, the SIM's PIN, the safe's key files nor a restore's before the safe's passphrase is given, nor what is held in memory alone, nor climbs where nothing is yet";
 /// The answer to a verb the gate keeps while it is shut.
 pub const LOCKED: &str = "the safe's passphrase is not given";
 /// The answer to a passphrase that is not the safe's.
@@ -35,6 +39,8 @@ const CLIMB: &str = "..";
 pub const NOT_BASE64: &str = "not base64";
 /// The answer to a command that is no shell verb.
 pub const NOT_A_VERB: &str = "not a shell verb";
+/// The answer to `cat` of a file longer than one answer carries.
+pub const TOO_LARGE: &str = "cat takes a file of at most 49152 bytes; read takes a longer one in parts";
 
 /// A relay of the shell's filesystem and of its path type.
 pub trait Paths {
@@ -50,6 +56,10 @@ pub trait Paths {
     fn parts(&self, path: &Self::Path) -> Vec<Self::Path>;
     fn join_parts(&self, parts: &[Self::Path]) -> Self::Path;
     fn to_text(&self, path: &Self::Path) -> String;
+    // The `/sys/dev` link of the block device a path leads to, by any link; none for anything else.
+    fn block_link(&mut self, path: &Self::Path) -> Option<String>;
+    // The node of the data partition; none where the kernel shows none.
+    fn data_node(&mut self) -> Option<Self::Path>;
 }
 
 fn to_existing_prefix<P: Paths>(paths: &mut P, path: &P::Path) -> String {
@@ -77,9 +87,18 @@ fn to_real_path<P: Paths>(paths: &mut P, path: &P::Path) -> String {
     to_existing_prefix(paths, &path)
 }
 
-/// True for a path that no verb reaches, by any link; Signal's files, the safe's key files and a restore's are reached once the gate is open.
+// A block device gives a partition's bytes beneath its files, the key files' among them: the data partition's own and its disk's.
+fn holds_data<P: Paths>(paths: &mut P, path: &P::Path) -> bool {
+    let Some(device) = paths.block_link(path) else {
+        return false;
+    };
+    let partition = paths.data_node().and_then(|node| paths.block_link(&node));
+    partition.is_some_and(|partition| holds_partition(&device, &partition))
+}
+
+/// True for a path that no verb reaches, by any link; Signal's files, the tunnel's config, the credentials kept in plain text, the safe's key files, a restore's and a block device that holds the data partition are reached once the gate is open.
 pub fn is_path_denied<P: Paths>(paths: &mut P, path: &P::Path, is_unlocked: bool) -> bool {
-    is_denied(&to_real_path(paths, path), is_unlocked)
+    !is_unlocked && holds_data(paths, path) || is_denied(&to_real_path(paths, path), is_unlocked)
 }
 
 /// Whether the host has given the safe's passphrase, and how many wrong ones this run took.
@@ -160,9 +179,23 @@ impl State {
     }
 }
 
-/// The most bytes `cat` and `sum` take of a file: all of a file that ends, and of what has no end, a device or a pipe, one read's part of what it has at hand.
+/// The most bytes `sum` takes of a file: all of a file that ends, and of what has no end, a device or a pipe, one read's part of what it has at hand.
 pub const fn most_read(is_regular: bool) -> u64 {
     if is_regular { u64::MAX } else { READ_MOST as u64 }
+}
+
+/// The most bytes `cat` takes of a file: one more than an answer carries of a file that ends, so that a longer one is told, and of what has no end one read's part.
+pub const fn most_cat(is_regular: bool) -> u64 {
+    if is_regular { READ_MOST as u64 + 1 } else { READ_MOST as u64 }
+}
+
+/// `cat`'s answer of what it took of a file: its text, or why a longer one gets none.
+pub fn answer_cat(bytes: &[u8], reply: &mut Reply) -> Result<(), &'static str> {
+    if bytes.len() > READ_MOST as usize {
+        return Err(TOO_LARGE);
+    }
+    reply.data_text(bytes);
+    Ok(())
 }
 
 fn is_denied(path: &str, is_unlocked: bool) -> bool {
@@ -170,10 +203,16 @@ fn is_denied(path: &str, is_unlocked: bool) -> bool {
         let directory = format!("{MOUNT_POINT}/{directory}");
         path.strip_prefix(directory.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     };
+    let is_file = |file: &str| is_under(file) || is_under(&new_name(file));
     // A key file holds the safe's key sealed under the passphrase, which whoever reads it may try passphrases on.
-    let is_key_file = KEY_FILES.iter().any(|file| is_under(file) || is_under(&new_name(file)));
-    let is_private = is_under(device::DIRECTORY) || is_under(router::DIRECTORY);
-    let is_gated = is_private || is_key_file || is_under(RESTORE) || is_under(&backup::staging());
+    let is_key_file = KEY_FILES.iter().any(|file| is_file(file));
+    // The credentials kept in plain text: the key to OpenAI's services, the known networks' passwords with the secret their addresses come from, the SIM's PIN and the Hue bridge's key.
+    let is_credential = is_file(&format!("{OPENAI}/{}", key::FILE))
+        || is_under(wifi::DIRECTORY)
+        || is_file(&format!("{}/{}", cell::DIRECTORY, sim::FILE))
+        || is_under(hue::DIRECTORY);
+    let is_private = is_under(device::DIRECTORY) || is_under(router::DIRECTORY) || is_credential;
+    let is_gated = is_private || is_key_file || is_under(RESTORE) || is_under(&staging());
     let is_number = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
     let is_process_memory =
         path.strip_prefix(PROCESSES).is_some_and(|rest| match rest.split('/').collect::<Vec<&str>>()[..] {
@@ -230,9 +269,12 @@ mod tests {
     use super::*;
     use alloc::vec;
 
+    #[derive(Default)]
     struct Tree {
         files: Vec<&'static str>,
         links: Vec<(&'static str, &'static str)>,
+        // Each block device's node and its `/sys/dev` link, the data partition's first.
+        blocks: Vec<(&'static str, &'static str)>,
     }
 
     impl Paths for Tree {
@@ -269,6 +311,14 @@ mod tests {
         fn to_text(&self, path: &String) -> String {
             path.clone()
         }
+
+        fn block_link(&mut self, path: &String) -> Option<String> {
+            self.blocks.iter().find(|block| block.0 == path).map(|block| String::from(block.1))
+        }
+
+        fn data_node(&mut self) -> Option<String> {
+            self.blocks.first().map(|block| String::from(block.0))
+        }
     }
 
     #[test]
@@ -280,6 +330,7 @@ mod tests {
                 ("/here/round", "/here/about"),
                 ("/here/about", "/here/round"),
             ],
+            ..Tree::default()
         };
         let denied = |tree: &mut Tree, path: &str| is_path_denied(tree, &String::from(path), false);
         assert!(denied(&mut tree, "/data/.r1metal/signal"), "as it stands");
@@ -290,6 +341,27 @@ mod tests {
             !is_path_denied(&mut tree, &String::from("dangling"), true),
             "and reached through the link once the gate is open"
         );
+    }
+
+    #[test]
+    fn block_devices_of_data_gated() {
+        let mut tree = Tree {
+            files: vec!["", "/dev", "/dev/sdc63", "/dev/sdc", "/dev/sdc6", "/dev/sdb"],
+            blocks: vec![
+                ("/dev/sdc63", "../../devices/bootdevice/block/sdc/sdc63"),
+                ("/dev/sdc", "../../devices/bootdevice/block/sdc"),
+                ("/dev/sdc6", "../../devices/bootdevice/block/sdc/sdc6"),
+                ("/dev/sdb", "../../devices/bootdevice/block/sdb"),
+            ],
+            ..Tree::default()
+        };
+        let denied = |tree: &mut Tree, path: &str, is_unlocked| is_path_denied(tree, &String::from(path), is_unlocked);
+        assert!(denied(&mut tree, "/dev/sdc63", false), "the data partition's bytes hold the key files");
+        assert!(denied(&mut tree, "/dev/sdc", false), "and so do those of the disk it lies on");
+        assert!(!denied(&mut tree, "/dev/sdc6", false) && !denied(&mut tree, "/dev/sdb", false), "no other device's");
+        assert!(!denied(&mut tree, "/dev/sdc63", true) && !denied(&mut tree, "/dev/sdc", true), "reached once open");
+        tree.blocks.clear();
+        assert!(!denied(&mut tree, "/dev/sdc63", false), "what is no block device is ruled by its path alone");
     }
 
     #[test]
@@ -348,8 +420,20 @@ mod tests {
         assert_eq!(
             (most_read(true), most_read(false)),
             (u64::MAX, 49152),
-            "a file is read to its end, a device or a pipe for one part"
+            "a file is summed to its end, a device or a pipe for one part"
         );
+        assert_eq!((most_cat(true), most_cat(false)), (49153, 49152), "cat reads one byte past what it answers with");
+    }
+
+    #[test]
+    fn cat_bound() {
+        let mut reply = Reply::default();
+        assert_eq!(answer_cat(&[b'a'; READ_MOST as usize], &mut reply), Ok(()), "a file one answer carries");
+        assert_eq!(reply.bytes().len(), READ_MOST as usize + 4, "as one line of data");
+        let mut refused = Reply::default();
+        assert_eq!(answer_cat(&[b'a'; READ_MOST as usize + 1], &mut refused), Err(TOO_LARGE), "a longer one");
+        assert!(refused.bytes().is_empty(), "with no text");
+        assert!(TOO_LARGE.contains("49152"), "the answer names the bound");
     }
 
     #[test]
@@ -415,6 +499,15 @@ mod tests {
             "/data/.r1metal/signal/account",
             "/data/.r1metal/router",
             "/data/.r1metal/router/tunnel",
+            "/data/.r1metal/openai/key",
+            "/data/.r1metal/openai/key.new",
+            "/data/.r1metal/wifi",
+            "/data/.r1metal/wifi/networks",
+            "/data/.r1metal/wifi/secret",
+            "/data/.r1metal/cell/sim",
+            "/data/.r1metal/cell/sim.new",
+            "/data/.r1metal/hue",
+            "/data/.r1metal/hue/bridge",
             "/data/.restore",
             "/data/.restore/.r1metal/signal/account",
             "/data/.restore.new",
@@ -432,6 +525,12 @@ mod tests {
         for open in [
             "/data/.r1metal/signals",
             "/data/.r1metal/logs/log",
+            "/data/.r1metal/openai",
+            "/data/.r1metal/openai/ledger",
+            "/data/.r1metal/openai/keys",
+            "/data/.r1metal/cell",
+            "/data/.r1metal/cell/attaches",
+            "/data/.r1metal/wifis",
             "/proc/77/maps",
             "/proc/77/task/78/maps",
             "/proc/meminfo",

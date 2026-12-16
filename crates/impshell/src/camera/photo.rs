@@ -8,20 +8,21 @@ use crate::sys;
 use r1_funcore::base::pixel::PixelFormat;
 use r1_funcore::base::sampling::Turn;
 use r1_funcore::domain::camera::{
-    self, Job, Outcome, Sight, Supply, Taken, UNSUPPLIED_TEXT, View, Viewfinder, to_burst_count,
+    self, Job, Outcome, Photo, Sight, Supply, UNSUPPLIED_TEXT, View, Viewfinder, to_burst_count,
 };
 use r1_funcore::hw::camera::develop::MODE;
 use r1_funcore::hw::camera::exposure::{Auto, MOST_FRAMES};
+use r1_funcore::hw::camera::finder::Finder;
 use r1_funcore::hw::camera::frame::Frame;
-use r1_funcore::hw::camera::raw::Finder;
 use r1_funcore::hw::camera::stream::burst_slots;
 use r1_funcore::storage::PICTURES;
 use std::io;
 use std::time::Instant;
 
 fn photo_name(shared: &Shared) -> io::Result<String> {
-    let state = shared.board.lock();
-    stem_now(state.darkroom.names(InDirectory(&shared.data, PICTURES)))
+    // The board is let go of before the files are asked: the main loop takes it at every pass.
+    let names = shared.board.lock().darkroom.names(InDirectory(&shared.data, PICTURES));
+    stem_now(names)
 }
 
 impl Rig<'_> {
@@ -71,7 +72,7 @@ impl Rig<'_> {
         stats: &mut Stats,
     ) -> Result<View, Stop> {
         let mut stream = self.start_stream(slots, finder, auto)?;
-        let mut sender = None;
+        let (mut sender, mut scanned) = (None, Vec::new());
         loop {
             let view = shared.board.lock().next_view(viewfinder, format, stream.frame_count());
             if view != View::Show {
@@ -83,7 +84,7 @@ impl Rig<'_> {
             let drawn = self.draw_frame(shared, &mut stream, full.slot, stats)?;
             if viewfinder.is_scanning {
                 let (picture, width) = stream.picture();
-                scan::offer(&shared.board, picture, width, format);
+                scan::offer(&shared.board, &mut scanned, picture, width, format);
             }
             stream.show(shared, viewfinder);
             // The owner has this side's picture first; the far side's is made of the same frame while the call wants them and its rate lets.
@@ -134,7 +135,7 @@ impl Rig<'_> {
         stats: &mut Stats,
     ) -> io::Result<()> {
         let (start, clicked_ns) = (Instant::now(), sys::monotonic_ns());
-        let photo = review.map(|sight| photo_name(shared).map(|name| Taken { name, sight })).transpose()?;
+        let photo = review.map(|sight| photo_name(shared).map(|name| Photo { name, sight })).transpose()?;
         let (frame, still) = (MODE.frame(), auto.still());
         let frames = self.frames(shared, viewfinder, frame)?;
         let addresses: Vec<u32> = burst_slots(still.frames).map(|slot| frames.address(slot)).collect();
@@ -147,8 +148,8 @@ impl Rig<'_> {
             return Err(e);
         }
         let name = camera::to_log_name(photo.as_ref());
-        if let Some(taken) = &photo {
-            shared.set_taken(&taken.name);
+        if let Some(photo) = &photo {
+            shared.set_taken(&photo.name);
         }
         camera::to_taken_lines(name, &still, turn.quarters, start.elapsed(), auto)
             .iter()

@@ -12,7 +12,7 @@ use r1_funcore::domain::camera::{Development, Outcome, Review, Viewfinder};
 use r1_funcore::domain::cause::Cause;
 use r1_funcore::domain::chat::InputKind;
 use r1_funcore::domain::chat::state::Report as ChatReport;
-use r1_funcore::domain::chat::transcript::{Entry, EntryKind};
+use r1_funcore::domain::chat::transcript::{Entry, EntryKind, Origin};
 use r1_funcore::domain::clock::TimeAnswer;
 use r1_funcore::domain::cost::{Figure, to_figures};
 use r1_funcore::domain::device::{self, Part};
@@ -33,19 +33,23 @@ use r1_funcore::domain::router::{Report as RouterReport, Standing};
 use r1_funcore::domain::rundown;
 use r1_funcore::domain::settings::Settings;
 use r1_funcore::domain::shelf::Shelf;
-use r1_funcore::domain::signal::list::{CallRow, Contactable, ConversationView, Summary};
-use r1_funcore::domain::signal::state::{LinkStatus, LinkStep, Report as SignalReport, SignalView, ThreadStatus};
-use r1_funcore::domain::tally::Tally;
+use r1_funcore::domain::signal::list::{CallRow, ConversationView, Recipient, Summary};
+use r1_funcore::domain::signal::spellings::Spellings;
+use r1_funcore::domain::signal::state::{
+    LinkStatus, LinkStep, Report as SignalReport, ThreadStatus, View as SignalView,
+};
+use r1_funcore::domain::tally::{Rolls, Shelves, Tally};
+use r1_funcore::domain::translator::state::Remarks;
 use r1_funcore::domain::voice::Phase;
-use r1_funcore::domain::web::Page;
+use r1_funcore::domain::web::page::Page;
 use r1_funcore::gfx::icon::{Icon, Point};
 use r1_funcore::gfx::mask::Mask;
 use r1_funcore::gfx::palette::{self, Roles};
 use r1_funcore::gfx::theme::{THEMES, Theme};
 use r1_funcore::gfx::{self, Surface};
 use r1_funcore::hw::camera::develop;
+use r1_funcore::hw::power::battery::usage::Usage;
 use r1_funcore::hw::power::battery::{Cell, Charger, Figures, Sample, Supply};
-use r1_funcore::hw::power::usage::Usage;
 use r1_funcore::input::Event;
 use r1_funcore::input::pose::G;
 use r1_funcore::logs::writer;
@@ -54,7 +58,7 @@ use r1_funcore::signal::address::{Peer, ServiceId};
 use r1_funcore::signal::call::Kind as CallKind;
 use r1_funcore::signal::conversation::{Entry as Message, Reaction as MessageReaction, Status};
 use r1_funcore::signal::device::Status as CallStatus;
-use r1_funcore::storage::progress::Progress as DataProgress;
+use r1_funcore::storage::state::Progress as DataProgress;
 use r1_funcore::ui::{Robot, Ui};
 use r1_funcore::wifi::known;
 use r1_funcore::wifi::radio::Way;
@@ -90,10 +94,7 @@ const SAMPLE_TIMER_S: u64 = 300;
 // Lights three of the microphone's four blocks.
 const SAMPLE_PEAK: u32 = 2000;
 const SAMPLE_POKEMON: u32 = 25;
-const LISTENING: &str = "listening";
-const TRANSLATOR: &str = "translator";
-const POKEDEX: &str = "pokedex";
-const WEB_PAGE: &str = "web page";
+const POKEDEX: &str = "POKEDEX";
 // Taller than the room a page is read in, with links in a heading's line, in a paragraph and in items.
 const PAGE: &str = "# Harbour ferry returns after two years\n\nThe ferry across the old harbour **\\[1]** runs again from Monday, the port authority **\\[2]** said. It crosses every twenty minutes between six in the morning and midnight, and a ride costs 2 * 1.50 for a return.\n\n## What changes\n\n- The new pier at the fish market **\\[3]**\n\n- Bicycles ride free **\\[4]**\n\n- Night crossings on weekends **\\[5]**\n\n## Background\n\nThe line closed when the east quay was rebuilt. The works took a year longer than planned, as the council's report **\\[6]** sets out, and cost a third more.";
 const PAGE_LINKS: usize = 6;
@@ -140,14 +141,15 @@ const REMARKS: [(&str, &str); 4] = [
     ("Vielen Dank!", "Thank you very much!"),
 ];
 const NEWS_DAY: &str = "20261013";
-// The two a new device has, one of them off, and one the owner keeps under an icon of its own, a feed of which gave no story.
-const RUNDOWNS: &str = "rundown news on\nrundown finance off\nrundown motorsport on\nabout motorsport Formula 1 and MotoGP: races, results and the paddock, in German\nicon motorsport sports_motorsports\nfeed motorsport https://www.motorsport.example/rss/f1/news/\nfeed motorsport https://www.autosport.example/rss/feed/f1\nfeed motorsport motogp.example https://news.example/rss/search?q=site:motogp.example\n";
+// The two a new device has, one of them off, and one the owner keeps in German under an icon of its own, a feed of which gave no story.
+const RUNDOWNS: &str = "rundown news on\nrundown finance off\nrundown motorsport on\nlanguage motorsport de\nabout motorsport Formula 1 and MotoGP: races, results and the paddock\nicon motorsport sports_motorsports\nfeed motorsport https://www.motorsport.example/rss/f1/news/\nfeed motorsport https://www.autosport.example/rss/feed/f1\nfeed motorsport motogp.example https://news.example/rss/search?q=site:motogp.example\n";
 const SILENT_FEEDS: &str = "feed motorsport motogp.example https://news.example/rss/search?q=site:motogp.example\n";
 // The rundown a request asks to delete.
 const DELETED: &str = "motorsport";
-const RUNDOWNS_NAME: &str = "rundown";
-const FEATURES_NEWS: &str = "features news";
-const RUNDOWN_DELETION: &str = "rundown deletion";
+
+// A word the speech model would write otherwise, names of two kinds, and one longer than a line's room, which scrolls.
+const SPELLINGS: &str = "man\nJörg\nAnneliese\nr1metal\nDonaudampfschifffahrtsgesellschaft\n";
+
 // As the device's radio takes for its first pass.
 const SCAN_DELAY_NS: u64 = 2_500_000_000;
 const NETWORKS: [(&str, i32, Security); 10] = [
@@ -176,134 +178,242 @@ enum Step {
     Lines(usize),
     // That many lines back, then a click.
     Before(usize),
+    // Into the conversation: a click on home's first place, the robot's, which home stands on.
+    Chat,
 }
 
-use Step::{Before, Lines, Open, Stand};
+use Step::{Before, Chat, Lines, Open, Stand};
 
-const TO_RUNDOWNS: [Step; 4] = [Open("SETTINGS"), Open("FEATURES"), Open("NEWS"), Open("RUNDOWNS")];
+// What the device holds from its start beside what every screen finds there.
+#[derive(Clone, Copy)]
+enum Stock {
+    Nothing,
+    // No phone linked, the code to link one on its way.
+    Unlinked,
+    // An alarm, and how the device is in a network.
+    Alarm(Option<Way>),
+    // An alarm, a reminder and a timer.
+    Bell,
+    Mobile,
+    Rundowns,
+    Spellings,
+    Calls,
+    Day(&'static [(EntryKind, &'static str)]),
+}
+
+// What comes to the screen the walk led to, or is done on it.
+#[derive(Clone, Copy)]
+enum Act {
+    Click,
+    // What a finger types on the keys' first row.
+    Type(&'static str),
+    Listen(Job),
+    Call(CallShot),
+    Article,
+    Page,
+    // The drawn picture of the conversation, decoded.
+    Picture,
+    // A request that asks to delete a rundown.
+    Deletion,
+    // The alarm and the timer are due, and ring in their window.
+    Ring,
+}
+
+// Whose microphone is heard.
+#[derive(Clone, Copy)]
+enum Job {
+    Chat,
+    Conversation,
+    Web,
+    Bell,
+    Rundowns,
+    Translator,
+    Pokedex,
+}
+
+// How a call stands on its screen, a video call's with the size the far side's picture comes in.
+#[derive(Clone, Copy)]
+enum CallShot {
+    Calling,
+    Ringing,
+    Connecting,
+    Talking,
+    Muted,
+    Reconnecting,
+    Ended,
+    Failed,
+    Group,
+    Incoming,
+    VideoCalling,
+    Video((usize, usize)),
+    GroupVideo((usize, usize)),
+    // The camera failed, which a note on the call's screen tells.
+    CameraFailed,
+}
+
+#[derive(Clone, Copy)]
+struct Shot {
+    name: &'static str,
+    walk: &'static [Step],
+    stock: Stock,
+    acts: &'static [Act],
+}
+
+impl Shot {
+    const fn with(self, stock: Stock) -> Shot {
+        Shot { stock, ..self }
+    }
+
+    const fn then(self, acts: &'static [Act]) -> Shot {
+        Shot { acts, ..self }
+    }
+}
+
+const fn shot(name: &'static str, walk: &'static [Step]) -> Shot {
+    Shot { name, walk, stock: Stock::Nothing, acts: &[] }
+}
+
+const fn call(name: &'static str, walk: &'static [Step], acts: &'static [Act]) -> Shot {
+    shot(name, walk).with(Stock::Calls).then(acts)
+}
+
+const TO_RUNDOWNS: [Step; 4] = [Open("SETTINGS"), Open("FEATURES"), Open("NEWS"), Open("SECTIONS")];
+const TO_SPELLINGS: [Step; 4] = [Open("SETTINGS"), Open("FEATURES"), Open("SIGNAL"), Open("SPELLINGS")];
 // The newest call of the log, called back with sound alone, or with this side's picture.
 const TO_AUDIO_CALL: [Step; 3] = [Open("CALLS"), Lines(0), Lines(0)];
 const TO_VIDEO_CALL: [Step; 3] = [Open("CALLS"), Lines(0), Lines(1)];
-const CALL: &str = "call";
-// A call that rang, answered by a click on the window's first line.
-const ANSWERED_CALL: &str = "call answered";
-// A video call whose camera failed, which a note on its screen tells.
-const CAMERA_FAILED: &str = "call video camera failed";
+// The keys of the search of whom a call may go to, which their list opens on.
+const TO_CALL_SEARCH: [Step; 3] = [Open("CALLS"), Before(1), Lines(0)];
+
+// The keys' first row, ten keys across the panel, and the rows of keys at its foot, each key a golden ratio taller than wide, as the keyboard lays them.
+const KEYS_FIRST_ROW: &str = "qwertyuiop";
+const KEY_ROWS: usize = 4;
+
 // A call's ending and a note show for a second: what is rendered of them stands half of that.
 const ENDING_FRAMES: u64 = NANOS_PER_SECOND / 2 / FRAME_NS;
 
-const SCREENS: [(&str, &[Step]); 101] = [
-    ("home", &[]),
-    ("home alarm", &[]),
-    ("home alarm offline", &[]),
-    ("home mobile", &[]),
-    ("bell", &[Open("BELL")]),
-    ("bell listening", &[Open("BELL")]),
-    ("bell entry", &[Open("BELL"), Lines(1)]),
-    ("bell rings", &[]),
-    ("bell chosen", &[Stand("BELL")]),
-    (FEATURES_NEWS, &[Open("SETTINGS"), Open("FEATURES"), Open("NEWS")]),
-    ("rundowns", &TO_RUNDOWNS),
-    ("rundowns listening", &TO_RUNDOWNS),
-    ("rundown", &[TO_RUNDOWNS[0], TO_RUNDOWNS[1], TO_RUNDOWNS[2], TO_RUNDOWNS[3], Lines(3)]),
-    (RUNDOWN_DELETION, &TO_RUNDOWNS),
-    ("settings", &[Open("SETTINGS")]),
-    ("notes", &[Open("MIC"), Open("AUDIO NOTE")]),
-    ("note", &[Open("MIC"), Open("AUDIO NOTE"), Lines(1)]),
-    ("power", &[Open("SETTINGS"), Open("POWER")]),
-    ("pictures", &[Open("CAMERA"), Open("PICTURES")]),
-    ("themes", &[Open("SETTINGS"), Open("THEMES")]),
-    ("colors", &[Open("SETTINGS"), Open("COLORS")]),
-    ("chat", &[Open("CHAT")]),
-    ("chat listening", &[Open("CHAT")]),
-    ("pokedex listening", &[Open("POKEDEX")]),
-    ("pokedex page listening", &[Open("POKEDEX")]),
-    ("web", &[Open("WEB")]),
-    ("web page", &[Open("WEB")]),
-    ("web page listening", &[Open("WEB")]),
-    ("web page keys", &[Open("WEB")]),
-    ("camera", &[Open("CAMERA")]),
-    ("cost", &[Open("SETTINGS"), Open("COST")]),
-    ("features web", &[Open("SETTINGS"), Open("FEATURES"), Open("WEB")]),
-    ("features signal", &[Open("SETTINGS"), Open("FEATURES"), Open("SIGNAL")]),
-    ("setting staged", &[Open("SETTINGS"), Open("FEATURES"), Open("SIGNAL"), Open("AUTO MODE STOPS")]),
-    ("setting set", &[Open("SETTINGS"), Open("FEATURES"), Open("SIGNAL"), Open("AUTO MODE STOPS"), Lines(1)]),
-    ("about", &[Open("SETTINGS"), Open("ABOUT")]),
-    ("wifi", &[Open("SETTINGS"), Open("WIFI")]),
-    ("network", &[Open("SETTINGS"), Open("WIFI"), Lines(1)]),
-    ("password", &[Open("SETTINGS"), Open("WIFI"), Lines(2)]),
-    ("mobile data", &[Open("SETTINGS"), Open("MOBILE DATA")]),
-    ("sim pin", &[Open("SETTINGS"), Open("MOBILE DATA"), Open("SIM PIN")]),
-    ("tunnel", &[Open("SETTINGS"), Open("MOBILE DATA"), Open("TUNNEL")]),
-    ("usb drive", &[Open("SETTINGS"), Open("USB DRIVE")]),
-    ("brightness", &[Open("SETTINGS"), Open("BRIGHTNESS")]),
-    ("volume", &[Open("SETTINGS"), Open("VOLUME")]),
-    ("sounds", &[Open("SETTINGS"), Open("VOLUME"), Lines(0)]),
-    ("clock", &[Open("SETTINGS"), Open("CLOCK")]),
-    ("clock hour", &[Open("SETTINGS"), Open("CLOCK"), Lines(0)]),
-    ("clock month", &[Open("SETTINGS"), Open("CLOCK"), Lines(0), Lines(0), Lines(0), Lines(0)]),
-    ("translations", &[Open("MIC"), Open("TRANSLATOR")]),
-    ("translator", &[Open("MIC"), Open("TRANSLATOR"), Lines(0)]),
-    ("news", &[Open("NEWS")]),
-    ("reader", &[Open("NEWS"), Lines(0), Lines(0)]),
-    ("link", &[Open("SIGNAL")]),
-    ("signal", &[Open("SIGNAL")]),
-    ("conversation", &[Open("SIGNAL"), Lines(1)]),
-    ("conversation listening", &[Open("SIGNAL"), Lines(1)]),
-    ("signal settings", &[Open("SIGNAL"), Lines(0)]),
-    ("calls", &[Open("CALLS")]),
-    ("calls new", &[Open("CALLS"), Before(1)]),
-    ("call choice", &[Open("CALLS"), Lines(0)]),
-    ("call calling", &TO_AUDIO_CALL),
-    ("call ringing", &TO_AUDIO_CALL),
-    ("call connecting", &TO_AUDIO_CALL),
-    ("call talking", &TO_AUDIO_CALL),
-    ("call muted", &TO_AUDIO_CALL),
-    ("call reconnecting", &TO_AUDIO_CALL),
-    ("call ended", &TO_AUDIO_CALL),
-    ("call failed", &TO_AUDIO_CALL),
-    ("call group", &TO_AUDIO_CALL),
-    ("call video calling", &TO_VIDEO_CALL),
-    ("call video", &TO_VIDEO_CALL),
-    ("call video wide", &TO_VIDEO_CALL),
-    ("call video 3x4", &TO_VIDEO_CALL),
-    ("call video 4x3", &TO_VIDEO_CALL),
-    ("call group video", &TO_VIDEO_CALL),
-    (CAMERA_FAILED, &TO_VIDEO_CALL),
-    ("call incoming", &[]),
-    (ANSWERED_CALL, &[]),
-    ("features chosen", &[Open("SETTINGS"), Stand("FEATURES")]),
-    ("wifi chosen", &[Open("SETTINGS"), Stand("WIFI")]),
-    ("mobile data chosen", &[Open("SETTINGS"), Stand("MOBILE DATA")]),
-    ("brightness chosen", &[Open("SETTINGS"), Stand("BRIGHTNESS")]),
-    ("volume chosen", &[Open("SETTINGS"), Stand("VOLUME")]),
-    ("themes chosen", &[Open("SETTINGS"), Stand("THEMES")]),
-    ("colors chosen", &[Open("SETTINGS"), Stand("COLORS")]),
-    ("clock chosen", &[Open("SETTINGS"), Stand("CLOCK")]),
-    ("passphrase chosen", &[Open("SETTINGS"), Stand("PASSPHRASE")]),
-    ("usb drive chosen", &[Open("SETTINGS"), Stand("USB DRIVE")]),
-    ("cost chosen", &[Open("SETTINGS"), Stand("COST")]),
-    ("power chosen", &[Open("SETTINGS"), Stand("POWER")]),
-    ("about chosen", &[Open("SETTINGS"), Stand("ABOUT")]),
-    ("photo chosen", &[Open("CAMERA"), Stand("PHOTO")]),
-    ("pictures chosen", &[Open("CAMERA"), Stand("PICTURES")]),
-    ("notes chosen", &[Open("MIC"), Stand("AUDIO NOTE")]),
-    ("translations chosen", &[Open("MIC"), Stand("TRANSLATOR")]),
-    ("signal chosen", &[Stand("SIGNAL")]),
-    ("calls chosen", &[Stand("CALLS")]),
-    ("news chosen", &[Stand("NEWS")]),
-    ("web chosen", &[Stand("WEB")]),
-    ("camera chosen", &[Stand("CAMERA")]),
+const SCREENS: [Shot; 110] = [
+    shot("home", &[]),
+    shot("home alarm", &[]).with(Stock::Alarm(Some(Way::Wifi))),
+    shot("home alarm offline", &[]).with(Stock::Alarm(None)),
+    shot("home mobile", &[]).with(Stock::Mobile),
+    shot("bell", &[Open("BELL")]).with(Stock::Bell),
+    shot("bell listening", &[Open("BELL")]).with(Stock::Bell).then(&[Act::Listen(Job::Bell)]),
+    shot("bell entry", &[Open("BELL"), Lines(1)]).with(Stock::Bell),
+    shot("bell rings", &[]).with(Stock::Bell).then(&[Act::Ring]),
+    shot("bell chosen", &[Stand("BELL")]).with(Stock::Bell),
+    shot("features news", &[Open("SETTINGS"), Open("FEATURES"), Open("NEWS")]).with(Stock::Rundowns),
+    shot("rundowns", &TO_RUNDOWNS).with(Stock::Rundowns),
+    shot("rundowns listening", &TO_RUNDOWNS).with(Stock::Rundowns).then(&[Act::Listen(Job::Rundowns)]),
+    shot("rundown", &[TO_RUNDOWNS[0], TO_RUNDOWNS[1], TO_RUNDOWNS[2], TO_RUNDOWNS[3], Lines(3)]).with(Stock::Rundowns),
+    shot("rundown deletion", &TO_RUNDOWNS).with(Stock::Rundowns).then(&[Act::Deletion]),
+    shot("settings", &[Open("SETTINGS")]),
+    shot("notes", &[Open("MIC"), Open("AUDIO NOTE")]),
+    shot("note", &[Open("MIC"), Open("AUDIO NOTE"), Lines(1)]),
+    shot("power", &[Open("SETTINGS"), Open("POWER")]),
+    shot("pictures", &[Open("CAMERA"), Open("PICTURES")]),
+    shot("themes", &[Open("SETTINGS"), Open("THEMES")]),
+    shot("colors", &[Open("SETTINGS"), Open("COLORS")]),
+    shot("chat", &[Chat]),
+    shot("chat listening", &[Chat]).then(&[Act::Listen(Job::Chat)]),
+    shot("chat shown", &[Chat]).with(Stock::Day(CHAT_SHOWN)).then(&[Act::Picture]),
+    shot("chat records", &[Chat]).with(Stock::Day(CHAT_RECORDS)),
+    shot("pokedex listening", &[Open("POKEDEX")]).then(&[Act::Listen(Job::Pokedex)]),
+    shot("pokedex page listening", &[Open("POKEDEX")]).then(&[Act::Article, Act::Listen(Job::Pokedex)]),
+    shot("web", &[Open("WEB")]),
+    shot("web page", &[Open("WEB")]).then(&[Act::Page]),
+    shot("web page listening", &[Open("WEB")]).then(&[Act::Page, Act::Listen(Job::Web)]),
+    shot("web page keys", &[Open("WEB")]).then(&[Act::Page, Act::Click]),
+    shot("camera", &[Open("CAMERA")]),
+    shot("cost", &[Open("SETTINGS"), Open("COST")]),
+    shot("features web", &[Open("SETTINGS"), Open("FEATURES"), Open("WEB")]),
+    shot("features signal", &[Open("SETTINGS"), Open("FEATURES"), Open("SIGNAL")]).with(Stock::Spellings),
+    shot("spellings", &TO_SPELLINGS).with(Stock::Spellings),
+    // The click on a spelling's line arms it.
+    shot("spellings armed", &[TO_SPELLINGS[0], TO_SPELLINGS[1], TO_SPELLINGS[2], TO_SPELLINGS[3], Lines(2)])
+        .with(Stock::Spellings),
+    // The click on the first line raises the keys.
+    shot("spelling keys", &[TO_SPELLINGS[0], TO_SPELLINGS[1], TO_SPELLINGS[2], TO_SPELLINGS[3], Lines(0)])
+        .with(Stock::Spellings),
+    shot("spellings chosen", &[Open("SETTINGS"), Open("FEATURES"), Open("SIGNAL"), Stand("SPELLINGS")])
+        .with(Stock::Spellings),
+    shot("setting staged", &[Open("SETTINGS"), Open("FEATURES"), Open("SIGNAL"), Open("AUTO MODE STOPS")]),
+    shot("setting set", &[Open("SETTINGS"), Open("FEATURES"), Open("SIGNAL"), Open("AUTO MODE STOPS"), Lines(1)]),
+    shot("about", &[Open("SETTINGS"), Open("ABOUT")]),
+    shot("wifi", &[Open("SETTINGS"), Open("WIFI")]),
+    shot("network", &[Open("SETTINGS"), Open("WIFI"), Lines(1)]),
+    shot("password", &[Open("SETTINGS"), Open("WIFI"), Lines(2)]),
+    shot("mobile data", &[Open("SETTINGS"), Open("MOBILE DATA")]),
+    shot("sim pin", &[Open("SETTINGS"), Open("MOBILE DATA"), Open("SIM PIN")]),
+    shot("tunnel", &[Open("SETTINGS"), Open("MOBILE DATA"), Open("TUNNEL")]),
+    shot("usb drive", &[Open("SETTINGS"), Open("USB DRIVE")]),
+    shot("brightness", &[Open("SETTINGS"), Open("BRIGHTNESS")]),
+    shot("volume", &[Open("SETTINGS"), Open("VOLUME")]),
+    shot("sounds", &[Open("SETTINGS"), Open("VOLUME"), Lines(0)]),
+    shot("clock", &[Open("SETTINGS"), Open("CLOCK")]),
+    shot("clock hour", &[Open("SETTINGS"), Open("CLOCK"), Lines(0)]),
+    shot("clock month", &[Open("SETTINGS"), Open("CLOCK"), Lines(0), Lines(0), Lines(0), Lines(0)]),
+    shot("translations", &[Open("MIC"), Open("TRANSLATOR")]),
+    shot("translator", &[Open("MIC"), Open("TRANSLATOR"), Lines(0)]).then(&[Act::Listen(Job::Translator)]),
+    shot("news", &[Open("NEWS")]),
+    shot("reader", &[Open("NEWS"), Lines(0), Lines(0)]),
+    shot("link", &[Open("SIGNAL")]).with(Stock::Unlinked),
+    shot("signal", &[Open("SIGNAL")]),
+    shot("conversation", &[Open("SIGNAL"), Lines(1)]),
+    shot("conversation listening", &[Open("SIGNAL"), Lines(1)]).then(&[Act::Listen(Job::Conversation)]),
+    shot("signal settings", &[Open("SIGNAL"), Lines(0)]),
+    call("calls", &[Open("CALLS")], &[]),
+    call("calls new", &[Open("CALLS"), Before(1)], &[]),
+    call("calls search keys", &TO_CALL_SEARCH, &[Act::Type("i")]),
+    call("calls search", &TO_CALL_SEARCH, &[Act::Type("i"), Act::Click]),
+    call("calls search none", &TO_CALL_SEARCH, &[Act::Type("q"), Act::Click]),
+    call("call choice", &[Open("CALLS"), Lines(0)], &[]),
+    call("call calling", &TO_AUDIO_CALL, &[Act::Call(CallShot::Calling)]),
+    call("call ringing", &TO_AUDIO_CALL, &[Act::Call(CallShot::Ringing)]),
+    call("call connecting", &TO_AUDIO_CALL, &[Act::Call(CallShot::Connecting)]),
+    call("call talking", &TO_AUDIO_CALL, &[Act::Call(CallShot::Talking)]),
+    call("call muted", &TO_AUDIO_CALL, &[Act::Call(CallShot::Muted)]),
+    call("call reconnecting", &TO_AUDIO_CALL, &[Act::Call(CallShot::Reconnecting)]),
+    call("call ended", &TO_AUDIO_CALL, &[Act::Call(CallShot::Ended)]),
+    call("call failed", &TO_AUDIO_CALL, &[Act::Call(CallShot::Failed)]),
+    call("call group", &TO_AUDIO_CALL, &[Act::Call(CallShot::Group)]),
+    call("call video calling", &TO_VIDEO_CALL, &[Act::Call(CallShot::VideoCalling)]),
+    call("call video", &TO_VIDEO_CALL, &[Act::Call(CallShot::Video(FAR_PHONE))]),
+    call("call video wide", &TO_VIDEO_CALL, &[Act::Call(CallShot::Video((1280, 720)))]),
+    call("call video 3x4", &TO_VIDEO_CALL, &[Act::Call(CallShot::Video(FAR_CAMERA))]),
+    call("call video 4x3", &TO_VIDEO_CALL, &[Act::Call(CallShot::Video((640, 480)))]),
+    call("call group video", &TO_VIDEO_CALL, &[Act::Call(CallShot::GroupVideo(FAR_CAMERA))]),
+    call("call video camera failed", &TO_VIDEO_CALL, &[Act::Call(CallShot::CameraFailed)]),
+    call("call incoming", &[], &[Act::Call(CallShot::Incoming)]),
+    call("call answered", &[], &[Act::Call(CallShot::Incoming), Act::Click]),
+    shot("features chosen", &[Open("SETTINGS"), Stand("FEATURES")]),
+    shot("wifi chosen", &[Open("SETTINGS"), Stand("WIFI")]),
+    shot("mobile data chosen", &[Open("SETTINGS"), Stand("MOBILE DATA")]),
+    shot("brightness chosen", &[Open("SETTINGS"), Stand("BRIGHTNESS")]),
+    shot("volume chosen", &[Open("SETTINGS"), Stand("VOLUME")]),
+    shot("themes chosen", &[Open("SETTINGS"), Stand("THEMES")]),
+    shot("colors chosen", &[Open("SETTINGS"), Stand("COLORS")]),
+    shot("clock chosen", &[Open("SETTINGS"), Stand("CLOCK")]),
+    shot("passphrase chosen", &[Open("SETTINGS"), Stand("PASSPHRASE")]),
+    shot("usb drive chosen", &[Open("SETTINGS"), Stand("USB DRIVE")]),
+    shot("cost chosen", &[Open("SETTINGS"), Stand("COST")]),
+    shot("power chosen", &[Open("SETTINGS"), Stand("POWER")]),
+    shot("about chosen", &[Open("SETTINGS"), Stand("ABOUT")]),
+    shot("photo chosen", &[Open("CAMERA"), Stand("PHOTO")]),
+    shot("pictures chosen", &[Open("CAMERA"), Stand("PICTURES")]),
+    shot("notes chosen", &[Open("MIC"), Stand("AUDIO NOTE")]),
+    shot("translations chosen", &[Open("MIC"), Stand("TRANSLATOR")]),
+    shot("signal chosen", &[Stand("SIGNAL")]),
+    call("calls chosen", &[Stand("CALLS")], &[]),
+    shot("news chosen", &[Stand("NEWS")]),
+    shot("web chosen", &[Stand("WEB")]),
+    shot("camera chosen", &[Stand("CAMERA")]),
 ];
 const EVERYTHING: &str = "EVERYTHING";
 const SETTINGS: &str = "SETTINGS";
 const TALLY: Tally = Tally {
-    photos: 24,
-    photos_today: 3,
-    videos: 6,
-    notes: NOTES.len(),
-    newest_note_s: Some(NOTES[0].1),
-    has_edition: true,
+    rolls: Rolls { photos: 24, photos_today: 3, videos: 6 },
+    shelves: Shelves { notes: NOTES.len(), newest_note_s: Some(NOTES[0].1), has_edition: true },
 };
 const CHAT: [(EntryKind, &str); 5] = [
     (EntryKind::User(InputKind::Voice), "What is the weather tomorrow?"),
@@ -312,6 +422,32 @@ const CHAT: [(EntryKind, &str); 5] = [
     (EntryKind::User(InputKind::Text), "And on Saturday?"),
     (EntryKind::Robot, "Sun, 15 degrees. A good day for the market."),
 ];
+// A reply of steps as a list, the picture the robot drew for it, and a reply with a table whose columns fit a line.
+const CHAT_SHOWN: &[(EntryKind, &str)] = &[
+    (EntryKind::User(InputKind::Voice), "How do I tie a bowline?"),
+    (
+        EntryKind::Robot,
+        "Three moves, and a picture of the knot:\n\n1. Make a small loop in the standing part\n2. Bring the end up through it and round behind the standing part\n3. Back down through the loop, and pull tight",
+    ),
+    (EntryKind::Picture(Origin::Drawn), "![A bowline knot, step by step](20261013_140200.jpg \"928x288\")"),
+    (EntryKind::User(InputKind::Text), "Bowline or figure eight?"),
+    (
+        EntryKind::Robot,
+        "The **figure eight** holds better, the bowline unties easier.\n\n| Knot | Holds | Unties |\n|---|---|---|\n| Bowline | well | easily |\n| Figure eight | best | hard |",
+    ),
+];
+// A reply with a table too wide for a line, whose rows stand as their values under each other, and a picture from the web not decoded yet.
+const CHAT_RECORDS: &[(EntryKind, &str)] = &[
+    (EntryKind::User(InputKind::Voice), "Compare the two ferries."),
+    (
+        EntryKind::Robot,
+        "The harbour ferry is the cheaper one.\n\n| Ferry | Crossing | Return fare | Runs |\n|---|---|---|---|\n| Harbour | 12 minutes | 3.00 | every 20 minutes, six to midnight |\n| River | 35 minutes | 7.50 | hourly, seven to nine |",
+    ),
+    (EntryKind::Picture(Origin::Web), "![https://news.example/ferry](20261013_140300.png \"640x360\")"),
+];
+// The size the drawn picture's entry tells, and its tint.
+const SHOWN_SIZE: (usize, usize) = (928, 288);
+const SHOWN_TINT: usize = 4;
 // Whether the owner's, the words, the seconds after the clock's time, and the emoji it was reacted to with.
 type FakeMessage = (bool, &'static str, u64, &'static [&'static str]);
 const SIGNAL_THREADS: [(u8, &str, &[FakeMessage]); 3] = [
@@ -364,23 +500,18 @@ const MEMBERS: [(&str, bool, bool); 7] = [
     ("Frida", false, false),
     ("Gustav", false, false),
 ];
-// The far side's picture by the screen that shows it, width and height: as a phone held upright sends it, wide, and of the camera's shape upright and level; the first for a screen not named.
-const FAR_PICTURES: [(&str, (usize, usize)); 5] = [
-    ("call video", (720, 1280)),
-    ("call video wide", (1280, 720)),
-    ("call video 3x4", (480, 640)),
-    ("call video 4x3", (640, 480)),
-    ("call group video", (480, 640)),
-];
+// The far side's picture, width and height, as a phone held upright sends it, and of the camera's shape upright.
+const FAR_PHONE: (usize, usize) = (720, 1280);
+const FAR_CAMERA: (usize, usize) = (480, 640);
 const FAR_TINT: usize = 3;
 const LINK_ADDRESS: &str = "sgnl://linkdevice?uuid=Hgz6LaxkHDNfnFbjl1BhBw%3D%3D&pub_key=BQ%2B8m0yYb7xQvQ3w9Jm0C1y0ZJp8Yq2cFzW3n5d9X1oF&capabilities=nopni%2Cnopni2";
 
 const COST_DELAY_NS: u64 = 150_000_000;
 const LEDGER: &str = "2026-10 15 6390 15360 6585 632580 3 240 352380 18000 3 2100 2 70000 1 50000 2 30000 12 40000 5 50000 4 900 1 800 1 6000 1 5000 2 400 3 3000 2 4000\n2026-09 39 16614 39936 17121 916188 0 0 916188 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n";
-const THIS_MONTH: (u32, u8) = (2026, 10);
+
 const PIXEL_BLOCK: usize = 8;
 const USAGE: &str = "usage: shot debug OUT.png | shot themes FOLDER | shot turned FOLDER DEGREES | shot motion FOLDER STEP_MS FRAMES | shot icons OUT.png FILE.svg... | shot strip OUT.png FROM_MS STEP_MS FRAMES [MS:EVENT]... | shot roll OUT.png pictures|videos COUNT FROM_MS STEP_MS FRAMES [MS:EVENT]... | shot finder OUT.png FROM_MS STEP_MS FRAMES [MS:EVENT]... | shot wifi OUT.png COUNT FROM_MS STEP_MS FRAMES [MS:EVENT]... | shot cost OUT.png FROM_MS STEP_MS FRAMES [MS:EVENT]... | shot clock OUT.png FROM_MS STEP_MS FRAMES [MS:EVENT]... | shot notes OUT.png FROM_MS STEP_MS FRAMES [MS:EVENT]... | shot news OUT.png FILE.md FROM_MS STEP_MS FRAMES [MS:EVENT]... | shot talk OUT.png FROM_MS STEP_MS FRAMES [MS:EVENT]... | shot robot OUT.png FROM_MS SECONDS | shot gesture OUT.png NUMBER EVERY [mirrored] | shot budget FROM_MS SECONDS STIR_S | shot summary OUT.pdf FILE.md NAME [SECONDS]\n\
-                     events: up, down (wheel), press, release (button), touch:X:Y, lift, plug, unplug, low (battery), wake, pickup and tilt:DEGREES (the accelerometer's), of the pixel cam joined, reached, sent, answered, kept, refused, of the camera taken, merging, finishing, developed and art, and of the asking for the time set, notime; the times of a roll, of the photo viewfinder, of the list of networks, of the cost, of the clock's screen, of the notes, of the news and of the translator count from when it has opened; a summary with SECONDS is a note's, one without a conversation's; what is filmed from FROM_MS stands in the theme SHOT_THEME names, stage, dial, deck, terminal, companion or rail, Stage where it names none, each frame shrunk by SHOT_SHRINK, 2 where it names none";
+                     events: up, down (wheel), press, release (button), touch:X:Y, lift, plug, unplug, low (battery), wake, pickup and tilt:DEGREES (the accelerometer's), of the pixel cam joined, reached, sent, answered, kept, refused, of the camera taken, merging, finishing, developed and art, and of the asking for the time set, notime; the times of a roll, of the photo viewfinder, of the list of networks, of the cost, of the clock's screen, of the notes, of the news and of the translator count from when it has opened; a summary with SECONDS is a note's, one without a conversation's; what is filmed from FROM_MS stands in the theme SHOT_THEME names, stage, dial, deck, terminal, companion, rail or pads, Stage where it names none, each frame shrunk by SHOT_SHRINK, 2 where it names none";
 
 struct Canvas {
     width: usize,
@@ -729,6 +860,18 @@ fn click(ui: &mut Ui, now: u64) {
     ui.handle(Event::PttUp, now);
 }
 
+// Touches each letter's key on the keys' first row, as a finger types it.
+fn type_keys(ui: &mut Ui, letters: &str, now: u64) {
+    let side = WIDTH / KEYS_FIRST_ROW.len();
+    let height = (side as f32 * std::f32::consts::GOLDEN_RATIO).round() as usize;
+    let y = (HEIGHT - KEY_ROWS * height + height / 2) as i32;
+    for letter in letters.chars() {
+        let column = KEYS_FIRST_ROW.find(letter).unwrap_or_else(|| panic!("{letter:?} is not on the keys' first row"));
+        ui.handle(Event::TouchAt { x: (column * side + side / 2) as i32, y }, now);
+        ui.handle(Event::TouchUp, now);
+    }
+}
+
 fn run_to_rest(ui: &mut Ui, mut now: u64) -> u64 {
     for _ in 0..SETTLE_FRAMES {
         now += FRAME_NS;
@@ -830,7 +973,7 @@ fn wifi(out: &str, count: usize, timing: (u64, u64, usize), script: &[&str]) {
     let networks = to_networks(count);
     let radio = delayed_answers(
         SCAN_DELAY_NS,
-        |ui| ui.radio(),
+        |ui| ui.scan_request(),
         |ui, pass| {
             ui.set_scan(pass, Some(&networks));
         },
@@ -839,7 +982,7 @@ fn wifi(out: &str, count: usize, timing: (u64, u64, usize), script: &[&str]) {
 }
 
 fn figures() -> Vec<Figure> {
-    to_figures(&Ledger::parse(LEDGER), THIS_MONTH.0, THIS_MONTH.1)
+    to_figures(&Ledger::parse(LEDGER), SAMPLE_TIME)
 }
 
 fn cost(out: &str, timing: (u64, u64, usize), script: &[&str]) {
@@ -933,7 +1076,7 @@ fn talk(out: &str, timing: (u64, u64, usize), script: &[&str]) {
             }
         }
         ui.set_session(round, if is_speaking { Phase::Speaking } else { Phase::Listening }, at);
-        ui.set_remarks(round, &turns, at);
+        ui.set_remarks(&Remarks { round, first: 0, turns }, at);
     };
     film(out, &mut ui, session, now, timing, script);
 }
@@ -977,7 +1120,7 @@ fn serve_all(ui: &mut Ui, now: u64) {
         };
         ui.set_about(device::facts(&sources));
     }
-    if let Some(pass) = ui.radio() {
+    if let Some(pass) = ui.scan_request() {
         ui.set_scan(pass, Some(&to_networks(NETWORKS.len())));
     }
     if let Some(round) = ui.session_request() {
@@ -986,7 +1129,7 @@ fn serve_all(ui: &mut Ui, now: u64) {
             .iter()
             .map(|(source, translation)| Turn { source: (*source).into(), translation: (*translation).into() })
             .collect();
-        ui.set_remarks(round, &turns, now);
+        ui.set_remarks(&Remarks { round, first: 0, turns }, now);
     }
 }
 
@@ -1048,14 +1191,26 @@ fn full_ui(theme: Theme) -> Ui {
     ui.set_settings(Settings { is_cellular: true, is_modem: true, uses_tunnel: true, ..ui.settings() });
     ui.set_modem(MODEM);
     // A computer on the cable, its packets in the tunnel whose config is kept.
-    let router = RouterReport { standing: Some(Standing::Tunnel), has_config: Some(true), store: None };
+    let router = RouterReport { standing: Some(Standing::Tunnel), has_config: Some(true), store: Vec::new() };
     ui.take_router_report(&router, 0);
     ui.set_tally(TALLY);
     ui.set_chat_identity(false, Some("Pixel"));
-    let entries: Vec<Entry> =
-        CHAT.iter().map(|(kind, text)| Entry { kind: *kind, time: "14:02".into(), text: (*text).into() }).collect();
-    ui.set_chat_day(NEWS_DAY, entries);
+    ui.set_chat_day(NEWS_DAY, to_entries(&CHAT));
     ui
+}
+
+fn to_entries(day: &[(EntryKind, &str)]) -> Vec<Entry> {
+    day.iter().map(|(kind, text)| Entry { kind: *kind, time: "14:02".into(), text: (*text).into() }).collect()
+}
+
+// The drawn picture the conversation wants decoded, as its thread hands it for the width it stands at.
+fn serve_chat_pictures(ui: &mut Ui, now: u64) {
+    if let Some((files, wide)) = ui.chat_pictures_wanted() {
+        let picture = || fake_picture(SHOWN_TINT, gfx::to_fit(SHOWN_SIZE, (wide, HEIGHT)), false);
+        let mut report = ChatReport::default();
+        report.pictures = Some((files.into_iter().map(|file| (file, Some(picture()))).collect(), wide));
+        ui.take_chat_report(report, now);
+    }
 }
 
 fn fake_link() -> SignalReport {
@@ -1148,14 +1303,14 @@ fn fake_log() -> Vec<CallRow> {
 }
 
 // The contacts of the conversations and the group, then one never written to, by name as Signal's thread sorts them.
-fn fake_callees() -> Vec<Contactable> {
-    let callee = |peer, name: &str, has_talked| Contactable { peer, name: name.into(), has_talked };
+fn fake_callees() -> Vec<Recipient> {
+    let callee = |peer, name: &str, has_talked| Recipient { peer, name: name.into(), has_talked };
     let contacts = SIGNAL_THREADS.iter().map(|(id, name, _)| callee(contact(*id), name, true));
     contacts.chain([callee(CLIMBING, CLIMBING_NAME, true), callee(contact(DANA), DANA_NAME, false)]).collect()
 }
 
-// The call the screen named tells of, as the call layer hands it.
-fn fake_call(name: &str) -> Option<CallView> {
+// A call that stands so, as the call layer hands it.
+fn fake_call(standing: CallShot) -> CallView {
     let talking = CallView {
         peer: contact(1),
         name: Some(thread_name(1).into()),
@@ -1180,33 +1335,32 @@ fn fake_call(name: &str) -> Option<CallView> {
         .collect();
     let in_group = |view: CallView| CallView { peer: CLIMBING, name: Some(CLIMBING_NAME.into()), members, ..view };
     let at = |phase| CallView { phase, since: None, ..talking.clone() };
-    Some(match name {
-        "call calling" => at(CallPhase::Calling),
-        "call ringing" => at(CallPhase::Ringing),
-        "call connecting" => at(CallPhase::Connecting),
-        "call talking" => talking,
-        "call muted" => CallView { is_muted: true, ..talking },
-        "call reconnecting" => at(CallPhase::Reconnecting),
-        "call ended" => at(CallPhase::Ended(Ending::FarHungUp)),
-        "call failed" => at(CallPhase::Ended(Ending::Failed(Cause::NoNetwork))),
-        "call group" => in_group(talking),
-        "call video calling" => CallView { phase: CallPhase::Calling, since: None, has_far_video: false, ..video },
-        "call video" | "call video wide" | "call video 3x4" | "call video 4x3" | CAMERA_FAILED => video,
-        "call group video" => in_group(video),
-        "call incoming" | ANSWERED_CALL => CallView {
+    match standing {
+        CallShot::Calling => at(CallPhase::Calling),
+        CallShot::Ringing => at(CallPhase::Ringing),
+        CallShot::Connecting => at(CallPhase::Connecting),
+        CallShot::Talking => talking,
+        CallShot::Muted => CallView { is_muted: true, ..talking },
+        CallShot::Reconnecting => at(CallPhase::Reconnecting),
+        CallShot::Ended => at(CallPhase::Ended(Ending::FarHungUp)),
+        CallShot::Failed => at(CallPhase::Ended(Ending::Failed(Cause::NoNetwork))),
+        CallShot::Group => in_group(talking),
+        CallShot::VideoCalling => CallView { phase: CallPhase::Calling, since: None, has_far_video: false, ..video },
+        CallShot::Video(_) | CallShot::CameraFailed => video,
+        CallShot::GroupVideo(_) => in_group(video),
+        CallShot::Incoming => CallView {
             peer: contact(2),
             name: Some(thread_name(2).into()),
             is_outgoing: false,
             is_video: true,
             ..at(CallPhase::Incoming)
         },
-        _ => return None,
-    })
+    }
 }
 
-// The far side's picture of the screen `name` fitted to the room the screen names, frame after frame until that room stands, and this side's as the camera gives it where the call wants it.
-fn show_call_pictures(ui: &mut Ui, name: &str) {
-    let far = FAR_PICTURES.iter().find(|(shown, _)| *shown == name).unwrap_or(&FAR_PICTURES[0]).1;
+// The far side's picture fitted to the room the screen names, frame after frame until that room stands, and this side's as the camera gives it where the call wants it.
+fn show_call_pictures(ui: &mut Ui, standing: CallShot) {
+    let far = if let CallShot::Video(size) | CallShot::GroupVideo(size) = standing { size } else { FAR_PHONE };
     let mut room = (0, 0);
     while room != ui.far_picture_room() {
         room = ui.far_picture_room();
@@ -1217,6 +1371,27 @@ fn show_call_pictures(ui: &mut Ui, name: &str) {
         *ui.own_picture_mut() = fake_picture(STREAM_TINT, viewfinder.frame_size(), false).words;
         ui.note_own_frame();
     }
+}
+
+// Shows a call that stands so; true where it stands only for as long as its ending or its note shows, which half of is run here.
+fn show_call(ui: &mut Ui, standing: CallShot, now: &mut u64) -> bool {
+    let call = fake_call(standing);
+    let is_video = call.is_video;
+    ui.set_call(Some(call), *now);
+    if is_video {
+        show_call_pictures(ui, standing);
+    }
+    ui.set_microphone(SAMPLE_PEAK);
+    if matches!(standing, CallShot::CameraFailed) {
+        ui.take_outcome(&Outcome::Failed, *now);
+    }
+    let is_brief = matches!(standing, CallShot::Ended | CallShot::Failed | CallShot::CameraFailed);
+    for _ in 0..if is_brief { ENDING_FRAMES } else { 0 } {
+        *now += FRAME_NS;
+        serve_all(ui, *now);
+        ui.tick(*now);
+    }
+    is_brief
 }
 
 // A result of the Pokédex's: an entry of its number alone under an artwork.
@@ -1236,22 +1411,23 @@ fn show_page(ui: &mut Ui, now: u64) {
     ui.set_web(Phase::Idle, Some(page), now);
 }
 
-// The microphone heard on the screen `name` tells of: its job listens, as its thread reports it, and the card tells the level.
-fn listen(ui: &mut Ui, name: &str, now: u64) {
-    match name {
-        "chat listening" => {
+// The microphone heard for a job: it listens, as its thread reports it, and the card tells the level.
+fn listen(ui: &mut Ui, job: Job, now: u64) {
+    match job {
+        Job::Chat => {
             let mut report = ChatReport::default();
-            report.phase = Some(Phase::Listening);
+            report.phase = Phase::Listening;
             ui.take_chat_report(report, now);
         }
-        "conversation listening" => drop(ui.set_signal_draft(Phase::Listening, None, now)),
-        "web page listening" => drop(ui.set_web(Phase::Listening, None, now)),
-        "bell listening" => drop(ui.take_bell_report(BellReport { phase: Phase::Listening, changes: Vec::new() }, now)),
-        "rundowns listening" => {
+        Job::Conversation => drop(ui.set_signal_draft(Phase::Listening, None, now)),
+        Job::Web => drop(ui.set_web(Phase::Listening, None, now)),
+        Job::Bell => drop(ui.take_bell_report(BellReport { phase: Phase::Listening, changes: Vec::new() }, now)),
+        Job::Rundowns => {
             ui.take_rundowns_report(RundownsReport { phase: Phase::Listening, changes: Vec::new() }, now);
         }
-        TRANSLATOR => {}
-        _ => drop(ui.set_pokedex(Phase::Listening, None, now)),
+        // Its session listens as the screen opens.
+        Job::Translator => {}
+        Job::Pokedex => drop(ui.set_pokedex(Phase::Listening, None, now)),
     }
     ui.set_microphone(SAMPLE_PEAK);
 }
@@ -1270,40 +1446,70 @@ fn home_turns(folder: &str, degrees: i32) {
     }
 }
 
+impl Stock {
+    fn put(self, ui: &mut Ui) {
+        ui.take_signal_report(if matches!(self, Stock::Unlinked) { fake_link() } else { fake_signal(None) }, 0);
+        match self {
+            Stock::Nothing | Stock::Unlinked => {}
+            Stock::Alarm(link) => {
+                ui.recall_bell(Bell::parse(&format!("entry clock {SAMPLE_ALARM}\n")));
+                ui.set_link(link);
+            }
+            Stock::Bell => {
+                let timer = SAMPLE_TIME + SAMPLE_TIMER_S;
+                ui.recall_bell(Bell::parse(&format!(
+                    "entry clock {SAMPLE_ALARM}\nentry clock {SAMPLE_REMINDER} dentist at ten\nentry span {timer} tea\n"
+                )));
+            }
+            Stock::Mobile => drop(ui.set_link(Some(Way::Cell))),
+            Stock::Rundowns => {
+                ui.recall_rundowns(Topics::parse(RUNDOWNS));
+                let silent = Some(Silent::parse(SILENT_FEEDS));
+                ui.take_editor_report(EditorReport { silent, ..EditorReport::default() }, 0);
+            }
+            Stock::Spellings => drop(ui.recall_spellings(Spellings::parse(SPELLINGS))),
+            Stock::Calls => drop(ui.take_call_log(Some(fake_log()), Some(fake_callees()))),
+            Stock::Day(day) => drop(ui.set_chat_day(NEWS_DAY, to_entries(day))),
+        }
+    }
+}
+
+impl Act {
+    fn run(self, ui: &mut Ui, now: &mut u64, settle: &mut impl FnMut(&mut Ui, &mut u64)) {
+        match self {
+            Act::Click => click(ui, *now),
+            Act::Type(letters) => type_keys(ui, letters, *now),
+            Act::Listen(job) => listen(ui, job, *now),
+            Act::Call(standing) => {
+                if show_call(ui, standing, now) {
+                    return;
+                }
+            }
+            Act::Article => show_article(ui, *now),
+            Act::Page => show_page(ui, *now),
+            Act::Picture => serve_chat_pictures(ui, *now),
+            Act::Deletion => {
+                let changes = vec![Change::Delete(DELETED.into())];
+                ui.take_rundowns_report(RundownsReport { phase: Phase::Idle, changes }, *now);
+            }
+            Act::Ring => drop(ui.ring(SAMPLE_ALARM, *now)),
+        }
+        settle(ui, now);
+    }
+}
+
 fn themes(folder: &str) {
     std::fs::create_dir_all(folder).unwrap_or_else(|e| panic!("{folder}: {e}"));
     for theme in THEMES {
         let word = theme.to_word().replace(' ', "_");
         let mut shots = Vec::new();
         // The Pokédex stands in the tree of a build with the extras alone.
-        for (name, walk) in
-            SCREENS.into_iter().filter(|(name, _)| cfg!(feature = "extras") || !name.starts_with(POKEDEX))
-        {
+        let is_shown = |shot: &Shot| cfg!(feature = "extras") || !matches!(shot.walk.first(), Some(Open(POKEDEX)));
+        for Shot { name, walk, stock, acts } in SCREENS.into_iter().filter(is_shown) {
             let mut ui = full_ui(theme);
-            ui.take_signal_report(if name == "link" { fake_link() } else { fake_signal(None) }, 0);
-            if name.starts_with("home alarm") {
-                ui.recall_bell(Bell::parse(&format!("entry clock {SAMPLE_ALARM}\n")));
-                ui.set_link((name == "home alarm").then_some(Way::Wifi));
-            }
-            if name.starts_with("bell") {
-                let timer = SAMPLE_TIME + SAMPLE_TIMER_S;
-                ui.recall_bell(Bell::parse(&format!(
-                    "entry clock {SAMPLE_ALARM}\nentry clock {SAMPLE_REMINDER} dentist at ten\nentry span {timer} tea\n"
-                )));
-            }
-            if name == "home mobile" {
-                ui.set_link(Some(Way::Cell));
-            }
-            if name.starts_with(RUNDOWNS_NAME) || name == FEATURES_NEWS {
-                ui.recall_rundowns(Topics::parse(RUNDOWNS));
-                let silent = Some(Silent::parse(SILENT_FEEDS));
-                ui.take_editor_report(EditorReport { silent, ..EditorReport::default() }, 0);
-            }
-            if name.starts_with(CALL) {
-                ui.take_call_log(Some(fake_log()), Some(fake_callees()));
-            }
+            stock.put(&mut ui);
             let mut now = 0;
-            let mut gallery = FakeGallery::new(Kind::Photo, TALLY.photos);
+            let mut gallery = FakeGallery::new(Kind::Photo, TALLY.rolls.photos);
             let mut settle = |ui: &mut Ui, now: &mut u64| {
                 for _ in 0..SETTLE_FRAMES {
                     *now += FRAME_NS;
@@ -1313,80 +1519,36 @@ fn themes(folder: &str) {
                 }
             };
             settle(&mut ui, &mut now);
-            let everything = way_in(theme).filter(|_| !walk.is_empty()).map(Open);
+            let everything = way_in(theme).filter(|_| walk.first().is_some_and(|step| !matches!(step, Chat))).map(Open);
             for step in everything.into_iter().chain(walk.iter().copied()) {
-                match step {
-                    Open(name) | Stand(name) => choose(&mut ui, &mut now, name, &mut settle),
+                let is_clicked = match step {
+                    Chat => true,
+                    Open(name) | Stand(name) => {
+                        choose(&mut ui, &mut now, name, &mut settle);
+                        !matches!(step, Stand(_))
+                    }
                     Lines(lines) => {
                         for _ in 0..lines {
                             ui.handle(Event::Wheel(next_step(&ui)), now);
                             settle(&mut ui, &mut now);
                         }
+                        true
                     }
                     Before(lines) => {
                         for _ in 0..lines {
                             ui.handle(Event::Wheel(-next_step(&ui)), now);
                             settle(&mut ui, &mut now);
                         }
+                        true
                     }
-                }
-                if !matches!(step, Stand(_)) {
+                };
+                if is_clicked {
                     click(&mut ui, now);
                 }
                 settle(&mut ui, &mut now);
             }
-            if let Some(call) = fake_call(name) {
-                let (is_video, has_ended) = (call.is_video, matches!(call.phase, CallPhase::Ended(_)));
-                ui.set_call(Some(call), now);
-                if is_video {
-                    show_call_pictures(&mut ui, name);
-                }
-                ui.set_microphone(SAMPLE_PEAK);
-                let has_failed = name == CAMERA_FAILED;
-                if has_failed {
-                    ui.take_outcome(&Outcome::Failed, now);
-                }
-                if has_ended || has_failed {
-                    for _ in 0..ENDING_FRAMES {
-                        now += FRAME_NS;
-                        serve_all(&mut ui, now);
-                        ui.tick(now);
-                    }
-                } else {
-                    settle(&mut ui, &mut now);
-                }
-            }
-            if name == ANSWERED_CALL {
-                click(&mut ui, now);
-                settle(&mut ui, &mut now);
-            }
-            if name == "pokedex page listening" {
-                show_article(&mut ui, now);
-                settle(&mut ui, &mut now);
-            }
-            if name.starts_with(WEB_PAGE) {
-                show_page(&mut ui, now);
-                settle(&mut ui, &mut now);
-            }
-            // A click raises the keys a request is typed on.
-            if name == "web page keys" {
-                click(&mut ui, now);
-                settle(&mut ui, &mut now);
-            }
-            if name.ends_with(LISTENING) || name == TRANSLATOR {
-                listen(&mut ui, name, now);
-                settle(&mut ui, &mut now);
-            }
-            // A deletion a request asks waits on the rundown's page for the click that deletes.
-            if name == RUNDOWN_DELETION {
-                let changes = vec![Change::Delete(DELETED.into())];
-                ui.take_rundowns_report(RundownsReport { phase: Phase::Idle, changes }, now);
-                settle(&mut ui, &mut now);
-            }
-            // The alarm and the timer are due by then, and ring in their window over home.
-            if name == "bell rings" {
-                ui.ring(SAMPLE_ALARM, now);
-                settle(&mut ui, &mut now);
+            for act in acts {
+                act.run(&mut ui, &mut now, &mut settle);
             }
             let mut picture = Canvas::new(WIDTH, HEIGHT);
             ui.render_over(&mut picture.surface(), now, None);

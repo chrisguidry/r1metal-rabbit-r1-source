@@ -1,15 +1,15 @@
 use crate::log;
-use crate::net::names;
 use crate::net::tls::Stream;
+use crate::net::{http, names};
 use crate::sys::{Epoll, Wake};
 use crate::wifi::radio::Hold;
 use r1_funcore::cell::link::OWN_ADDRESS;
 use r1_funcore::net::MTU;
 use r1_funcore::net::dns::nat64::PORT;
-use r1_funcore::net::dns::{self, Relay, Streams};
+use r1_funcore::net::dns::{Relay, Streams, Transport};
 use r1_funcore::net::race::TIMEOUT;
 use std::collections::HashMap;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
 
@@ -28,6 +28,13 @@ enum Asker {
     Connection(u64),
 }
 
+// The relay's connection to the resolver: the transport of the port it reached, and what came behind the answer last read over HTTPS.
+struct Resolver {
+    stream: Stream,
+    transport: Transport,
+    input: Vec<u8>,
+}
+
 struct Worker<'a> {
     hold: &'a Hold,
     epoll: Epoll,
@@ -35,16 +42,8 @@ struct Worker<'a> {
     listener: TcpListener,
     connections: HashMap<u64, TcpStream>,
     streams: Streams,
-    resolver: Option<Stream>,
+    resolver: Option<Resolver>,
     relay: Relay<Asker>,
-}
-
-fn read_message(stream: &mut impl Read) -> io::Result<Vec<u8>> {
-    let mut length = [0u8; 2];
-    stream.read_exact(&mut length)?;
-    let mut message = vec![0u8; dns::message_length(length)];
-    stream.read_exact(&mut message)?;
-    Ok(message)
 }
 
 impl Worker<'_> {
@@ -52,28 +51,29 @@ impl Worker<'_> {
     fn drop_resolver(&mut self) {
         let line = self.relay.end();
         if let Some(resolver) = self.resolver.take() {
-            if let Err(e) = self.epoll.remove(resolver.fd()) {
+            if let Err(e) = self.epoll.remove(resolver.stream.fd()) {
                 log!("names: ending the watch of the relay's connection: {e}");
             }
             log!("{line}");
         }
     }
 
-    // Sends a question to the resolver, over a connection made for it where none stands.
-    fn send(&mut self, framed: &[u8]) -> io::Result<()> {
+    // Sends a question to the resolver as its transport carries it, over a connection made for it where none stands.
+    fn send(&mut self, message: Vec<u8>) -> io::Result<()> {
         if self.resolver.is_none() {
-            let stream = names::reach_for_relay(self.hold.down())?;
+            let (stream, transport) = names::reach_for_relay(self.hold.down())?;
             self.epoll.add(stream.fd(), RESOLVER)?;
-            self.resolver = Some(stream);
+            self.resolver = Some(Resolver { stream, transport, input: Vec::new() });
         }
         let resolver = self.resolver.as_mut().ok_or_else(|| io::Error::other("no connection"))?;
-        resolver.write_all(framed)?;
-        resolver.flush()
+        let bytes = resolver.transport.write(&[message]).ok_or_else(http::bad_header_error)?;
+        resolver.stream.write_all(&bytes)?;
+        resolver.stream.flush()
     }
 
     fn ask(&mut self, asker: Asker, is_stream: bool, question: &[u8]) {
-        if let Some(framed) = self.relay.ask(asker, is_stream, question)
-            && let Err(e) = self.send(&framed)
+        if let Some(message) = self.relay.ask(asker, is_stream, question)
+            && let Err(e) = self.send(message)
         {
             log!("names: the relay could not ask the resolver: {e}");
             self.drop_resolver();
@@ -133,7 +133,7 @@ impl Worker<'_> {
     }
 
     fn take_question(&mut self, number: u64) {
-        let question = self.connections.get_mut(&number).map(read_message);
+        let question = self.connections.get_mut(&number).map(names::read_framed);
         match question {
             Some(Ok(question)) => self.ask(Asker::Connection(number), true, &question),
             // A host that closed its connection, or said nothing whole in time.
@@ -158,16 +158,16 @@ impl Worker<'_> {
         }
     }
 
-    // Takes the answers the resolver wrote; an error where its connection ended.
+    // Takes the answers the resolver wrote, those that came behind one already read first; an error where its connection ended.
     fn take_answers(&mut self) -> io::Result<()> {
         loop {
             let Some(resolver) = &mut self.resolver else {
                 return Ok(());
             };
-            if !resolver.is_ready()? {
+            if resolver.input.is_empty() && !resolver.stream.is_ready()? {
                 return Ok(());
             }
-            let message = read_message(resolver)?;
+            let message = names::read_answer(&mut resolver.stream, resolver.transport, &mut resolver.input)?;
             if let Some((asker, answer)) = self.relay.answer(&message) {
                 self.answer(asker, &answer);
             }

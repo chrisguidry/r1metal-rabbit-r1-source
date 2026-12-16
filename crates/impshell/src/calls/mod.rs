@@ -7,9 +7,9 @@ use crate::log;
 use crate::net::{dial, web};
 use crate::sound::{self, Capture, Played, SoundStream};
 use crate::storage::logs;
-use crate::sync::Board;
+use crate::sync::Mailbox;
 use crate::sys::{self, Epoll, Wake};
-use crate::wifi::radio::{Hold, Online};
+use crate::wifi::radio::{Asking, Hold, Online};
 use r1_funcore::base::pixel::PixelFormat;
 use r1_funcore::domain::calls::state::{Answer, Report, State};
 use r1_funcore::domain::calls::{Machine, Order, Step};
@@ -17,12 +17,14 @@ use r1_funcore::domain::camera::CallPicture;
 use r1_funcore::domain::signal::state::CallReport;
 use r1_funcore::gfx::Picture;
 use r1_funcore::hw::GOVERNED;
-use r1_funcore::hw::sound::call::{Microphone, Packet, RATE, Sound, Speaker};
+use r1_funcore::hw::sound::call::{Microphone, Packet, Sound, Speaker};
+use r1_funcore::hw::sound::card;
 use r1_funcore::logs::snapshot::{CALL_END, CALL_START};
 use r1_funcore::net::MTU;
 use r1_funcore::net::ice::Socket;
-use r1_funcore::signal::service::Request;
+use r1_funcore::signal::hosts::Request;
 use std::io;
+use std::mem;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::Arc;
@@ -33,44 +35,27 @@ use stream::Stream;
 const NUDGE: u64 = 0;
 const DOWN: u64 = 1;
 const SOUND: u64 = 2;
-// The first of the tokens the call's sockets are watched by, each socket the next.
+// The token before those the call's sockets are watched by, each socket the next.
 const SOCKETS: u64 = 3;
 const TAG: &str = "calls";
 const FETCH_TAG: &str = "call requests";
-
-struct Shared {
-    board: Board<State>,
-    nudge: Wake,
-}
-
-impl Shared {
-    fn post(&self, answer: Answer) {
-        self.board.lock().add_answer(answer);
-        self.nudge.raise();
-    }
-}
+const HOLD_TAG: &str = "call hold";
 
 // Tells the board as the calls' thread ends, by an error or a panic, that no call stands and no picture goes, and wakes the main loop and the pictures' threads for it.
-struct Ending<'a>(&'a Shared);
+struct Exit<'a>(&'a Mailbox<State>);
 
-impl Drop for Ending<'_> {
+impl Drop for Exit<'_> {
     fn drop(&mut self) {
-        self.0.board.lock().end_thread();
-        self.0.board.raise();
-        self.0.board.notify();
+        let board = &self.0.board;
+        board.lock().end_thread();
+        board.raise();
+        board.notify();
     }
 }
 
 // The paced clock's time, and the wall clock's in milliseconds.
 fn clocks() -> (Duration, u64) {
     (Duration::from_nanos(sys::boottime_ns()), sys::realtime_ms())
-}
-
-// Puts the calling thread of a call's sound above the drawing thread, so that its blocks keep their cadence whatever makes pictures.
-fn prioritize(thread: &str) {
-    if let Err(e) = sys::set_sound_priority() {
-        log!("calls: {thread} thread's priority: {e}");
-    }
 }
 
 enum Wire {
@@ -103,15 +88,19 @@ struct Live {
 }
 
 struct Worker<'a> {
-    shared: &'a Arc<Shared>,
+    shared: &'a Arc<Mailbox<State>>,
     online: &'a Online,
     epoll: Epoll,
+    asking: Option<Asking>,
     hold: Option<Hold>,
     opens: Vec<Open>,
     tokens: u64,
     // Raised by the microphone's thread where a packet of its sound waits.
     recorded: Arc<Wake>,
     live: Option<Live>,
+    ready: Vec<u64>,
+    // What a stream gave at its last readiness, kept for the next.
+    bytes: Vec<u8>,
 }
 
 impl Worker<'_> {
@@ -119,7 +108,7 @@ impl Worker<'_> {
     fn start_sound(&mut self) -> io::Result<()> {
         let sound = Arc::new(sys::PiMutex::new(Sound::default())?);
         let (taken, recorded, mut microphone) = (Arc::clone(&sound), Arc::clone(&self.recorded), Microphone::default());
-        let capture = sound::capture(RATE, move |capture| match capture {
+        let capture = sound::capture(card::RATE, move |capture| match capture {
             Capture::Samples(block, delay) => {
                 let now = clocks().0;
                 microphone.take(&mut taken.lock());
@@ -129,22 +118,20 @@ impl Worker<'_> {
                 }
             }
             Capture::Gap(samples) => microphone.lose(samples),
-            Capture::Start(_) => prioritize("the microphone's"),
+            Capture::Start(_) => sound::prioritize(TAG, "the microphone's"),
             Capture::End => {}
         })?;
         let (played, heard) = (Arc::clone(&sound), Arc::clone(&sound));
-        let (mut speaker, mut is_prioritized) = (Speaker::default(), false);
+        let mut speaker = Speaker::default();
         let playback = sound::play_heard(
             move |block, delay| {
                 let now = clocks().0;
-                if !std::mem::replace(&mut is_prioritized, true) {
-                    prioritize("the speaker's");
-                }
                 speaker.exchange(&mut played.lock(), now, delay);
                 speaker.play(now, delay, block);
                 true
             },
             move |played| match played {
+                Played::Start => sound::prioritize(TAG, "the speaker's"),
                 Played::Block(block) => heard.lock().hear(block),
                 Played::Underrun => heard.lock().note_underrun(),
             },
@@ -172,7 +159,9 @@ impl Worker<'_> {
         machine.take_sound(&Library, packets.unwrap_or_default(), clocks().0);
     }
 
+    // Lets go of the hold, and of an asking for one not yet taken.
     fn release(&mut self) {
+        self.asking = None;
         if let Some(hold) = self.hold.take()
             && let Err(e) = self.epoll.remove(hold.down().fd())
         {
@@ -180,29 +169,34 @@ impl Worker<'_> {
         }
     }
 
-    // Holds the network for the call and watches for the stay's end; true where a stay stands.
-    fn hold(&mut self) -> bool {
+    // Asks for the network on a thread beside this one, which tells the board once the radio has answered, so that this thread waits on no answer of the radio's; true where it is asked.
+    fn ask_hold(&mut self, number: u32) -> bool {
         self.release();
-        match self.online.hold() {
-            Ok(hold) => {
-                if let Err(e) = self.epoll.add(hold.down().fd(), DOWN) {
-                    log!("calls: watching the stay's end: {e}");
-                }
-                self.hold = Some(hold);
-                true
-            }
-            Err(fault) => {
-                log!("calls: no stay in a network: {fault}");
-                false
-            }
+        let shared = Arc::clone(self.shared);
+        let asked = self.online.ask(HOLD_TAG, move || shared.hand(|state| state.add_answer(Answer::Held(number))));
+        self.asking = asked.inspect_err(|e| log!("calls: the thread of the hold: {e}")).ok();
+        self.asking.is_some()
+    }
+
+    // Takes the hold the asking came to; none where it came to none.
+    fn take_asked(&mut self) -> Option<Hold> {
+        let held = self.asking.take().map(Asking::take)?;
+        held.inspect_err(|fault| log!("calls: no stay in a network: {fault}")).ok()
+    }
+
+    // Keeps the hold for the call and watches for its stay's end.
+    fn keep(&mut self, hold: Hold) {
+        if let Err(e) = self.epoll.add(hold.down().fd(), DOWN) {
+            log!("calls: watching the stay's end: {e}");
         }
+        self.hold = Some(hold);
     }
 
     // Asks the calling server a request on a thread beside this one under a share of the hold, so that the stay stands while it is asked and this thread waits on no answer; what came of it is told on the board.
     fn fetch(&self, number: u32, request: Request<'static>) {
         let Some(hold) = self.hold.as_ref().map(Hold::share) else {
             log!("calls: no stay for a request of the calling server");
-            return self.shared.post(Answer::Fetched(number, None));
+            return self.shared.hand(|state| state.add_answer(Answer::Fetched(number, None)));
         };
         let shared = Arc::clone(self.shared);
         let asked = thread::Builder::new().name(FETCH_TAG.into()).spawn(move || {
@@ -212,11 +206,11 @@ impl Worker<'_> {
             }
             let answer = web::ask_request(&request, hold.down());
             let answer = answer.inspect_err(|e| log!("calls: a request of the calling server: {e}")).ok();
-            shared.post(Answer::Fetched(number, answer));
+            shared.hand(|state| state.add_answer(Answer::Fetched(number, answer)));
         });
         if let Err(e) = asked {
             log!("calls: the thread of a request: {e}");
-            self.shared.post(Answer::Fetched(number, None));
+            self.shared.hand(|state| state.add_answer(Answer::Fetched(number, None)));
         }
     }
 
@@ -238,9 +232,9 @@ impl Worker<'_> {
         Ok(bound)
     }
 
-    // Begins a stream of the agent's to an address, under TLS where the server is named, watched for the connection to come.
-    fn connect(&mut self, socket: Socket, far: &SocketAddr, name: Option<&str>) -> io::Result<()> {
-        let stream = Stream::begin(far, name)?;
+    // Begins a stream of the agent's from an address of the device's to a far one, under TLS where the server is named, watched for the connection to come.
+    fn connect(&mut self, socket: Socket, local: IpAddr, far: &SocketAddr, name: Option<&str>) -> io::Result<()> {
+        let stream = Stream::begin(local, far, name)?;
         let fd = stream.fd();
         let token = self.watch(socket, Wire::Stream(stream))?;
         self.epoll.set_writable(fd, token, true)
@@ -310,9 +304,9 @@ impl Worker<'_> {
                 return self.close(socket);
             }
         }
-        let mut bytes = Vec::new();
-        let read = stream.read(&mut bytes);
-        machine.take_stream(&Library, socket, &bytes, now);
+        self.bytes.clear();
+        let read = stream.read(&mut self.bytes);
+        machine.take_stream(&Library, socket, &self.bytes, now);
         let kept = read.and_then(|is_open| if is_open { stream.flush().map(Some) } else { Ok(None) });
         let watched = kept.and_then(|waits| match waits {
             Some(is_waiting) => self.epoll.set_writable(fd, token, is_waiting).map(|()| true),
@@ -329,16 +323,13 @@ impl Worker<'_> {
 
     fn take_wishes(&self, machine: &mut Machine) {
         let (now, wall) = clocks();
-        let wishes = self.shared.board.lock().take_wishes();
+        let wishes = self.shared.take(State::take_wishes);
         machine.take_wishes(&Library, wishes, now, wall);
     }
 
     fn take_ready(&mut self, machine: &mut Machine, token: u64) {
         match token {
-            NUDGE => {
-                self.shared.nudge.clear();
-                self.take_wishes(machine);
-            }
+            NUDGE => self.take_wishes(machine),
             DOWN => {
                 self.release();
                 machine.take_down();
@@ -352,38 +343,48 @@ impl Worker<'_> {
     }
 
     fn wait(&mut self, machine: &mut Machine, limit: Option<Duration>) -> io::Result<()> {
-        let (has_picture_news, has_news) = machine.leave(&mut self.shared.board.lock());
+        let board = &self.shared.board;
+        let (has_picture_news, has_news) = machine.leave(&mut board.lock());
         if has_picture_news {
-            self.shared.board.notify();
+            board.notify();
         }
         if has_news {
-            self.shared.board.raise();
+            board.raise();
         }
-        for token in self.epoll.wait(limit)? {
+        self.epoll.wait_into(limit, &mut self.ready)?;
+        let ready = mem::take(&mut self.ready);
+        for &token in &ready {
             self.take_ready(machine, token);
         }
+        self.ready = ready;
         Ok(())
     }
 
-    fn act(&mut self, machine: &mut Machine, step: Step) -> io::Result<()> {
-        let (now, wall) = clocks();
+    // Does a step at the times it was given at, the paced clock's and the wall clock's.
+    fn act(&mut self, machine: &mut Machine, step: Step, (now, wall): (Duration, u64)) -> io::Result<()> {
         match step {
-            Step::Hold => {
-                let is_held = self.hold();
-                machine.take_hold(&Library, is_held, now, wall);
+            Step::Hold(number) => {
+                if !self.ask_hold(number) {
+                    machine.take_hold(&Library, number, false, now, wall);
+                }
+            }
+            Step::TakeHold(number) => {
+                let hold = self.take_asked();
+                if machine.take_hold(&Library, number, hold.is_some(), now, wall) {
+                    hold.into_iter().for_each(|hold| self.keep(hold));
+                }
             }
             Step::Release => self.release(),
             Step::Addresses => {
                 let addresses = self.hold.as_ref().map(|hold| dial::local_addresses(hold.down())).unwrap_or_default();
-                self.shared.board.lock().add_answer(Answer::Addresses(addresses));
-                self.take_wishes(machine);
+                machine.take_addresses(&Library, addresses, now, wall);
             }
             Step::Bind { socket, local } => {
                 let bound = self.bind(socket, local).inspect_err(|e| log!("calls: opening a socket: {e}")).ok();
                 machine.take_bound(&Library, socket, bound, now);
             }
-            Step::Connect { socket, far, name, .. } => {
-                if let Err(e) = self.connect(socket, &far, name.as_deref()) {
+            Step::Connect { socket, local, far, name } => {
+                if let Err(e) = self.connect(socket, local, &far, name.as_deref()) {
                     log!("calls: beginning a stream: {e}");
                     self.close(socket);
                     machine.take_connected(&Library, socket, None, now);
@@ -394,9 +395,8 @@ impl Worker<'_> {
             Step::Close(socket) => self.close(socket),
             Step::Sound(true) => {
                 logs::snapshot(CALL_START);
-                if let Err(e) = self.start_sound() {
-                    log!("calls: the microphone and the speaker: {e}");
-                }
+                let started = self.start_sound().inspect_err(|e| log!("calls: the microphone and the speaker: {e}"));
+                machine.take_sounding(&Library, started.is_ok(), now, wall);
             }
             Step::Sound(false) => {
                 self.stop_sound();
@@ -416,11 +416,20 @@ impl Worker<'_> {
     }
 }
 
-fn work(shared: &Arc<Shared>, online: &Online) -> io::Result<()> {
-    let (mut epoll, recorded) = (Epoll::new()?, Arc::new(Wake::new()?));
-    epoll.add(shared.nudge.fd(), NUDGE)?;
-    epoll.add(recorded.fd(), SOUND)?;
-    let mut worker = Worker { shared, online, epoll, hold: None, opens: Vec::new(), tokens: 0, recorded, live: None };
+fn work(shared: &Arc<Mailbox<State>>, online: &Online, epoll: Epoll, recorded: Arc<Wake>) -> io::Result<()> {
+    let mut worker = Worker {
+        shared,
+        online,
+        epoll,
+        asking: None,
+        hold: None,
+        opens: Vec::new(),
+        tokens: 0,
+        recorded,
+        live: None,
+        ready: Vec::new(),
+        bytes: Vec::new(),
+    };
     // A call's packets wait behind no ordinary thread, the pictures' encoder among them; the governor clocks the core.
     if let Err(e) = sys::set_worker_priority(GOVERNED) {
         log!("calls: the thread's priority: {e}");
@@ -429,23 +438,26 @@ fn work(shared: &Arc<Shared>, online: &Online) -> io::Result<()> {
     loop {
         let (now, wall) = clocks();
         let step = machine.next(&Library, now, wall);
-        worker.act(&mut machine, step)?;
+        worker.act(&mut machine, step, (now, wall))?;
     }
 }
 
 /// The main loop's handle of the calls' thread, which carries Signal's calls.
 pub struct Calls {
-    shared: Arc<Shared>,
+    shared: Arc<Mailbox<State>>,
 }
 
 impl Calls {
     /// Starts the threads: the calls' thread, which holds the network through `online` while a call stands, the pictures' thread, and the far pictures' thread, which makes the far side's pictures in `format`.
     pub fn start(online: Online, format: PixelFormat) -> io::Result<Calls> {
-        let shared = Arc::new(Shared { board: Board::new(State::new(format))?, nudge: Wake::new()? });
+        let shared = Arc::new(Mailbox::new(State::new(format))?);
+        let (mut epoll, recorded) = (Epoll::new()?, Arc::new(Wake::new()?));
+        epoll.add(shared.nudge_fd(), NUDGE)?;
+        epoll.add(recorded.fd(), SOUND)?;
         let worker = Arc::clone(&shared);
         thread::Builder::new().name(TAG.into()).spawn(move || {
-            let _ending = Ending(&worker);
-            if let Err(e) = work(&worker, &online) {
+            let _exit = Exit(&worker);
+            if let Err(e) = work(&worker, &online, epoll, recorded) {
                 log!("calls: the thread ends: {e}");
             }
         })?;
@@ -463,15 +475,12 @@ impl Calls {
 
     /// Hands the thread what the owner asks of a call.
     pub fn ask(&self, order: Order) {
-        self.shared.board.lock().order(order);
-        self.shared.nudge.raise();
+        self.shared.hand(|state| state.order(order));
     }
 
     /// Takes out of Signal's report what is the call layer's, and wakes the thread for it.
     pub fn take_news(&self, report: &mut CallReport) {
-        if self.shared.board.lock().take_news(report) {
-            self.shared.nudge.raise();
-        }
+        self.shared.tell(|state| state.take_news(report));
     }
 
     /// Sets the room the far side's picture is fitted to.
@@ -509,7 +518,7 @@ impl Calls {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wifi::radio::tests::without_networks;
+    use crate::wifi::radio::tests::{unanswered, without_networks};
     use r1_funcore::domain::calls::{Ending, Phase};
     use r1_funcore::domain::cause::Cause;
     use r1_funcore::net::ice;
@@ -538,25 +547,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn order_served_while_hold_asked() {
+        let calls = Calls::start(unanswered(), PixelFormat::XRGB8888).unwrap();
+        let mut epoll = Epoll::with_fd(calls.fd());
+        let mut wait_for = |phase: Phase| {
+            let mut seen = None;
+            while seen != Some(phase) {
+                assert_eq!(epoll.wait(Some(Duration::from_secs(10))).unwrap(), vec![7], "the thread tells its news");
+                seen = calls.latest(&mut Picture::default()).view.flatten().map(|view| view.phase).or(seen);
+            }
+        };
+        calls.ask(Order::Call { peer: Peer::Contact(ServiceId::Aci([7; 16])), name: None, is_video: false });
+        wait_for(Phase::Calling);
+        assert!(calls.is_standing(), "the call stands on the board while the radio has not answered its asking");
+        calls.ask(Order::End);
+        wait_for(Phase::Ended(Ending::HungUp));
+        assert!(calls.is_off(), "an order given meanwhile is served: the call ended, and its asking let go of");
+    }
+
     // Has `run` work with a worker that holds no stay and watches its nudge.
     fn with_worker(run: impl FnOnce(&mut Worker<'_>)) {
-        let shared = Arc::new(Shared {
-            board: Board::new(State::new(PixelFormat::XRGB8888)).unwrap(),
-            nudge: Wake::new().unwrap(),
-        });
+        let shared = Arc::new(Mailbox::new(State::new(PixelFormat::XRGB8888)).unwrap());
         let radio = without_networks();
         let online = radio.online();
         let (mut epoll, recorded) = (Epoll::new().unwrap(), Arc::new(Wake::new().unwrap()));
-        epoll.add(shared.nudge.fd(), NUDGE).unwrap();
+        epoll.add(shared.nudge_fd(), NUDGE).unwrap();
         run(&mut Worker {
             shared: &shared,
             online: &online,
             epoll,
+            asking: None,
             hold: None,
             opens: Vec::new(),
             tokens: 0,
             recorded,
             live: None,
+            ready: Vec::new(),
+            bytes: Vec::new(),
         });
     }
 

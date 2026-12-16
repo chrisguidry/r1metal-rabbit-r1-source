@@ -1,14 +1,15 @@
 //! Microphone samples on their way into a file: settled, levelled, encoded and lined up with the file's start.
 
+use super::card::RATE;
 use super::level::Leveller;
 use super::samples_in;
-use crate::codec::aac::{CONFIGURATION, DELAY, Encoder, FRAME, RATE};
+use crate::codec::aac::{self, CONFIGURATION, DELAY, Encoder, FRAME};
 use crate::codec::mp4::Sound;
 use alloc::vec::Vec;
 use core::time::Duration;
 
-/// Samples a fresh microphone settles for at the card's rate, recorded as silence: 60 ms, a fifth above the time measured.
-pub const SETTLE_SAMPLES: usize = 2880;
+// Samples a fresh microphone settles for at the card's rate, recorded as silence: 60 ms, a fifth above the time measured.
+pub(crate) const SETTLE_SAMPLES: usize = 2880;
 const FADE_SAMPLES: usize = 960;
 
 // A fresh microphone's settling, at the rate it is read at: how many of its first samples are still to be silence.
@@ -34,7 +35,13 @@ pub const VOICE_BITS_PER_SECOND: u32 = 64_000;
 
 /// The sound of a recording in its file: one channel of AAC at the card's rate.
 pub fn sound_format() -> Sound {
-    Sound { rate: RATE, frame: FRAME as u32, channels: 1, configuration: CONFIGURATION.to_vec(), lead: DELAY as u32 }
+    Sound {
+        rate: aac::RATE,
+        frame: FRAME as u32,
+        channels: 1,
+        configuration: CONFIGURATION.to_vec(),
+        lead: DELAY as u32,
+    }
 }
 
 pub(super) struct Recorder {

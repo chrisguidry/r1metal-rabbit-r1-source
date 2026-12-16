@@ -1,20 +1,21 @@
+use super::rail::is_rail_level;
 use crate::gfx::Rect;
 use crate::gfx::motion::Edge;
 use crate::gfx::palette::Roles;
 use crate::gfx::pen::Pen;
 use crate::gfx::store::Store;
 use crate::ui::Ui;
-use crate::ui::field::cells;
 use crate::ui::gauge::{BlockRow, Gauge};
 use crate::ui::grid::{self, Band, Grid};
 use crate::ui::item::{Form, Item, Role, Table, band_blocks};
 use crate::ui::kit::Kit;
+use crate::ui::layout::HomeSeat;
 use crate::ui::list::dial::{figure_band, line_band};
 use crate::ui::list::{LinePicture, Lines, ListForm, Mark, Page, Primary, RowsStyle};
 use crate::ui::picture::drum;
 use crate::ui::screen::Screen;
 use crate::ui::screen::bar::BarWords;
-use crate::ui::screen::tree::Node;
+use crate::ui::screen::tree::{HOME, Node};
 use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -40,6 +41,7 @@ pub(crate) enum List {
     BellEntry,
     Rundowns,
     Rundown,
+    Spellings,
     Menu(usize),
     Key,
     Ring,
@@ -48,7 +50,7 @@ pub(crate) enum List {
 }
 
 impl List {
-    pub(in crate::ui) const SCREENS: [List; 23] = [
+    pub(in crate::ui) const SCREENS: [List; 24] = [
         List::Networks,
         List::Known,
         List::Cost,
@@ -68,6 +70,7 @@ impl List {
         List::BellEntry,
         List::Rundowns,
         List::Rundown,
+        List::Spellings,
         List::Key,
         List::Ring,
         List::Incoming,
@@ -94,6 +97,7 @@ impl List {
             Screen::BellEntry => List::BellEntry,
             Screen::Rundowns => List::Rundowns,
             Screen::Rundown => List::Rundown,
+            Screen::Spellings => List::Spellings,
             Screen::Ring => List::Ring,
             Screen::Incoming => List::Incoming,
             _ => return None,
@@ -154,6 +158,7 @@ impl Ui {
             List::BellEntry => &self.bells.page,
             List::Rundowns => &self.rundowns.list,
             List::Rundown => &self.rundowns.page,
+            List::Spellings => &self.spellings.list,
             List::Menu(level) => self.tree.levels[level].menu().expect("a menu's lines stand in its grid"),
             List::Key => &self.keying.grid,
             List::Ring => &self.bells.grid,
@@ -183,6 +188,7 @@ impl Ui {
             List::BellEntry => &mut self.bells.page,
             List::Rundowns => &mut self.rundowns.list,
             List::Rundown => &mut self.rundowns.page,
+            List::Spellings => &mut self.spellings.list,
             List::Menu(level) => self.tree.levels[level].menu_mut().expect("a menu's lines stand in its grid"),
             List::Key => &mut self.keying.grid,
             List::Ring => &mut self.bells.grid,
@@ -212,6 +218,7 @@ impl Ui {
             List::BellEntry => self.bell_entry_item(index),
             List::Rundowns => self.rundowns_item(index),
             List::Rundown => self.rundown_item(index),
+            List::Spellings => self.spellings_item(index),
             List::Menu(level) => self.menu_item(level, index),
             List::Key => self.key_item(index),
             List::Ring => self.ring_item(index),
@@ -225,6 +232,25 @@ impl Ui {
         } else {
             item
         })
+    }
+
+    // The chosen line of a list whose lines are kept as they were dealt.
+    pub(in crate::ui) fn chosen_item(&self, list: List) -> Option<&Item> {
+        self.lists.items_of(list).get(self.grid_of(list).selection)?.as_ref()
+    }
+
+    // True for a level that stands as pads where lists are of caps: one whose lines each open something.
+    pub(in crate::ui) fn is_pad_level(&self, nodes: &[Node]) -> bool {
+        self.look().list.form == ListForm::Caps && is_rail_level(nodes)
+    }
+
+    // True for a list that stands as pads: such a level's, and the palettes'.
+    pub(in crate::ui) fn is_padded(&self, list: List) -> bool {
+        match list {
+            List::Colours => self.look().list.form == ListForm::Caps,
+            List::Menu(level) => self.is_pad_level(self.tree.levels[level].nodes),
+            _ => false,
+        }
     }
 
     // The node a list's line stands for: a menu's line, or a setting's line of a screen's list.
@@ -250,6 +276,7 @@ impl Ui {
             | List::BellEntry
             | List::Rundowns
             | List::Rundown
+            | List::Spellings
             | List::Key
             | List::Ring
             | List::Incoming
@@ -258,12 +285,18 @@ impl Ui {
     }
 
     pub(in crate::ui) fn is_hero(&self, list: List, index: usize) -> bool {
-        self.look().home.has_hero && list == List::Menu(0) && index == 0
+        self.look().home.seat == HomeSeat::Hero && list == List::Menu(0) && index == HOME
+    }
+
+    // True for home's first line where the robot stands apart: the robot is its drawing, so it has no picture and no mark of its own.
+    pub(in crate::ui) fn is_robot_place(&self, list: List, index: usize) -> bool {
+        self.is_robot_apart() && list == List::Menu(0) && index == HOME
     }
 
     fn line_form(&self, list: List, index: usize, item: &Item) -> Form {
         let style = self.look().list;
         match list {
+            _ if self.is_padded(list) => Form::Pad(index + usize::from(!self.is_robot_place(list, HOME))),
             _ if self.is_hero(list, index) => Form::Hero(self.ruler.home_side()),
             List::Menu(level) if self.rail_wheel(level).is_some() => Form::Icon,
             List::Menu(_) if style.page == Page::Board => Form::MenuTile,
@@ -297,7 +330,7 @@ impl Ui {
 
     pub(in crate::ui) fn line_room(&self, list: List) -> usize {
         let room = self.grid_of(list).place_size().0 as i32 - 2 * self.ruler.framed_inset();
-        cells(room, &self.ruler.body)
+        self.ruler.body.cells(room)
     }
 
     pub(in crate::ui) fn primary_item(
@@ -348,6 +381,12 @@ impl Ui {
         grid.items.filter(|count| *count > 0).map(|count| (grid.selection + 1, count))
     }
 
+    // The place among the `count` entries that follow a list's `first` lines, none while one of those is chosen.
+    pub(in crate::ui) fn entry_place(&self, list: List, first: usize, count: usize) -> Option<(usize, usize)> {
+        let at = self.grid_of(list).selection.checked_sub(first).filter(|at| *at < count)?;
+        Some((at + 1, count))
+    }
+
     pub(in crate::ui) fn style_grid(&self, grid: Grid) -> Grid {
         if self.look().list.is_at_foot { grid.at_foot() } else { grid }
     }
@@ -361,6 +400,10 @@ impl Ui {
             let foot = height - self.ruler.status_height() - gap;
             let area = Rect::new(0, foot - rows as i32 * line, self.ruler.width, rows as i32 * line);
             return self.style_grid(Grid::new(&self.ids, area, height, 0, 1, rows));
+        }
+        if style.form == ListForm::Caps {
+            let (area, gap) = (self.ruler.caps_area(), self.ruler.caps_gap());
+            return self.style_grid(Grid::new(&self.ids, area, height, gap, 1, rows));
         }
         let grid = self.style_grid(Grid::new(&self.ids, room, height, gap, 1, rows));
         if style.page == Page::Board { grid.with_fill() } else { grid }
@@ -385,9 +428,9 @@ impl Ui {
         list == List::Colours && self.look().list.is_carded
     }
 
-    // True for a typed list, whose chosen line shows reversed: the palettes keep each its own colours.
+    // True for a list whose chosen line shows as its second picture: a typed list's reversed, but for the palettes, which keep each its own colours, and every list of caps lit.
     pub(super) fn is_reversed(&self, list: List) -> bool {
-        self.does_cut() && list != List::Colours
+        self.does_cut() && list != List::Colours || self.look().list.form == ListForm::Caps
     }
 
     pub(in crate::ui) fn is_dial(&self, list: List) -> bool {
@@ -408,7 +451,7 @@ impl Ui {
 
     pub(in crate::ui) fn plan(&mut self, list: List) {
         let style = self.look().list;
-        if matches!(list, List::Menu(_)) || self.has_cards(list) {
+        if matches!(list, List::Menu(_)) || self.has_cards(list) || self.is_padded(list) {
             return;
         }
         let count = self.grid_of(list).items.unwrap_or(0);
@@ -431,7 +474,16 @@ impl Ui {
         self.lists.of(list).and_then(|lines| lines.round) != Some(self.grid_of(list).round)
     }
 
+    // Arms a list's line: the next click on it acts, and the wheel or a click on another line lets it go.
+    pub(in crate::ui) fn arm(&mut self, list: List, index: usize) {
+        self.armed = Some((list, index));
+        self.deal_lines(list, |_| true);
+    }
+
     pub(in crate::ui) fn wheel_lines(&mut self, list: List, detents: i32) {
+        if self.armed.take_if(|(armed, _)| *armed == list).is_some() {
+            self.deal_lines(list, |_| true);
+        }
         if self.turn_lines(list, detents) {
             if self.is_dial(list) {
                 self.note_dealt(list);
@@ -497,20 +549,29 @@ impl Ui {
     fn deal_planned(&mut self, list: List, is_dealt: impl Fn(usize) -> bool) -> bool {
         let mut store = core::mem::take(&mut self.lists.of_mut(list).store);
         let indexes: Vec<usize> = self.grid_of(list).visible().filter(|index| is_dealt(*index)).collect();
+        // Where the look has a display, it reads the chosen line out of the lines as they were dealt.
+        let mut kept = core::mem::take(&mut self.lists.of_mut(list).items);
+        if self.look().has_display {
+            kept.resize(self.grid_of(list).items.unwrap_or(0), None);
+        }
         let mut is_changed = false;
         for index in indexes {
-            let (Some(item), Some(spot)) = (self.item_of(list, index), self.grid_of(list).spot_of(index)) else {
-                continue;
-            };
-            let key = item.to_key(self.grid_of(list).size_at(index), &self.roles);
-            if !store.holds(spot, key) {
-                let spare = store.spare(spot);
-                let picture = self.paint_line(list, index, &item, spare);
-                store.put(&self.ids, self.grid_of(list), (spot, Some(key)), picture, false);
-                is_changed = true;
+            let item = self.item_of(list, index);
+            let spot = self.grid_of(list).spot_of(index).filter(|_| !self.is_robot_place(list, index));
+            if let (Some(item), Some(spot)) = (&item, spot) {
+                let key = item.to_key(self.grid_of(list).size_at(index), &self.roles);
+                if !store.holds(spot, key) {
+                    let spare = store.spare(spot);
+                    let picture = self.paint_line(list, index, item, spare);
+                    store.put(&self.ids, self.grid_of(list), (spot, Some(key)), picture, false);
+                    is_changed = true;
+                }
+            }
+            if let Some(line) = kept.get_mut(index) {
+                *line = item;
             }
         }
-        self.lists.of_mut(list).store = store;
+        (self.lists.of_mut(list).store, self.lists.of_mut(list).items) = (store, kept);
         self.note_dealt(list);
         is_changed
     }
@@ -558,10 +619,11 @@ impl Ui {
             Some(item) => item.clone(),
             None => self.item_of(list, index),
         };
-        if let Some(item) = item {
+        if let Some(item) = item.filter(|_| !self.is_robot_place(list, index)) {
             let key = item.to_key(size, &self.roles);
             let mut dial = core::mem::take(&mut self.dial);
-            dial.take_band(&self.kit_for(&item), &item, ((list, index), size), key, list == List::Settings);
+            let line = (&item, self.table());
+            dial.take_band(&self.kit_for(&item), line, ((list, index), size), key, list == List::Settings);
             self.dial = dial;
         }
     }
@@ -598,6 +660,7 @@ impl Ui {
     pub(in crate::ui) fn draw_dial(&self, pen: &mut Pen<'_, '_>, list: List, area: Rect) {
         let (count, items) = (self.grid_of(list).items.unwrap_or(0), self.lists.items_of(list));
         let item_at = |index: usize| match items.get(index) {
+            _ if self.is_robot_place(list, index) => None,
             Some(item) => item.as_ref().map(Cow::Borrowed),
             None => self.item_of(list, index).map(Cow::Owned),
         };
@@ -618,6 +681,8 @@ impl Ui {
             _ => (None, self.does_rail_lead()),
         };
         let mark = match style.form {
+            _ if self.is_robot_place(list, self.grid_of(list).selection) => Mark::Nothing,
+            ListForm::Caps => Mark::Lit,
             _ if self.is_reversed(list) => {
                 Mark::Reversed { caret: self.does_caret_show().then_some(self.caret.is_lit) }
             }
@@ -650,8 +715,16 @@ impl Ui {
         } else {
             self.draw_rows(pen, list);
         }
-        pen.fill(Rect::new(0, 0, self.ruler.width, self.ruler.bar()), self.roles.background);
+        pen.fill(Rect::new(0, 0, self.ruler.width, self.top()), self.roles.background);
         let words = BarWords { status: words.status.or(self.staged_word()), ..*words };
-        self.draw_bar(pen, name, &words);
+        self.draw_top(pen, list, name, &words);
+    }
+
+    // What stands over a list's lines: the display where the look has one, else the bar.
+    pub(in crate::ui) fn draw_top(&self, pen: &mut Pen<'_, '_>, list: List, name: &str, words: &BarWords<'_>) {
+        if self.does_display_show() {
+            return self.draw_list_display(pen, list, name, words);
+        }
+        self.draw_bar(pen, name, words);
     }
 }

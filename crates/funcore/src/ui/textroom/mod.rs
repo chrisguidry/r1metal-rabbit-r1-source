@@ -10,7 +10,7 @@ use crate::gfx::measures::PHI;
 use crate::gfx::motion::Edge;
 use crate::gfx::pen::Pen;
 use crate::gfx::store::{Placement, SOLE, SoleSpot, Store};
-use crate::gfx::{Lettering, Picture, Rect, Surface};
+use crate::gfx::{Picture, Rect, Surface};
 use alloc::vec::Vec;
 use core::ops::Range;
 use talk::TalkStyle;
@@ -293,8 +293,7 @@ fn paint_row(
             let font = if row.kind == Kind::Text { &ruler.body } else { &ruler.heading };
             let mut x = left + row.indent as i32 * font.width as i32;
             for span in &row.spans {
-                let lettering = Lettering { is_strong: span.is_strong, is_stressed: span.is_stressed };
-                x = surface.text(surface.bounds(), font, (x, y), &span.text, colour(span), 1, lettering);
+                x = surface.text(surface.bounds(), font, (x, y), &span.text, colour(span), 1, span.style.lettering);
             }
         }
     }

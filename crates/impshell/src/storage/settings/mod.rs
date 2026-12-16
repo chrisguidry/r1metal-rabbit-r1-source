@@ -12,6 +12,7 @@ use r1_funcore::domain::keeper::{
 };
 use r1_funcore::domain::news::topics::{self, Topics};
 use r1_funcore::domain::settings::{self, Settings};
+use r1_funcore::domain::signal::spellings::{self, Spellings};
 use r1_funcore::domain::uses;
 use r1_funcore::storage::INTERFACE;
 use r1_funcore::wifi::known::{Change, Known};
@@ -46,24 +47,29 @@ fn read_settings(partition: Option<&Data>) -> (Settings, Option<String>) {
     }
 }
 
-fn write_bell(data: &Data, bell: &Bell) {
-    match data.put(INTERFACE, bell::FILE, bell.to_text().as_bytes()) {
-        Ok(()) => log!("{}", bell.to_kept_line()),
-        Err(e) => log!("bell: keeping what is set: {e}"),
+// The partition and the text of a file the interface keeps beside its settings, none inside where nothing is kept yet; none where there is no partition or the file cannot be read, which the log tells as `failing`.
+fn read_file<'a>(partition: Option<&'a Data>, file: &str, failing: &str) -> Option<(&'a Data, Option<String>)> {
+    let data = partition?;
+    let kept = data.text(INTERFACE, file).inspect_err(|e| log!("{failing}: {e}")).ok()?;
+    Some((data, kept))
+}
+
+// Writes such a file, which the log tells by `line`, or as `failing` where it is not written.
+fn write_file(data: &Data, file: &str, text: &str, (line, failing): (&str, &str)) {
+    match data.put(INTERFACE, file, text.as_bytes()) {
+        Ok(()) => log!("{line}"),
+        Err(e) => log!("{failing}: {e}"),
     }
+}
+
+fn write_bell(data: &Data, bell: &Bell) {
+    write_file(data, bell::FILE, &bell.to_text(), (&bell.to_kept_line(), "bell: keeping what is set"));
 }
 
 // The bell an earlier run kept: what an earlier firmware kept of it among the settings is kept in the bell's own file from here on.
 fn read_bell(partition: Option<&Data>, settings: Option<&str>) -> Bell {
-    let Some(data) = partition else {
+    let Some((data, kept)) = read_file(partition, bell::FILE, "bell: reading what was kept") else {
         return Bell::default();
-    };
-    let kept = match data.text(INTERFACE, bell::FILE) {
-        Ok(kept) => kept,
-        Err(e) => {
-            log!("bell: reading what was kept: {e}");
-            return Bell::default();
-        }
     };
     let (bell, is_moved) = Bell::read(kept.as_deref(), settings.unwrap_or_default());
     log!("{}", bell.to_read_line());
@@ -74,29 +80,32 @@ fn read_bell(partition: Option<&Data>, settings: Option<&str>) -> Bell {
 }
 
 fn write_topics(data: &Data, kept: &Topics) {
-    match data.put(INTERFACE, topics::FILE, kept.to_text().as_bytes()) {
-        Ok(()) => log!("{}", kept.to_kept_line()),
-        Err(e) => log!("news: keeping the rundowns: {e}"),
-    }
+    write_file(data, topics::FILE, &kept.to_text(), (&kept.to_kept_line(), "news: keeping the rundowns"));
 }
 
 // The rundowns an earlier run kept: the two switches an earlier firmware kept among the settings are kept in the rundowns' own file from here on.
 fn read_topics(partition: Option<&Data>, settings: Option<&str>) -> Topics {
-    let Some(data) = partition else {
+    let Some((data, kept)) = read_file(partition, topics::FILE, "news: reading the rundowns that were kept") else {
         return Topics::default();
-    };
-    let kept = match data.text(INTERFACE, topics::FILE) {
-        Ok(kept) => kept,
-        Err(e) => {
-            log!("news: reading the rundowns that were kept: {e}");
-            return Topics::default();
-        }
     };
     let (kept, is_moved) = Topics::read(kept.as_deref(), settings.unwrap_or_default());
     log!("{}", kept.to_read_line());
     if is_moved {
         write_topics(data, &kept);
     }
+    kept
+}
+
+fn write_spellings(data: &Data, kept: &Spellings) {
+    write_file(data, spellings::FILE, &kept.to_text(), (&kept.to_kept_line(), "signal: keeping the spellings"));
+}
+
+fn read_spellings(partition: Option<&Data>) -> Spellings {
+    let Some((_, kept)) = read_file(partition, spellings::FILE, "signal: reading the spellings that were kept") else {
+        return Spellings::default();
+    };
+    let kept = Spellings::parse(kept.as_deref().unwrap_or_default());
+    log!("{}", kept.to_read_line());
     kept
 }
 
@@ -149,12 +158,11 @@ fn work(data: &Data, board: &Board<State>, flash: Option<Flash>) {
     let (settings, key, mut pending_stamp) = apply_flash(partition, kept, flash);
     let bell = read_bell(partition, text.as_deref());
     let topics = read_topics(partition, text.as_deref());
+    let spellings = read_spellings(partition);
     let known = networks::read_known(partition);
-    board.lock().known = known.clone();
-    let secret = networks::read_secret(partition);
-    board.lock().secret = secret;
-    let places = networks::read_places(partition, &known);
-    board.lock().begin_serving(places, StoredSettings { settings, known: known.entries(), key, bell, topics });
+    let (secret, places) = (networks::read_secret(partition), networks::read_places(partition, &known));
+    let stored = StoredSettings { settings, known: known.entries(), key, bell, topics, spellings };
+    board.lock().begin_serving((known, secret, places), stored);
     board.raise();
     while let Step::Serve(order) = board.wait(State::next_step) {
         match order {
@@ -164,6 +172,7 @@ fn work(data: &Data, board: &Board<State>, flash: Option<Flash>) {
             },
             Order::Bell(bell) => write_bell(data, &bell),
             Order::Rundowns(kept) => write_topics(data, &kept),
+            Order::Spellings(kept) => write_spellings(data, &kept),
             Order::Networks(change, place) => {
                 let line = change.to_log_line();
                 let known = board.lock().change_known(change);
@@ -281,6 +290,11 @@ impl Keeper {
         add_order(&self.board, Order::Rundowns(kept));
     }
 
+    /// Queues the spellings for storing.
+    pub fn keep_spellings(&self, kept: Spellings) {
+        add_order(&self.board, Order::Spellings(kept));
+    }
+
     /// Queues a use of `event` at `at_s`, in UTC seconds, for storing.
     pub fn add_use(&self, event: &'static str, at_s: u64) {
         add_order(&self.board, Order::Use(event, at_s));
@@ -359,29 +373,29 @@ mod tests {
     use r1_funcore::logs::Logging;
     use r1_funcore::wifi::known::{Entry, Network};
     use std::fs;
+    use std::time::Duration;
 
     #[test]
     fn no_partition_gives_defaults() {
         let flash = Flash { stamp: 7, logging: Logging::Off, key: Some("sk-proj-Fake0Key_-9".into()) };
         let keeper = Keeper::start(Data::unusable(), Some(flash)).unwrap();
         let mut epoll = Epoll::with_fd(keeper.fd());
-        assert_eq!(epoll.wait(None).unwrap(), vec![7], "the thread says by itself what it found");
+        assert_eq!(
+            epoll.wait(Some(Duration::from_secs(10))).unwrap(),
+            vec![7],
+            "the thread says by itself what it found"
+        );
         let stored = keeper.take_stored().unwrap();
         assert_eq!(stored.topics, Topics::default(), "the two rundowns a new device has");
+        assert_eq!(stored.spellings, Spellings::default(), "and no spelling");
         assert_eq!(
             (stored.settings, stored.known, stored.key, keeper.take_stored().is_none()),
             (Settings { logging: Logging::Off, ..Settings::default() }, Vec::new(), None, true),
             "once, with the flash's choice, which nothing kept outweighs, and no key where none can be kept"
         );
         keeper.keep_rundowns(Topics::parse("rundown finance off\n"));
-        keeper.keep(Settings {
-            brightness: 80,
-            volume: 60,
-            has_robot: false,
-            offset: 120,
-            logging: Logging::Off,
-            ..Settings::default()
-        });
+        keeper.keep_spellings(Spellings::parse("Jörg\n"));
+        keeper.keep(Settings { brightness: 80, volume: 60, offset: 120, logging: Logging::Off, ..Settings::default() });
         let place =
             Place { network: Entry { name: "home".into(), is_locked: true }, frequency: 2437, other_band: None };
         keeper.change(

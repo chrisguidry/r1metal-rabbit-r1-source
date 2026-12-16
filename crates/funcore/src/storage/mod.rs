@@ -1,8 +1,8 @@
-//! The data partition's layout.
+//! The data partition's layout, and the name of the factory's NVRAM partition.
 
 pub mod paths;
-pub mod progress;
 pub mod safe;
+pub mod state;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -37,6 +37,8 @@ pub trait Files {
 }
 
 pub const PARTITION: &str = "userdata";
+/// The partition of MediaTek's NVRAM files.
+pub const NVRAM: &str = "nvdata";
 pub const MOUNT_POINT: &str = "/data";
 pub const FILESYSTEM: &str = "f2fs";
 /// The filesystem label that marks a partition as r1metal's.
@@ -54,11 +56,16 @@ pub const CHAT: &str = "chat";
 pub const CHAT_TALK: &str = "chat/talk";
 pub const CHAT_DAYS: &str = "chat/days";
 pub const CHAT_PRIVATE: &str = ".r1metal/chat";
-/// The directory of what the interface keeps: the settings, the stamp of the flash they took, the bell and the rundowns.
+/// The directory of the key to OpenAI's services and of the ledger of what they were paid.
+pub const OPENAI: &str = ".r1metal/openai";
+/// The directory of what the interface keeps: the settings, the stamp of the flash they took, the bell, the rundowns and the spellings.
 pub const INTERFACE: &str = ".r1metal/interface";
 /// The directories made on every mount of the partition.
 pub const DIRECTORIES: [&str; 8] = [PICTURES, VIDEOS, NOTES, TALKS, NEWS, CHAT, CHAT_TALK, CHAT_DAYS];
+/// The directories at the partition's root a backup takes whole, each under the safe's key, which a USB host is shown while the drive is switched on: the roots of `DIRECTORIES`.
+pub const PUBLIC_ROOTS: [&str; 4] = ["camera", "audio", "news", "chat"];
 pub const PICTURE_EXTENSION: &str = "jpg";
+pub(crate) const PNG_EXTENSION: &str = "png";
 pub const VIDEO_EXTENSION: &str = "mp4";
 /// The error text of a file reached with no partition mounted.
 pub const NOT_MOUNTED: &str = "the data partition is not mounted";
@@ -85,6 +92,25 @@ pub enum SaveFault {
     NotRecorded,
 }
 
+/// The kind of a tree's entry.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Directory,
+    File,
+    Other,
+}
+
+impl Kind {
+    /// The kind of an entry the filesystem tells to be a directory, a file or neither.
+    pub const fn from_type(is_directory: bool, is_file: bool) -> Kind {
+        match (is_directory, is_file) {
+            (true, _) => Kind::Directory,
+            (false, true) => Kind::File,
+            (false, false) => Kind::Other,
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -97,6 +123,26 @@ pub(crate) mod tests {
             [is_full(Some(64 << 20)), is_full(Some((64 << 20) - 1)), is_full(Some(0)), is_full(None)],
             [false, true, true, false],
             "a recording needs 64 MiB free, and the screen is told when there is less; free space that cannot be read is no reason"
+        );
+    }
+
+    #[test]
+    fn public_roots() {
+        let mut roots: Vec<&str> = Vec::new();
+        for root in DIRECTORIES.iter().filter_map(|directory| directory.split('/').next()) {
+            if !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
+        assert_eq!(roots, PUBLIC_ROOTS, "the roots of the directories every mount makes");
+    }
+
+    #[test]
+    fn entry_kinds() {
+        assert_eq!(
+            [Kind::from_type(true, false), Kind::from_type(false, true), Kind::from_type(false, false)],
+            [Kind::Directory, Kind::File, Kind::Other],
+            "a link, a socket or a device is neither"
         );
     }
 

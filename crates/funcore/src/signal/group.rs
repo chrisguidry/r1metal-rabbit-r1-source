@@ -2,7 +2,7 @@
 
 use super::Crypto;
 use super::address::{Peer, ServiceId};
-use super::service::{Request, TIMESTAMP_HEADER, basic_auth, storage_headers, storage_url};
+use super::hosts::{Request, TIMESTAMP_HEADER, basic_auth, storage_headers, storage_url};
 use super::zk::Sho;
 use super::zk::attributes::{KeyPair, PROFILE_KEY_GENERATORS, UID_GENERATORS, generators};
 use super::zk::credential::{AuthCredential, present};
@@ -107,7 +107,7 @@ fn open_attribute(crypto: &impl Crypto, key: &[u8; 32], bytes: &[u8]) -> Option<
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub(super) enum GroupUpdate {
+pub(super) enum Update {
     State(State),
     Gone,
 }
@@ -138,7 +138,7 @@ impl core::fmt::Debug for State {
 
 const ADMINISTRATOR: u64 = 2;
 
-fn parse_state(crypto: &impl Crypto, keys: &Keys, answer: &[u8], (root, now): (&Element, u64)) -> Option<GroupUpdate> {
+fn parse_state(crypto: &impl Crypto, keys: &Keys, answer: &[u8], (root, now): (&Element, u64)) -> Option<Update> {
     let response = Message::parse(answer)?;
     let group = response.message(1)?;
     let title = group.bytes(2).and_then(|ciphertext| keys.title(crypto, ciphertext));
@@ -157,16 +157,7 @@ fn parse_state(crypto: &impl Crypto, keys: &Keys, answer: &[u8], (root, now): (&
         .bytes(2)
         .filter(|response| !response.is_empty())
         .and_then(|response| endorsement::parse_endorsements(crypto, response, &members, (&keys.uid, root), now));
-    Some(GroupUpdate::State(State {
-        revision,
-        title,
-        members,
-        admins,
-        timer,
-        announcements_only,
-        terminated,
-        endorsements,
-    }))
+    Some(Update::State(State { revision, title, members, admins, timer, announcements_only, terminated, endorsements }))
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -272,8 +263,11 @@ impl Group {
         }
     }
 
-    pub(super) fn note_revision(&mut self, revision: u32) {
+    // Notes a revision a message named; true where it is later than every one named before.
+    pub(super) fn note_revision(&mut self, revision: u32) -> bool {
+        let is_later = revision > self.message_revision;
         self.message_revision = self.message_revision.max(revision);
+        is_later
     }
 
     pub(super) fn due_revision(&self) -> Option<u32> {
@@ -294,9 +288,9 @@ impl Group {
         self.revision.map_or(self.message_revision, |revision| revision.max(self.message_revision))
     }
 
-    pub(super) fn apply(&mut self, update: GroupUpdate) {
+    pub(super) fn apply(&mut self, update: Update) {
         match update {
-            GroupUpdate::State(state) => {
+            Update::State(state) => {
                 (self.revision, self.title, self.members) = (Some(state.revision), state.title, state.members);
                 (self.admins, self.timer) = (state.admins, state.timer);
                 (self.announcements_only, self.terminated) = (state.announcements_only, state.terminated);
@@ -304,7 +298,7 @@ impl Group {
                     self.endorsements = state.endorsements;
                 }
             }
-            GroupUpdate::Gone => {
+            Update::Gone => {
                 (self.revision, self.members, self.admins) = (Some(self.message_revision), Vec::new(), Vec::new());
                 self.endorsements = None;
             }
@@ -360,19 +354,19 @@ impl Group {
 }
 
 /// A fetch from the groups server under the day's credential, a request a group: the states of groups, then the tokens of groups' calls.
-pub struct GroupFetch {
+pub struct Fetch {
     credential: AuthCredential,
     groups: Vec<(Peer, [u8; 32])>,
     tokens: Vec<(Peer, [u8; 32])>,
     next: usize,
     keys: Option<Keys>,
-    updates: Vec<(Peer, GroupUpdate)>,
+    updates: Vec<(Peer, Update)>,
     given: Vec<(Peer, Option<String>)>,
     refusals: Vec<u16>,
     failure: Option<String>,
 }
 
-impl core::fmt::Debug for GroupFetch {
+impl core::fmt::Debug for Fetch {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Fetching")
             .field("groups", &self.groups.len())
@@ -382,9 +376,9 @@ impl core::fmt::Debug for GroupFetch {
     }
 }
 
-impl GroupFetch {
-    pub(super) const fn new(credential: AuthCredential, groups: Vec<(Peer, [u8; 32])>) -> GroupFetch {
-        GroupFetch {
+impl Fetch {
+    pub(super) const fn new(credential: AuthCredential, groups: Vec<(Peer, [u8; 32])>) -> Fetch {
+        Fetch {
             credential,
             groups,
             tokens: Vec::new(),
@@ -398,8 +392,8 @@ impl GroupFetch {
     }
 
     // The fetch with the tokens of these groups' calls asked behind their states.
-    pub(super) fn with_tokens(self, tokens: Vec<(Peer, [u8; 32])>) -> GroupFetch {
-        GroupFetch { tokens, ..self }
+    pub(super) fn with_tokens(self, tokens: Vec<(Peer, [u8; 32])>) -> Fetch {
+        Fetch { tokens, ..self }
     }
 
     // The group asked next, and whether its call's token is asked rather than its state.
@@ -450,7 +444,7 @@ impl GroupFetch {
         let update = match head.status {
             OK => parse_state(crypto, &keys, body, (&self.credential.issuer.endorsement_root, now / MILLIS_PER_SECOND)),
             // The owner is no member, or the group is no more.
-            FORBIDDEN | NOT_FOUND if is_from_signal => Some(GroupUpdate::Gone),
+            FORBIDDEN | NOT_FOUND if is_from_signal => Some(Update::Gone),
             _ => None,
         };
         match update {
@@ -465,8 +459,8 @@ impl GroupFetch {
     }
 
     // The states taken, each call's token asked, none where it was not had, and the log line.
-    pub(super) fn finish(self) -> (Vec<(Peer, GroupUpdate)>, Tokens, String) {
-        let states = self.updates.iter().filter(|(_, update)| matches!(update, GroupUpdate::State(_))).count();
+    pub(super) fn finish(self) -> (Vec<(Peer, Update)>, Tokens, String) {
+        let states = self.updates.iter().filter(|(_, update)| matches!(update, Update::State(_))).count();
         let mut line =
             format!("{states} groups from the groups server, {} the owner is in no more", self.updates.len() - states);
         let mut given = self.given;
@@ -598,7 +592,7 @@ pub(super) mod tests {
         group.note_revision(6);
         assert_eq!((group.due_revision(), group.latest_revision()), (Some(6), 6), "a later one");
         let other = Keys::new(&crypto, &[9; 32]);
-        let Some(GroupUpdate::State(State { title, members, .. })) =
+        let Some(Update::State(State { title, members, .. })) =
             state(&other, &group_answer(&[4; 32], 5, "Climbing", &[anna]))
         else {
             panic!("a state")
@@ -616,15 +610,15 @@ pub(super) mod tests {
         };
         assert_eq!(
             state(&keys, &state_answer(&group.master_key, &expected)),
-            Some(GroupUpdate::State(expected.clone())),
+            Some(Update::State(expected.clone())),
             "the administrators by their role, the timer opened with the group's key, announcements only, ended with its members"
         );
         assert_eq!(
-            format!("{:?}", GroupUpdate::State(expected.clone())),
+            format!("{:?}", Update::State(expected.clone())),
             "State(State { revision: 6, members: 2, admins: 1, timer: 3600, .. })",
             "a group's name is told nowhere it is formatted"
         );
-        group.apply(GroupUpdate::State(expected));
+        group.apply(Update::State(expected));
         assert_eq!(
             (group.timer, &group.admins[..], group.announcements_only, group.terminated),
             (3600, &[boris][..], true, true)
@@ -643,7 +637,7 @@ pub(super) mod tests {
             !group.is_behind(6) && group.is_behind(7),
             "a message of a later revision than the one held waits for it"
         );
-        group.apply(GroupUpdate::Gone);
+        group.apply(Update::Gone);
         assert_eq!((group.members.len(), group.due_revision(), group.title.as_deref()), (0, None, Some("Climbing")));
         assert!(
             group.endorsements.is_none() && !group.needs_refresh && group.sender_key.is_some(),
@@ -664,15 +658,15 @@ pub(super) mod tests {
         let response = endorsements_of(&crypto, &server, &[4; 32], &[own, anna], now);
         let answer = endorsed_answer(&[4; 32], &state, Some(&response));
         let peer = Peer::Group(id_of(&crypto, &[4; 32]));
-        let mut fetch = GroupFetch::new(credential(&crypto), alloc::vec![(peer, [4; 32])]);
+        let mut fetch = Fetch::new(credential(&crypto), alloc::vec![(peer, [4; 32])]);
         fetch.next_request(&crypto).expect("the group asked");
         fetch.take_answer(&crypto, &head(200, true), &answer, now);
         let (mut updates, _, _) = fetch.finish();
-        let Some((_, GroupUpdate::State(state))) = updates.pop() else { panic!("its state") };
+        let Some((_, Update::State(state))) = updates.pop() else { panic!("its state") };
         let endorsements = state.endorsements.clone().expect("endorsements that check under the server's root key");
         assert!(endorsements.has(&own) && endorsements.has(&anna) && !endorsements.has(&boris));
         let other = Server::new(&crypto, &[2; 32]).issuer.endorsement_root;
-        let Some(GroupUpdate::State(other_state)) =
+        let Some(Update::State(other_state)) =
             parse_state(&crypto, &Keys::new(&crypto, &[4; 32]), &answer, (&other, now / MILLIS_PER_SECOND))
         else {
             panic!("a state")
@@ -684,18 +678,14 @@ pub(super) mod tests {
         );
         let mut group = Group::new([4; 32]);
         group.needs_refresh = true;
-        group.apply(GroupUpdate::State(state));
+        group.apply(Update::State(state));
         assert!(group.usable_endorsements(now).is_some() && !group.needs_refresh, "used, no longer to be asked anew");
         let hour = 60 * 60 * MILLIS_PER_SECOND;
         assert!(
             group.usable_endorsements(now + 21 * hour).is_none(),
             "two hours or less before they run out, as Signal-Desktop refuses them"
         );
-        group.apply(GroupUpdate::State(State {
-            revision: 3,
-            members: alloc::vec![own, anna, boris],
-            ..State::default()
-        }));
+        group.apply(Update::State(State { revision: 3, members: alloc::vec![own, anna, boris], ..State::default() }));
         assert!(
             group.endorsements.is_some() && group.usable_endorsements(now).is_none(),
             "kept where none came, but a member has none"
@@ -708,7 +698,7 @@ pub(super) mod tests {
         let anna = ServiceId::Aci([1; 16]);
         let groups =
             [[4u8; 32], [5; 32], [6; 32], [7; 32]].map(|master| (Peer::Group(id_of(&crypto, &master)), master));
-        let mut fetch = GroupFetch::new(credential(&crypto), groups.to_vec());
+        let mut fetch = Fetch::new(credential(&crypto), groups.to_vec());
         let request = fetch.next_request(&crypto).expect("the first");
         assert_eq!((request.method, request.url.as_str()), ("GET", "https://storage.signal.org/v2/groups"));
         let (name, authorization) = &request.headers[0];
@@ -733,14 +723,14 @@ pub(super) mod tests {
             [
                 (
                     groups[0].0,
-                    GroupUpdate::State(State {
+                    Update::State(State {
                         revision: 3,
                         title: Some("Climbing".into()),
                         members: alloc::vec![anna],
                         ..State::default()
                     })
                 ),
-                (groups[1].0, GroupUpdate::Gone),
+                (groups[1].0, Update::Gone),
             ],
             "a 403 counts only from Signal's own servers"
         );
@@ -748,7 +738,7 @@ pub(super) mod tests {
             line,
             "1 groups from the groups server, 1 the owner is in no more, one answered 403, one answered 500"
         );
-        let mut failed = GroupFetch::new(credential(&crypto), groups.to_vec());
+        let mut failed = Fetch::new(credential(&crypto), groups.to_vec());
         failed.next_request(&crypto);
         failed.abort(String::from("timed out"));
         assert!(failed.next_request(&crypto).is_none());
@@ -764,8 +754,7 @@ pub(super) mod tests {
         let anna = ServiceId::Aci([1; 16]);
         let [state, first, second, third] =
             [[4u8; 32], [5; 32], [6; 32], [7; 32]].map(|master| (Peer::Group(id_of(&crypto, &master)), master));
-        let mut fetch =
-            GroupFetch::new(credential(&crypto), alloc::vec![state]).with_tokens(alloc::vec![first, second]);
+        let mut fetch = Fetch::new(credential(&crypto), alloc::vec![state]).with_tokens(alloc::vec![first, second]);
         let request = fetch.next_request(&crypto).expect("the state first");
         assert_eq!(request.url, "https://storage.signal.org/v2/groups", "a group's state before any token");
         fetch.take_answer(&crypto, &head(200, true), &group_answer(&[4; 32], 3, "Climbing", &[anna]), 0);
@@ -796,12 +785,12 @@ pub(super) mod tests {
             line,
             "1 groups from the groups server, 0 the owner is in no more, 1 of 2 calls' tokens, one answered 403"
         );
-        let mut broken = GroupFetch::new(credential(&crypto), alloc::vec![state]).with_tokens(alloc::vec![third]);
+        let mut broken = Fetch::new(credential(&crypto), alloc::vec![state]).with_tokens(alloc::vec![third]);
         broken.next_request(&crypto);
         broken.abort(String::from("timed out"));
         assert_eq!(broken.finish().1, [(third.0, None)], "a token not asked is answered all the same");
         assert_eq!(
-            format!("{:?}", GroupFetch::new(credential(&crypto), alloc::vec![]).with_tokens(alloc::vec![third])),
+            format!("{:?}", Fetch::new(credential(&crypto), alloc::vec![]).with_tokens(alloc::vec![third])),
             "Fetching { groups: 0, tokens: 1, asked: 0, .. }",
             "counts alone where formatted"
         );

@@ -1,5 +1,7 @@
-use super::cost::{bool_cost, leaf_costs, path_cost, weigh};
-use super::frame::{CHROMA_BLOCK, CHROMA_SUBBLOCKS, MACROBLOCK, SUBBLOCK, SUBBLOCKS, SUBBLOCKS_ACROSS, side};
+use super::cost::{self, weigh};
+use super::frame::{
+    CHROMA_BLOCK, MACROBLOCK, QUARTER, QUARTERS, SUBBLOCK, SUBBLOCKS, SUBBLOCKS_ACROSS, side, subblock_at,
+};
 use super::header::{Header, Probabilities};
 use super::inter::Filter;
 use super::intra;
@@ -11,13 +13,12 @@ use super::quantize::{Coder, Steps};
 use super::reconstruct::{self, ChromaTarget, Lines, Pixels, Target};
 use super::search::{Block, Search};
 use super::tables::{
-    B_PRED, BMODE_TREE, DC_PRED, H_PRED, KF_BMODE_PROB, KF_UV_MODE_PROB, KF_YMODE_PROB, KF_YMODE_TREE, MV_PARTITIONS,
-    MV_QUARTERS, MV_REF_TREE, NEARESTMV, NEARMV, NEWMV, NUM_INTRA_BMODES, SPLITMV, TM_PRED, UV_MODE_TREE, V_PRED,
-    YMODE_TREE, ZEROMV,
+    B_PRED, BMODE_PATHS, DC_PRED, H_PRED, KF_BMODE_PROB, KF_UV_MODE_PROB, KF_YMODE_PATHS, KF_YMODE_PROB, MV_PARTITIONS,
+    MV_QUARTERS, MV_REF_PATHS, NEARESTMV, NEARMV, NEWMV, NUM_INTRA_BMODES, SPLITMV, TM_PRED, UV_MODE_PATHS, V_PRED,
+    YMODE_PATHS, ZEROMV,
 };
 use super::tokens::{Levels, Residue};
 use crate::base::simd;
-use crate::codec::boolean::{Path, path};
 use crate::codec::picture::{Frame, Geometry};
 use core::ops::Range;
 
@@ -27,8 +28,6 @@ const UV_MODES: usize = WHOLE_MODES.len();
 const INTER_MODES: usize = (SPLITMV - NEARESTMV + 1) as usize;
 const LUMA_PIXELS: usize = MACROBLOCK * MACROBLOCK;
 const CHROMA_PIXELS: usize = CHROMA_BLOCK * CHROMA_BLOCK;
-// A quarter of a macroblock, the part of SPLITMV the encoder searches.
-const QUARTER: usize = MACROBLOCK / 2;
 // The cost of a whole-macroblock inter prediction, in steps of the AC quantizer, past which SPLITMV is searched where UNEVEN_QUARTER holds too, so that its four searches go only where a whole vector predicts poorly.
 const SPLIT_FROM_STEPS: u32 = 16;
 // The same past which intra prediction is tried, so that its modes are reckoned only where a whole vector predicts poorly.
@@ -42,7 +41,7 @@ const KEY_SUBBLOCK_COSTS: [[[u32; NUM_INTRA_BMODES]; NUM_INTRA_BMODES]; NUM_INTR
     while above < NUM_INTRA_BMODES {
         let mut left = 0;
         while left < NUM_INTRA_BMODES {
-            costs[above][left] = leaf_costs(&BMODE_TREE, &KF_BMODE_PROB[above][left]);
+            costs[above][left] = cost::of_leaves(&BMODE_PATHS, &KF_BMODE_PROB[above][left]);
             left += 1;
         }
         above += 1;
@@ -60,11 +59,14 @@ pub(super) struct ModeCosts {
 impl ModeCosts {
     pub(super) fn new(is_key: bool, probabilities: &Probabilities) -> ModeCosts {
         if is_key {
-            ModeCosts { y: leaf_costs(&KF_YMODE_TREE, &KF_YMODE_PROB), uv: leaf_costs(&UV_MODE_TREE, &KF_UV_MODE_PROB) }
+            ModeCosts {
+                y: cost::of_leaves(&KF_YMODE_PATHS, &KF_YMODE_PROB),
+                uv: cost::of_leaves(&UV_MODE_PATHS, &KF_UV_MODE_PROB),
+            }
         } else {
             ModeCosts {
-                y: leaf_costs(&YMODE_TREE, &probabilities.y_mode),
-                uv: leaf_costs(&UV_MODE_TREE, &probabilities.uv_mode),
+                y: cost::of_leaves(&YMODE_PATHS, &probabilities.y_mode),
+                uv: cost::of_leaves(&UV_MODE_PATHS, &probabilities.uv_mode),
             }
         }
     }
@@ -122,7 +124,7 @@ pub(super) struct Choice {
 }
 
 // The cheapest whole-block luma mode of the macroblock of `source` by the edges of its place in `plane`, `above` and `has` as `reconstruct::edges` takes them, and what it costs: its SATD and its bits at `lambda`.
-pub(super) fn choose_whole(
+pub(super) fn whole_mode(
     source: Pixels<'_>,
     plane: Pixels<'_>,
     (above, has): (&[u8], (bool, bool)),
@@ -143,7 +145,7 @@ pub(super) fn choose_whole(
 }
 
 // The intra modes of the macroblock at `row`, `column` by its source and the source's edges as the decoder would find them: on a key frame the luma's, the subblock modes and the chroma's, in an inter frame the luma's alone; `beside` are the records left of and above it.
-fn choose_intra(
+fn intra_modes(
     inputs: &Inputs<'_>,
     lines: &Lines,
     (row, column): (usize, usize),
@@ -154,7 +156,7 @@ fn choose_intra(
     let luma = (source, at, geometry.stride);
     let (above, has) = (lines.above(column)[0], (column > 0, row > 0));
     let costs = inputs.modes;
-    let (y_mode, cost) = choose_whole(luma, luma, (above, has), (costs, inputs.lambda));
+    let (y_mode, cost) = whole_mode(luma, luma, (above, has), (costs, inputs.lambda));
     let record = Macroblock {
         reference: INTRA_FRAME,
         y_mode,
@@ -172,7 +174,8 @@ fn choose_intra(
         let (pixels, left, corner) = reconstruct::subblock_edges(luma, above, has.0, block);
         let [above_mode, left_mode] = key_contexts(&record, left_record, above_record, block);
         let mode_costs = &KEY_SUBBLOCK_COSTS[above_mode][left_mode];
-        let place = at + block / SUBBLOCKS_ACROSS * SUBBLOCK * geometry.stride + block % SUBBLOCKS_ACROSS * SUBBLOCK;
+        let (x, y) = subblock_at(block, SUBBLOCKS_ACROSS);
+        let place = at + y * geometry.stride + x;
         let (mut chosen, mut least) = (0, u32::MAX);
         for (mode, &mode_cost) in mode_costs.iter().enumerate() {
             let predicted = intra::predict_subblock(mode as u8, &pixels, &left, corner);
@@ -191,12 +194,12 @@ fn choose_intra(
     if cost < best.cost {
         best = Intra { record, cost };
     }
-    best.record.uv_mode = choose_chroma(inputs, lines, (row, column));
+    best.record.uv_mode = chroma_mode(inputs, lines, (row, column));
     best
 }
 
 // The chroma mode of the macroblock at `row`, `column`, by the source's edges.
-fn choose_chroma(inputs: &Inputs<'_>, lines: &Lines, (row, column): (usize, usize)) -> u8 {
+fn chroma_mode(inputs: &Inputs<'_>, lines: &Lines, (row, column): (usize, usize)) -> u8 {
     let geometry = inputs.geometries[1];
     let at = geometry.at(column * CHROMA_BLOCK, row * CHROMA_BLOCK);
     let (above, has) = (lines.above(column), (column > 0, row > 0));
@@ -217,20 +220,9 @@ fn choose_chroma(inputs: &Inputs<'_>, lines: &Lines, (row, column): (usize, usiz
     chosen
 }
 
-// The paths down the inter modes' tree to NEARESTMV, and on to SPLITMV.
-const INTER_MODE_PATHS: [Path; INTER_MODES] = {
-    let mut paths = [path(&MV_REF_TREE, NEARESTMV); INTER_MODES];
-    let mut index = 0;
-    while index < INTER_MODES {
-        paths[index] = path(&MV_REF_TREE, NEARESTMV + index as u8);
-        index += 1;
-    }
-    paths
-};
-
 // What the inter modes cost in a context, in 256ths of a bit, from NEARESTMV to SPLITMV.
 pub(super) fn inter_mode_costs(context: &Context) -> [u32; INTER_MODES] {
-    INTER_MODE_PATHS.map(|path| path_cost(&path, &context.probabilities))
+    cost::of_leaves(&MV_REF_PATHS, &context.probabilities)
 }
 
 // The cheapest label of a whole-macroblock vector and what it costs in 256ths of a bit: ZEROMV, NEARESTMV or NEARMV where they name it, or NEWMV and the vector's difference from the best.
@@ -278,7 +270,7 @@ pub(super) fn band(
             let index = (row - rows.start) * columns + column;
             let beside = grid.beside((local, column));
             let choice = if inputs.header.is_key {
-                Choice { record: choose_intra(inputs, &lines, (row, column), beside).record, ..Choice::default() }
+                Choice { record: intra_modes(inputs, &lines, (row, column), beside).record, ..Choice::default() }
             } else {
                 let context = grid.context(inputs.header, (local, column), LAST_FRAME);
                 let mut coder = Coder {
@@ -296,10 +288,10 @@ pub(super) fn band(
                 let [luma, u, v] = &mut planes;
                 let ((luma_at, luma_stride), (chroma_at, chroma_stride)) = (place(0), place(1));
                 let out = ((&mut **luma, luma_at, luma_stride), ([&mut **u, &mut **v], chroma_at, chroma_stride));
-                let intra = || choose_intra(inputs, &lines, (row, column), beside);
-                let mut choice = choose_inter(inputs, (row, column), (&context, beside), intra, &mut coder, out);
+                let intra = || intra_modes(inputs, &lines, (row, column), beside);
+                let mut choice = inter(inputs, (row, column), (&context, beside), intra, &mut coder, out);
                 if let Some(intra) = &mut choice.intra {
-                    intra.uv_mode = choose_chroma(inputs, &lines, (row, column));
+                    intra.uv_mode = chroma_mode(inputs, &lines, (row, column));
                 }
                 choice
             };
@@ -310,7 +302,7 @@ pub(super) fn band(
 }
 
 // The cheapest inter prediction of the macroblock at `row`, `column`, coded and reconstructed into `out`, its places in the luma and chroma planes of the frame coded; and where it costs much the intra modes of `intra` where they cost less still.
-fn choose_inter(
+fn inter(
     inputs: &Inputs<'_>,
     (row, column): (usize, usize),
     (context, beside): (&Context, (&Macroblock, &Macroblock)),
@@ -334,10 +326,10 @@ fn choose_inter(
     let found = search.refine::<MACROBLOCK>(&block, search.full::<MACROBLOCK>(&block, &starts));
     let [intra_probability, last_probability, golden_probability] = inputs.references;
     let reference_cost = |reference: u8| {
-        bool_cost(intra_probability, true)
+        cost::of_bool(intra_probability, true)
             + match reference {
-                LAST_FRAME => bool_cost(last_probability, false),
-                _ => bool_cost(last_probability, true) + bool_cost(golden_probability, false),
+                LAST_FRAME => cost::of_bool(last_probability, false),
+                _ => cost::of_bool(last_probability, true) + cost::of_bool(golden_probability, false),
             }
     };
     // The vectors the search found and those the neighbours name, each at the cost of its cheapest label.
@@ -385,12 +377,12 @@ fn choose_inter(
     let distortion = predict(&record, frame, &mut predicted);
     let mut cost = distortion + inputs.weigh(label(mv) + reference_cost(reference));
     if cost > SPLIT_FROM_STEPS * inputs.step && is_uneven(&search, &block, mv) {
-        let (split, split_bits) = choose_split(inputs, &search, &block, (context, &modes), beside, mv);
+        let (split_record, split_bits) = split(inputs, &search, &block, (context, &modes), beside, mv);
         let mut split_predicted = [0u8; LUMA_PIXELS];
-        let split_cost =
-            predict(&split, inputs.last, &mut split_predicted) + inputs.weigh(split_bits + reference_cost(LAST_FRAME));
+        let split_cost = predict(&split_record, inputs.last, &mut split_predicted)
+            + inputs.weigh(split_bits + reference_cost(LAST_FRAME));
         if split_cost < cost {
-            (record, predicted, cost) = (split, split_predicted, split_cost);
+            (record, predicted, cost) = (split_record, split_predicted, split_cost);
         }
     }
     // Reconstructed as the decoder will, in its place in the band's lines of the frame coded, its chroma from the frame of the record coded, which SPLITMV's search took the last frame for.
@@ -400,18 +392,18 @@ fn choose_inter(
     reconstruct::inter(&record, coder, ((plane, at, stride), chroma), references, (row, column), (filter, false));
     let intra = (cost > INTRA_FROM_STEPS * inputs.step)
         .then(intra)
-        .filter(|intra| intra.cost + inputs.weigh(bool_cost(intra_probability, false)) < cost)
+        .filter(|intra| intra.cost + inputs.weigh(cost::of_bool(intra_probability, false)) < cost)
         .map(|intra| intra.record);
     Choice { record, cost, intra }
 }
 
 // Whether one quarter of the block differs at `mv` by more than UNEVEN_QUARTER times the quarters' mean.
 fn is_uneven(search: &Search<'_>, block: &Block, mv: Mv) -> bool {
-    let quarters: [u32; CHROMA_SUBBLOCKS] =
+    let quarters: [u32; QUARTERS] =
         core::array::from_fn(|quarter| search.distortion::<QUARTER>(&quarter_of(block, quarter), mv, u32::MAX));
     let (most, sum) = (quarters.iter().copied().max().unwrap_or(0), quarters.iter().sum::<u32>());
     let (times, over) = UNEVEN_QUARTER;
-    most * CHROMA_SUBBLOCKS as u32 * over > sum * times
+    most * QUARTERS as u32 * over > sum * times
 }
 
 // A quarter of a macroblock's block, the quarters in raster order.
@@ -420,7 +412,7 @@ fn quarter_of(block: &Block, quarter: usize) -> Block {
 }
 
 // SPLITMV in quarters from the last frame, each quarter searched about the whole macroblock's vector: the record and what its mode and vectors cost in 256ths of a bit.
-fn choose_split(
+fn split(
     inputs: &Inputs<'_>,
     search: &Search<'_>,
     block: &Block,
@@ -431,7 +423,7 @@ fn choose_split(
     let mut record = Macroblock { reference: LAST_FRAME, y_mode: SPLITMV, ..Macroblock::default() };
     let layout = &MV_PARTITIONS[usize::from(MV_QUARTERS)];
     let mut previous = mv;
-    for quarter in 0..CHROMA_SUBBLOCKS {
+    for quarter in 0..QUARTERS {
         let part = quarter_of(block, quarter);
         let starts = [mv, previous, context.best];
         let (found, _) = search.refine::<QUARTER>(&part, search.full::<QUARTER>(&part, &starts));
@@ -491,7 +483,7 @@ mod tests {
         lines.keep(&frame, &geometries, 0);
         let costs = ModeCosts::new(true, &Probabilities::default());
         let block = (&plane[..], geometry.at(MACROBLOCK, MACROBLOCK), geometry.stride);
-        let (mode, cost) = choose_whole(block, block, (lines.above(1)[0], (true, true)), (&costs, 1));
+        let (mode, cost) = whole_mode(block, block, (lines.above(1)[0], (true, true)), (&costs, 1));
         assert_eq!((mode, cost), (V_PRED, 0), "stripes under a line of the same stripes: V_PRED, the picture itself");
     }
 

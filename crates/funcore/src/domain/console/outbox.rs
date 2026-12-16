@@ -38,7 +38,6 @@ impl Outbox {
         self.bytes.clear();
     }
 
-    /// True while bytes wait.
     pub fn has_queued(&self) -> bool {
         !self.bytes.is_empty()
     }

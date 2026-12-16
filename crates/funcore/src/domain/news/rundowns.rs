@@ -5,8 +5,8 @@ use super::{Edition, STATE_DIR};
 use crate::base::time::Moment;
 use crate::base::time::stamp::is_compact_day;
 use crate::domain::paper::names::{edition_folder, is_name, rundown_file};
+use crate::openai::background::{PATIENCE_SECONDS, Poll, SLOW_POLL_SECONDS, Standing, Text, poll_address};
 use crate::openai::fault::Fault;
-use crate::openai::summary::{PATIENCE_SECONDS, Poll, SLOW_POLL_SECONDS, Standing, Summary, poll_address};
 use crate::storage::Files;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -183,7 +183,7 @@ impl Rundowns {
     /// Takes what a look at `now_s` of UTC found of a pending rundown: one on its way still is kept among these.
     pub fn take_look(&mut self, mut entry: Rundown, poll: Poll, now_s: u64) -> Seen {
         match settle_look(&mut entry, poll, now_s) {
-            (Poll::Done(summary), _) => Seen::Written(summary),
+            (Poll::Done(text), _) => Seen::Written(text),
             (Poll::Failed(fault), true) => Seen::Overdue(fault),
             (Poll::Failed(fault), false) => Seen::Ended(fault),
             (Poll::Retry(fault), _) => {
@@ -219,7 +219,7 @@ impl Rundowns {
 #[derive(PartialEq, Debug)]
 pub enum Seen {
     // The model wrote it: the device stores its text as the day's rundown.
-    Written(Summary),
+    Written(Text),
     // It is on its way still, as the log line tells.
     Waiting(String),
     // It ended with nothing, which counts in the look's result.
@@ -435,9 +435,9 @@ mod tests {
 
     #[test]
     fn look_outcomes() {
-        let summary = Summary { text: "A rundown.".into(), usage: Default::default() };
+        let text = Text { text: "A rundown.".into(), usage: Default::default() };
         let (mut remaining, entry) = (Rundowns::default(), to_rundown("news", "resp_1", 1000));
-        assert_eq!(remaining.take_look(entry.clone(), Poll::Done(summary.clone()), 1120), Seen::Written(summary));
+        assert_eq!(remaining.take_look(entry.clone(), Poll::Done(text.clone()), 1120), Seen::Written(text));
         let refused = || Fault::Refused("gone".into());
         assert_eq!(remaining.take_look(entry.clone(), Poll::Failed(refused()), 1120), Seen::Ended(refused()));
         assert!(remaining.entries.is_empty(), "what is written or ended is on its way no more");
@@ -474,9 +474,9 @@ mod tests {
 
     #[test]
     fn settle_outcomes() {
-        let summary = Summary { text: "A rundown.".into(), usage: Default::default() };
+        let text = Text { text: "A rundown.".into(), usage: Default::default() };
         let mut rundown = to_rundown("news", "resp_1", 1000);
-        assert_eq!(settle_look(&mut rundown, Poll::Done(summary.clone()), 1120), (Poll::Done(summary), false));
+        assert_eq!(settle_look(&mut rundown, Poll::Done(text.clone()), 1120), (Poll::Done(text), false));
         let failed = || Poll::Failed(Fault::Refused("gone".into()));
         assert_eq!(settle_look(&mut rundown, failed(), 1120), (failed(), false));
         assert_eq!(rundown.next_look_s(), 1120);

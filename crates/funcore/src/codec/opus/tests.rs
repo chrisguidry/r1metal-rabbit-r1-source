@@ -1,6 +1,7 @@
 extern crate std;
 
-use super::support::{read_demo, read_packets, read_samples};
+use super::celt::FRAME;
+use super::support::{agreement, distance, read_demo, read_packets, read_samples};
 use super::*;
 use crate::base::alloc_count::allocations;
 use crate::base::checksum::crc32;
@@ -38,7 +39,7 @@ fn decode_all(file: &[u8]) -> (Vec<i16>, usize) {
         let count = decoder.decode(packet, &mut out).expect("a packet that parses");
         assert_eq!(Ok(count), Decoder::samples_of(packet));
         sound.extend_from_slice(&out[..count]);
-        strays += usize::from(decoder.final_range() != range);
+        strays += usize::from(decoder.final_range != range);
     }
     (sound, strays)
 }
@@ -76,17 +77,9 @@ fn reset_decodes_as_new() {
     for (packet, range) in read_demo(TURNS) {
         let count = decoder.decode(packet, &mut out).expect("a packet that parses");
         again.extend_from_slice(&out[..count]);
-        assert_eq!(decoder.final_range(), range, "every packet in its encoder's final range");
+        assert_eq!(decoder.final_range, range, "every packet in its encoder's final range");
     }
     assert!(again == fresh, "a decoder reset after other sound decodes sample for sample as a new one");
-}
-
-// The decibels of libopus's samples above their difference from this decoder's.
-fn agreement(sound: &[i16], reference: &[i16]) -> f64 {
-    let signal: f64 = reference.iter().map(|&sample| f64::from(sample).powi(2)).sum();
-    let noise: f64 =
-        sound.iter().zip(reference).map(|(&one, &other)| (f64::from(one) - f64::from(other)).powi(2)).sum();
-    10.0 * (signal / noise.max(1.0)).log10()
 }
 
 #[test]
@@ -108,11 +101,6 @@ fn sound_near_libopus() {
         let ratio = agreement(&sound[late..], &reference);
         assert!(ratio > bound, "{name}: {ratio} dB");
     }
-}
-
-// How far a sound lies from another, summed over their samples.
-fn distance(sound: &[i16], other: &[i16]) -> f64 {
-    sound.iter().zip(other).map(|(&one, &other)| (f64::from(one) - f64::from(other)).powi(2)).sum()
 }
 
 #[test]
@@ -232,10 +220,6 @@ fn hostile_packets_decode() {
     }
 }
 
-// A frame of 20 ms, and the CELT layer's overlap, which its sound lies behind its input by before the decoder's own delay.
-const FRAME: usize = 960;
-const OVERLAP: usize = 120;
-
 // Two seconds of what stands for a voice, by formula: syllables of harmonics of a pitch that glides, bursts of hiss, a click and pauses.
 fn voice() -> Vec<i16> {
     let mut state = 0x7E57_u32;
@@ -266,7 +250,7 @@ fn round_trip(bandwidth: Bandwidth, pcm: &[i16], frames: usize, len: usize) -> (
         let count = decoder.decode(&packet, &mut out).expect("a packet that parses");
         assert_eq!(count, samples.len(), "packet {number}: as many samples as went in");
         assert_eq!(
-            decoder.final_range(),
+            decoder.final_range,
             encoder.final_range(),
             "packet {number}: the decoder ends in the encoder's range"
         );
@@ -276,14 +260,9 @@ fn round_trip(bandwidth: Bandwidth, pcm: &[i16], frames: usize, len: usize) -> (
     (packets, sound)
 }
 
-// The decibels of a sound above its difference from what was decoded of it, the decoded sound late by the overlap and the decoder's delay.
+// The agreement of a sound with what was decoded of it, late by the overlap and the decoder's delay.
 fn ratio(original: &[i16], decoded: &[i16]) -> f64 {
-    let late = OVERLAP + Decoder::new().late as usize;
-    let pairs = original.iter().zip(&decoded[late..]);
-    let (signal, noise) = pairs.fold((0.0, 0.0), |(signal, noise), (&one, &other)| {
-        (signal + f64::from(one).powi(2), noise + (f64::from(one) - f64::from(other)).powi(2))
-    });
-    10.0 * (signal / noise.max(1.0)).log10()
+    agreement(&decoded[OVERLAP + Decoder::new().late as usize..], original)
 }
 
 #[test]
@@ -293,7 +272,7 @@ fn encoded_voice_decodes() {
     assert_eq!(packets.len(), 33);
     assert!(packets.iter().all(|packet| packet[0] >> 3 == 23 && packet[0] & 3 == 3), "CELT, wideband, 20 ms, code 3");
     let bytes: Vec<u8> = packets.concat();
-    assert_eq!(crc32(&bytes), 0x4D67_A1BD, "the same bytes on every machine");
+    assert_eq!(crc32(&bytes), 0xCE89_70FD, "the same bytes on every machine");
     // Measured at 12.82 dB; the bound lies 1 dB under.
     let measured = ratio(&pcm, &sound);
     assert!(measured > 11.8, "the voice through the encoder and back: {measured} dB");
@@ -399,10 +378,16 @@ fn random_input_encodes() {
         let pcm: Vec<i16> =
             (0..count).map(|_| ((next(1 << 16) as i32 - (1 << 15)) * scale / i32::from(i16::MAX)) as i16).collect();
         let mut packet = vec![0u8; next(1500) as usize];
-        if let Ok(len) = encoder.encode(&pcm, &mut packet) {
+        // A packet takes 1 to 6 whole frames of two bytes at the least behind its head: one byte for one frame, two for more.
+        let frames = count / FRAME;
+        let head = if frames == 1 { 1 } else { 2 };
+        let fits = count.is_multiple_of(FRAME) && (1..=6).contains(&frames) && packet.len() >= 2 * frames + head;
+        let encoded = encoder.encode(&pcm, &mut packet);
+        assert_eq!(encoded.is_ok(), fits, "case {case}: {count} samples in {} bytes, {encoded:?}", packet.len());
+        if let Ok(len) = encoded {
             assert_eq!(len, packet.len(), "case {case}: the packet filled");
             assert_eq!(decoder.decode(&packet, &mut out), Ok(count), "case {case}: decodes to as many samples");
-            assert_eq!(decoder.final_range(), encoder.final_range(), "case {case}: in the encoder's range");
+            assert_eq!(decoder.final_range, encoder.final_range(), "case {case}: in the encoder's range");
         }
     }
 }

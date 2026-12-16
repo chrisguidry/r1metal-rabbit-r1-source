@@ -34,7 +34,7 @@ impl Shared {
     }
 
     fn set_stage(&self, photo: &str, stage: Stage) {
-        self.board.lock().backlog.set_busy(photo, Progress { stage, since_ns: sys::monotonic_ns() });
+        self.board.lock().set_progress(photo, Progress { stage, since_ns: sys::monotonic_ns() });
         self.board.raise();
     }
 
@@ -89,7 +89,6 @@ fn work(shared: &Shared) -> ! {
         let result = shared.redraw(&mut worker, &photo);
         shared.board.lock().take_outcome(&photo, &result);
         shared.board.raise();
-        shared.board.notify();
     }
 }
 
@@ -123,7 +122,7 @@ impl Magic {
 
     /// Sets whether a photo viewfinder or the roll shows; when one opens, every waiting photo is tried again.
     pub fn want(&self, is_wanted: bool) {
-        if self.shared.board.lock().backlog.set_wanted(is_wanted) {
+        if self.shared.board.lock().set_wanted(is_wanted) {
             self.shared.board.notify();
         }
     }

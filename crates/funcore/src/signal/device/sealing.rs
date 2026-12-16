@@ -2,6 +2,7 @@ use super::{Device, File, Peer, ServiceId};
 use crate::base::code::base64;
 use crate::base::proto::Message;
 use crate::base::proto::Writer;
+use crate::base::time::{MILLIS_PER_SECOND, SECONDS_PER_HOUR};
 use crate::signal::{Crypto, sealed, service};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -10,7 +11,7 @@ pub(super) const UNKNOWN: u32 = 0;
 pub(super) const ENABLED: u32 = 1;
 pub(super) const DISABLED: u32 = 2;
 pub(super) const UNRESTRICTED: u32 = 3;
-const CERTIFICATE_MARGIN: u64 = 60 * 60 * 1000;
+const CERTIFICATE_MARGIN: u64 = SECONDS_PER_HOUR * MILLIS_PER_SECOND;
 const ACCESS_COUNTER: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
 
 pub(in crate::signal) fn access_key(crypto: &impl Crypto, profile_key: &[u8; 32]) -> Option<[u8; 16]> {

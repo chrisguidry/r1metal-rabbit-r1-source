@@ -68,14 +68,10 @@ impl Ruler {
         (room.w.max(0) as usize, room.h.max(0) as usize)
     }
 
-    pub(super) fn secret_cells(&self) -> usize {
-        ((self.pane_width() - 3 * self.gap - self.large()) / self.cell()).max(1) as usize
-    }
-
     pub(super) fn text_cells(&self) -> ((usize, usize), (i32, i32)) {
         let room = self.under_bar().w;
-        let cells = |width: u32| (room / (width as i32).max(1)).max(1) as usize;
-        ((cells(self.body.width), cells(self.heading.width)), (self.small(), self.large()))
+        let cells = |font: &Font| font.cells(room).max(1);
+        ((cells(&self.body), cells(&self.heading)), (self.small(), self.large()))
     }
 
     pub(super) const fn large(&self) -> i32 {
@@ -197,6 +193,80 @@ impl Ruler {
 
     pub(super) fn tick_height(&self) -> i32 {
         round(self.band / PHI3)
+    }
+
+    pub(super) fn tick_width(&self) -> i32 {
+        round(self.band / (PHI2 * PHI2))
+    }
+
+    // The bytes a line of the small writing across the panel takes at the most.
+    pub(super) fn line_bytes(&self) -> usize {
+        (self.width / self.small_cell().max(1)).max(1) as usize * char::MAX.len_utf8()
+    }
+
+    // The top of the display's small line.
+    pub(super) const fn display_top(&self) -> i32 {
+        5 * self.gap / 2
+    }
+
+    pub(super) const fn figure_top(&self) -> i32 {
+        self.display_top() + self.small() + self.gap
+    }
+
+    pub(super) const fn figure_height(&self) -> i32 {
+        3 * self.large()
+    }
+
+    pub(super) const fn digit_width(&self) -> i32 {
+        (self.figure_height() + self.gap) / 2
+    }
+
+    pub(super) const fn digit_gap(&self) -> i32 {
+        3 * self.gap / 2
+    }
+
+    // The top of the chosen line's name on the display.
+    pub(super) const fn readout_top(&self) -> i32 {
+        self.figure_top() + self.figure_height() + self.digit_gap()
+    }
+
+    // The top of what the chosen line holds, under its name.
+    pub(super) const fn held_top(&self) -> i32 {
+        self.readout_top() + self.large() + self.gap / 2
+    }
+
+    pub(super) const fn display_foot(&self) -> i32 {
+        self.held_top() + self.small() + self.digit_gap()
+    }
+
+    pub(super) const fn display_inset(&self) -> i32 {
+        2 * self.gap
+    }
+
+    // The square the robot turns in at home: under the display's small line down to its foot, a gap from the panel's right edge.
+    pub(super) fn display_square(&self) -> Rect {
+        let side = self.display_foot() - self.gap / 2 - self.figure_top();
+        Rect::new(self.width - self.gap - side, self.figure_top(), side, side)
+    }
+
+    // What a cap keeps clear at its edges.
+    pub(super) const fn cap_inset(&self) -> i32 {
+        5 * self.gap / 4
+    }
+
+    // What a line's cap keeps clear at its right end: its inset, the lead's column and a gap.
+    pub(super) const fn cap_edge(&self) -> i32 {
+        self.cap_inset() + self.cell() + self.gap
+    }
+
+    pub(super) fn caps_gap(&self) -> i32 {
+        2 * self.lines().0
+    }
+
+    // The room of the caps under the display, a caps' gap in from the panel's edges.
+    pub(super) fn caps_area(&self) -> Rect {
+        let (gap, top) = (self.caps_gap(), self.display_foot());
+        Rect::new(gap, top + gap, self.width - 2 * gap, (self.height - top - 2 * gap).max(0))
     }
 
     pub(super) const fn time_height(&self, scale: i32) -> i32 {

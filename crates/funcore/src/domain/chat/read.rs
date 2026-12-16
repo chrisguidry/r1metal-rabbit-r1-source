@@ -3,6 +3,7 @@
 use crate::domain::cost::Figure;
 use crate::domain::memos::{read_summary, read_words};
 use crate::domain::paper::names::directory;
+use crate::openai::chat::request::NOTHING;
 use crate::openai::ledger::SummaryKind;
 use crate::storage::Files;
 use crate::storage::paths::Listed;
@@ -11,8 +12,6 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt::Write;
 
-/// The answer where nothing of what was asked exists.
-pub const NOTHING: &str = "Nothing.";
 const NO_SUMMARY: &str = "not summed up yet";
 const NO_WORDS: &str = "not written down yet";
 
@@ -43,7 +42,7 @@ fn to_listing(entries: &[(String, Option<String>)]) -> String {
 }
 
 /// The answer to a read of a kind's entries: a line each, or those of `day` each in full.
-pub fn read_entries(files: &mut impl Files, kind: SummaryKind, day: Option<&str>) -> String {
+pub fn entries(files: &mut impl Files, kind: SummaryKind, day: Option<&str>) -> String {
     let stems = match files.names(directory(kind), Listed::Folders) {
         Ok(stems) => stems,
         Err(e) => return to_unreadable(&e.to_string()),
@@ -132,22 +131,22 @@ mod tests {
             ..Disk::default()
         };
         assert_eq!(
-            read_entries(&mut &mut disk, SummaryKind::Note, None),
+            entries(&mut &mut disk, SummaryKind::Note, None),
             "- 20261015_100000: Walk\n- 20261016_100000: not summed up yet",
             "every note by its summary's first line, a sheet without its head"
         );
         assert_eq!(
-            read_entries(&mut &mut disk, SummaryKind::Note, Some("20261016")),
+            entries(&mut &mut disk, SummaryKind::Note, Some("20261016")),
             "## 20261016_100000\n\n### Summary\n\nnot summed up yet\n\n### Words\n\nWords.",
             "a day's notes with their words"
         );
         assert_eq!(
-            read_entries(&mut &mut disk, SummaryKind::Talk, Some("20261016")),
+            entries(&mut &mut disk, SummaryKind::Talk, Some("20261016")),
             "## 20261016_090000\n\n### Summary\n\nnot summed up yet\n\n### Words\n\nRemarks.",
             "a translation's words are its remarks"
         );
-        assert_eq!(read_entries(&mut &mut disk, SummaryKind::Talk, Some("20261015")), NOTHING);
-        assert_eq!(read_entries(&mut &mut Disk::default(), SummaryKind::Note, None), NOTHING);
+        assert_eq!(entries(&mut &mut disk, SummaryKind::Talk, Some("20261015")), NOTHING);
+        assert_eq!(entries(&mut &mut Disk::default(), SummaryKind::Note, None), NOTHING);
     }
 
     #[test]
@@ -160,7 +159,15 @@ mod tests {
             "## a\n\n### Summary\n\nnot summed up yet\n\n### Words\n\nWords"
         );
         assert_eq!(to_full_listing(&[]), NOTHING);
+    }
+
+    #[test]
+    fn stems_of_a_day() {
         assert!(is_of_day("20261016_100000", "20261016") && !is_of_day("20261015_100000", "20261016"));
+    }
+
+    #[test]
+    fn unreadable_answer() {
         assert_eq!(to_unreadable("gone"), "They cannot be read: gone.");
     }
 
@@ -181,7 +188,7 @@ mod tests {
     #[test]
     fn cost_nests_pages() {
         let line = Figure { name: "May".into(), value: "$1".into(), page: None };
-        let page = Page { name: "", subject: String::new(), lines: vec![line] };
+        let page = Page { name: "", lines: vec![line] };
         let lines = [Figure { name: "All".into(), value: "$2".into(), page: Some(page) }];
         assert_eq!(to_cost(&lines), "- All: $2\n  - May: $1");
         assert_eq!(to_cost(&[]), NOTHING);

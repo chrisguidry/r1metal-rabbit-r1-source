@@ -1,20 +1,22 @@
+//! A call's sound: the microphone's blocks cleared of the speaker's echo, levelled and coded into Opus packets, the far members' packets mixed into the speaker's blocks, and what passes between the two sound threads and the calls' own.
+
+use super::card::RATE;
 use super::echo::{self, Canceller, Figures};
 use super::jitter::{self, Stats, Stream};
 use super::level::Leveller;
-use super::{FULL_SCALE, decibels, samples_in, to_span};
+use super::{FULL_SCALE, decibels, samples_in};
 use crate::base::math::dot;
+use crate::base::time::span_of;
 use crate::codec::opus::{self, Bandwidth, Encoder};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::time::Duration;
 
-/// The rate a call's sound is recorded and played at.
-pub const RATE: u32 = opus::RATE;
 // Signal's packets of sound: 60 ms each (peer_connection.cc, `ptime`), at a constant 32 kbit/s (`maxaveragebitrate`, `cbr`).
 const PACKET_MS: usize = 60;
 const BITS_PER_SECOND: usize = 32_000;
-const PACKET_SAMPLES: usize = RATE as usize * PACKET_MS / 1000;
+const PACKET_SAMPLES: usize = opus::RATE as usize * PACKET_MS / 1000;
 const PACKET_BYTES: usize = BITS_PER_SECOND * PACKET_MS / 1000 / u8::BITS as usize;
 // RFC 6464, 3: a level in decibels under the overload point, 0 to 127, 127 for silence.
 const QUIETEST: f32 = 127.0;
@@ -208,7 +210,7 @@ impl Microphone {
             opus.resize(PACKET_BYTES, 0);
             let samples = &self.taken[..PACKET_SAMPLES];
             if !self.is_muted && self.encoder.encode(samples, &mut opus).is_ok() {
-                let (sampled, level) = (to_span(self.count, RATE), level_of(samples));
+                let (sampled, level) = (span_of(self.count, RATE), level_of(samples));
                 self.packets.push(Packet { opus, sampled, level, is_voice: self.has_voice });
             } else {
                 self.spare.push(opus);
@@ -296,7 +298,7 @@ mod tests {
     }
 
     fn at(block: usize) -> Duration {
-        to_span((block * BLOCK) as u64, RATE)
+        span_of((block * BLOCK) as u64, RATE)
     }
 
     // A block through the microphone's side as its thread takes it, read at once at `now`: true where packets wait.

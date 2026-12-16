@@ -6,23 +6,21 @@ pub mod radio;
 mod reach;
 mod scan;
 
-use crate::sync::Board;
-use crate::sys::Wake;
+use crate::sync::Mailbox;
+use r1_funcore::wifi::radio::Intake;
 use radio::State;
 
 struct Preempt<'a> {
-    nudge: &'a Wake,
-    board: &'a Board<State>,
-    urgent_count: usize,
+    mailbox: &'a Mailbox<State>,
+    intake: Intake,
 }
 
 impl Preempt<'_> {
     fn is_pending(&self) -> bool {
-        self.board.lock().has_more(self.urgent_count)
+        self.mailbox.board.lock().has_more(self.intake)
     }
 
     fn should_yield(&self) -> bool {
-        self.nudge.clear();
-        self.is_pending()
+        self.mailbox.take(|state| state.has_more(self.intake))
     }
 }

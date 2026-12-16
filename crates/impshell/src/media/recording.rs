@@ -87,7 +87,8 @@ impl SoundFile {
     /// A sound file of `count` packets from `first`, created at `created` in Unix seconds, for a recording too long to send whole.
     pub fn cut(&self, first: usize, count: usize, created: u64) -> io::Result<Vec<u8>> {
         let sound = self.track.cut_from(first);
-        let ((mut writer, mut file), mut packet) = (Content::Sound(sound, created).begin(), Vec::new());
+        let content = Content::Sound { sound, creation_time: created };
+        let ((mut writer, mut file), mut packet) = (content.begin(), Vec::new());
         for number in first..first + count {
             self.packet(number, &mut packet)?;
             writer.add_packet(packet.len() as u32);
@@ -183,7 +184,7 @@ mod tests {
     fn cut_keeps_lead_from_first() {
         let sound =
             Sound { rate: 48_000, frame: FRAME as u32, channels: 1, configuration: vec![0x11, 0x88], lead: 1024 };
-        let (mut writer, mut file) = Content::Sound(sound, 1_791_500_000).begin();
+        let (mut writer, mut file) = Content::Sound { sound, creation_time: 1_791_500_000 }.begin();
         for number in 0..100u8 {
             let packet = vec![number; 10 + usize::from(number)];
             writer.add_packet(packet.len() as u32);

@@ -1,7 +1,6 @@
 //! The table of Noto Emoji's pictures, as `examples/glyphs.rs` writes it: a count, then a record an emoji, in the order of their keys.
 
 use crate::base::pixel::Color;
-use core::cmp::Ordering;
 use core::ops::RangeInclusive;
 
 static TABLE: &[u8] = include_bytes!("../../assets/noto/emoji.bin");
@@ -70,23 +69,18 @@ pub(super) fn find(characters: &[char]) -> Option<Emoji> {
     for (code, character) in key.chunks_mut(CODE_BYTES).zip(characters) {
         code.copy_from_slice(&(*character as u32).to_be_bytes()[1..]);
     }
-    let records = records();
-    let (mut low, mut high) = (0, records.len());
-    while low < high && characters.len() <= KEY_CODES {
-        let middle = low + (high - low) / 2;
-        let record = records.get(middle)?.as_slice();
-        match record[..KEY_BYTES].cmp(&key) {
-            Ordering::Less => low = middle + 1,
-            Ordering::Greater => high = middle,
-            Ordering::Equal => return Some(Emoji { record }),
-        }
+    if characters.len() > KEY_CODES {
+        return None;
     }
-    None
+    let records = records();
+    let at = records.binary_search_by(|record| record[..KEY_BYTES].cmp(&key)).ok()?;
+    Some(Emoji { record: &records[at] })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::base::bytes::le32;
     use crate::gfx::font::{spleen_12x24, spleen_16x32};
     use alloc::vec::Vec;
 
@@ -100,8 +94,7 @@ mod tests {
     #[test]
     fn table_emoji_found() {
         let (small, large) = (spleen_12x24(), spleen_16x32());
-        let count = TABLE.get(..COUNT_BYTES).map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
-        assert_eq!(count, Some(records().len() as u32), "as many records as the file counts");
+        assert_eq!(le32(TABLE, 0), Some(records().len() as u32), "as many records as the file counts");
         assert_eq!(TABLE.len(), COUNT_BYTES + records().len() * RECORD_BYTES, "and nothing behind them");
         let mut before: Option<Vec<char>> = None;
         for key in keys() {
@@ -136,8 +129,16 @@ mod tests {
         }
         assert_eq!(find(&['a']), None);
         assert_eq!(find(&['\u{1F600}'; KEY_CODES + 1]), None, "a sequence longer than any kept");
-        let face = find(&['\u{1F600}']).expect("a face");
+    }
+
+    #[test]
+    fn picture_sides() {
         assert_eq!([24, 32, 48, 64, 40, 8].map(Emoji::side), [24, 32, 24, 32, 32, 24]);
+    }
+
+    #[test]
+    fn face_pixels() {
+        let face = find(&['\u{1F600}']).expect("a face");
         assert_eq!(face.pixel(24, 0, 0), None, "its corner is the ground's");
         let yellow = face.pixel(24, 12, 4).expect("its brow");
         assert!(yellow.r() > 200 && yellow.g() > 150 && yellow.b() < 120, "a yellow face: {yellow:?}");

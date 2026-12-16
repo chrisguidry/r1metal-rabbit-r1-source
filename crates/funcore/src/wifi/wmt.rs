@@ -90,7 +90,6 @@ fn parse_address(head: &[u8]) -> Option<(u8, [u8; 4])> {
     Some((field[0], [0, field[1], field[2], field[3]]))
 }
 
-/// Reads the head of a ROM patch file.
 pub fn parse_rom_patch(head: &[u8]) -> Option<Patch> {
     Some(Patch { number: be32(head, KIND_AT)?, address: parse_address(head)?.1 })
 }

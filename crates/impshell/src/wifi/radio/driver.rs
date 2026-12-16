@@ -4,7 +4,7 @@ use crate::storage::nvram;
 use crate::sys::devnodes;
 use crate::sys::{self, Epoll, Wake};
 use crate::wifi::iface;
-use r1_funcore::domain::device::NVRAM;
+use r1_funcore::storage::NVRAM;
 use r1_funcore::wifi::wmt::{self, Setup};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};

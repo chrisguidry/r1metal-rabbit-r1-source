@@ -4,8 +4,8 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-const RATE: &str = "/sys/class/sensor/m_acc_misc/accbatch";
-const SWITCH: &str = "/sys/class/sensor/m_acc_misc/accactive";
+const RATE: &str = "accbatch";
+const SWITCH: &str = "accactive";
 const ON: &str = "1";
 const OFF: &str = "0";
 pub(super) const PERIOD_NS: u64 = 20_000_000;
@@ -34,7 +34,7 @@ fn batch_command() -> String {
     format!("0,0,{PERIOD_NS},0")
 }
 
-/// The files that switch the accelerometer, each with its text, in their order.
+/// The accelerometer's files that switch it, by their names in its directory, each with its text, in their order.
 pub fn to_switch_writes(is_on: bool) -> Vec<(&'static str, String)> {
     if is_on { alloc::vec![(RATE, batch_command()), (SWITCH, ON.into())] } else { alloc::vec![(SWITCH, OFF.into())] }
 }

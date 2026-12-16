@@ -8,9 +8,20 @@ use r1_funcore::domain::camera::{Code, ScanStep, State};
 use std::io;
 use std::sync::Arc;
 
-pub(super) fn offer(board: &Board<State<Frames>>, picture: &[u32], side: usize, format: PixelFormat) {
-    if board.try_lock().is_some_and(|mut state| state.scan.offer(picture, side, format)) {
-        board.notify();
+pub(super) fn offer(
+    board: &Board<State<Frames>>,
+    spare: &mut Vec<u32>,
+    picture: &[u32],
+    side: usize,
+    format: PixelFormat,
+) {
+    // The picture is copied with the board let go of, which the main loop takes at every pass, and swapped in.
+    if board.try_lock().is_some_and(|state| state.scan.is_waiting()) {
+        spare.clear();
+        spare.extend_from_slice(picture);
+        if board.lock().scan.offer(spare, side, format) {
+            board.notify();
+        }
     }
 }
 
@@ -19,18 +30,17 @@ pub(super) fn start(shared: Arc<Shared>) -> io::Result<()> {
 }
 
 fn work(board: &Board<State<Frames>>) {
-    let (mut picture, mut luma, mut scanner) = (Vec::new(), Vec::new(), qr::Scanner::default());
+    let (mut picture, mut scanner) = (Vec::new(), qr::Scanner::default());
     loop {
         match board.wait(|state| state.next_scan(&mut picture)) {
             ScanStep::Read(side, format) => {
-                qr::to_luma(&picture, format, &mut luma);
-                if let Some(code) = scanner.scan(&luma, side) {
+                if let Some(code) = scanner.scan(&picture, side, format) {
                     let previous = board.lock().report.code.replace(Code(code));
                     board.raise();
                     drop(previous);
                 }
             }
-            ScanStep::Rest => (picture, luma, scanner) = (Vec::new(), Vec::new(), qr::Scanner::default()),
+            ScanStep::Rest => (picture, scanner) = (Vec::new(), qr::Scanner::default()),
         }
     }
 }
@@ -39,11 +49,11 @@ fn work(board: &Board<State<Frames>>) {
 mod tests {
     use super::*;
     use crate::storage::Data;
+    use crate::sync::tests::wait_until;
     use crate::sys::Epoll;
     use r1_funcore::domain::camera::Viewfinder;
     use r1_funcore::domain::gallery::Kind;
     use r1_funcore::hw::camera::swivel::Facing;
-    use std::thread;
     use std::time::Duration;
 
     const SCANS: Viewfinder =
@@ -53,8 +63,8 @@ mod tests {
     fn code_read_once_handed_over() {
         let shared = Arc::new(Shared::new(Data::unusable()).unwrap());
         let board = &shared.board;
-        let small = vec![0u32; 4];
-        offer(board, &small, 2, PixelFormat::XRGB8888);
+        let (small, mut spare) = (vec![0u32; 4], Vec::new());
+        offer(board, &mut spare, &small, 2, PixelFormat::XRGB8888);
         assert!(!board.lock().scan.has_picture(), "nothing is handed over before the scanner waits");
         board.lock().set_wanted(Some(SCANS));
         start(Arc::clone(&shared)).unwrap();
@@ -72,15 +82,16 @@ mod tests {
             })
             .collect();
         let mut epoll = Epoll::with_fd(board.fd());
-        while !board.lock().scan.is_waiting() {
-            thread::yield_now();
-        }
+        wait_until(|| board.lock().scan.is_waiting());
         // An offer finds the lock taken while the scanner turns to wait, so the picture is offered until it is taken, as the camera offers every frame, and never again once its code is read.
-        while board.lock().scan.is_waiting() && epoll.wait(Some(Duration::ZERO)).unwrap().is_empty() {
-            offer(board, &picture, side, PixelFormat::XRGB8888);
-            thread::yield_now();
-        }
-        assert_eq!(epoll.wait(None).unwrap(), vec![7], "the main loop is told");
+        wait_until(|| {
+            let is_taken = !board.lock().scan.is_waiting() || !epoll.wait(Some(Duration::ZERO)).unwrap().is_empty();
+            if !is_taken {
+                offer(board, &mut spare, &picture, side, PixelFormat::XRGB8888);
+            }
+            is_taken
+        });
+        assert_eq!(epoll.wait(Some(Duration::from_secs(10))).unwrap(), vec![7], "the main loop is told");
         let code = board.take(|state| state.report.code.take()).map(|code| code.0);
         assert_eq!(code.as_deref(), Some(&b"sk-proj-Fake0Key_-9"[..]));
         assert_eq!(board.lock().report.code.take(), None, "once");

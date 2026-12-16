@@ -1,13 +1,13 @@
 //! What the owner has set.
 
 use super::news::Edition;
-use super::pokedex::Language;
+use crate::base::language::Language;
 use crate::base::lines::{last_value, values};
-use crate::base::math::Scale;
-use crate::base::text::{OFF, ON, OR, parse_switch, switch_word, to_listing};
+use crate::base::text::{OFF, ON, OR, parse_switch, parse_trimmed, switch_word, to_listing};
 use crate::base::time::offset;
 use crate::gfx::palette;
 use crate::gfx::theme::{THEMES, Theme};
+use crate::hw::backlight;
 use crate::hw::sound::volume;
 use crate::logs::Logging;
 use crate::openai::account::Terms;
@@ -18,9 +18,6 @@ use core::fmt::Write;
 use core::str::FromStr;
 
 pub const FILE: &str = "settings";
-pub(crate) const DIMMEST: u8 = 10;
-pub(crate) const BRIGHTEST: u8 = 100;
-pub(crate) const BRIGHTNESS_STEP: u8 = 10;
 const DEFAULT_BRIGHTNESS: u8 = 40;
 const DEFAULT_VOLUME: u8 = 70;
 const DEFAULT_SOUNDS: u8 = 40;
@@ -28,7 +25,6 @@ const DEFAULT_OFFSET: i16 = 0;
 const KEY_BRIGHTNESS: &str = "brightness";
 const KEY_VOLUME: &str = "volume";
 const KEY_SOUNDS: &str = "sounds";
-const KEY_ROBOT: &str = "robot";
 const KEY_OFFSET: &str = "offset";
 pub(super) const KEY_LOGGING: &str = "logging";
 const KEY_THEME: &str = "theme";
@@ -75,10 +71,15 @@ pub enum Tool {
     News,
     Camera,
     Signal,
+    // A Hue bridge's lights.
+    Hue,
+    // The pictures the robot shows: drawn by the image model, or taken from the web.
+    Pictures,
 }
 
 impl Tool {
-    pub(crate) const ALL: [Tool; 6] = [Tool::Web, Tool::Device, Tool::Notes, Tool::News, Tool::Camera, Tool::Signal];
+    pub(crate) const ALL: [Tool; 8] =
+        [Tool::Web, Tool::Device, Tool::Notes, Tool::News, Tool::Camera, Tool::Signal, Tool::Hue, Tool::Pictures];
 
     // The word the settings' file keeps it by.
     pub(super) const fn to_word(self) -> &'static str {
@@ -89,6 +90,8 @@ impl Tool {
             Tool::News => "news",
             Tool::Camera => "camera",
             Tool::Signal => "signal",
+            Tool::Hue => "hue",
+            Tool::Pictures => "pictures",
         }
     }
 
@@ -132,7 +135,6 @@ pub struct Settings {
     pub volume: u8,
     /// How loud the interface's own sounds play, on the volume's scale.
     pub sounds: u8,
-    pub has_robot: bool,
     /// How far the clock on screen is ahead of UTC, in minutes.
     pub offset: i16,
     pub logging: Logging,
@@ -173,7 +175,6 @@ impl Default for Settings {
             brightness: DEFAULT_BRIGHTNESS,
             volume: DEFAULT_VOLUME,
             sounds: DEFAULT_SOUNDS,
-            has_robot: true,
             offset: DEFAULT_OFFSET,
             logging: Logging::On,
             theme: Theme::STANDARD,
@@ -198,10 +199,6 @@ impl Default for Settings {
     }
 }
 
-fn parse_number<T: FromStr>(word: &str) -> Option<T> {
-    word.trim().parse().ok()
-}
-
 fn parse_limit(word: &str) -> Option<Option<u16>> {
     match word.trim() {
         NO_LIMIT => Some(None),
@@ -216,7 +213,7 @@ fn limit_word(limit: Option<u16>) -> String {
 fn parse_hour(word: &str) -> Option<Option<u8>> {
     match word.trim() {
         OFF => Some(None),
-        word => parse_number(word).filter(|hour| *hour < HOURS_IN_A_DAY).map(Some),
+        word => parse_trimmed(word).filter(|hour| *hour < HOURS_IN_A_DAY).map(Some),
     }
 }
 
@@ -249,7 +246,7 @@ fn parse_named_switch<T>(line: &str, parse_name: impl Fn(&str) -> Option<T>) -> 
 }
 
 fn parse_allowed<T: FromStr + PartialEq>(word: &str, allowed: &[T]) -> Option<T> {
-    parse_number(word).filter(|value| allowed.contains(value))
+    parse_trimmed(word).filter(|value| allowed.contains(value))
 }
 
 fn parse_colour(line: &str) -> Option<(Theme, usize)> {
@@ -260,8 +257,6 @@ fn parse_colour(line: &str) -> Option<(Theme, usize)> {
 fn merge_field<T: PartialEq>(current: T, default: T, stored: T) -> T {
     if current == default { stored } else { current }
 }
-
-pub(crate) const BRIGHTNESS_SCALE: Scale = Scale { min: DIMMEST, max: BRIGHTEST, step: BRIGHTNESS_STEP };
 
 /// A setting set where its line stands, in a menu or a screen's list: a switch turns at a click, any other steps through its values.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -288,7 +283,7 @@ pub enum Setting {
 
 impl Setting {
     // Every setting set where it stands, in the order the robot is told them.
-    pub(super) const ALL: [Setting; 37] = [
+    pub(super) const ALL: [Setting; 39] = [
         Setting::Edition,
         Setting::SignalAloud,
         Setting::TextOnly,
@@ -298,6 +293,8 @@ impl Setting {
         Setting::Tool(Tool::News),
         Setting::Tool(Tool::Camera),
         Setting::Tool(Tool::Signal),
+        Setting::Tool(Tool::Hue),
+        Setting::Tool(Tool::Pictures),
         Setting::Limit,
         Setting::SignalWake,
         Setting::SaidVoice,
@@ -344,6 +341,8 @@ impl Setting {
             Setting::Tool(Tool::News) => "tool_news",
             Setting::Tool(Tool::Camera) => "tool_camera",
             Setting::Tool(Tool::Signal) => "tool_signal",
+            Setting::Tool(Tool::Hue) => "tool_hue",
+            Setting::Tool(Tool::Pictures) => "tool_pictures",
             Setting::Limit => "spending_limit",
             Setting::SignalWake => "signal_fetch",
             Setting::SaidVoice => "signal_said",
@@ -442,11 +441,6 @@ fn step_index(at: usize, count: usize, way: i32) -> Option<usize> {
     at.checked_add_signed(way.signum() as isize).filter(|next| *next < count)
 }
 
-/// The level of a backlight whose brightest is `max`, rounded up so that the dimmest still lights the panel.
-pub fn backlight_level(max: u32, percent: u8) -> u32 {
-    (max * u32::from(percent.min(BRIGHTEST))).div_ceil(u32::from(BRIGHTEST))
-}
-
 impl Settings {
     /// The palette the set theme is drawn in.
     pub const fn palette(&self) -> usize {
@@ -459,7 +453,7 @@ impl Settings {
     }
 
     pub(crate) fn step_brightness(self, steps: i32) -> Settings {
-        Settings { brightness: BRIGHTNESS_SCALE.step_from(self.brightness, steps), ..self }
+        Settings { brightness: backlight::SCALE.step_from(self.brightness, steps), ..self }
     }
 
     pub(crate) fn step_volume(self, steps: i32) -> Settings {
@@ -671,7 +665,6 @@ impl Settings {
             brightness: merge_field(self.brightness, default.brightness, stored.brightness),
             volume: merge_field(self.volume, default.volume, stored.volume),
             sounds: merge_field(self.sounds, default.sounds, stored.sounds),
-            has_robot: merge_field(self.has_robot, default.has_robot, stored.has_robot),
             offset: merge_field(self.offset, default.offset, stored.offset),
             logging: merge_field(self.logging, default.logging, stored.logging),
             theme: merge_field(self.theme, default.theme, stored.theme),
@@ -719,16 +712,16 @@ impl Settings {
             .filter_map(|line| parse_named_switch(line, Tool::parse))
             .fold(default.tools, |tools, (tool, is_on)| tools.with(tool, is_on));
         let edition = Edition { hour: last_value(text, KEY_NEWS, parse_hour).unwrap_or(default.edition.hour) };
-        let number = parse_number;
+        let number = parse_trimmed;
         let switch = |word: &str| parse_switch(word.trim());
-        let brightness = |percent| BRIGHTNESS_SCALE.nearest(percent);
+        let brightness = |percent| backlight::SCALE.nearest(percent);
         let loudness = |percent| volume::SCALE.nearest(percent);
         Settings {
             brightness: last_value(text, KEY_BRIGHTNESS, number).map_or(default.brightness, brightness),
             volume: last_value(text, KEY_VOLUME, number).map_or(default.volume, loudness),
             sounds: last_value(text, KEY_SOUNDS, number).map_or(default.sounds, loudness),
-            has_robot: last_value(text, KEY_ROBOT, switch).unwrap_or(default.has_robot),
-            offset: last_value(text, KEY_OFFSET, |word| offset::checked(parse_number(word)?)).unwrap_or(default.offset),
+            offset: last_value(text, KEY_OFFSET, |word| offset::checked(parse_trimmed(word)?))
+                .unwrap_or(default.offset),
             logging: last_value(text, KEY_LOGGING, Logging::parse).unwrap_or(default.logging),
             theme: last_value(text, KEY_THEME, Theme::parse).unwrap_or(default.theme),
             colours,
@@ -764,7 +757,6 @@ impl Settings {
         line(KEY_BRIGHTNESS, &self.brightness);
         line(KEY_VOLUME, &self.volume);
         line(KEY_SOUNDS, &self.sounds);
-        line(KEY_ROBOT, &switch_word(self.has_robot));
         line(KEY_OFFSET, &self.offset);
         line(KEY_LOGGING, &self.logging.to_word());
         line(KEY_THEME, &self.theme.to_word());
@@ -812,10 +804,10 @@ pub(crate) mod tests {
     use alloc::vec::Vec;
 
     // The lines of the settings the file of an earlier firmware lacks, as a new device has them.
-    pub(crate) const DEFAULT_TAIL: &str = "colours rail C\nlimit 25\nmodel robot gpt-6.1-terra high\nmodel recollection gpt-6.1-terra high\nmodel notes gpt-6.1-terra high\nmodel news gpt-6.1-terra high\nmodel auto gpt-6.1-terra high\nmodel web gpt-6.1-terra high\nmodel bell gpt-6.1-terra high\nmodel rundowns gpt-6.1-terra high\ntool web on\ntool device on\ntool notes on\ntool news on\ntool camera on\ntool signal off\nnews 8\nsignal_said text\nsignal_text off\npokedex en\ncellular off\nkeep_pin on\nusb_drive off\nusb_modem off\nvpn off\n";
+    pub(crate) const DEFAULT_TAIL: &str = "colours rail C\ncolours pads C\nlimit 25\nmodel robot gpt-6.1-terra high\nmodel recollection gpt-6.1-terra high\nmodel notes gpt-6.1-terra high\nmodel news gpt-6.1-terra high\nmodel auto gpt-6.1-terra high\nmodel web gpt-6.1-terra high\nmodel bell gpt-6.1-terra high\nmodel rundowns gpt-6.1-terra high\ntool web on\ntool device on\ntool notes on\ntool news on\ntool camera on\ntool signal off\ntool hue on\ntool pictures on\nnews 8\nsignal_said text\nsignal_text off\npokedex en\ncellular off\nkeep_pin on\nusb_drive off\nusb_modem off\nvpn off\n";
 
     fn nearest_brightness(percent: u32) -> u8 {
-        BRIGHTNESS_SCALE.nearest(percent)
+        backlight::SCALE.nearest(percent)
     }
 
     fn nearest_volume(percent: u32) -> u8 {
@@ -830,11 +822,10 @@ pub(crate) mod tests {
                 brightness: 10,
                 volume: 0,
                 sounds: 0,
-                has_robot: false,
                 offset: -210,
                 logging: Logging::Off,
                 theme: Theme::Stage,
-                colours: [0, 1, 2, 3, 4, 5],
+                colours: [0, 1, 2, 3, 4, 5, 6],
                 signal_wake: 0,
                 is_signal_aloud: false,
                 auto_replies: 5,
@@ -858,7 +849,7 @@ pub(crate) mod tests {
                 offset: 840,
                 logging: Logging::Debug,
                 theme: Theme::Rail,
-                colours: [9; 6],
+                colours: [9; THEMES.len()],
                 signal_wake: 15,
                 edition: Edition { hour: Some(0) },
                 terms: Terms { limit: Some(100), ..Settings::default().terms },
@@ -870,24 +861,28 @@ pub(crate) mod tests {
         assert_eq!(
             Settings::default().to_text(),
             alloc::format!(
-                "brightness 40\nvolume 70\nsounds 40\nrobot on\noffset 0\nlogging on\ntheme dial\nsignal_wake 60\nsignal_aloud on\nauto_replies 20\nauto_gap 30\nauto_hourly 30\ncolours stage C\ncolours dial C\ncolours deck C\ncolours terminal C\ncolours companion C\n{DEFAULT_TAIL}"
+                "brightness 40\nvolume 70\nsounds 40\noffset 0\nlogging on\ntheme dial\nsignal_wake 60\nsignal_aloud on\nauto_replies 20\nauto_gap 30\nauto_hourly 30\ncolours stage C\ncolours dial C\ncolours deck C\ncolours terminal C\ncolours companion C\n{DEFAULT_TAIL}"
             )
         );
         let themed = Settings { theme: Theme::Dial, ..Settings::default() }.with_palette(5);
         assert_eq!(
             (themed.palette(), themed.colours, Settings { theme: Theme::Deck, ..themed }.palette()),
-            (5, [2, 5, 2, 2, 2, 2], 2)
+            (5, [2, 5, 2, 2, 2, 2, 2], 2)
         );
         assert_eq!(
             Settings::parse("theme companion deck\ncolours companion deck F\ncolours companion D\n"),
-            Settings { colours: [2, 2, 2, 2, 3, 2], ..Settings::default() }
+            Settings { colours: [2, 2, 2, 2, 3, 2, 2], ..Settings::default() }
         );
     }
 
     #[test]
     fn missing_keys_default() {
         assert_eq!(Settings::parse(""), Settings::default());
-        assert_eq!(Settings::parse("robot off\n"), Settings { has_robot: false, ..Settings::default() });
+        assert_eq!(
+            Settings::parse("robot off\n"),
+            Settings::default(),
+            "the robot's switch an earlier firmware kept is passed over"
+        );
         assert_eq!(
             Settings::parse(
                 "contrast 3\nbrightness bright\nrobot maybe\nbrightness\noffset east\noffset\nlogging loud\nlogging\n"
@@ -905,20 +900,19 @@ pub(crate) mod tests {
             Settings {
                 brightness: 70,
                 volume: 40,
-                has_robot: false,
                 offset: 120,
                 logging: Logging::Off,
                 theme: Theme::Dial,
-                colours: [2, 5, 2, 2, 2, 2],
+                colours: [2, 5, 2, 2, 2, 2, 2],
                 ..Settings::default()
             }
         );
         assert_eq!(
             Settings::parse(
-                "colours stage P\ncolours stage Q\ncolours stage c\ncolours stage\ncolours stage AB\ncolours nothing C\n"
+                "colours stage T\ncolours stage U\ncolours stage c\ncolours stage\ncolours stage AB\ncolours nothing C\n"
             )
             .colours,
-            [15, 2, 2, 2, 2, 2]
+            [19, 2, 2, 2, 2, 2, 2]
         );
         assert_eq!(
             (Settings::parse("theme C\n").theme, Settings::parse("theme terminal\ntheme cube\n").theme),
@@ -955,7 +949,21 @@ pub(crate) mod tests {
         assert_eq!(
             (settings.terms.thinking(Task::Chat), settings.terms.thinking(Task::News)),
             (Thinking::new(Model::Sol, Effort::Low), Thinking::new(Model::Astra, Effort::Xhigh)),
-            "a use's last model that reads, at an effort it takes"
+            "a use's last model that reads, at an effort it takes, an earlier firmware's word as the model that took its place"
+        );
+        assert!(
+            settings.to_text().contains("model robot gpt-6.2-sol low\n")
+                && settings.to_text().contains("model news gpt-6.2-astra xhigh\n"),
+            "and kept by that model's word"
+        );
+        assert_eq!(
+            Settings::parse("model robot gpt-6.2-sol medium\nmodel news gpt-6.2-astra none\n").terms.models[..4],
+            [
+                Thinking::new(Model::Sol, Effort::Medium),
+                Thinking::STANDARD,
+                Thinking::STANDARD,
+                Thinking::new(Model::Astra, Effort::Low)
+            ]
         );
         assert_eq!(settings.terms.thinking(Task::Auto), Thinking::STANDARD, "a line without its effort reads as none");
         assert_eq!(settings.tools, Tools::default().with(Tool::Web, false).with(Tool::Signal, true));
@@ -979,7 +987,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             (Settings::default().terms.limit, Settings::default().tools.count_on(), Settings::default().edition.hour),
-            (Some(25), 5, Some(8)),
+            (Some(25), 7, Some(8)),
             "a new device: $25 a month, every tool on but Signal, the edition at 08:00"
         );
     }
@@ -992,11 +1000,10 @@ pub(crate) mod tests {
                 brightness: 80,
                 volume: 60,
                 sounds: 80,
-                has_robot: false,
                 offset: 60,
                 logging: Logging::Off,
                 theme: Theme::Deck,
-                colours: [7, 7, 7, 7, 7, 7],
+                colours: [7; THEMES.len()],
                 signal_wake: 5,
                 is_signal_aloud: false,
                 auto_replies: 50,
@@ -1023,12 +1030,12 @@ pub(crate) mod tests {
             set.merge_stored(stored),
             Settings { brightness: 30, volume: 20, offset: -300, signal_wake: 0, theme: Theme::Terminal, ..stored }
         );
-        let switched = Settings { has_robot: false, is_signal_aloud: false, logging: Logging::Debug, ..default };
+        let switched = Settings { is_signal_aloud: false, logging: Logging::Debug, ..default };
         assert_eq!(
-            switched.merge_stored(Settings { has_robot: true, is_signal_aloud: true, logging: Logging::On, ..stored }),
+            switched.merge_stored(Settings { is_signal_aloud: true, logging: Logging::On, ..stored }),
             Settings { logging: Logging::Debug, ..stored }
         );
-        assert_eq!(default.with_palette(0).merge_stored(stored).colours, [7, 0, 7, 7, 7, 7]);
+        assert_eq!(default.with_palette(0).merge_stored(stored).colours, [7, 0, 7, 7, 7, 7, 7]);
         let cheap = Thinking::new(Model::Sol, Effort::Low);
         let kept = Settings { terms: Terms { models: [cheap; Task::ALL.len()], limit: Some(5) }, ..stored };
         let session = default
@@ -1138,7 +1145,8 @@ pub(crate) mod tests {
             "what sends a conversation's words to OpenAI waits for the owner's click"
         );
         assert_eq!(
-            change("robot_model", "gpt-6-astra").map(|(next, eased)| (next.terms.thinking(Task::Chat).model(), eased)),
+            change("robot_model", "gpt-6.2-astra")
+                .map(|(next, eased)| (next.terms.thinking(Task::Chat).model(), eased)),
             Some((Model::Astra, true)),
             "a dearer model is set at once"
         );
@@ -1274,10 +1282,10 @@ pub(crate) mod tests {
             [0, 4, 5, 14, 15, 50, 96, 100, 250].map(nearest_brightness),
             [10, 10, 10, 10, 20, 50, 100, 100, 100]
         );
-        assert_eq!(Settings::parse("brightness 0").brightness, DIMMEST);
+        assert_eq!(Settings::parse("brightness 0").brightness, backlight::DIMMEST);
         assert_eq!(
             (Settings::parse("brightness 4294967295").brightness, nearest_brightness(u32::MAX)),
-            (BRIGHTEST, BRIGHTEST)
+            (backlight::BRIGHTEST, backlight::BRIGHTEST)
         );
         let settings = Settings::default();
         assert_eq!(
@@ -1290,17 +1298,6 @@ pub(crate) mod tests {
             .map(|settings| settings.brightness),
             [50, 30, 100, 10]
         );
-    }
-
-    #[test]
-    fn backlight_share_rounds_up() {
-        assert_eq!(backlight_level(255, 50), 128);
-        assert_eq!(
-            (backlight_level(255, 0), backlight_level(255, BRIGHTEST), backlight_level(255, 250)),
-            (0, 255, 255)
-        );
-        assert_eq!(backlight_level(255, DIMMEST), 26);
-        assert_eq!(backlight_level(255, 1), 3);
     }
 
     #[test]
@@ -1320,7 +1317,7 @@ pub(crate) mod tests {
         assert_eq!(
             Settings::default().to_log_line(),
             alloc::format!(
-                "brightness 40, volume 70, sounds 40, robot on, offset 0, logging on, theme dial, signal_wake 60, signal_aloud on, auto_replies 20, auto_gap 30, auto_hourly 30, colours stage C, colours dial C, colours deck C, colours terminal C, colours companion C, {}",
+                "brightness 40, volume 70, sounds 40, offset 0, logging on, theme dial, signal_wake 60, signal_aloud on, auto_replies 20, auto_gap 30, auto_hourly 30, colours stage C, colours dial C, colours deck C, colours terminal C, colours companion C, {}",
                 DEFAULT_TAIL.trim_end().replace('\n', ", ")
             )
         );

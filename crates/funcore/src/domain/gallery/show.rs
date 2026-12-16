@@ -150,12 +150,6 @@ impl Show {
     pub fn last_ask(&self) -> Option<(u64, u64)> {
         Some((self.position_ns?, self.ask_ns))
     }
-
-    /// The sample that sounds at `now_ns` once the `pending` samples have, by `clock`.
-    pub fn sound_place(&self, clock: &SoundClock, now_ns: u64, pending: usize) -> Option<f64> {
-        let (position_ns, ask_ns) = self.last_ask()?;
-        Some(clock.sample_at(position_ns, now_ns.saturating_sub(ask_ns), pending))
-    }
 }
 
 /// The speaker's place in a video's sound, by the clock its pictures show by.
@@ -169,11 +163,12 @@ pub struct SoundClock {
 }
 
 impl SoundClock {
-    fn sample_at(&self, position_ns: u64, elapsed_ns: u64, pending: usize) -> f64 {
+    /// The sample that sounds at `now_ns` once the `pending` samples have, by the clock's position at an ask and that ask's time (`Show::last_ask`).
+    pub fn sample_at(&self, (position_ns, ask_ns): (u64, u64), now_ns: u64, pending: usize) -> f64 {
         let (multiplier, divisor) = self.scale;
         let rate = f64::from(self.rate);
         // The picture the clock stood at shows a refresh after it was asked for, and stands until the next is.
-        let elapsed = elapsed_ns.min(self.refresh_ns) as f64;
+        let elapsed = now_ns.saturating_sub(ask_ns).min(self.refresh_ns) as f64;
         let pending_ns = pending as f64 * NANOS_PER_SECOND as f64 / rate;
         let shown_ns = position_ns as f64 + elapsed - self.refresh_ns as f64 + pending_ns;
         shown_ns * divisor as f64 / multiplier as f64 * rate / f64::from(self.ticks_per_second.max(1))
@@ -378,23 +373,6 @@ mod tests {
     }
 
     #[test]
-    fn sound_place_by_last_ask() {
-        let clock = SoundClock {
-            scale: (NANOS_PER_SECOND, 480_000),
-            ticks_per_second: 480_000,
-            rate: 48_000,
-            refresh_ns: PANEL,
-        };
-        let (mut show, mut shown, mut at) = (Show::default(), marked(99), 0);
-        assert_eq!(show.sound_place(&clock, 0, 0), None, "nothing plays");
-        play(&mut show, 0, REFRESH);
-        ask(&mut show, &mut shown, &mut at);
-        let (position_ns, ask_ns) = show.last_ask().unwrap();
-        assert_eq!(show.sound_place(&clock, ask_ns + 5, 9), Some(clock.sample_at(position_ns, 5, 9)));
-        assert_eq!(show.sound_place(&clock, 0, 9), Some(clock.sample_at(position_ns, 0, 9)), "a clock behind the ask");
-    }
-
-    #[test]
     fn sample_a_refresh_back() {
         let clock = SoundClock {
             scale: (NANOS_PER_SECOND, 480_000),
@@ -402,23 +380,18 @@ mod tests {
             rate: 48_000,
             refresh_ns: PANEL,
         };
-        assert!((clock.sample_at(0, PANEL, 480) - 480.0).abs() < 1e-6, "what is on its way sounds after it");
+        assert!((clock.sample_at((0, 0), PANEL, 480) - 480.0).abs() < 1e-6, "what is on its way sounds after it");
+        let second = (NANOS_PER_SECOND, PANEL);
+        assert!((clock.sample_at(second, 2 * PANEL, 0) - 48_000.0).abs() < 1e-6, "a second in, a second of sound");
+        assert_eq!(clock.sample_at(second, 10 * PANEL, 0), clock.sample_at(second, 2 * PANEL, 0), "a refresh at most");
         assert!(
-            (clock.sample_at(NANOS_PER_SECOND, PANEL, 0) - 48_000.0).abs() < 1e-6,
-            "a second in, a second of sound"
-        );
-        assert_eq!(
-            clock.sample_at(NANOS_PER_SECOND, 10 * PANEL, 0),
-            clock.sample_at(NANOS_PER_SECOND, PANEL, 0),
-            "a refresh at most"
-        );
-        assert!(
-            (clock.sample_at(NANOS_PER_SECOND, 0, 0) - (48_000.0 - PANEL as f64 * 48_000.0 / 1e9)).abs() < 1e-6,
+            (clock.sample_at(second, PANEL, 0) - (48_000.0 - PANEL as f64 * 48_000.0 / 1e9)).abs() < 1e-6,
             "just asked, the clock's picture is a refresh from showing"
         );
+        assert_eq!(clock.sample_at(second, 0, 0), clock.sample_at(second, PANEL, 0), "a clock behind the ask");
         let recorded = SoundClock { scale: (PANEL, 7999), ..clock };
         assert!(
-            (recorded.sample_at(PANEL, PANEL, 0) - 799.9).abs() < 1e-6,
+            (recorded.sample_at((PANEL, 0), PANEL, 0) - 799.9).abs() < 1e-6,
             "a picture of our recordings is 7999 ticks, 799.9 samples"
         );
     }

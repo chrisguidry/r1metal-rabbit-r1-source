@@ -6,6 +6,7 @@ pub(super) mod bell;
 pub(super) mod calls;
 pub(super) mod chat;
 pub(super) mod clock;
+pub(super) mod console;
 pub(super) mod cost;
 pub(super) mod debug;
 pub(super) mod finder;
@@ -27,6 +28,7 @@ mod settings;
 mod shows;
 pub(super) mod signal;
 pub(super) mod sleep;
+pub(super) mod spellings;
 pub(super) mod talk;
 mod tally;
 pub(super) mod themes;
@@ -47,10 +49,11 @@ use crate::codec::qr::Symbol;
 use crate::domain::gallery::Kind;
 use crate::domain::voice::Phase;
 use crate::gfx::store::Store;
+use alloc::string::String;
 use bar::BarWords;
 use typing::KeyboardId;
 
-pub(super) const ICONS: [&[&str]; 12] = [
+pub(super) const ICONS: [&[&str]; 13] = [
     &cost::ICONS,
     &power::ICONS,
     &memos::ICONS,
@@ -61,6 +64,7 @@ pub(super) const ICONS: [&[&str]; 12] = [
     &BELL_ICONS,
     &bell::ICONS,
     &rundowns::ICONS,
+    &spellings::ICONS,
     &levels::ICONS,
     &textroom::ICONS,
 ];
@@ -89,6 +93,8 @@ pub(super) enum Screen {
     Conversation,
     Calls,
     CallChoice,
+    // The keys a search of whom a call may go to is typed on.
+    CallSearch,
     Call,
     // The window of a call that rings here.
     Incoming,
@@ -105,6 +111,9 @@ pub(super) enum Screen {
     Ring,
     Rundowns,
     Rundown,
+    Spellings,
+    // The keys a new spelling is typed on.
+    Spelling,
     Key,
     Safe,
 }
@@ -115,16 +124,37 @@ impl Screen {
             Screen::Roll(kind) => Screen::Grid(kind),
             Screen::BellEntry => Screen::Bell,
             Screen::Rundown => Screen::Rundowns,
+            Screen::Spelling => Screen::Spellings,
             Screen::Spending => Screen::Cost,
             Screen::Share => Screen::Spending,
             Screen::Reader => Screen::Memo,
             Screen::Keyboard | Screen::Known => Screen::Networks,
             Screen::Memo | Screen::Talk => Screen::Memos,
             Screen::Conversation => Screen::Signal,
-            Screen::CallChoice => Screen::Calls,
+            Screen::CallChoice | Screen::CallSearch => Screen::Calls,
             _ => return None,
         })
     }
+
+    // The keyboard of a screen of keys alone.
+    pub(in crate::ui) const fn keys(self) -> Option<KeyboardId> {
+        match self {
+            Screen::Keyboard => Some(KeyboardId::Password),
+            Screen::Pin => Some(KeyboardId::Pin),
+            Screen::Spelling => Some(KeyboardId::Spelling),
+            Screen::CallSearch => Some(KeyboardId::CallSearch),
+            _ => None,
+        }
+    }
+}
+
+// What the interface keeps for the settings' keeper to store, where it changed since it was last taken, once what an earlier run kept is read.
+fn take_changed<T: Clone>(kept: &T, is_changed: &mut bool, is_settled: bool) -> Option<T> {
+    if !*is_changed || !is_settled {
+        return None;
+    }
+    *is_changed = false;
+    Some(kept.clone())
 }
 
 #[derive(Clone, Copy)]
@@ -135,8 +165,9 @@ pub(super) enum WindowContent<'a> {
 }
 
 pub(super) enum View<'a> {
+    // Home, with the room its greeting is written into where the look shows one.
     Home {
-        sentence: &'a str,
+        greeting: &'a mut String,
     },
     Lines {
         list: List,
@@ -187,11 +218,12 @@ pub(super) enum View<'a> {
         caption: &'a str,
         hint: &'a str,
     },
-    Password {
+    // Keys with the screen to themselves, and the line they type: a secret's dots, or its characters while `secret` says it shows; plain where it is none.
+    Typed {
         name: &'a str,
         words: BarWords<'a>,
         keys: KeyboardId,
-        is_shown: bool,
+        secret: Option<bool>,
     },
     Window {
         words: BarWords<'a>,

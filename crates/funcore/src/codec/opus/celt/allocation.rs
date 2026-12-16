@@ -21,13 +21,6 @@ const DEPTH_SHIFT: i32 = 4;
 // An encoder codes the first two bands at the least.
 const LEAST_CODED: usize = 2;
 
-// What an encoder chooses of the allocation: the bands it coded the frame before (none before the first frame) and the highest band that holds sound.
-#[derive(Clone, Copy, Default)]
-pub(super) struct Choice {
-    pub(super) last_coded: usize,
-    pub(super) signal_end: usize,
-}
-
 // What the allocation gives a frame's bands (4.3.3).
 pub(super) struct Allocation {
     // The bits of each band's shape, in eighths.
@@ -91,7 +84,7 @@ const fn span(start: usize, end: usize) -> i32 {
     (E_BANDS[end] - E_BANDS[start]) as i32
 }
 
-// The frame's `total` bits in eighths shared among its bands, as the boosts in `offsets` and the trim bend it, with what is coded of them: the skips, an encoder's as its `choice` says, and the intensity and dual stereo of a frame of two channels, which a decoder alone reads (compute_allocation, 4.3.3).
+// The frame's `total` bits in eighths shared among its bands, as the boosts in `offsets` and the trim bend it, with what is coded of them: the skips, an encoder's by the bands it coded the frame before (`last_coded`, none before the first frame), and the intensity and dual stereo of a frame of two channels, which a decoder alone reads (compute_allocation, 4.3.3).
 pub(super) fn allocate<C: RangeCoder>(
     coder: &mut C,
     frame: &Frame,
@@ -99,7 +92,7 @@ pub(super) fn allocate<C: RangeCoder>(
     cap: &[i32; BANDS],
     alloc_trim: i32,
     total: i32,
-    choice: &Choice,
+    last_coded: usize,
 ) -> Allocation {
     let Frame { start, end, lm, channels, .. } = *frame;
     let (c, lm_bits) = (channels as i32, lm as u32);
@@ -175,39 +168,7 @@ pub(super) fn allocate<C: RangeCoder>(
         bits1[band] = first;
         bits2[band] = (second - first).max(0);
     }
-    let reserves = Reserves { skip: skip_rsv, intensity: intensity_rsv, dual_stereo: dual_stereo_rsv };
-    let bounds = Bounds { skip_start, thresh, cap: *cap };
-    interpolate(coder, frame, &bounds, [&bits1, &bits2], total, reserves, choice)
-}
-
-// The bits held back for the skip flag, intensity and dual stereo, in eighths.
-struct Reserves {
-    skip: i32,
-    intensity: i32,
-    dual_stereo: i32,
-}
-
-// The first band that may be skipped, and each band's least and most useful bits.
-struct Bounds {
-    skip_start: usize,
-    thresh: [i32; BANDS],
-    cap: [i32; BANDS],
-}
-
-// The bits between two rows of the allocation, at and above the lower, the skips coded, and the split of each band's bits into fine energy and shape (interp_bits2pulses).
-fn interpolate<C: RangeCoder>(
-    coder: &mut C,
-    frame: &Frame,
-    bounds: &Bounds,
-    [bits1, bits2]: [&[i32; BANDS]; 2],
-    mut total: i32,
-    reserves: Reserves,
-    choice: &Choice,
-) -> Allocation {
-    let Frame { start, end, lm, channels, .. } = *frame;
-    let Bounds { skip_start, thresh, cap } = *bounds;
-    let Reserves { skip: skip_rsv, intensity: mut intensity_rsv, dual_stereo: mut dual_stereo_rsv } = reserves;
-    let c = channels as i32;
+    // The bits between the two rows, at and above the lower, the skips coded, and the split of each band's bits into fine energy and shape (interp_bits2pulses).
     let stereo = u32::from(channels > 1);
     let alloc_floor = c << FRACTION_BITS;
     let log_m = (lm as i32) << FRACTION_BITS;
@@ -257,13 +218,12 @@ fn interpolate<C: RangeCoder>(
         let mut band_bits = bits[band] + per_coefficient * span(band, coded_bands) + rem;
         if band_bits >= thresh[band].max(alloc_floor + BIT) {
             let depth = match coded_bands > DEPTH_FROM {
-                true if band < choice.last_coded => KEPT_DEPTH,
+                true if band < last_coded => KEPT_DEPTH,
                 true => KEEP_DEPTH,
                 false => 0,
             };
             let is_kept = coded_bands <= start + LEAST_CODED
-                || (band_bits > (depth * span(band, coded_bands)) << lm << FRACTION_BITS >> DEPTH_SHIFT
-                    && band <= choice.signal_end);
+                || band_bits > (depth * span(band, coded_bands)) << lm << FRACTION_BITS >> DEPTH_SHIFT;
             if coder.bit(is_kept, 1) {
                 break;
             }

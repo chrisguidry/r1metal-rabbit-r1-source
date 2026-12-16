@@ -1,6 +1,6 @@
 use crate::base::pixel::Color;
 use crate::gfx::{Lettering, Rect, Surface};
-use crate::ui::field::{cells, sentence_count, sentence_lines};
+use crate::ui::field::{sentence_count, sentence_lines};
 use crate::ui::kit::{Kit, draw_frame, paint_card};
 use crate::ui::ruler::RULE;
 
@@ -18,7 +18,7 @@ impl Sketch<'_> {
         let (ruler, roles) = (kit.ruler, kit.roles);
         paint_card(plate, &roles);
         let (gap, small, Rect { w: width, h: height, .. }) = (ruler.gap, ruler.small(), plate.bounds());
-        let room = cells(width - 2 * gap, &ruler.body);
+        let room = ruler.body.cells(width - 2 * gap);
         let max_lines = self.names.iter().map(|name| sentence_count(name, room)).max().unwrap_or(1) as i32;
         let max_height = (height - 3 * gap - (max_lines + 1) * small).max(0);
         let sketch_width = (max_height * ruler.width / ruler.height.max(1)).min(width - 2 * gap).max(0);

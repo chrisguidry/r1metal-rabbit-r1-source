@@ -4,7 +4,7 @@ use crate::openai::{self, Account};
 use crate::sound::{self, Capture, SoundStream};
 use crate::storage::{Data, InDirectory, stem_now};
 use crate::sync::Board;
-use crate::sys::{self, Wake, lock};
+use crate::sys::{self, PiMutex, Wake};
 use crate::wifi::radio::Hold;
 use r1_funcore::domain::dialogue::Turn;
 use r1_funcore::domain::paper::names::{self, folder};
@@ -12,7 +12,6 @@ use r1_funcore::domain::paper::sheet;
 use r1_funcore::domain::translator::Uplink;
 use r1_funcore::domain::translator::session::{self, Action, CLOSING_TIMEOUT, GONE_LINE, Lanes, Session, UNCLOSED};
 use r1_funcore::domain::translator::state::{Report, State};
-use r1_funcore::domain::voice::Phase;
 use r1_funcore::hw::sound::to_lost_line;
 use r1_funcore::openai::fault::{Ending, Fault};
 use r1_funcore::openai::ledger::SummaryKind;
@@ -21,8 +20,10 @@ use r1_funcore::storage::TALKS;
 use std::io;
 use std::ops::ControlFlow;
 use std::os::fd::RawFd;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
+
+const TAG: &str = "translator";
 
 struct Shared {
     board: Board<State>,
@@ -31,34 +32,35 @@ struct Shared {
     account: Account,
 }
 
-impl Shared {
-    fn set_phase(&self, round: u32, phase: Phase) {
-        if self.board.lock().set_session(round, phase) {
-            self.board.raise();
-        }
-    }
+// What a session shares with the card's threads: the sound on its way up and down, under a lock that lends its holder the priority of a sound thread that waits for it, as this thread has the lowest; and the flag the microphone raises.
+fn share_lanes() -> io::Result<(Arc<PiMutex<Lanes>>, Arc<Wake>)> {
+    let lanes = PiMutex::new(Lanes::default()).inspect_err(|e| log!("translator: no lock for the sound: {e}"))?;
+    let flag = Wake::new().inspect_err(|e| log!("translator: no flag for the microphone to raise: {e}"))?;
+    Ok((Arc::new(lanes), Arc::new(flag)))
 }
 
-fn microphone(lanes: &Arc<Mutex<Lanes>>, capture_flag: &Arc<Wake>) -> io::Result<SoundStream> {
+fn microphone(lanes: &Arc<PiMutex<Lanes>>, capture_flag: &Arc<Wake>) -> io::Result<SoundStream> {
     let (lanes, flag, mut uplink) = (Arc::clone(lanes), Arc::clone(capture_flag), Uplink::default());
     sound::capture(interpreter::RATE, move |capture| match capture {
         Capture::Samples(samples, _) => {
-            uplink.add_samples(samples, &mut lock(&lanes).up);
+            uplink.add_samples(samples, &mut lanes.lock().up);
             flag.raise();
         }
         Capture::Gap(samples) => {
             log!("{}", to_lost_line(samples as u64));
-            Uplink::add_lost(samples, &mut lock(&lanes).up);
+            Uplink::add_lost(samples, &mut lanes.lock().up);
         }
-        Capture::Start(_) | Capture::End => {}
+        Capture::Start(_) => sound::prioritize(TAG, "the microphone's"),
+        Capture::End => {}
     })
 }
 
-fn speaker(lanes: &Arc<Mutex<Lanes>>) -> io::Result<SoundStream> {
+fn speaker(lanes: &Arc<PiMutex<Lanes>>) -> io::Result<SoundStream> {
     let lanes = Arc::clone(lanes);
-    sound::play(
+    sound::play_live(
+        TAG,
         move |block, ahead| {
-            lock(&lanes).fill_block(block, ahead, sys::monotonic_ns());
+            lanes.lock().fill_block(block, ahead, sys::monotonic_ns());
             true
         },
         || {},
@@ -72,7 +74,7 @@ struct SessionRun<'a> {
     hold: Hold,
     microphone: SoundStream,
     speaker: SoundStream,
-    lanes: Arc<Mutex<Lanes>>,
+    lanes: Arc<PiMutex<Lanes>>,
     capture_flag: Arc<Wake>,
     session: Session,
     start: Instant,
@@ -138,8 +140,8 @@ impl SessionRun<'_> {
     fn send_sound(&mut self) -> ControlFlow<Ending> {
         self.capture_flag.clear();
         // While the speaker sounds the model's voice, and a moment after, silence goes up in the microphone's place: the model must not hear itself.
-        self.session.set_echo(sys::monotonic_ns(), lock(&self.lanes).echo_until_ns);
-        while self.session.take_piece(&mut lock(&self.lanes).up) {
+        self.session.set_echo(sys::monotonic_ns(), self.lanes.lock().echo_until_ns);
+        while self.session.take_piece(&mut self.lanes.lock().up) {
             if let Some(piece) = self.session.piece()
                 && let Err(e) = self.interpreter.send_samples(piece)
             {
@@ -149,7 +151,7 @@ impl SessionRun<'_> {
             self.session.count_piece();
         }
         if let Some(phase) = self.session.take_phase_change() {
-            self.shared.set_phase(self.round, phase);
+            self.shared.board.tell(|state| state.set_session(self.round, phase));
         }
         ControlFlow::Continue(())
     }
@@ -169,7 +171,7 @@ impl SessionRun<'_> {
             }
             match action {
                 Action::Nothing => {}
-                Action::PlayVoice => self.session.queue_voice(&mut lock(&self.lanes).down),
+                Action::PlayVoice => self.session.queue_voice(&mut self.lanes.lock().down),
                 Action::AddSource(words, start_ms) => {
                     self.shared.board.lock().add_source(&words, start_ms);
                     self.shared.board.raise();
@@ -194,7 +196,7 @@ impl SessionRun<'_> {
         drop((self.microphone, self.speaker));
         self.interpreter.close();
         drop(self.hold);
-        let playout = lock(&self.lanes).playout;
+        let playout = self.lanes.lock().playout;
         let (lines, seconds) = self.session.finish(self.round, self.start.elapsed(), playout);
         lines.iter().for_each(|line| log!("{line}"));
         if let Some(line) = self.session.to_unhandled_line() {
@@ -221,16 +223,16 @@ fn run_session(shared: &Shared, round: u32) -> (Ending, Option<u64>) {
     let mut interpreter = match Interpreter::open(&shared.account, hold.down()) {
         Ok(interpreter) => interpreter,
         Err(fault) => {
-            return to_failure(format!("no session after {} ms: {fault}", start.elapsed().as_millis()), fault);
+            log!("{}", session::to_no_session_line(start.elapsed().as_millis(), &fault));
+            return (Ending::Failed(fault), None);
         }
     };
     let connect_time = start.elapsed();
-    let lanes = Arc::new(Mutex::new(Lanes::default()));
-    let capture_flag = match Wake::new() {
-        Ok(flag) => Arc::new(flag),
+    let (lanes, capture_flag) = match share_lanes() {
+        Ok(shared) => shared,
         Err(e) => {
             interpreter.close();
-            return to_failure(format!("no flag for the microphone to raise: {e}"), e.into());
+            return (Ending::Failed(e.into()), None);
         }
     };
     let (microphone, speaker) = match (microphone(&lanes, &capture_flag), speaker(&lanes)) {
@@ -243,7 +245,7 @@ fn run_session(shared: &Shared, round: u32) -> (Ending, Option<u64>) {
     };
     interpreter.set_timeout(CLOSING_TIMEOUT);
     let result = interpreter.greet().inspect_err(|e| log!("translator: asking the model to introduce itself: {e}"));
-    shared.set_phase(round, Phase::Listening);
+    shared.board.tell(|state| state.stand(round));
     log!("{}", session::to_stood_line(round, connect_time.as_millis()));
     let session = Session::new(connect_time);
     let mut run =
@@ -264,10 +266,9 @@ fn write_talk(shared: &Shared, seconds: u64, turns: &[Turn]) -> io::Result<Strin
 
 fn work(shared: &Shared) -> ! {
     loop {
-        let round = shared.board.wait(|state| state.request.next_new());
+        let round = shared.board.wait(State::next_session);
         shared.stop.clear();
-        shared.board.lock().begin(round);
-        shared.set_phase(round, Phase::Connecting);
+        shared.board.tell(|state| state.begin(round));
         let (ending, paid_seconds) = run_session(shared, round);
         let (seconds, micros) =
             paid_seconds.map_or((0, 0), |seconds| (seconds, openai::live::book_session(&shared.account, seconds)));
@@ -281,14 +282,13 @@ fn work(shared: &Shared) -> ! {
                 Ok(stem) => {
                     log!("{}", session::to_kept_line(&stem));
                     shared.board.lock().note_kept(stem);
+                    shared.board.raise();
                 }
                 Err(e) => log!("translator: the conversation is not kept: {e}"),
             }
         }
         // A session the screen let go of, a sleep's stop included, is no failure, whether its stop or the network's end came first.
-        let phase = shared.board.lock().to_phase(round, &ending);
-        shared.set_phase(round, phase);
-        shared.board.raise();
+        shared.board.tell(|state| state.end(round, &ending));
     }
 }
 
@@ -313,7 +313,7 @@ impl Translator {
 
     /// Sets the number of the session wanted, none for no session; one that is held ends when another or none is wanted.
     pub fn want(&self, round: Option<u32>) {
-        if self.shared.board.lock().request.claim(round) {
+        if self.shared.board.lock().set_wanted(round) {
             self.shared.stop.raise();
             self.shared.board.notify();
         }
@@ -333,9 +333,11 @@ impl Translator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync::tests::wait_until;
     use crate::sys::Epoll;
     use crate::wifi::radio::tests::without_networks;
     use r1_funcore::domain::cause::Cause;
+    use r1_funcore::domain::voice::Phase;
     use std::thread;
     use std::time::Duration;
 
@@ -359,9 +361,7 @@ mod tests {
             "without a partition there is no key to ask the service with, and the screen is told so under the session's number"
         );
         translator.want(None);
-        while !translator.is_off() {
-            thread::yield_now();
-        }
+        wait_until(|| translator.is_off());
         translator.want(Some(4));
         thread::yield_now();
         assert_eq!(translator.latest().session, None, "a session that was held and has ended is not begun again");

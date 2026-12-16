@@ -13,27 +13,27 @@ use crate::domain::chat::MAX_TEXT_CHARS;
 use crate::domain::chat::tools::Destination;
 use crate::domain::gallery::Sending;
 use crate::domain::paper::rows::{Row, wrap_lines};
+use crate::domain::pictures::Photo;
 use crate::domain::scene::{KEYS, SIGNAL};
 use crate::domain::signal::drafts::Recording;
-use crate::domain::signal::list::{Contactable, ConversationView, Summary, entry_words};
-use crate::domain::signal::pictures::{Photo, standing_height};
-use crate::domain::signal::state::{LinkStatus, LinkStep, Report, SignalView, ThreadStatus};
+use crate::domain::signal::list::{ConversationView, Recipient, Summary, entry_words};
+use crate::domain::signal::state::{LinkStatus, LinkStep, Report, ThreadStatus, View as SignalView};
 use crate::domain::uses::Use;
 use crate::domain::voice::{Bid, Phase};
 use crate::gfx::motion::Edge;
 use crate::signal::address::{Peer, ServiceId};
 use crate::signal::attachment::Enclosure;
 use crate::signal::command::{Command, Outgoing};
-use crate::signal::content::Placeholder;
 use crate::signal::conversation::{Deleter, Entry, Status};
 use crate::signal::device::UNNAMED;
-use crate::ui::field::{cells, cut};
+use crate::signal::placeholder::Placeholder;
+use crate::ui::field::cut;
 use crate::ui::grid::Grid;
 use crate::ui::item::Item;
 use crate::ui::keys::{Keyboard, raise, ready, take_typed};
 use crate::ui::robot::Reaction;
 use crate::ui::textroom::TextRoom;
-use crate::ui::textroom::talk::{Line, LineKind, to_speaker};
+use crate::ui::textroom::talk::{Line, LineKind, Pictures, to_speaker};
 use crate::ui::view::lines::List;
 use crate::ui::view::settle::SCROLLING;
 use crate::ui::words::{CONNECTING, HOLD_TO_TALK, NEW_MARK, NO_CONTACTS, READING, VOICE, cause_word};
@@ -90,7 +90,7 @@ enum Place<'a> {
     New,
     Conversation(&'a Summary),
     Archived(usize),
-    Contact(&'a Contactable),
+    Contact(&'a Recipient),
 }
 
 pub(crate) struct Signal {
@@ -106,7 +106,7 @@ pub(crate) struct Signal {
     does_archive_show: bool,
     // The list shows the contacts a new message may go to, as the thread last told them, in place of the conversations.
     is_choosing: bool,
-    contacts: Option<Vec<Contactable>>,
+    contacts: Option<Vec<Recipient>>,
     peer: Option<Peer>,
     conversation: Option<ConversationView>,
     // True from a conversation's opening until the thread's view of it comes.
@@ -125,9 +125,8 @@ pub(crate) struct Signal {
     carried: Option<(Enclosure, u64)>,
     pending: Option<(Enclosure, u64)>,
     draft_peer: Option<Peer>,
-    // The photos the conversation that shows and its draft carry, each by its file as its picture was decoded to stand as wide as the room, and that width.
-    pictures: Vec<Photo>,
-    pictured: usize,
+    // The pictures of the photos the conversation that shows and its draft carry.
+    pictures: Pictures,
     // The voice notes the conversation that shows holds, each by its file and the foot of its message's rows; the one that plays by its file and the number of its playing; how many were played; the one the press that goes on stopped.
     notes: Vec<(String, i32)>,
     playing: Option<(String, u32)>,
@@ -162,7 +161,7 @@ impl Signal {
             keys,
             band: Edge::still(0.0),
             commands: Vec::new(),
-            voice: Voice::new(),
+            voice: Voice::default(),
             reading_phase: Phase::Idle,
             round: Round::default(),
             arrivals: Vec::new(),
@@ -171,8 +170,7 @@ impl Signal {
             carried: None,
             pending: None,
             draft_peer: None,
-            pictures: Vec::new(),
-            pictured: 0,
+            pictures: Pictures::default(),
             notes: Vec::new(),
             playing: None,
             plays: 0,
@@ -211,7 +209,7 @@ const fn icon_of(peer: Peer) -> &'static str {
 }
 
 // The line of a contact or a group a message or a call may go to: its name over whether its conversation holds messages.
-pub(super) fn contact_item(contact: &Contactable) -> Item {
+pub(super) fn contact_item(contact: &Recipient) -> Item {
     let word = if contact.has_talked { IN_YOUR_CHATS } else { NO_MESSAGES };
     Item::lead(name_of(Some(&contact.name)), word).with_icon(icon_of(contact.peer))
 }
@@ -388,10 +386,11 @@ impl Ui {
             self.leave_screen();
             self.screen = Some(Screen::Link);
         }
-        // The calls' entry shows while the R1 is linked; their list and its choice give way once it is not.
+        // The calls' entry shows while the R1 is linked; their list, its search and its choice give way once it is not.
         let is_revealed = (previous == LinkStatus::Linked) != (link_status == LinkStatus::Linked);
+        let is_calls_shown = matches!(self.screen, Some(Screen::Calls | Screen::CallChoice | Screen::CallSearch));
         if is_revealed {
-            if link_status != LinkStatus::Linked && matches!(self.screen, Some(Screen::Calls | Screen::CallChoice)) {
+            if link_status != LinkStatus::Linked && is_calls_shown {
                 self.leave_screen();
                 self.return_to_menu(now_ns);
             }
@@ -548,7 +547,7 @@ impl Ui {
         self.signal.room.at = 0;
         self.lay_conversation();
         (self.signal.room.scroll, self.signal.band) =
-            (Edge::still(self.conversation_aim()), Edge::still(self.conversation_band_aim()));
+            (Edge::still(self.conversation_aim()), Edge::still(self.band_aim_of(KeyboardId::Signal)));
         self.signal.room.plate.make_room(self.ruler.room_size());
         if self.signal.is_typing {
             ready(&mut self.signal.keys, MAX_TEXT_CHARS);
@@ -595,27 +594,14 @@ impl Ui {
     // A photo that went up is held in its message's own file: its picture follows it there, unchanged, and stays for the file it went up from while the conversation or the draft still shows that one.
     fn follow_moved_photos(&mut self, moved: Vec<(String, String)>) {
         for (from, to) in moved {
-            let Some(at) = self.signal.pictures.iter().position(|(file, _)| *file == from) else { continue };
-            if self.signal.pictures.iter().any(|(file, _)| *file == to) {
-                continue;
-            }
-            if self.signal_photos().any(|file| file == from) {
-                let picture = self.signal.pictures[at].1.clone();
-                self.signal.pictures.push((to, picture));
-            } else {
-                self.signal.pictures[at].0 = to;
-            }
+            let is_shown = self.signal_photos().any(|file| file == from);
+            self.signal.pictures.follow(&from, to, is_shown);
         }
     }
 
-    // How tall a photo stands under its message: as its picture once decoded, none where it could not be, which leaves it told by its word, and until then as its told size has it at the room's width, so that its picture moves no row as it comes.
+    // How tall a photo stands under its message, at the room's width.
     fn photo_height(&self, file: Option<&str>, size: (usize, usize)) -> Option<i32> {
-        let decoded = file.and_then(|file| self.signal.pictures.iter().find(|(held, _)| held == file));
-        let height = match decoded {
-            Some((_, picture)) => picture.as_ref()?.height(),
-            None => standing_height(size, usize::try_from(self.conversation_rest_room().w).ok()?)?,
-        };
-        i32::try_from(height).ok()
+        self.signal.pictures.height_of(file, size, self.conversation_rest_room().w)
     }
 
     fn lay_entry(
@@ -634,7 +620,7 @@ impl Ui {
             let author = if is_owner { YOU } else { writer(quote.author) };
             let first_line = quote.text.lines().next().unwrap_or_default();
             let quote_line = format!("{REPLYING}{author}{AFTER_NAME}{first_line}");
-            let quote_line = cut(&quote_line, cells(self.conversation_rest_room().w, &self.ruler.body));
+            let quote_line = cut(&quote_line, self.ruler.body.cells(self.conversation_rest_room().w));
             self.talk_form().lay(quote_line, (side_kind, speaker), true, lines, top);
         }
         self.talk_form().lay(entry_words(entry), (kind, speaker), entry.deleter.is_some(), lines, top);
@@ -750,14 +736,14 @@ impl Ui {
     }
 
     pub(in crate::ui) fn conversation_rows(&self) -> (&[Line], &str, &[Photo]) {
-        (&self.signal.lines[..], self.signal.speaker.as_str(), &self.signal.pictures[..])
+        (&self.signal.lines[..], self.signal.speaker.as_str(), self.signal.pictures.as_photos())
     }
 
     pub(super) fn press_conversation(&mut self, now_ns: u64) {
         self.hold_start = Some(now_ns);
         if !self.signal.is_typing {
-            (self.signal.voice.is_talking, self.signal.draft_peer) = (true, self.signal.peer);
-            self.signal.bids.push(Bid::Listen);
+            self.signal.draft_peer = self.signal.peer;
+            self.signal.voice.listen(&mut self.signal.bids);
             self.signal.hushed = self.signal.playing.take().map(|(file, _)| file);
             if self.signal.hushed.is_some() {
                 self.lay_conversation();
@@ -773,14 +759,15 @@ impl Ui {
             }
             return;
         }
-        if !core::mem::take(&mut self.signal.voice.is_talking) {
+        if !self.signal.voice.is_talking {
             return;
         }
         let hushed = self.signal.hushed.take();
         if !hold_ns.is_some_and(|hold_ns| hold_ns < HOLD_TO_TALK_NS) {
-            return self.signal.bids.push(Bid::Send);
+            self.signal.voice.send(&mut self.signal.bids);
+            return;
         }
-        self.signal.bids.push(Bid::Drop);
+        self.signal.voice.discard(&mut self.signal.bids);
         if self.signal.draft.is_some() || self.signal.carried.is_some() {
             let draft = self.signal.draft.take().unwrap_or_default();
             self.send_message(draft);
@@ -820,8 +807,7 @@ impl Ui {
     }
 
     pub(super) fn toggle_conversation_keys(&mut self, now_ns: u64) {
-        if core::mem::take(&mut self.signal.voice.is_talking) {
-            self.signal.bids.push(Bid::Drop);
+        if self.signal.voice.discard(&mut self.signal.bids) {
             self.hold_start = None;
         }
         self.signal.is_typing = !self.signal.is_typing;
@@ -863,11 +849,17 @@ impl Ui {
         }
     }
 
+    // A conversation holds nothing on once it shows no more, whatever took its place.
+    pub(in crate::ui) fn let_go_signal(&mut self) {
+        if !self.does_conversation_show() {
+            self.let_go_conversation();
+            self.signal.pictures.clear();
+        }
+    }
+
     // A recording that runs is given up, and a voice note that plays stops.
     pub(crate) fn let_go_conversation(&mut self) {
-        if core::mem::take(&mut self.signal.voice.is_talking) {
-            self.signal.bids.push(Bid::Drop);
-        }
+        self.signal.voice.discard(&mut self.signal.bids);
         if self.signal.playing.take().is_some() {
             self.lay_conversation();
         }
@@ -940,15 +932,7 @@ impl Ui {
     /// The photos whose pictures are wanted, with the width they stand at, the room's: those of the conversation that shows on a device awake that were not decoded at that width yet.
     pub fn signal_pictures_wanted(&self) -> Option<(Vec<String>, usize)> {
         let wide = usize::try_from(self.conversation_rest_room().w).ok().filter(|_| self.are_drafts_wanted())?;
-        let is_decoded =
-            |file: &str| wide == self.signal.pictured && self.signal.pictures.iter().any(|(held, _)| held == file);
-        let mut files: Vec<String> = Vec::new();
-        for file in self.signal_photos().filter(|file| !is_decoded(file)) {
-            if !files.iter().any(|held| held == file) {
-                files.push(String::from(file));
-            }
-        }
-        (!files.is_empty()).then_some((files, wide))
+        self.signal.pictures.wanted(self.signal_photos(), wide)
     }
 
     // Takes the pictures the photos' files were decoded to for a width, none of one that could not be, which stays told by its word; those of another width than the room's are let go. True if the screen changed.
@@ -957,10 +941,7 @@ impl Ui {
         if !self.does_conversation_show() || usize::try_from(self.conversation_rest_room().w).ok() != Some(wide) {
             return false;
         }
-        if self.signal.pictured != wide {
-            (self.signal.pictures, self.signal.pictured) = (Vec::new(), wide);
-        }
-        self.signal.pictures.extend(drawn);
+        self.signal.pictures.take(drawn, wide);
         self.lay_conversation_still();
         self.does_conversation_show()
     }
@@ -1009,7 +990,6 @@ impl Ui {
     }
 
     pub(super) fn view_signal(&self) -> View<'_> {
-        let count = self.signal_count();
         let status = self.signal_status();
         let (name, none) = if self.signal.is_choosing {
             (NEW_MESSAGE, self.signal.contacts.as_ref().is_some_and(Vec::is_empty).then_some(NO_CONTACTS))
@@ -1019,7 +999,7 @@ impl Ui {
         let words = BarWords {
             status,
             subject: none.filter(|_| status.is_none()),
-            place: (count > 0).then(|| (self.signal.grid.selection + 1, count)),
+            place: self.place_in(List::Signal),
             ..BarWords::default()
         };
         let name = if self.signal.pending.is_some() { SEND_TO } else { name };
@@ -1053,7 +1033,7 @@ impl Ui {
     pub(crate) fn land_conversation(&mut self) {
         self.signal.keys.land();
         (self.signal.room.scroll, self.signal.band) =
-            (Edge::still(self.conversation_aim()), Edge::still(self.conversation_band_aim()));
+            (Edge::still(self.conversation_aim()), Edge::still(self.band_aim_of(KeyboardId::Signal)));
         self.signal.room.plate.land();
     }
 

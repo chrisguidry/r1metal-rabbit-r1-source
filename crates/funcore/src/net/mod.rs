@@ -58,6 +58,23 @@ const TCP: u8 = 6;
 const UDP: u8 = 17;
 // The hops a packet made here may make (RFC 1700).
 const TTL: u8 = 64;
+// The head of an IPv6 packet (RFC 8200, 3).
+const IPV6: u8 = 6;
+const IPV6_HEAD: usize = 40;
+const PAYLOAD_AT: usize = 4;
+const NEXT_AT: usize = 6;
+const HOPS_AT: usize = 7;
+const IPV6_FROM: Range<usize> = 8..24;
+const IPV6_TO: Range<usize> = 24..40;
+// The ports of a TCP or UDP head, the rest of TCP's (RFC 9293, 3.1), and the checksum of UDP's (RFC 768).
+const SOURCE_PORT_AT: usize = 0;
+const TARGET_PORT_AT: usize = 2;
+const TCP_WORDS_AT: usize = 12;
+const TCP_FLAGS_AT: usize = 13;
+const TCP_WINDOW_AT: usize = 14;
+const TCP_CHECKSUM_AT: usize = 16;
+const TCP_HEAD: usize = 20;
+const UDP_CHECKSUM_AT: usize = 6;
 
 // An IPv4 address.
 type Address = [u8; 4];

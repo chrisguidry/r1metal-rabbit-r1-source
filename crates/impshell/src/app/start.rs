@@ -45,14 +45,13 @@ use r1_funcore::domain::app::cycle::Cycle;
 use r1_funcore::domain::app::light::Light;
 use r1_funcore::domain::app::{self, Boost};
 use r1_funcore::domain::camera::CallPicture;
-use r1_funcore::domain::{device, magic, news, place, router, uses};
+use r1_funcore::domain::{device, hue, magic, news, place, router, uses};
 use r1_funcore::gfx::panel::to_shape;
 use r1_funcore::gfx::refresh::REFRESH_NS;
 use r1_funcore::hw::power::alarm::Reason;
 use r1_funcore::hw::power::battery;
 use r1_funcore::hw::slots::Marking;
-use r1_funcore::openai::key;
-use r1_funcore::storage::{CHAT, CHAT_PRIVATE, INTERFACE, NEWS, NOTES, PICTURES, TALKS, VIDEOS};
+use r1_funcore::storage::{CHAT, CHAT_PRIVATE, INTERFACE, NEWS, NOTES, OPENAI, PICTURES, TALKS, VIDEOS};
 use r1_funcore::ui::Ui;
 use r1_funcore::{cell, logs, signal, wifi};
 
@@ -121,7 +120,7 @@ impl App {
         let online = radio.online();
         let router = Router::start(storage.within(&[router::DIRECTORY]), online.clone());
         let router = require(&mut epoll, Epoll::add, Source::Router, router, Router::fd);
-        let account = Account::new(storage.within(&[key::DIRECTORY]), online.clone());
+        let account = Account::new(storage.within(&[OPENAI]), online.clone());
         let rundown = require(&mut epoll, Epoll::add, Source::Rundown, Rundown::new(online.clone()), Rundown::fd);
         let keys = require(&mut epoll, Epoll::add, Source::Keys, Keys::start(account.clone()), Keys::fd);
         let magic = Magic::start(storage.within(&[magic::DIRECTORY, PICTURES]), account.clone());
@@ -135,8 +134,8 @@ impl App {
         let editor = Editor::start(storage.within(&[NEWS, news::STATE_DIR]), account.clone());
         let editor = require(&mut epoll, Epoll::add, Source::Editor, editor, Editor::fd);
         let reader = require(&mut epoll, Epoll::add, Source::Aloud, Reader::start(account.clone()), Reader::fd);
-        let chat_scope = storage.within(&[CHAT, CHAT_PRIVATE, NOTES, TALKS, NEWS, place::DIRECTORY]);
-        let chat = Chat::start(chat_scope, account.clone());
+        let chat_scope = storage.within(&[CHAT, CHAT_PRIVATE, NOTES, TALKS, NEWS, place::DIRECTORY, hue::DIRECTORY]);
+        let chat = Chat::start(chat_scope, account.clone(), format);
         let chat = require(&mut epoll, Epoll::add, Source::Chat, chat, Chat::fd);
         let pokedex = Pokedex::start(account.clone(), online.clone(), format, ui.artwork_side());
         let pokedex = require(&mut epoll, Epoll::add, Source::Pokedex, pokedex, Pokedex::fd);

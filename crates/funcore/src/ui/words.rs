@@ -15,6 +15,11 @@ pub(super) const OFF: &str = "OFF";
 pub(super) const VOICE: &str = "VOICE";
 pub(super) const WAITING: &str = "WAITING";
 pub(super) const WHAT_YOU_SAY: &str = "WHAT YOU SAY";
+// The first line of a list that adds to what it lists.
+pub(super) const NEW: &str = "NEW";
+pub(super) const NONE_KEPT: &str = "NONE KEPT";
+// An armed line's word: the next click on it takes away what it stands for.
+pub(super) const CLICK_TO_REMOVE: &str = "CLICK AGAIN TO REMOVE";
 pub(super) const RINGING: &str = "RINGING";
 pub(super) const ENDED: &str = "ENDED";
 pub(super) const ENDING: &str = "ENDING";
@@ -22,6 +27,15 @@ pub(super) const ENDING: &str = "ENDING";
 pub(super) const NEW_MARK: &str = "NEW: ";
 pub(super) const NO_CONTACTS: &str = "NO CONTACTS";
 pub(super) const UNREADABLE: &str = "UNREADABLE";
+// An entry nothing is written of yet, as a card, the robot and a typed table tell it, and how long one lasts as the robot does.
+pub(super) const UNWRITTEN: &str = "NOT WRITTEN DOWN YET";
+pub(super) const UNWRITTEN_SENTENCE: &str = "I have not written it down yet.";
+pub(super) const UNWRITTEN_SMALL: &str = "not written down yet";
+pub(super) const LONG: &str = " long";
+// The heads of a typed table's columns.
+pub(super) const WHEN: &str = "WHEN";
+pub(super) const LENGTH: &str = "LEN";
+pub(super) const WHAT: &str = "WHAT";
 const SAVED: &str = "SAVED";
 pub(super) const NO_TIME: &str = "NO TIME";
 pub(super) const CLOCK_SET: &str = "CLOCK SET";
@@ -71,12 +85,13 @@ pub(super) const fn theme_name(theme: Theme) -> &'static str {
         Theme::Terminal => "TERMINAL",
         Theme::Companion => "COMPANION",
         Theme::Rail => "RAIL",
+        Theme::Pads => "PADS",
     }
 }
 
-pub(super) const PALETTE_NAMES: [&str; 16] = [
+pub(super) const PALETTE_NAMES: [&str; palette::PALETTES.len()] = [
     "SAND", "SLATE", "AMBER", "GRAPHITE", "SUNSET", "NIXIE", "CORAL", "ROSE", "ORCHID", "IRIS", "ICE", "ARCTIC",
-    "LAGOON", "AURORA", "PHOSPHOR", "MOSS",
+    "LAGOON", "AURORA", "PHOSPHOR", "MOSS", "ALLOY", "COBALT", "FERN", "FLARE",
 ];
 
 pub(super) fn write_palette_name(at: usize, text: &mut String) {
@@ -93,5 +108,6 @@ pub(super) const fn theme_summary(theme: Theme) -> &'static str {
         Theme::Terminal => "MENUS MADE OF TYPE",
         Theme::Companion => "THE ROBOT LEADS",
         Theme::Rail => "THE RAIL KEEPS YOUR PLACE",
+        Theme::Pads => "A DISPLAY OVER NINE PADS",
     }
 }

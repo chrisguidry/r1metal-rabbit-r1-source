@@ -2,7 +2,7 @@
 
 use super::kernel;
 use super::process::{checksum, fetch_archive, run};
-use crate::{Result, of};
+use crate::{Result, make_empty, of};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -30,12 +30,8 @@ pub(super) fn prepare(workspace: &Path) -> Result<()> {
     }
     fetch_archive(MUSL_URL, MUSL_SHA256, &archive)?;
     eprintln!("making the headers of musl and of the kernel in {}", sysroot.display());
-    for directory in [&source, &sysroot] {
-        if directory.exists() {
-            fs::remove_dir_all(directory).map_err(|e| of(directory, e))?;
-        }
-        fs::create_dir_all(directory).map_err(|e| of(directory, e))?;
-    }
+    make_empty(&source)?;
+    make_empty(&sysroot)?;
     run(Command::new("tar").arg("-xzf").arg(&archive).arg("-C").arg(&source).arg("--strip-components=1"))?;
     let destination = format!("DESTDIR={}", sysroot.display());
     let musl = ["ARCH=aarch64", "prefix=/usr", &destination, "install-headers"];

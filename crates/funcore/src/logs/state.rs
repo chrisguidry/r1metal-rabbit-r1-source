@@ -1,11 +1,11 @@
 use super::writer::Status;
 use super::{Days, Logging, Queue};
+use crate::base::handoff::Asks;
 use alloc::string::String;
 
 #[derive(Default)]
 struct Scrubs {
-    latest: u64,
-    done: u64,
+    asks: Asks,
     failure: Option<String>,
 }
 
@@ -29,23 +29,23 @@ impl<R> Default for State<R> {
 impl<R> State<R> {
     /// Asks for a scrub and gives its number.
     pub const fn ask_scrub(&mut self) -> u64 {
-        self.scrubs.latest += 1;
-        self.scrubs.latest
+        self.scrubs.asks.ask()
     }
 
     /// The number of the latest scrub asked for, while one waits.
-    pub fn scrub_due(&self) -> Option<u64> {
-        (self.scrubs.done < self.scrubs.latest).then_some(self.scrubs.latest)
+    pub const fn scrub_due(&self) -> Option<u64> {
+        self.scrubs.asks.due()
     }
 
     /// Marks every scrub up to that number done, with its failure's text.
     pub fn end_scrub(&mut self, number: u64, failure: Option<String>) {
-        (self.scrubs.done, self.scrubs.failure) = (number, failure);
+        self.scrubs.asks.end(number);
+        self.scrubs.failure = failure;
     }
 
     /// The outcome of the scrub of that number, once it is done.
     pub fn scrub_outcome(&self, number: u64) -> Option<Result<(), String>> {
-        (self.scrubs.done >= number).then(|| self.scrubs.failure.clone().map_or(Ok(()), Err))
+        self.scrubs.asks.is_done(number).then(|| self.scrubs.failure.clone().map_or(Ok(()), Err))
     }
 }
 

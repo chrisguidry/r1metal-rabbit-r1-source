@@ -4,6 +4,7 @@ use super::{
 };
 use crate::base::bytes::be16;
 use crate::base::bytes::be32;
+use crate::base::bytes::be64;
 use crate::codec::Flaw;
 use crate::codec::h264::read::Sequence;
 use alloc::vec::Vec;
@@ -31,6 +32,8 @@ pub(super) const VIDEO_ENTRY_WIDTH_AT: usize = 24;
 const MATRIX_AT: [usize; 2] = [40, 52];
 const LENGTH_MASK: u8 = 3;
 const SET_COUNT_MASK: u8 = 0x1F;
+// What the table of sizes holds of a sample.
+const SIZE_ENTRY_BYTES: u32 = 4;
 
 /// A video sample's or sound packet's place in its file and its time in ticks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -103,7 +106,7 @@ pub(super) fn parse_box_start(start: &[u8]) -> Option<([u8; 4], u64, usize)> {
     if size != LARGE_SIZE {
         return Some((name, u64::from(size), BOX_HEADER));
     }
-    Some((name, u64::from_be_bytes(start.get(BOX_HEADER..LARGE_BOX_HEADER)?.try_into().ok()?), LARGE_BOX_HEADER))
+    Some((name, be64(start, BOX_HEADER)?, LARGE_BOX_HEADER))
 }
 
 fn fit_size(size: u64, header: usize, room: u64) -> Option<u64> {
@@ -315,20 +318,18 @@ fn read_samples(tables: &[u8], length: u64, is_sound: bool) -> Result<(Vec<Sampl
     }
     let (mut sizes, _) = read_full_box(tables, b"stsz", "the sizes of the samples")?;
     let (fixed_size, count) = (sizes.u32()?, sizes.u32()? as usize);
-    // The count is the file's word: a table of sizes bounds it, and a fixed size the file's bytes.
+    // The count is the file's word: a table of sizes bounds it, and a fixed size the file's bytes, by no less a sample than the table's entry.
     let room = if fixed_size == 0 {
-        sizes.0.len() / 4
+        sizes.0.len() / SIZE_ENTRY_BYTES as usize
     } else {
-        usize::try_from(length / u64::from(fixed_size)).unwrap_or(usize::MAX)
+        usize::try_from(length / u64::from(fixed_size.max(SIZE_ENTRY_BYTES))).unwrap_or(usize::MAX)
     };
     let count = count.min(room);
     let sizes = sizes.0;
     let (mut runs, _) = read_full_box(tables, b"stsc", "the chunks of the samples")?;
     let runs: Vec<(u32, u32)> = runs.table(3)?.map(|entry| (u32_at(entry, 0), u32_at(entry, 1))).collect();
     let chunks: Vec<u64> = match read_full_box(tables, b"co64", "the places of the chunks") {
-        Ok((mut places, _)) => {
-            places.table(2)?.map(|entry| u64::from(u32_at(entry, 0)) << 32 | u64::from(u32_at(entry, 1))).collect()
-        }
+        Ok((mut places, _)) => places.table(2)?.map(|entry| be64(entry, 0).unwrap_or(0)).collect(),
         Err(_) if is_sound => {
             let (mut places, _) = read_full_box(tables, b"stco", "the places of the chunks")?;
             places.table(1)?.map(|entry| u64::from(u32_at(entry, 0))).collect()
@@ -426,8 +427,8 @@ fn read_edits(track: &[u8], rate: u32, movie: Option<u32>) -> Result<(u32, Optio
     // The duration of an edit in the movie's ticks and where it begins in the media's, none for an empty edit: times of 64 bits in version 1, of 32 in version 0.
     let entry = |entry: &[u8]| {
         if version == 1 {
-            let begin = u64::from(u32_at(entry, 2)) << 32 | u64::from(u32_at(entry, 3));
-            (u64::from(u32_at(entry, 0)) << 32 | u64::from(u32_at(entry, 1)), (begin as i64 >= 0).then_some(begin))
+            let begin = be64(entry, 8).unwrap_or(0);
+            (be64(entry, 0).unwrap_or(0), (begin as i64 >= 0).then_some(begin))
         } else {
             let begin = u32_at(entry, 1);
             (u64::from(u32_at(entry, 0)), (begin as i32 >= 0).then_some(u64::from(begin)))

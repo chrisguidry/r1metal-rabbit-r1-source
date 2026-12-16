@@ -4,7 +4,6 @@ use super::tables::{
     BLOCK_TYPES, COEFF_BANDS, COEFF_UPDATE_PROBS, CoeffProbs, DEFAULT_COEFF_PROBS, DEFAULT_MV_CONTEXT, ENTROPY_NODES,
     MV_UPDATE_PROBS, MVP_COUNT, PREV_COEFF_CONTEXTS, UV_MODE_PROB, YMODE_PROB,
 };
-use crate::base::bytes::le16;
 use crate::codec::Flaw;
 use crate::codec::boolean::{BoolDecoder, BoolEncoder};
 use alloc::vec::Vec;
@@ -44,7 +43,7 @@ const SEGMENT_TREE_PROBS: usize = 3;
 // A segment tree probability not sent is 255 (RFC 6386, 9.3).
 const UNSENT_PROBABILITY: u8 = 255;
 // The reference frames and the prediction modes a loop filter delta is kept for (RFC 6386, 9.4).
-pub(super) const LF_DELTAS: usize = 4;
+const LF_DELTAS: usize = 4;
 // What a buffer copy flag names: no buffer, the last frame, or the other of golden and altref (RFC 6386, 9.7).
 pub(super) const COPY_NONE: u8 = 0;
 pub(super) const COPY_LAST: u8 = 1;
@@ -77,7 +76,7 @@ pub(super) fn read_tag(frame: &[u8]) -> Result<Tag, Flaw> {
 
 // Whether a frame's first bytes tell a key frame: a clear frame type bit and the start code.
 #[cfg(test)]
-pub(super) fn is_key(frame: &[u8]) -> bool {
+pub(crate) fn is_key_frame(frame: &[u8]) -> bool {
     frame.first().is_some_and(|&byte| u32::from(byte) >> INTERFRAME_BIT & 1 == 0)
         && frame.get(START_CODE_AT..SIZE_AT) == Some(&START_CODE[..])
 }
@@ -90,7 +89,7 @@ pub(super) fn read_size(frame: &[u8]) -> Result<(usize, usize), Flaw> {
     if frame[START_CODE_AT..SIZE_AT] != START_CODE {
         return Err(Flaw::Invalid("start code"));
     }
-    let size = |at: usize| le16(frame, at).map_or(0, |word| usize::from(word & ((1 << SIZE_BITS) - 1)));
+    let size = |at: usize| usize::from(u16::from_le_bytes([frame[at], frame[at + 1]]) & ((1 << SIZE_BITS) - 1));
     let (width, height) = (size(SIZE_AT), size(SIZE_AT + 2));
     if width == 0 || height == 0 {
         return Err(Flaw::Invalid("picture size"));
@@ -352,26 +351,6 @@ pub(super) fn write_tag(tag: Tag, (width, height): (usize, usize), out: &mut Vec
     }
 }
 
-fn write_deltas(encoder: &mut BoolEncoder, kept: &mut Deltas, wanted: &Deltas) {
-    encoder.flag(wanted.is_enabled);
-    kept.is_enabled = wanted.is_enabled;
-    if !wanted.is_enabled {
-        return;
-    }
-    let is_update = kept.reference != wanted.reference || kept.mode != wanted.mode;
-    encoder.flag(is_update);
-    if is_update {
-        let pairs = kept.reference.iter_mut().chain(&mut kept.mode).zip(wanted.reference.iter().chain(&wanted.mode));
-        for (delta, &value) in pairs {
-            encoder.flag(*delta != value);
-            if *delta != value {
-                encoder.signed(value, LF_DELTA_BITS);
-                *delta = value;
-            }
-        }
-    }
-}
-
 fn write_quantizers(encoder: &mut BoolEncoder, quantizers: &Quantizers) {
     encoder.literal(quantizers.index as u32, QUANTIZER_BITS);
     for delta in [quantizers.y_dc, quantizers.y2_dc, quantizers.y2_ac, quantizers.uv_dc, quantizers.uv_ac] {
@@ -397,14 +376,8 @@ fn write_coefficient_updates(encoder: &mut BoolEncoder, kept: &mut CoeffProbs, w
     }
 }
 
-// Writes the frame header `read` reads, with the probabilities the frame is coded with and the filter's deltas; the state changes as the decoder's will, and segmentation stays off.
-pub(super) fn write(
-    encoder: &mut BoolEncoder,
-    header: &Header,
-    state: &mut State,
-    probabilities: &Probabilities,
-    deltas: &Deltas,
-) {
+// Writes the frame header `read` reads, with the probabilities the frame is coded with; the state changes as the decoder's will, and segmentation and the loop filter's deltas stay off.
+pub(super) fn write(encoder: &mut BoolEncoder, header: &Header, state: &mut State, probabilities: &Probabilities) {
     if header.is_key {
         // The one colour space, and pixels clamped (RFC 6386, 9.2).
         encoder.flag(false);
@@ -418,7 +391,9 @@ pub(super) fn write(
     encoder.flag(header.kind == Kind::Simple);
     encoder.literal(header.level as u32, LEVEL_BITS);
     encoder.literal(u32::from(header.sharpness), SHARPNESS_BITS);
-    write_deltas(encoder, &mut state.deltas, deltas);
+    // libvpx's deltas, sent at each key frame, gained nothing on the test scenes (measured).
+    encoder.flag(false);
+    state.deltas.is_enabled = false;
     encoder.literal(header.partitions.trailing_zeros(), PARTITIONS_BITS);
     write_quantizers(encoder, &header.quantizers);
     if !header.is_key {
@@ -485,7 +460,6 @@ pub(super) fn write_partitions(partitions: &[Vec<u8>], out: &mut Vec<u8>) {
 
 // The token partitions behind the first: their sizes, three bytes each but the last's, and their bytes (RFC 6386, 9.5).
 pub(super) fn split_partitions(data: &[u8], count: usize) -> Result<[&[u8]; MOST_PARTITIONS], Flaw> {
-    let count = count.clamp(1, MOST_PARTITIONS);
     let (sizes, mut rest) = data.split_at_checked(PARTITION_SIZE_BYTES * (count - 1)).ok_or(Flaw::Short)?;
     let mut partitions: [&[u8]; MOST_PARTITIONS] = [&[]; MOST_PARTITIONS];
     for (index, partition) in partitions.iter_mut().take(count).enumerate() {
@@ -524,16 +498,16 @@ mod tests {
     fn key_frame_size() {
         let frame = [0x10, 0x02, 0x00, 0x9D, 0x01, 0x2A, 0xB0, 0x40, 0x90, 0xC0];
         assert_eq!(read_size(&frame), Ok((176, 144)), "the two scaling bits above each fourteen are passed over");
-        assert!(is_key(&frame), "a clear first bit and the start code");
+        assert!(is_key_frame(&frame), "a clear first bit and the start code");
         let mut wrong = frame;
         wrong[4] = 0x02;
         assert_eq!(read_size(&wrong), Err(Flaw::Invalid("start code")), "a start code with a byte changed");
-        assert!(!is_key(&wrong), "is no key frame");
+        assert!(!is_key_frame(&wrong), "is no key frame");
         assert_eq!(read_size(&frame[..9]), Err(Flaw::Short), "a height cut short");
         let empty = [0x10, 0x02, 0x00, 0x9D, 0x01, 0x2A, 0x00, 0xC0, 0x90, 0x00];
         assert_eq!(read_size(&empty), Err(Flaw::Invalid("picture size")), "no pixels across");
-        assert!(!is_key(&[0x11, 0x02, 0x00, 0x9D, 0x01, 0x2A]), "an interframe");
-        assert!(!is_key(&[0x10, 0x02]), "too short to tell");
+        assert!(!is_key_frame(&[0x11, 0x02, 0x00, 0x9D, 0x01, 0x2A]), "an interframe");
+        assert!(!is_key_frame(&[0x10, 0x02]), "too short to tell");
     }
 
     #[test]
@@ -555,7 +529,6 @@ mod tests {
 
     #[test]
     fn written_headers_read_back() {
-        let deltas = Deltas { is_enabled: true, reference: [2, 0, -2, -2], mode: [4, -2, 2, 4] };
         let key = Header {
             is_key: true,
             level: 33,
@@ -596,7 +569,7 @@ mod tests {
         let (mut written, mut read) = (State::default(), State::default());
         for header in [key, inter] {
             let mut encoder = BoolEncoder::new();
-            write(&mut encoder, &header, &mut written, &wanted, &deltas);
+            write(&mut encoder, &header, &mut written, &wanted);
             let bytes = encoder.finish();
             let tag = Tag { is_key: header.is_key, version: 0, is_shown: true, first_size: bytes.len() };
             let got = super::read(&mut BoolDecoder::new(&bytes), tag, &mut read).unwrap();
@@ -608,7 +581,7 @@ mod tests {
             );
             assert_eq!(read, written, "the decoder's state follows the encoder's");
         }
-        assert_eq!(read.deltas, deltas, "the deltas sent on the key frame and kept");
+
         let kept = &read.probabilities;
         assert_eq!((kept.mv[1][5], kept.mv[0][18], kept.y_mode), (1, 64, [1, 2, 3, 4]), "the updates kept");
         let mut tagged = Vec::new();

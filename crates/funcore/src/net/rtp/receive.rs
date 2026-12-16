@@ -46,7 +46,7 @@ impl Receiver {
     }
 
     // Takes a packet that opened: its extended sequence number, the extension nearest the highest for one late; none for a jump, which only the next number in sequence makes the stream's new start (A.1, `update_seq`).
-    pub(crate) fn receive(&mut self, sequence: u16, timestamp: u32, now: Duration) -> Option<u64> {
+    pub(super) fn receive(&mut self, sequence: u16, timestamp: u32, now: Duration) -> Option<u64> {
         let state = self.sequence.get_or_insert_with(|| Sequence::new(sequence));
         let delta = sequence.wrapping_sub(state.max);
         let extended = if delta < MAX_DROPOUT {

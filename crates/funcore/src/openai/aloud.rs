@@ -173,6 +173,10 @@ mod tests {
             TASK.contains("in the language it is written in") && TASK.contains("never translate it"),
             "a passage in another language than the others is read as it is written, in its own language"
         );
+        assert!(
+            TASK.contains("as a native speaker of that language") && TASK.contains("no trace of an accent"),
+            "and as that language's own speakers say it, whatever language the instructions are in"
+        );
         assert!(!update.contains('\n'));
         let create = response_create(7, " Read it.\n", "He said \"no\".\nThen: 5 %.");
         assert_eq!(

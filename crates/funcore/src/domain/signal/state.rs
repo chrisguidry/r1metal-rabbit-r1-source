@@ -2,14 +2,14 @@
 
 use super::auto::{self, Auto, Limits};
 use super::list::{
-    CallRow, Contactable, ConversationView, MAX_MESSAGES, Summary, to_call_rows, to_callees, to_contacts,
+    CallRow, ConversationView, MAX_MESSAGES, Recipient, Summary, to_call_rows, to_callees, to_contacts,
     to_conversation_view, to_summaries,
 };
-use super::pictures::{self, Photo};
 use super::robot::{self, Question, Reply};
 use super::voices;
 use crate::base::time::SECONDS_PER_MINUTE;
 use crate::domain::cause::Cause;
+use crate::domain::pictures::{self, Given, Photo};
 use crate::gfx::palette::Roles;
 use crate::openai::fault::Fault;
 use crate::signal::address::{Peer, ServiceId};
@@ -25,6 +25,8 @@ use alloc::vec::Vec;
 use core::time::Duration;
 
 const RETRY_WAIT: Duration = Duration::from_secs(30);
+// How often a fetch that is refused is tried, as Signal Desktop tries one (`DEFAULT_RETRY_CONFIG.maxAttempts` of its `AttachmentDownloadManager`); it is asked for no more until the app starts again.
+const FETCH_TRIES: u32 = 5;
 /// The log line of a device the service refuses as unknown.
 pub const UNLINKED_LINE: &str = "signal: the service no longer knows this device: unlinked";
 /// The log line of an alarm that fetches the waiting messages.
@@ -78,7 +80,7 @@ impl LinkStep {
 
 /// The Signal screen that needs the thread.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum SignalView {
+pub enum View {
     Nothing,
     Link,
     List,
@@ -162,7 +164,7 @@ pub struct Report {
     /// The open conversation, when it changed.
     pub conversation: Option<ConversationView>,
     /// The contacts a new message may go to, when they changed while their list shows.
-    pub contacts: Option<Vec<Contactable>>,
+    pub contacts: Option<Vec<Recipient>>,
     /// Contacts' new messages: conversation, text, and whether the notice tells it.
     pub arrivals: Vec<(Peer, String, bool)>,
     /// What Signal answers the robot's question.
@@ -170,7 +172,7 @@ pub struct Report {
     /// The numbers of the playings of voice notes that ended.
     pub ended: Vec<u32>,
     /// The pictures photos were decoded to, none where one could not be, for the width they stand at.
-    pub pictures: Option<(Vec<Photo>, usize)>,
+    pub pictures: Given,
     /// Photos that went up, each from the file it went up from to the one its message holds it in, told with the conversation that holds it there.
     pub moved: Vec<(String, String)>,
     pub status: ThreadStatus,
@@ -205,7 +207,7 @@ pub struct CallReport {
     /// The call log, the newest first, when it changed.
     pub log: Option<Vec<CallRow>>,
     /// The contacts and groups a call may go to, when they changed.
-    pub callees: Option<Vec<Contactable>>,
+    pub callees: Option<Vec<Recipient>>,
 }
 
 impl core::fmt::Debug for CallReport {
@@ -221,13 +223,53 @@ impl core::fmt::Debug for CallReport {
     }
 }
 
+/// What a publishing is read for: the screen that shows, and the conversation whose photos and voice notes are fetched.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Wants {
+    view: View,
+    fetched: Option<Peer>,
+}
+
+/// What the device's conversations tell the screens, read off the device outside the board's lock.
+pub struct Publication {
+    wants: Wants,
+    summaries: Vec<Summary>,
+    conversation: Option<ConversationView>,
+    // None while their list does not show.
+    contacts: Option<Vec<Recipient>>,
+    calls: Vec<CallRow>,
+    callees: Vec<Recipient>,
+    uploads: Vec<Job>,
+    downloads: Vec<Job>,
+}
+
+impl Publication {
+    /// Reads the device for what `wants` shows and fetches: the attachments of the owner's messages that wait to go up, and those of the messages the view of the fetched conversation holds, the newest first.
+    pub fn read(device: &Device, wants: Wants, now_ms: u64) -> Publication {
+        let fetched = wants.fetched.map(|peer| device.downloads_due(&peer, MAX_MESSAGES));
+        Publication {
+            wants,
+            summaries: to_summaries(device, now_ms),
+            conversation: match wants.view {
+                View::Conversation(peer) => Some(to_conversation_view(device, &peer)),
+                _ => None,
+            },
+            contacts: (wants.view == View::Contacts).then(|| to_contacts(device, now_ms)),
+            calls: to_call_rows(device),
+            callees: to_callees(device, now_ms),
+            uploads: device.uploads_due().into_iter().map(Job::Up).collect(),
+            downloads: fetched.into_iter().flatten().map(Job::Down).collect(),
+        }
+    }
+}
+
 /// State shared by the Signal thread and the main loop.
 pub struct State {
     commands: VecDeque<Command>,
     is_awake: bool,
     // A call stands or the calls' screen shows, which holds the socket.
     is_calling: bool,
-    view: SignalView,
+    view: View,
     // What the conversations are published for changed since they last were: the screen that shows, or whether photos and voice notes are fetched and of which conversation.
     is_republish_due: bool,
     is_catching_up: bool,
@@ -240,9 +282,9 @@ pub struct State {
     failure: Option<Cause>,
     summaries: Vec<Summary>,
     conversation: Option<ConversationView>,
-    contacts: Vec<Contactable>,
+    contacts: Vec<Recipient>,
     calls: Vec<CallRow>,
-    callees: Vec<Contactable>,
+    callees: Vec<Recipient>,
     // Whether the photos and voice notes of the conversation that shows are fetched, which the settings' text alone has not.
     is_fetching: bool,
     // The transfers of attachments the thread that carries them is to carry out, those it carries out, what they ended in that the device has not taken, and those that broke or whose fetch was refused, held until the next stay.
@@ -250,6 +292,8 @@ pub struct State {
     working: Vec<Job>,
     done: Vec<(Job, Finish)>,
     held: Vec<Job>,
+    // The fetches refused, each with how often.
+    refusals: Vec<(Job, u32)>,
     // The files photos went up from and those their messages hold them in, for the next publishing.
     moved: Vec<(String, String)>,
     question: Option<Question>,
@@ -260,9 +304,9 @@ pub struct State {
     auto: Auto,
     has_reply_waiting: bool,
     is_ended: bool,
-    // The turn of auto mode its writer is handed.
+    // The turn of auto mode its writer is handed: the contact, and what the model is handed of the conversation.
     turn: Option<(ServiceId, String)>,
-    pub report: Report,
+    report: Report,
     call_report: CallReport,
 }
 
@@ -272,7 +316,7 @@ impl Default for State {
             commands: VecDeque::new(),
             is_awake: true,
             is_calling: false,
-            view: SignalView::Nothing,
+            view: View::Nothing,
             is_republish_due: false,
             is_catching_up: true,
             has_radio: false,
@@ -292,6 +336,7 @@ impl Default for State {
             working: Vec::new(),
             done: Vec::new(),
             held: Vec::new(),
+            refusals: Vec::new(),
             moved: Vec::new(),
             question: None,
             voices: voices::State::default(),
@@ -371,7 +416,7 @@ impl State {
     /// Sets what the main loop wants of Signal and whether the photos and voice notes of the conversation that shows are fetched, letting go of the fetches wanted no more; true if any of it changed.
     pub fn set_wanted(
         &mut self,
-        view: SignalView,
+        view: View,
         is_awake: bool,
         fetch_every_min: u8,
         limits: Limits,
@@ -395,12 +440,12 @@ impl State {
     // The conversation whose photos and voice notes are fetched: the one that shows on a device awake, where the settings fetch them.
     fn fetched(&self) -> Option<Peer> {
         match self.view {
-            SignalView::Conversation(peer) if self.is_awake && self.is_fetching => Some(peer),
+            View::Conversation(peer) if self.is_awake && self.is_fetching => Some(peer),
             _ => None,
         }
     }
 
-    fn set_view(&mut self, view: SignalView) -> bool {
+    fn set_view(&mut self, view: View) -> bool {
         let is_new = core::mem::replace(&mut self.view, view) != view;
         self.is_republish_due |= is_new;
         self.end_shown_failure();
@@ -430,7 +475,7 @@ impl State {
     }
 
     fn end_shown_failure(&mut self) {
-        let is_shown = self.is_awake && self.view == SignalView::Link;
+        let is_shown = self.is_awake && self.view == View::Link;
         if matches!(self.link_step, LinkStep::Failed(_)) && !is_shown {
             self.link_step = LinkStep::Idle;
         }
@@ -488,7 +533,7 @@ impl State {
         match self.link_status {
             LinkStatus::Reading => Need::Nothing,
             LinkStatus::Unlinked => {
-                let is_shown = self.is_awake && self.view == SignalView::Link;
+                let is_shown = self.is_awake && self.view == View::Link;
                 let has_failed = matches!(self.link_step, LinkStep::Failed(_));
                 if is_shown && !has_failed { Need::Provision } else { Need::Nothing }
             }
@@ -500,8 +545,7 @@ impl State {
                 }
             }
             LinkStatus::Linked => {
-                let is_shown =
-                    matches!(self.view, SignalView::List | SignalView::Contacts | SignalView::Conversation(_));
+                let is_shown = matches!(self.view, View::List | View::Contacts | View::Conversation(_));
                 let has_work = self.errand_count > 0
                     || !self.commands.is_empty()
                     || self.auto.is_pending()
@@ -580,7 +624,7 @@ impl State {
             let peer = Peer::Contact(contact);
             let name = device.name_of(&peer);
             let recent = device.resolved_entries(auto::recent(device.entries(&peer)));
-            (contact, auto::to_request(self.auto.thinking(), name.as_deref(), &recent))
+            (contact, auto::to_input(name.as_deref(), &recent))
         });
         let is_turn_due = turn.is_some();
         if is_turn_due {
@@ -590,7 +634,7 @@ impl State {
         Round { is_turn_due, should_leave: self.need() != Need::Connect, wait_ms: status.due_in.min(due_ms) }
     }
 
-    /// The turn of auto mode that waits for its writer: the contact and the request.
+    /// The turn of auto mode that waits for its writer: the contact and what the model is handed of the conversation.
     pub const fn take_turn(&mut self) -> Option<(ServiceId, String)> {
         self.turn.take()
     }
@@ -652,16 +696,15 @@ impl State {
         self.is_carrying() || !self.done.is_empty()
     }
 
-    // The attachments of the owner's messages that wait to go up are due, and, awake and where the settings fetch them, those of the messages the view of the conversation that shows holds, the newest first, to be fetched; none under way, done and not taken, or held until the next stay.
-    fn plan_transfers(&mut self, device: &Device) {
-        let mut due: Vec<Job> = device.uploads_due().into_iter().map(Job::Up).collect();
-        if let Some(peer) = self.fetched() {
-            due.extend(device.downloads_due(&peer, MAX_MESSAGES).into_iter().map(Job::Down));
-        }
+    // The transfers due of those a publishing read: none under way, done and not taken, held until the next stay, or refused as often as a fetch is tried.
+    fn plan_transfers(&mut self, due: impl Iterator<Item = Job>) {
         let is_taken = |job: &Job| {
-            self.working.contains(job) || self.held.contains(job) || self.done.iter().any(|(done, _)| done == job)
+            self.working.contains(job)
+                || self.held.contains(job)
+                || self.done.iter().any(|(done, _)| done == job)
+                || self.refusals.iter().any(|(refused, count)| refused == job && *count >= FETCH_TRIES)
         };
-        let due: VecDeque<Job> = due.into_iter().filter(|job| !is_taken(job)).collect();
+        let due: VecDeque<Job> = due.filter(|job| !is_taken(job)).collect();
         self.jobs = due;
     }
 
@@ -672,13 +715,31 @@ impl State {
         Some(job)
     }
 
-    /// Notes what a transfer ended in: what it changes waits for the device; one that broke, and a fetch refused, are held until the next stay.
+    /// Notes what a transfer ended in: what it changes waits for the device; one that broke, and a fetch refused, are held until the next stay, the fetch counted as refused once more. One that ends once the phone unlinked the R1 is kept for no later link.
     pub fn note_finished(&mut self, job: Job, finish: Finish) {
         self.working.retain(|working| *working != job);
-        match (&job, &finish) {
-            (_, Finish::Broke) | (Job::Down(_), Finish::Refused) => self.held.push(job),
-            _ => self.done.push((job, finish)),
+        if self.link_status != LinkStatus::Linked {
+            return;
         }
+        match (&job, &finish) {
+            (Job::Down(_), Finish::Refused) => {
+                match self.refusals.iter_mut().find(|(refused, _)| *refused == job) {
+                    Some((_, count)) => *count += 1,
+                    None => self.refusals.push((job.clone(), 1)),
+                }
+                self.held.push(job);
+            }
+            (_, Finish::Broke) => self.held.push(job),
+            _ => {
+                self.refusals.retain(|(refused, _)| *refused != job);
+                self.done.push((job, finish));
+            }
+        }
+    }
+
+    /// Some once no transfer is due or under way, which an unlink waits for before Signal's files go: a transfer under way would write its file after them.
+    pub fn to_transfers_end(&self) -> Option<()> {
+        (!self.is_carrying()).then_some(())
     }
 
     /// Holds every transfer due until the next stay, as the network was refused one of them: none asks the radio again for what it just refused.
@@ -752,8 +813,7 @@ impl State {
 
     /// Takes the photos the screen wants decoded, by their files, and the width they stand at, and the colours they are drawn over; true where the pictures' thread is to act.
     pub fn want_pictures(&mut self, wanted: Option<(Vec<String>, usize)>, roles: Roles) -> bool {
-        self.pictures.roles = roles;
-        self.pictures.want(wanted)
+        self.pictures.want(wanted, roles)
     }
 
     /// The next photo to decode, the width it stands at and the colours it is drawn over; none while no order holds one.
@@ -763,11 +823,7 @@ impl State {
 
     /// Adds pictures the photos were decoded to for a width, none where one could not be; those of another width than the report holds replace them.
     pub fn give_pictures(&mut self, drawn: Vec<Photo>, wide: usize) {
-        self.pictures.note_given();
-        match &mut self.report.pictures {
-            Some((held, held_wide)) if *held_wide == wide => held.extend(drawn),
-            other => *other = Some((drawn, wide)),
-        }
+        self.pictures.give(&mut self.report.pictures, drawn, wide);
     }
 
     /// Notes the files read; a start fetches the waiting messages, so it counts as a fetch.
@@ -792,6 +848,7 @@ impl State {
         self.drop_call_asks();
         self.commands.clear();
         (self.jobs, self.done, self.held, self.moved) = (VecDeque::new(), Vec::new(), Vec::new(), Vec::new());
+        self.refusals.clear();
     }
 
     /// Notes a link's end without a device.
@@ -808,11 +865,12 @@ impl State {
         self.is_catching_up = true;
     }
 
-    /// Notes the socket standing or standing no more: a stay that begins clears a failure and tries again the transfers held for it.
+    /// Notes the socket standing or standing no more: a stay that begins clears a failure and tries again the transfers held for it, which its next publishing plans.
     pub fn set_connected(&mut self, is_connected: bool) {
         self.is_connected = is_connected;
         if is_connected {
             self.failure = None;
+            self.is_republish_due |= !self.held.is_empty();
             self.held.clear();
         }
     }
@@ -843,43 +901,46 @@ impl State {
         (self.is_awake || !self.is_off()).then_some(RETRY_WAIT)
     }
 
-    /// Publishes the device's conversations to the report, with the contacts while their list shows and the photos that moved, and takes the transfers due.
-    pub fn publish(&mut self, device: &Device, now_ms: u64) {
-        self.report.moved.append(&mut self.moved);
-        let summaries = to_summaries(device, now_ms);
+    /// What the next publishing is read for.
+    pub fn wants(&self) -> Wants {
+        Wants { view: self.view, fetched: self.fetched() }
+    }
+
+    /// Takes a publishing to the report: the conversations, the call log and whom a call may go to where they changed, and the uploads due; and, where it was read for what is still wanted, the open conversation, the contacts while their list shows, the photos that moved and the fetches due. One read for what is wanted no more leaves those to the publishing still owed.
+    pub fn take_published(&mut self, publication: Publication) {
+        let Publication { wants, summaries, conversation, contacts, calls, callees, uploads, downloads } = publication;
         if summaries != self.summaries {
             self.summaries.clone_from(&summaries);
             self.report.summaries = Some(summaries);
         }
-        let conversation = match self.view {
-            SignalView::Conversation(peer) => Some(to_conversation_view(device, &peer)),
-            _ => None,
-        };
-        if conversation != self.conversation {
-            self.conversation.clone_from(&conversation);
-            self.report.conversation = conversation;
-        }
-        if self.view == SignalView::Contacts {
-            let contacts = to_contacts(device, now_ms);
-            if contacts != self.contacts {
-                self.contacts.clone_from(&contacts);
-                self.report.contacts = Some(contacts);
-            }
-        } else {
-            self.contacts.clear();
-            self.report.contacts = None;
-        }
-        let calls = to_call_rows(device);
         if calls != self.calls {
             self.calls.clone_from(&calls);
             self.call_report.log = Some(calls);
         }
-        let callees = to_callees(device, now_ms);
         if callees != self.callees {
             self.callees.clone_from(&callees);
             self.call_report.callees = Some(callees);
         }
-        self.plan_transfers(device);
+        if wants != self.wants() {
+            return self.plan_transfers(uploads.into_iter());
+        }
+        self.report.moved.append(&mut self.moved);
+        if conversation != self.conversation {
+            self.conversation.clone_from(&conversation);
+            self.report.conversation = conversation;
+        }
+        match contacts {
+            Some(contacts) if contacts != self.contacts => {
+                self.contacts.clone_from(&contacts);
+                self.report.contacts = Some(contacts);
+            }
+            Some(_) => {}
+            None => {
+                self.contacts.clear();
+                self.report.contacts = None;
+            }
+        }
+        self.plan_transfers(uploads.into_iter().chain(downloads));
         self.is_republish_due = false;
     }
 
@@ -918,6 +979,35 @@ mod tests {
         Outgoing { peer: PEER_ALICE, body: body.into(), is_robot, enclosures: Vec::new() }
     }
 
+    impl State {
+        fn publish(&mut self, device: &Device, now_ms: u64) {
+            self.take_published(Publication::read(device, self.wants(), now_ms));
+        }
+    }
+
+    #[test]
+    fn publishing_read_for_another_screen() {
+        let mut device = Device::unkeyed();
+        device.add_incoming_photo(ALICE, (9, 6), 3_000);
+        let mut state = linked();
+        state.set_view(View::Conversation(PEER_ALICE));
+        let read = Publication::read(&device, state.wants(), 3_000);
+        state.set_view(View::List);
+        state.take_published(read);
+        let report = core::mem::take(&mut state.report);
+        assert_eq!(
+            (report.summaries.map(|list| list.len()), report.conversation, state.take_job()),
+            (Some(1), None, None),
+            "the list is told; the conversation that shows no more and its fetches are not"
+        );
+        assert!(state.is_republish_due, "and the publishing for what shows now stays owed");
+        state.publish(&device, 3_000);
+        assert!(!state.is_republish_due && state.take_job().is_none(), "which fetches nothing for a list");
+        state.set_view(View::Conversation(PEER_ALICE));
+        state.publish(&device, 3_000);
+        assert!(matches!(state.take_job(), Some(Job::Down(_))), "read for the conversation that shows, it is fetched");
+    }
+
     fn with_auto() -> State {
         let mut state = State::default();
         state.note_files_read(true, 0);
@@ -935,9 +1025,9 @@ mod tests {
         assert_eq!(state.need(), Need::Connect, "a start fetches what waits");
         state.is_catching_up = false;
         assert_eq!(state.need(), Need::Nothing);
-        state.set_view(SignalView::List);
+        state.set_view(View::List);
         assert_eq!(state.need(), Need::Connect, "while the list or a conversation shows");
-        state.set_view(SignalView::Nothing);
+        state.set_view(View::Nothing);
         state.add_commands([Command::Send(say("hi", false))]);
         assert_eq!(state.need(), Need::Connect, "while something is to be sent");
         state.take_commands();
@@ -965,7 +1055,7 @@ mod tests {
         assert_eq!(state.need(), Need::Connect, "a wake fetches what waits");
         state.fail(&Fault::Offline("asleep".into()));
         assert_eq!(state.need(), Need::Nothing, "awake too, a fetch that fails is given up until the next");
-        state.set_view(SignalView::List);
+        state.set_view(View::List);
         assert_eq!(state.need(), Need::Connect, "while what shows is tried again");
     }
 
@@ -1005,8 +1095,8 @@ mod tests {
     #[test]
     fn sleep_without_interval_stops_auto() {
         let mut state = with_auto();
-        assert!(state.set_wanted(SignalView::Nothing, true, 5, Limits::default(), true), "an interval set");
-        assert!(state.set_wanted(SignalView::Nothing, false, 0, Limits::default(), true));
+        assert!(state.set_wanted(View::Nothing, true, 5, Limits::default(), true), "an interval set");
+        assert!(state.set_wanted(View::Nothing, false, 0, Limits::default(), true));
         assert_eq!(state.auto.contact, None, "the sleep goes by the interval that came with it");
     }
 
@@ -1110,7 +1200,7 @@ mod tests {
         let mut state = State::default();
         state.note_files_read(false, 0);
         assert_eq!(state.need(), Need::Nothing);
-        state.set_view(SignalView::Link);
+        state.set_view(View::Link);
         assert_eq!(state.need(), Need::Provision);
         state.set_awake(false);
         assert_eq!(state.need(), Need::Nothing);
@@ -1137,7 +1227,7 @@ mod tests {
         let (mut state, mut codes) = (State::default(), Codes::default());
         state.note_files_read(false, 0);
         assert_eq!(state.next_code_step(&codes), CodeStep::Stop, "no window");
-        state.set_view(SignalView::Link);
+        state.set_view(View::Link);
         assert_eq!(state.next_code_step(&codes), CodeStep::Open);
         assert_eq!(state.to_code_wait(&codes, 0), None, "no code stands yet");
         codes.begin(0);
@@ -1155,7 +1245,7 @@ mod tests {
             [LinkStep::Failed(Cause::Refused), LinkStep::Failed(Cause::NoStorage)],
             "keys the library did not make, and an account that could not be written"
         );
-        state.set_view(SignalView::Nothing);
+        state.set_view(View::Nothing);
         assert_eq!((state.next_code_step(&codes), state.to_code_wait(&codes, 0)), (CodeStep::Stop, None));
     }
 
@@ -1163,7 +1253,7 @@ mod tests {
     fn link_failure() {
         let mut state = State::default();
         state.note_files_read(false, 0);
-        state.set_view(SignalView::Link);
+        state.set_view(View::Link);
         state.link_step = LinkStep::MakingKeys;
         assert!(!state.is_off(), "the link request on its way holds off a sleep and the radio's rest");
         state.link_step = LinkStep::Failed(Cause::NoStorage);
@@ -1173,8 +1263,8 @@ mod tests {
             (Need::Nothing, LinkStep::Failed(Cause::NoStorage), true),
             "a failure stands, and the window tells it"
         );
-        state.set_view(SignalView::Nothing);
-        state.set_view(SignalView::Link);
+        state.set_view(View::Nothing);
+        state.set_view(View::Link);
         assert_eq!(
             (state.need(), state.link_step.clone()),
             (Need::Provision, LinkStep::Idle),
@@ -1187,7 +1277,7 @@ mod tests {
         state.link_step = LinkStep::Code("sgnl://".into());
         state.note_link_end();
         assert_eq!(state.link_step.clone(), LinkStep::Idle, "a link that ended without a failure is over");
-        state.set_view(SignalView::Nothing);
+        state.set_view(View::Nothing);
         state.link_step = LinkStep::Failed(Cause::Refused);
         state.note_link_end();
         assert_eq!(
@@ -1207,7 +1297,7 @@ mod tests {
         );
         let mut state = State::default();
         state.note_files_read(false, 0);
-        state.set_view(SignalView::Link);
+        state.set_view(View::Link);
         state.set_link_step(LinkStep::MakingKeys);
         state.is_catching_up = false;
         state.note_linked();
@@ -1305,10 +1395,10 @@ mod tests {
         );
         let round = state.take_round(status(0, true), &device, SETTLE_MS);
         assert!(round.is_turn_due);
-        let (contact, request) = state.turn.take().expect("the turn that is due");
+        let (contact, input) = state.turn.take().expect("the turn that is due");
         assert_eq!(
-            request,
-            auto::to_request(state.auto.thinking(), None, &device.entries(&PEER_ALICE)[10..]),
+            input,
+            auto::to_input(None, &device.entries(&PEER_ALICE)[10..]),
             "given the conversation's last messages"
         );
         assert_eq!(
@@ -1338,7 +1428,7 @@ mod tests {
         let mut device = Device::unkeyed();
         device.compose(&Standin::default(), PEER_ALICE, ("hi", &[]), 1_000, false);
         let mut state = State::default();
-        state.set_view(SignalView::List);
+        state.set_view(View::List);
         assert!(state.is_republish_due, "another screen shows");
         state.publish(&device, 0);
         let report = core::mem::take(&mut state.report);
@@ -1347,8 +1437,8 @@ mod tests {
             (Some(1), None),
             "the list, and no conversation"
         );
-        assert!(!state.is_republish_due && !state.set_view(SignalView::List) && !state.is_republish_due);
-        state.set_view(SignalView::Conversation(PEER_ALICE));
+        assert!(!state.is_republish_due && !state.set_view(View::List) && !state.is_republish_due);
+        state.set_view(View::Conversation(PEER_ALICE));
         assert!(state.is_republish_due);
         state.publish(&device, 0);
         let report = core::mem::take(&mut state.report);
@@ -1406,10 +1496,10 @@ mod tests {
         device.add_named_contact(ALICE, "anna", false);
         device.add_incoming(ALICE, ("hi", &[]), 5, 1_000);
         let mut state = linked();
-        state.set_view(SignalView::List);
+        state.set_view(View::List);
         state.publish(&device, 0);
         assert_eq!(state.take_report().contacts, None, "none while the conversations show");
-        state.set_view(SignalView::Contacts);
+        state.set_view(View::Contacts);
         assert_eq!(state.need(), Need::Connect, "their list holds the socket as the conversations' does");
         state.publish(&device, 0);
         let contacts = state.take_report().contacts.expect("the contacts");
@@ -1420,10 +1510,10 @@ mod tests {
         );
         state.publish(&device, 0);
         assert_eq!(state.take_report().contacts, None, "the same again is no news");
-        state.set_view(SignalView::List);
+        state.set_view(View::List);
         state.publish(&device, 0);
         assert_eq!(state.take_report().contacts, None, "let go of without a word once their list closes");
-        state.set_view(SignalView::Contacts);
+        state.set_view(View::Contacts);
         state.publish(&device, 0);
         assert_eq!(
             state.take_report().contacts.map(|contacts| contacts.len()),
@@ -1439,7 +1529,7 @@ mod tests {
         let mut state = State::default();
         state.add_question(Question::Read(None));
         assert_eq!((state.take_question(), state.take_question()), (Some(Question::Read(None)), None));
-        let reply = Reply { told: "Nothing yet.".into(), draft: Some(PEER_ALICE) };
+        let reply = Reply { told: "Nothing yet.".into(), found: Some(PEER_ALICE) };
         state.note_reply(reply.clone());
         assert_eq!(state.take_report().reply, Some(reply));
         assert_eq!(state.take_report().reply, None, "told once");
@@ -1475,7 +1565,9 @@ mod tests {
         state.note_finished(job.clone(), Finish::Broke);
         state.publish(&device, 1_000);
         assert!(state.take_job().is_none() && state.is_off(), "broken, it is held until the next stay");
+        assert!(!state.is_republish_due);
         state.set_connected(true);
+        assert!(state.is_republish_due, "the stay that begins owes the publishing that plans what was held");
         state.publish(&device, 1_000);
         let job = state.take_job().expect("tried again in the stay");
         state.note_finished(job.clone(), Finish::Refused);
@@ -1489,6 +1581,8 @@ mod tests {
         assert!(device.take_finished(&crypto, done, 3_000).1, "its message is not sent");
         state.publish(&device, 3_000);
         assert!(state.take_job().is_none(), "nothing more to go up");
+        state.set_connected(true);
+        assert!(!state.is_republish_due, "a stay that begins with nothing held owes no publishing");
     }
 
     #[test]
@@ -1509,6 +1603,7 @@ mod tests {
             "the network refused one: the others wait with it, and none asks the radio again"
         );
         state.set_connected(true);
+        assert!(state.is_republish_due);
         state.publish(&device, 1_000);
         let jobs: Vec<Job> = core::iter::from_fn(|| state.take_job()).collect();
         assert_eq!(jobs.len(), 3, "all three are tried again in the next stay");
@@ -1520,7 +1615,7 @@ mod tests {
         let file = "camera/pictures/20261029_101500.jpg";
         let send = Outgoing { enclosures: alloc::vec![Enclosure::photo(file.into(), (4, 3))], ..say("", false) };
         let mut state = linked();
-        state.set_view(SignalView::Conversation(PEER_ALICE));
+        state.set_view(View::Conversation(PEER_ALICE));
         state.add_commands([Command::Send(send)]);
         device.keep_sends(&crypto, state.take_sends(), 1_000);
         state.publish(&device, 1_000);
@@ -1551,7 +1646,7 @@ mod tests {
         let mut state = linked();
         state.publish(&device, 3_000);
         assert!(state.take_job().is_none(), "nothing fetched while its conversation does not show");
-        state.set_view(SignalView::Conversation(PEER_ALICE));
+        state.set_view(View::Conversation(PEER_ALICE));
         assert!(state.set_fetching(false) && !state.set_fetching(false));
         state.publish(&device, 3_000);
         assert!(state.take_job().is_none(), "nor while the settings show text alone");
@@ -1566,6 +1661,7 @@ mod tests {
         state.note_finished(job.clone(), Finish::Refused);
         assert!(state.take_done().is_empty(), "a fetch refused is held, not done");
         state.set_connected(true);
+        assert!(state.is_republish_due);
         state.publish(&device, 3_000);
         let job = state.take_job().expect("tried again at the next stay");
         state.note_finished(job.clone(), Finish::Fetched);
@@ -1578,12 +1674,65 @@ mod tests {
     }
 
     #[test]
+    fn unlink_during_transfers() {
+        let mut device = Device::unkeyed();
+        device.add_incoming_photo(ALICE, (9, 6), 3_000);
+        device.add_incoming_photo(ALICE, (10, 7), 3_000);
+        let mut state = linked();
+        state.set_view(View::Conversation(PEER_ALICE));
+        state.publish(&device, 3_000);
+        let (first, second) = (state.take_job().expect("a fetch"), state.take_job().expect("another"));
+        assert_eq!(state.to_transfers_end(), None, "two under way");
+        state.note_unlinked();
+        state.note_finished(first, Finish::Fetched);
+        assert_eq!(state.to_transfers_end(), None, "unlinked, the files wait for the fetch still under way");
+        state.note_finished(second, Finish::Refused);
+        assert_eq!(state.to_transfers_end(), Some(()), "both ended: the files go");
+        assert!(
+            state.take_done().is_empty() && state.claimed_files().is_empty() && state.held.is_empty(),
+            "and what they ended in is kept for no later link"
+        );
+        assert!(state.refusals.is_empty(), "nor counted");
+    }
+
+    #[test]
+    fn refused_fetch_tried_so_often() {
+        let mut device = Device::unkeyed();
+        device.add_incoming_photo(ALICE, (9, 6), 3_000);
+        let mut state = linked();
+        state.set_view(View::Conversation(PEER_ALICE));
+        let next_stay = |state: &mut State, device: &Device| {
+            state.set_connected(true);
+            state.publish(device, 3_000);
+            state.take_job()
+        };
+        for tries in 1..=FETCH_TRIES {
+            let job = next_stay(&mut state, &device).unwrap_or_else(|| panic!("asked the {tries}. time"));
+            if tries == 2 {
+                state.note_finished(job.clone(), Finish::Broke);
+                let again = next_stay(&mut state, &device);
+                assert_eq!(again, Some(job.clone()), "one that broke is asked again and counts for nothing");
+            }
+            state.note_finished(job, Finish::Refused);
+            assert!(state.take_done().is_empty() && state.is_off(), "refused, it waits for the next stay");
+        }
+        assert!(
+            next_stay(&mut state, &device).is_none() && state.is_off(),
+            "refused as often as Signal Desktop tries a fetch, it is asked no more and holds off no sleep"
+        );
+        device.add_incoming_photo(ALICE, (10, 7), 4_000);
+        assert!(matches!(next_stay(&mut state, &device), Some(Job::Down(_))), "another photo is fetched as any");
+        state.note_unlinked();
+        assert!(state.refusals.is_empty(), "an unlink lets go of the counts");
+    }
+
+    #[test]
     fn fetches_let_go_asleep() {
         let (mut device, crypto) = (Device::unkeyed(), Standin::default());
         device.add_incoming_photo(ALICE, (9, 6), 3_000);
         let file = "camera/pictures/20261029_101500.jpg";
         let send = Outgoing { enclosures: alloc::vec![Enclosure::photo(file.into(), (4, 3))], ..say("", false) };
-        let conversation = SignalView::Conversation(PEER_ALICE);
+        let conversation = View::Conversation(PEER_ALICE);
         let mut state = linked();
         state.set_view(conversation);
         state.add_commands([Command::Send(send)]);
@@ -1735,7 +1884,8 @@ mod tests {
     #[test]
     fn call_log_published() {
         use crate::signal::call::Kind;
-        use crate::signal::device::{Course, Note, Status};
+        use crate::signal::command::{Course, Note};
+        use crate::signal::device::Status;
         let mut device = Device::unkeyed();
         device.add_named_contact(ALICE, "Alice", false);
         let note =
@@ -1769,13 +1919,38 @@ mod tests {
             alloc::format!("{report:?}"),
             "Report { summaries: None, opened: None, contacts: None, arrived: 1, reply: None, ended: 0, pictures: None, moved: 0, .. }"
         );
-        let told = Reply { told: "Lunch?".into(), draft: Some(PEER_ALICE) };
+        let told = Reply { told: "Lunch?".into(), found: Some(PEER_ALICE) };
         let report = Report { reply: Some(told), contacts: Some(Vec::new()), ..Report::default() };
         assert_eq!(
             alloc::format!("{report:?}"),
-            "Report { summaries: None, opened: None, contacts: Some(0), arrived: 0, reply: Some(Reply { draft: true, .. }), ended: 0, pictures: None, moved: 0, .. }"
+            "Report { summaries: None, opened: None, contacts: Some(0), arrived: 0, reply: Some(Reply { found: true, .. }), ended: 0, pictures: None, moved: 0, .. }"
         );
-        let views = [SignalView::Conversation(PEER_ALICE), SignalView::Conversation(Peer::Group([1; 32]))];
+        let views = [View::Conversation(PEER_ALICE), View::Conversation(Peer::Group([1; 32]))];
         assert_eq!(views.map(|view| alloc::format!("{view:?}")), ["Conversation(Aci)", "Conversation(Group)"]);
+    }
+
+    #[test]
+    fn lines_scrubbed_from_any_thread() {
+        use crate::logs::scrub::Filter;
+        use crate::signal::{service, to_tagged_line};
+        let lines = [
+            String::from(UNLINKED_LINE),
+            String::from(FETCH_LINE),
+            String::from(LEFTOVERS_LINE),
+            String::from(service::NOT_A_FRAME_LINE),
+            link::to_answered_line(200),
+            link::to_linked_line(3),
+            link::to_uploaded_line(204),
+            to_tagged_line("no sender certificate: the service answered 500"),
+        ];
+        for line in lines {
+            let record = alloc::format!("10:00:01.000 14,2,9,-; (1)[356:init]r1metal: {line}\n");
+            let (mut scrub, mut kept) = (Filter::default(), Vec::new());
+            scrub.add(record.as_bytes(), &[], &mut kept);
+            assert_eq!(
+                kept, b"10:00:01.000 14,2,9,-;\n",
+                "{line:?}, logged by a thread that is none of Signal's, goes by its tag alone"
+            );
+        }
     }
 }

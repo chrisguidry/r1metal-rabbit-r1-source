@@ -17,10 +17,15 @@ pub(super) fn wrap(original: &[u8], ssrc: u32, payload_type: u8, sequence: u16, 
     true
 }
 
-// Turns a received RTX packet in place into its original, of the stream's SSRC and payload type: the packet less its first two bytes; none where it carries no original sequence number, as padding alone does.
+// The original sequence number an RTX packet carries ahead of its payload; none where it carries none, as padding alone does.
+pub(super) fn original_sequence(rtx: &[u8]) -> Option<u16> {
+    Packet::read(rtx).and_then(|read| be16(read.payload, 0))
+}
+
+// Turns a received RTX packet in place into its original, of the stream's SSRC and payload type: the packet less its first two bytes; none where it carries no original sequence number.
 pub(super) fn unwrap(rtx: &mut [u8], ssrc: u32, payload_type: u8) -> Option<&mut [u8]> {
-    let (head, payload) = Packet::read(rtx).map(|read| (read.head().len(), read.payload.len()))?;
-    let original = be16(rtx, head).filter(|_| payload >= SEQUENCE_BYTES)?;
+    let original = original_sequence(rtx)?;
+    let head = Packet::read(rtx)?.head().len();
     packet::rewrite(&mut rtx[..head], payload_type, original, ssrc);
     rtx.copy_within(..head, SEQUENCE_BYTES);
     Some(&mut rtx[SEQUENCE_BYTES..])

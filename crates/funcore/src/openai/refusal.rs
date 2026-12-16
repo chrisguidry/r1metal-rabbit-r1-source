@@ -6,6 +6,7 @@ use crate::base::json::value_at;
 use crate::codec::http::{SERVER_ERROR, TOO_MANY_REQUESTS, UNAUTHORIZED};
 use alloc::format;
 use alloc::string::String;
+use core::fmt;
 
 const UNKNOWN_KEY: &str = "the service does not know the key";
 const UNKNOWN_KEY_CODE: &str = "invalid_api_key";
@@ -21,10 +22,17 @@ const fn may_show_key(status: u16) -> bool {
 }
 
 /// A service's refusal: its code, where it gives one, and its words.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Refusal {
     pub code: String,
     pub message: String,
+}
+
+// The words may show part of the key: formatted, a refusal tells their size alone.
+impl fmt::Debug for Refusal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("Refusal").field("code", &self.code).field("message_bytes", &self.message.len()).finish()
+    }
 }
 
 impl Refusal {
@@ -166,6 +174,22 @@ mod tests {
             "invalid_value: No.",
             "within a session that stands there is no status, and the key is known"
         );
+        assert!(may_show_key(401) && !may_show_key(403), "the words of a 401 may show part of the key");
+    }
+
+    #[test]
+    fn told_without_words() {
+        let key = Refusal { code: "invalid_api_key".into(), message: "Incorrect API key provided: sk-...abcd".into() };
+        assert_eq!(
+            format!("{key:?}"),
+            "Refusal { code: \"invalid_api_key\", message_bytes: 38 }",
+            "formatted, a refusal tells the size of its words alone"
+        );
+    }
+
+    #[test]
+    fn unknown_key_refusals() {
+        let refusal = |code: &str, message: &str| Refusal { code: code.into(), message: message.into() };
         let unknown = refusal("invalid_api_key", "x");
         assert!(
             unknown.is_of_unknown_key(Some(401))
@@ -174,6 +198,5 @@ mod tests {
                 && !unknown.is_of_unknown_key(None),
             "a refusal without a status says nothing of the key"
         );
-        assert!(may_show_key(401) && !may_show_key(403), "the words of a 401 may show part of the key");
     }
 }

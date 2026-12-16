@@ -6,6 +6,7 @@ use crate::base::time::Moment;
 use crate::base::time::stamp::is_compact_day;
 use crate::domain::paper::names::TEXT_EXTENSION;
 use crate::domain::paper::sheet::HEAD_END;
+use crate::storage::CHAT_TALK;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -16,6 +17,15 @@ const MARK_CLOSE: &str = " -->";
 const COMMENT_OPEN: &str = "<!--";
 const COMMENT_ESCAPE: &str = "<! --";
 
+/// Where a picture the robot showed came from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Origin {
+    // The image model drew it.
+    Drawn,
+    // The device fetched it from the web.
+    Web,
+}
+
 /// The source of an entry.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EntryKind {
@@ -25,6 +35,8 @@ pub enum EntryKind {
     Robot,
     Searches,
     Sources,
+    // A picture the robot showed; its text is a `Pictured`'s.
+    Picture(Origin),
 }
 
 impl EntryKind {
@@ -36,6 +48,8 @@ impl EntryKind {
             EntryKind::Robot => "robot",
             EntryKind::Searches => "searched",
             EntryKind::Sources => "sources",
+            EntryKind::Picture(Origin::Drawn) => "picture drawn",
+            EntryKind::Picture(Origin::Web) => "picture found",
         }
     }
 
@@ -47,6 +61,8 @@ impl EntryKind {
             "robot" => Some(EntryKind::Robot),
             "searched" => Some(EntryKind::Searches),
             "sources" => Some(EntryKind::Sources),
+            "picture drawn" => Some(EntryKind::Picture(Origin::Drawn)),
+            "picture found" => Some(EntryKind::Picture(Origin::Web)),
             _ => None,
         }
     }
@@ -72,10 +88,48 @@ impl Entry {
     }
 }
 
+// Words as a Markdown link's text holds them: on one line, without brackets.
+fn to_link_text(words: &str) -> String {
+    to_one_line(words).replace(['[', ']'], "")
+}
+
 pub(super) fn to_source_line(title: &str, url: &str) -> String {
-    let title = to_one_line(title).replace(['[', ']'], "");
+    let title = to_link_text(title);
     let url = url.trim();
     if title.is_empty() { url.into() } else { format!("[{title}]({url})") }
+}
+
+// A picture the robot showed, as its entry's text tells it: what it is of, the words it was drawn from or the address it came from, its file beside the day's, and its size in pixels.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct Pictured {
+    pub(crate) caption: String,
+    pub(super) file: String,
+    pub(crate) size: (usize, usize),
+}
+
+impl Pictured {
+    // The entry's text: a Markdown picture, its title the size, so that the day's file shows it where it is read.
+    pub(super) fn to_text(&self) -> String {
+        format!("![{}]({} \"{}x{}\")", to_link_text(&self.caption), self.file, self.size.0, self.size.1)
+    }
+
+    // The picture's file from the data partition's root: beside the words of its day.
+    pub(crate) fn to_path(&self) -> String {
+        format!("{CHAT_TALK}/{}", self.file)
+    }
+
+    // The picture an entry's text tells; none where it tells none.
+    pub(crate) fn parse(text: &str) -> Option<Pictured> {
+        let (caption, rest) = text.trim().strip_prefix("![")?.split_once("](")?;
+        let (file, size) = rest.strip_suffix("\")")?.split_once(" \"")?;
+        let (width, height) = size.split_once('x')?;
+        Some(Pictured { caption: caption.into(), file: file.into(), size: (width.parse().ok()?, height.parse().ok()?) })
+    }
+}
+
+/// True for the name of the file of a picture shown that day, which begins with the day and a stroke, as `to_stamp` names it.
+pub fn is_picture_of(name: &str, day: &str) -> bool {
+    name.strip_prefix(day).is_some_and(|rest| rest.starts_with('_'))
 }
 
 pub fn file_name(day: &str) -> String {
@@ -100,6 +154,8 @@ fn to_labelled(entry: &Entry, robot: &str) -> String {
         EntryKind::User(InputKind::Voice) => format!("**You**, {time}, spoken"),
         EntryKind::User(InputKind::Text) => format!("**You**, {time}, typed"),
         EntryKind::Robot => format!("**{}**, {time}", robot.trim()),
+        EntryKind::Picture(Origin::Drawn) => format!("**{}**, {time}, a picture drawn", robot.trim()),
+        EntryKind::Picture(Origin::Web) => format!("**{}**, {time}, a picture from the web", robot.trim()),
         EntryKind::Shown => String::from("*Photo shown*"),
         EntryKind::Searches => String::from("*Searched the web:*"),
         EntryKind::Sources => String::from("*Sources:*"),
@@ -195,6 +251,40 @@ mod tests {
         assert_eq!(
             to_reading(&entries[2..4], None),
             "*Searched the web:*\n\n- wetter wien\n\n**Robot**, 14:02\n\nRegen ab Mittag.\n"
+        );
+    }
+
+    #[test]
+    fn picture_entries() {
+        let now = Moment::from_seconds(NOW);
+        let drawn =
+            Pictured { caption: "A [bowline]\nknot".into(), file: "20261016_140200.jpg".into(), size: (1024, 768) };
+        assert_eq!(drawn.to_text(), "![A bowline knot](20261016_140200.jpg \"1024x768\")");
+        assert_eq!(
+            Pictured::parse(&drawn.to_text()),
+            Some(Pictured { caption: "A bowline knot".into(), ..drawn.clone() }),
+            "what it is of on one line and without brackets, its file and its size"
+        );
+        for none in ["", "Regen.", "![x](a.jpg)", "![x](a.jpg \"wide\")", "[x](a.jpg \"1x1\")"] {
+            assert_eq!(Pictured::parse(none), None, "{none:?}");
+        }
+        let entries = [
+            Entry::new(EntryKind::Picture(Origin::Drawn), &now, &drawn.to_text()),
+            Entry::new(EntryKind::Picture(Origin::Web), &now, "![https://a.at/x](20261016_140201.png \"10x4\")"),
+        ];
+        let file: String = entries.iter().map(|entry| to_file_text(&now, entry, Some("Pixel"), true)).collect();
+        assert_eq!(
+            file,
+            "\n<!-- picture drawn 14:02 -->\n**Pixel**, 14:02, a picture drawn\n\n![A bowline knot](20261016_140200.jpg \"1024x768\")\n\n<!-- picture found 14:02 -->\n**Pixel**, 14:02, a picture from the web\n\n![https://a.at/x](20261016_140201.png \"10x4\")\n",
+            "a Markdown picture under the robot's label, its file beside the day's"
+        );
+        assert_eq!(parse(&file), entries);
+        assert!(
+            is_picture_of("20261016_140200.jpg", "20261016")
+                && is_picture_of("20261016_140200_1.png", "20261016")
+                && !is_picture_of("20261016.md", "20261016")
+                && !is_picture_of("20261017_090000.jpg", "20261016"),
+            "a day's pictures by their names, the day's words none of them"
         );
     }
 

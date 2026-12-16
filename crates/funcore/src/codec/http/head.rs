@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 const HEAD_END: &[u8] = b"\r\n\r\n";
-const HEAD_BYTES: usize = 65536;
+pub(super) const HEAD_BYTES: usize = 65536;
 const STATUS_LINE_START: &str = "HTTP/1.";
 const HTTP_1_0_START: &str = "HTTP/1.0 ";
 const CONNECTION: &str = "connection";
@@ -55,13 +55,6 @@ impl HeadError {
             HeadError::TooLong => "the head of the answer has no end",
         }
     }
-}
-
-/// Why an answer is not the document asked for.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum AnswerFault {
-    Status(u16),
-    Encoding(String),
 }
 
 impl Head {
@@ -121,15 +114,9 @@ impl Head {
         self.header_values(name).next()
     }
 
-    fn content_encoding(&self) -> Option<&str> {
+    // The encoding its body is packed in; none for a body as it is.
+    pub(crate) fn content_encoding(&self) -> Option<&str> {
         self.header(CONTENT_ENCODING).filter(|encoding| !encoding.eq_ignore_ascii_case(IDENTITY))
-    }
-
-    pub(crate) fn check_document(&self) -> Result<(), AnswerFault> {
-        if self.status != OK {
-            return Err(AnswerFault::Status(self.status));
-        }
-        self.content_encoding().map_or(Ok(()), |encoding| Err(AnswerFault::Encoding(encoding.into())))
     }
 
     pub(super) fn tokens<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {

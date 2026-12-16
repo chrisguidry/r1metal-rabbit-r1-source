@@ -19,19 +19,34 @@ impl Model {
         match self {
             Model::Luna => "gpt-6-luna",
             Model::Terra => "gpt-6.1-terra",
-            Model::Sol => "gpt-6.1-sol",
-            Model::Astra => "gpt-6-astra",
+            Model::Sol => "gpt-6.2-sol",
+            Model::Astra => "gpt-6.2-astra",
         }
     }
 
-    pub(crate) fn parse(word: &str) -> Option<Model> {
-        Model::ALL.into_iter().find(|model| model.to_word() == word)
+    // The word of the model it took the place of, which a setting an earlier firmware kept and an answer asked for before may name.
+    const fn former_word(self) -> Option<&'static str> {
+        match self {
+            Model::Luna | Model::Terra => None,
+            Model::Sol => Some("gpt-6.1-sol"),
+            Model::Astra => Some("gpt-6-astra"),
+        }
     }
 
-    // The model an answer names, a snapshot's date behind the name included; Luna for any other name.
+    fn words(self) -> impl Iterator<Item = &'static str> {
+        [Some(self.to_word()), self.former_word()].into_iter().flatten()
+    }
+
+    pub(crate) fn parse(word: &str) -> Option<Model> {
+        Model::ALL.into_iter().find(|model| model.words().any(|known| known == word))
+    }
+
+    // The model an answer names, by its word or its former one, a snapshot's date behind the name included; Luna for any other name.
     pub(super) fn named(name: &str) -> Model {
         let is_named = |model: &Model| {
-            name.strip_prefix(model.to_word()).is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+            model
+                .words()
+                .any(|word| name.strip_prefix(word).is_some_and(|rest| rest.is_empty() || rest.starts_with('-')))
         };
         Model::ALL.into_iter().find(is_named).unwrap_or_default()
     }
@@ -156,10 +171,12 @@ pub mod check {
     pub const ADDRESS: &str = "https://api.openai.com/v1/models";
 }
 
-/// The image model that redraws a photo as pixel art.
+/// The image model that redraws a photo as pixel art, and draws the pictures the robot shows.
 pub mod image {
-    pub const ADDRESS: &str = "https://api.openai.com/v1/images/edits";
-    pub(crate) const MODEL: &str = "gpt-image-2.5-flare";
+    pub(crate) const ADDRESS: &str = "https://api.openai.com/v1/images/edits";
+    // Where a picture is drawn of words alone.
+    pub(crate) const DRAWING_ADDRESS: &str = "https://api.openai.com/v1/images/generations";
+    pub(crate) const MODEL: &str = "gpt-image-2.6-flare";
     pub(crate) const QUALITY: &str = "medium";
     /// The pixels along a side of the picture both ways: both are paid for by their size.
     pub const SIDE: usize = 1024;
@@ -198,7 +215,7 @@ pub mod chat {
 /// The translator's live model.
 pub mod interpreter {
     pub const ADDRESS: &str = "wss://api.openai.com/v1/live/sessions";
-    pub(crate) const MODEL: &str = "gpt-live-1";
+    pub(crate) const MODEL: &str = "gpt-live-1.1";
     /// The limit on the service's word that a session stands.
     pub const TIMEOUT: super::Duration = super::Duration::from_secs(15);
     /// The sample rate both ways, one channel of 16 bits: the rate the model takes that the microphone records at.
@@ -226,15 +243,25 @@ mod tests {
         assert!(Effort::ALL.into_iter().all(|effort| Effort::parse(effort.to_word()) == Some(effort)));
         assert!(Task::ALL.into_iter().all(|task| Task::parse(task.to_word()) == Some(task)));
         assert_eq!((Model::parse("gpt-6"), Effort::parse("minimal"), Task::parse("chat")), (None, None, None));
+        assert_eq!(
+            (Model::parse("gpt-6.1-sol"), Model::parse("gpt-6-astra")),
+            (Some(Model::Sol), Some(Model::Astra)),
+            "a former model's word reads as the model that took its place"
+        );
     }
 
     #[test]
     fn model_named_by_answer() {
         assert_eq!(
-            ["gpt-6.1-sol-2026-09-30", "gpt-6-astra", "gpt-6.1-terra", "gpt-6-luna-x", "gpt-6.1-solar", "", "o9"]
+            ["gpt-6.2-sol-2026-11-17", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna-x", "gpt-6.2-solar", "", "o9"]
                 .map(Model::named),
             [Model::Sol, Model::Astra, Model::Terra, Model::Luna, Model::Luna, Model::Luna, Model::Luna],
             "a snapshot by its model, and any other name as the cheapest"
+        );
+        assert_eq!(
+            ["gpt-6.1-sol-2026-09-30", "gpt-6-astra"].map(Model::named),
+            [Model::Sol, Model::Astra],
+            "an answer asked for before the change, by the model that took its place"
         );
     }
 

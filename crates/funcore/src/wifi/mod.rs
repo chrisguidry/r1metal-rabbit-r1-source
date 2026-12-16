@@ -33,7 +33,7 @@ pub const DIRECTORY: &str = ".r1metal/wifi";
 const VENDOR: u8 = 221;
 
 /// A core line with the link's log tag.
-pub fn to_wifi_line(line: &str) -> String {
+pub fn to_tagged_line(line: &str) -> String {
     format!("wifi: {line}")
 }
 
@@ -68,6 +68,6 @@ mod tests {
 
     #[test]
     fn tagged_line() {
-        assert_eq!(to_wifi_line("not joined: Late"), "wifi: not joined: Late");
+        assert_eq!(to_tagged_line("not joined: Late"), "wifi: not joined: Late");
     }
 }

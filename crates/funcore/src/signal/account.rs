@@ -43,8 +43,16 @@ pub struct Account {
     pub(crate) listing: Listing,
 }
 
-// Whether a muted conversation tells mentions, replies and calls where neither it nor the account's record says (Signal-Desktop's `DEFAULT_NOTIFY_IF_MUTED`).
-pub(super) const NOTIFY_IF_MUTED: (bool, bool, bool) = (true, true, false);
+// What a muted conversation tells: the owner's mentions, the replies to the owner's messages, and calls.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) struct Notify<T> {
+    pub(super) mentions: T,
+    pub(super) replies: T,
+    pub(super) calls: T,
+}
+
+// What a muted conversation tells where neither it nor the account's record says (Signal-Desktop's `DEFAULT_NOTIFY_IF_MUTED`).
+pub(super) const NOTIFY_IF_MUTED: Notify<bool> = Notify { mentions: true, replies: true, calls: false };
 const MASTER_FROM_POOL: &[u8] = b"20240801_SIGNAL_SVR_MASTER_KEY";
 
 pub(super) fn derive_master_key(crypto: &impl Crypto, pool: &str) -> Option<[u8; 32]> {
@@ -56,7 +64,7 @@ pub(crate) struct Listing {
     pub(crate) pinned: Vec<Peer>,
     pub(super) keep_muted_archived: bool,
     pub(crate) count_muted: bool,
-    pub(super) notify: (bool, bool, bool),
+    pub(super) notify: Notify<bool>,
 }
 
 impl Default for Listing {
@@ -124,10 +132,10 @@ impl Account {
             .bool(14, self.is_number_shared)
             .bool(16, listing.keep_muted_archived)
             .bool(17, listing.count_muted)
-            .bool(18, listing.notify.0)
-            .bool(19, listing.notify.1)
+            .bool(18, listing.notify.mentions)
+            .bool(19, listing.notify.replies)
             // Written only where calls are told, so that an account kept before reads and is written back alike.
-            .maybe(listing.notify.2.then_some(|w: Writer| w.bool(20, true)))
+            .maybe(listing.notify.calls.then_some(|w: Writer| w.bool(20, true)))
             .finish()
     }
 
@@ -156,11 +164,11 @@ impl Account {
                 pinned: message.repeated(15).filter_map(Peer::from_bytes).collect(),
                 keep_muted_archived: message.bool(16).unwrap_or(false),
                 count_muted: message.bool(17).unwrap_or(false),
-                notify: (
-                    message.bool(18).unwrap_or(NOTIFY_IF_MUTED.0),
-                    message.bool(19).unwrap_or(NOTIFY_IF_MUTED.1),
-                    message.bool(20).unwrap_or(NOTIFY_IF_MUTED.2),
-                ),
+                notify: Notify {
+                    mentions: message.bool(18).unwrap_or(NOTIFY_IF_MUTED.mentions),
+                    replies: message.bool(19).unwrap_or(NOTIFY_IF_MUTED.replies),
+                    calls: message.bool(20).unwrap_or(NOTIFY_IF_MUTED.calls),
+                },
             },
         })
     }

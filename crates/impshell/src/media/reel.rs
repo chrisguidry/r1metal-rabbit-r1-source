@@ -174,11 +174,11 @@ impl PendingFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync::tests::wait_until;
     use r1_funcore::codec::mp4::{Sound, VideoTrack};
     use std::fs::{self, OpenOptions};
     use std::io::Cursor;
     use std::path::PathBuf;
-    use std::thread;
 
     const FRAME: u64 = 7999;
     const HEAD: usize = 48;
@@ -257,11 +257,11 @@ mod tests {
         for (index, length) in [1000usize, 200, 300, 900].into_iter().enumerate() {
             reel.send_frame(vec![index as u8 + 1; length], index % 3 == 0, index as u64 * FRAME).unwrap();
         }
-        let mut buffer = reel.empty_buffer();
-        while buffer.capacity() < 200 {
-            thread::yield_now();
+        let mut buffer = Vec::new();
+        wait_until(|| {
             buffer = reel.empty_buffer();
-        }
+            buffer.capacity() >= 200
+        });
         assert!(buffer.is_empty(), "what held a written sample comes back empty, to hold another");
         let summary = reel.close().finish().unwrap();
         let file = fs::read(&path).unwrap();
@@ -309,11 +309,11 @@ mod tests {
         reel.send_frame(vec![1; 1000], true, 0).unwrap();
         sender.send_packet(vec![0xA2; 60]).unwrap();
         reel.send_frame(vec![2; 200], false, FRAME).unwrap();
-        let mut buffer = sender.empty_buffer();
-        while buffer.capacity() < 50 {
-            thread::yield_now();
+        let mut buffer = Vec::new();
+        wait_until(|| {
             buffer = sender.empty_buffer();
-        }
+            buffer.capacity() >= 50
+        });
         assert!(buffer.is_empty() && buffer.capacity() < 1000, "what held a packet comes back to hold a packet");
         let pending = reel.close();
         sender.send_packet(vec![0xA3; 70]).unwrap();
@@ -333,7 +333,8 @@ mod tests {
     #[test]
     fn sound_starts_at_first_packet() {
         let (path, open) = scratch("note", "note.m4a");
-        let (reel, sender) = Reel::start(open, Content::Sound(sound(), 1_791_500_000)).unwrap();
+        let content = Content::Sound { sound: sound(), creation_time: 1_791_500_000 };
+        let (reel, sender) = Reel::start(open, content).unwrap();
         for index in 0..5u8 {
             sender.send_packet(vec![index; 40]).unwrap();
         }
@@ -344,7 +345,7 @@ mod tests {
         assert_eq!((&file[8..12], file[44], file[44 + 199]), (&b"M4A "[..], 0, 4));
         fs::remove_file(path).unwrap();
         let (path, open) = scratch("unused", "note.m4a");
-        let (reel, sender) = Reel::start(open, Content::Sound(sound(), 0)).unwrap();
+        let (reel, sender) = Reel::start(open, Content::Sound { sound: sound(), creation_time: 0 }).unwrap();
         drop(sender);
         assert_eq!(reel.close().finish().unwrap(), None);
         assert!(!path.exists(), "no packet, no file");

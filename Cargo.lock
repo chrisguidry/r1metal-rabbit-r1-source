@@ -545,7 +545,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "r1-flasher"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "aws-lc-rs",
  "aws-lc-sys",
@@ -563,14 +563,14 @@ dependencies = [
 
 [[package]]
 name = "r1-funcore"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "png",
 ]
 
 [[package]]
 name = "r1-image"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "lz4_flex",
  "sha1",
@@ -578,7 +578,7 @@ dependencies = [
 
 [[package]]
 name = "r1-impshell"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "aws-lc-rs",
  "aws-lc-sys",

@@ -1,6 +1,7 @@
 use super::{Device, File, Peer, Ring, ServiceId};
 use crate::base::proto::Message;
 use crate::base::proto::Writer;
+use crate::base::time::MILLIS_PER_SECOND;
 use crate::signal::account::Identity;
 use crate::signal::address::Address;
 use crate::signal::content::PniChange;
@@ -8,12 +9,11 @@ use crate::signal::keys::{KyberKey, SignedKey};
 use crate::signal::message::encode_key;
 use crate::signal::{Crypto, curve};
 use alloc::collections::btree_map;
-use alloc::vec::Vec;
 
 pub(super) const DEFAULT: u32 = 0;
 pub(super) const VERIFIED: u32 = 1;
 pub(super) const UNVERIFIED: u32 = 2;
-pub(super) const TRUST_DELAY: u64 = 5 * 1000;
+pub(super) const TRUST_DELAY: u64 = 5 * MILLIS_PER_SECOND;
 pub(super) const ALTERNATE_FIRST: [u8; 32] = [0xFF; 32];
 pub(super) const ALTERNATE_SECOND: &[u8] = b"Signal_PNI_Signature";
 
@@ -139,13 +139,7 @@ impl Device {
         let verified = if known.verified == DEFAULT { DEFAULT } else { UNVERIFIED };
         *known = KnownIdentity { key, verified, first_use: false, timestamp: now, is_approved: false };
         self.dirty.insert(File::Identities);
-        let siblings: Vec<Address> = self
-            .sessions
-            .keys()
-            .filter(|address| address.service == service && Some(address.device) != device)
-            .copied()
-            .collect();
-        siblings.into_iter().for_each(|address| self.archive_session(address));
+        self.archive_sessions(service, device);
         self.note_key_changed(service);
         true
     }

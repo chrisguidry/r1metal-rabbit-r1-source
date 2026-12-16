@@ -1,12 +1,16 @@
 mod files;
+mod hue;
+mod picture;
 mod read;
 mod recollect;
 mod turn;
 
+use crate::media::still;
 use crate::openai::Account;
 use crate::storage::Data;
-use crate::voiced::{Part, Shared};
+use crate::voiced::{Part, Shared, Worker};
 use crate::{clock, crypto, log, sys};
+use r1_funcore::base::pixel::PixelFormat;
 use r1_funcore::base::time::Moment;
 use r1_funcore::domain::camera::Shot;
 use r1_funcore::domain::chat::onboarding::SEED_BYTES;
@@ -22,6 +26,7 @@ use r1_funcore::domain::settings::Settings;
 use r1_funcore::domain::shelf::Shelf;
 use r1_funcore::domain::signal::robot::Reply;
 use r1_funcore::domain::voice::{Phase, Voice};
+use r1_funcore::gfx::palette::Roles;
 use r1_funcore::storage::{SaveFault, has_room};
 use std::io;
 use std::sync::Arc;
@@ -80,6 +85,9 @@ impl Robot {
 
     fn run_chore(shared: &Shared<Robot>, chore: Chore) {
         match chore {
+            Chore::Home => {
+                shared.show_kept();
+            }
             Chore::Open => shared.open(),
             Chore::Hush => {
                 shared.drop_photo();
@@ -125,15 +133,15 @@ impl Shared<Robot> {
     }
 
     fn set_idle(&self) {
-        self.tell(|state| state.set_idle());
+        self.board.tell(|state| state.set_idle());
     }
 
     fn set_thinking(&self) {
-        self.tell(|state| state.set_thinking());
+        self.board.tell(|state| state.set_thinking());
     }
 
     fn set_current(&self, entry: Option<Entry>) {
-        self.board.lock().job.report.current = Some(entry);
+        self.board.lock().job.show_current(entry);
         self.board.raise();
     }
 
@@ -144,17 +152,17 @@ impl Shared<Robot> {
     }
 
     fn add_milestone(&self, milestone: Milestone) {
-        self.board.lock().job.report.milestones.push(milestone);
+        self.board.lock().job.add_milestone(milestone);
         self.board.raise();
     }
 
     fn add_acts(&self, acts: Vec<Act>) {
-        self.tell(|state| state.job.add_acts(acts));
+        self.board.tell(|state| state.job.add_acts(acts));
     }
 
     fn post_identity(&self) {
         let identity = self.read_store(Store::identity);
-        self.board.lock().job.report.identity = Some(identity);
+        self.board.lock().job.show_identity(identity);
         self.board.raise();
     }
 
@@ -167,7 +175,7 @@ impl Shared<Robot> {
     }
 
     fn hush(&self) {
-        self.tell(Voice::hush);
+        self.board.tell(Voice::hush);
     }
 
     fn show_photo(&self, shot: Shot) {
@@ -183,9 +191,10 @@ impl Shared<Robot> {
         }
     }
 
-    fn open(&self) {
+    // Tells the screen what the files keep of the conversation: the day it opens on, the robot's name and its mute; false where they cannot be read.
+    fn show_kept(&self) -> bool {
         if !self.is_ready() {
-            return self.fail_saving(SaveFault::NoStorage);
+            return false;
         }
         let today = Moment::from_seconds(clock::local()).to_compact_date();
         let days = files::talk_days(&self.job.data);
@@ -193,8 +202,15 @@ impl Shared<Robot> {
             let entries = files::entries(&self.job.data, day);
             self.show_day(day.clone(), entries);
         }
-        let is_never_held = self.read_store(|store| thread::is_never_held(store.robot.as_ref(), &store.thread));
         self.post_identity();
+        true
+    }
+
+    fn open(&self) {
+        if !self.show_kept() {
+            return self.fail_saving(SaveFault::NoStorage);
+        }
+        let is_never_held = self.read_store(|store| thread::is_never_held(store.robot.as_ref(), &store.thread));
         let is_waking = self.board.lock().open(is_never_held);
         if is_waking {
             log!("{WAKE_LINE}");
@@ -206,7 +222,7 @@ impl Shared<Robot> {
         if !self.is_ready() {
             return;
         }
-        self.tell(|state| state.job.mute(is_muted));
+        self.board.tell(|state| state.job.mute(is_muted));
         self.change_store(|store| {
             if let Some(state) = store.robot.as_mut() {
                 state.is_muted = is_muted;
@@ -223,7 +239,7 @@ impl Shared<Robot> {
                 self.show_day(previous, entries);
             }
             None => {
-                self.board.lock().job.report.has_reached_oldest = true;
+                self.board.lock().job.note_oldest();
                 self.board.raise();
             }
         }
@@ -247,7 +263,7 @@ impl Shared<Robot> {
             }
             Shelf::Notes | Shelf::Talks | Shelf::News => return,
         };
-        let previous = self.board.lock().job.report.listing.replace((shelf, memos));
+        let previous = self.board.lock().job.show_listing(shelf, memos);
         drop(previous);
         self.board.raise();
     }
@@ -267,14 +283,11 @@ impl Shared<Robot> {
                 let removed = self.change_store(|_| files::forget_day(data, day));
                 let removed = removed.inspect_err(|e| log!("chat: what was to be forgotten is not: {e}"));
                 if removed.is_ok() {
-                    self.board.lock().job.report.forgotten.push(day.clone());
+                    self.board.lock().job.note_forgotten(day.clone());
                 }
                 removed.is_ok()
             }
-            Lapse::Thread => {
-                let change = self.change_store(|store| store.thread.clear());
-                files::write_item(data, &change)
-            }
+            Lapse::Thread => self.change_store(|store| files::write_item(data, &store.thread.clear())),
         };
         if is_forgotten {
             log!("{}", to_forgotten_line(lapse));
@@ -288,12 +301,28 @@ impl Shared<Robot> {
 }
 
 impl Part<Robot> {
-    /// Starts the threads, idle until the screen opens, with files on `data` and the model services through `account`.
-    pub fn start(data: Data, account: Account) -> io::Result<Chat> {
+    /// Starts the threads, idle until the screen opens, with files on `data` and the model services through `account`; the pictures the robot showed are decoded in `format`.
+    pub fn start(data: Data, account: Account, format: PixelFormat) -> io::Result<Chat> {
         let chat = Part::spawn(Robot { data }, true, account)?;
-        let shared = Arc::clone(&chat.shared);
+        let (shared, decoder) = (Arc::clone(&chat.shared), Arc::clone(&chat.shared));
         sys::spawn_background("recall", move || recollect::work(&shared))?;
+        sys::spawn_background("chat pictures", move || {
+            still::decode_wanted(
+                &decoder.board,
+                &decoder.job.data,
+                (format, Robot::NAME),
+                |state| state.job.take_picture(),
+                |state, drawn, wide| state.job.give_pictures(drawn, wide),
+            )
+        })?;
         Ok(chat)
+    }
+
+    /// Sets the pictures the robot showed that the screen wants decoded, by their files, with the width they stand at and the colours they are drawn over.
+    pub fn want_pictures(&self, wanted: Option<(Vec<String>, usize)>, roles: Roles) {
+        if self.shared.board.lock().job.want_pictures(wanted, roles) {
+            self.shared.board.notify();
+        }
     }
 
     /// The number of the reply to read aloud.
@@ -308,7 +337,7 @@ impl Part<Robot> {
 
     /// Takes the phase of the reading of reply `round`.
     pub fn set_voice_phase(&self, round: u32, phase: Phase) {
-        self.shared.tell(|state| state.job.take_voice_phase(round, phase));
+        self.shared.board.tell(|state| state.job.take_voice_phase(round, phase));
     }
 
     /// Hands the answer to the readout the turn thread asked for to it.
@@ -331,17 +360,18 @@ impl Part<Robot> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync::tests::wait_until;
     use crate::sys::Epoll;
     use crate::wifi::radio::Radio;
     use crate::wifi::radio::tests::without_networks;
     use r1_funcore::domain::cause::Cause;
     use r1_funcore::domain::voice::Bid;
-    use std::thread;
     use std::time::Duration;
 
     fn chat() -> (Chat, Radio) {
         let radio = without_networks();
-        (Chat::start(Data::unusable(), Account::new(Data::unusable(), radio.online())).unwrap(), radio)
+        let account = Account::new(Data::unusable(), radio.online());
+        (Chat::start(Data::unusable(), account, PixelFormat::XRGB8888).unwrap(), radio)
     }
 
     #[test]
@@ -350,15 +380,13 @@ mod tests {
         let mut epoll = Epoll::with_fd(chat.fd());
         assert!(chat.is_off() && !chat.is_owing() && chat.voice().is_none());
         chat.ask(vec![Bid::Job(Chore::Open), Bid::Text("Hallo".into()), Bid::Listen, Bid::Send]);
-        let mut phase = Some(Phase::Idle);
-        while phase == Some(Phase::Idle) {
+        let mut phase = Phase::Idle;
+        while phase == Phase::Idle {
             assert_eq!(epoll.wait(Some(Duration::from_secs(10))).unwrap(), vec![7]);
             phase = chat.latest().phase;
         }
-        assert_eq!(phase, Some(Phase::Failed(Cause::NoStorage)));
-        while !chat.is_off() {
-            thread::yield_now();
-        }
+        assert_eq!(phase, Phase::Failed(Cause::NoStorage));
+        wait_until(|| chat.is_off());
         assert!(!chat.shared.board.lock().has_inputs(), "nothing waits for a turn that could not be kept");
     }
 }

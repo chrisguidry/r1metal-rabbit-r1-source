@@ -201,8 +201,9 @@ pub(super) static SCALEFACTORS: [u32; 121] = [
     0x0fffe73,
 ];
 
+// 4.5.4: the bands of a long window at 48 and 44.1 kHz.
 #[rustfmt::skip]
-pub(super) static BANDS: [u16; 50] = [
+pub(super) static LONG_48: [u16; 50] = [
     0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 72, 80,
     88, 96, 108, 120, 132, 144, 160, 176, 196, 216, 240, 264, 292, 320, 352, 384,
     416, 448, 480, 512, 544, 576, 608, 640, 672, 704, 736, 768, 800, 832, 864, 896,
@@ -253,8 +254,8 @@ static SHORT_16: [u16; 16] = [0, 4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 60, 72, 8
 static SHORT_8: [u16; 16] = [0, 4, 8, 12, 16, 20, 24, 28, 36, 44, 52, 60, 72, 88, 108, 128];
 
 pub(super) static LONG_BANDS: [&[u16]; 13] = [
-    &LONG_96, &LONG_96, &LONG_64, &BANDS, &BANDS, &LONG_32, &LONG_24, &LONG_24, &LONG_16, &LONG_16, &LONG_16, &LONG_8,
-    &LONG_8,
+    &LONG_96, &LONG_96, &LONG_64, &LONG_48, &LONG_48, &LONG_32, &LONG_24, &LONG_24, &LONG_16, &LONG_16, &LONG_16,
+    &LONG_8, &LONG_8,
 ];
 pub(super) static SHORT_BANDS: [&[u16]; 13] = [
     &SHORT_96, &SHORT_96, &SHORT_96, &SHORT_48, &SHORT_48, &SHORT_48, &SHORT_24, &SHORT_24, &SHORT_16, &SHORT_16,

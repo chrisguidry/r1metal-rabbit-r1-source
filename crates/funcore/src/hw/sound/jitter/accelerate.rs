@@ -1,5 +1,5 @@
-use super::RATE;
 use crate::base::math::{dot, sqrt, to_sample};
+use crate::codec::opus::RATE;
 use alloc::collections::VecDeque;
 
 // 15 ms: where a period is taken out of the 30 ms the search reads (accelerate.cc, `k15ms`; neteq_impl.cc, `DoAccelerate`).
@@ -24,7 +24,8 @@ const SPEECH_ENERGY: f32 = 8.0 * 75_000.0;
 // The lag of the strongest correlation of the window's sound with itself, at 48 kHz: found at 4 kHz and placed between its neighbours by a parabola (time_stretch.cc, `AutoCorrelation`; dsp_helper.cc, `PeakDetection`).
 fn pitch(window: &[i16]) -> usize {
     let low: [f32; DOWNSAMPLED] = core::array::from_fn(|at| {
-        TAPS.iter().enumerate().map(|(tap, weight)| weight * f32::from(window[FIRST_TAP + STEP * at - tap])).sum()
+        let run: [f32; TAPS.len()] = core::array::from_fn(|tap| f32::from(window[FIRST_TAP + STEP * at - tap]));
+        dot(&TAPS, &run)
     });
     let correlation: [f32; CORRELATION] = core::array::from_fn(|shift| {
         dot(&low[MAX_LAG..][..CORRELATION], &low[MAX_LAG - MIN_LAG - shift..][..CORRELATION])

@@ -1,7 +1,7 @@
 //! Our kernel: Rabbit's published tree at a pinned commit plus `kernel/patches`, Rabbit's WiFi drivers built in, compiled with LLVM's own release.
 
 use super::process::{fetch_archive, run};
-use crate::{Result, of, part};
+use crate::{Result, make_empty, of, part};
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
@@ -32,6 +32,8 @@ const TOOLCHAIN_ARCHIVE: (&str, &str) = if cfg!(target_arch = "aarch64") {
     (TOOLCHAIN_X64, TOOLCHAIN_X64_SHA256)
 };
 const TOOLCHAIN: &str = "kernel/toolchain/llvm-23.1.3";
+// Records in the unpacked release the SHA-256 of the archive it came from, so that another archive is unpacked anew.
+const UNPACKED: &str = "r1metal-unpacked";
 // The archive was packed with a 2 GiB window, which zstd opens only when told to.
 const UNPACK: &str = "zstd -d --long=31";
 pub(super) const SOURCE: &str = "kernel/src";
@@ -77,6 +79,8 @@ const LOCALVERSION: &str = "";
 // What /proc/version tells as the build's number and time, asked of the workspace's git: the commits of its history and the time of the last, in UTC, as `date` writes a time.
 const BUILD_NUMBER: [&str; 3] = ["rev-list", "--count", "HEAD"];
 const BUILD_TIME: [&str; 4] = ["log", "-1", "--format=%cd", "--date=format-local:%a %b %e %H:%M:%S UTC %Y"];
+// Asks git for the commit a repository stands at.
+const STANDS_AT: [&str; 2] = ["rev-parse", "HEAD"];
 // The scripts of the kernel's build sort and compare as in the C locale, whatever this computer's is.
 const LOCALE: &str = "C";
 
@@ -86,34 +90,52 @@ fn git(source: &Path) -> Command {
     command
 }
 
-// Fetches LLVM's release for this CPU into `workspace` and unpacks it into `dir` unless it is there: under a name of its own, put in place once it is whole.
-fn fetch_toolchain(dir: &Path, workspace: &Path) -> Result<()> {
-    if dir.join("bin/clang").exists() {
+// Fetches LLVM's release to `archive`, held to `sha256`, and unpacks it into `dir` unless it was unpacked there from that archive: under a name of its own, put in place once it is whole.
+fn fetch_toolchain(dir: &Path, archive: &Path, sha256: &str) -> Result<()> {
+    if fs::read_to_string(dir.join(UNPACKED)).is_ok_and(|have| have == sha256) {
         return Ok(());
     }
-    let (archive, sha256) = (workspace.join(TOOLCHAIN_ARCHIVE.0), TOOLCHAIN_ARCHIVE.1);
     let name = archive.file_name().and_then(|name| name.to_str()).ok_or("the toolchain's archive has no name")?;
-    fetch_archive(&format!("{TOOLCHAIN_RELEASE}/{name}"), sha256, &archive)?;
+    fetch_archive(&format!("{TOOLCHAIN_RELEASE}/{name}"), sha256, archive)?;
     eprintln!("unpacking {} into {}", archive.display(), dir.display());
     let partial = part(dir);
-    if partial.exists() {
-        fs::remove_dir_all(&partial).map_err(|e| of(&partial, e))?;
-    }
-    fs::create_dir_all(&partial).map_err(|e| of(&partial, e))?;
+    make_empty(&partial)?;
     let unpack = format!("--use-compress-program={UNPACK}");
     run(Command::new("tar").args([&unpack, "-xf"]).arg(archive).arg("-C").arg(&partial).arg("--strip-components=1"))?;
+    let record = partial.join(UNPACKED);
+    fs::write(&record, sha256).map_err(|e| of(&record, e))?;
     if dir.exists() {
         fs::remove_dir_all(dir).map_err(|e| of(dir, e))?;
     }
     fs::rename(&partial, dir).map_err(|e| of(dir, e))
 }
 
+// The `bin` of LLVM's release under `workspace`.
+fn bin(workspace: &Path) -> PathBuf {
+    workspace.join(TOOLCHAIN).join("bin")
+}
+
 // The search path with the `bin` of LLVM's release under `workspace` first, so that its clang and tools are the ones a build finds.
 pub(super) fn tools_first(workspace: &Path) -> Result<OsString> {
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let mut search = vec![workspace.join(TOOLCHAIN).join("bin")];
+    let mut search = vec![bin(workspace)];
     search.extend(std::env::split_paths(&path));
     Ok(std::env::join_paths(search)?)
+}
+
+// A program of LLVM's release under `workspace`, by its path, so that no other release on the search path stands in for it.
+pub(super) fn tool(workspace: &Path, name: &str) -> PathBuf {
+    bin(workspace).join(name)
+}
+
+// What git answers of the repository in `source`.
+fn told(source: &Path, asked: &[&str]) -> Result<String> {
+    let output = git(source).args(asked).env("TZ", "UTC").output().map_err(|e| format!("git: {e}"))?;
+    if !output.status.success() {
+        let said = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("git {}: {}", asked.join(" "), said.trim()).into());
+    }
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
 // Whether the repository in `source` holds a commit.
@@ -145,19 +167,17 @@ fn fetch_source(source: &Path, upstream: &str, pin: &str, applied: &Path) -> Res
     Ok(())
 }
 
-// The patches in a directory, in the order of their names; none where there is no such directory.
-fn patch_files(dir: &Path) -> Vec<PathBuf> {
-    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
-    let mut files: Vec<PathBuf> =
-        entries.map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "patch")).collect();
+// The patches in a directory, in the order of their names; a directory or an entry that cannot be read ends the build, which would else make a kernel without them.
+fn patch_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|e| of(dir, e))? {
+        let path = entry.map_err(|e| of(dir, e))?.path();
+        if path.extension().is_some_and(|extension| extension == "patch") {
+            files.push(path);
+        }
+    }
     files.sort();
-    files
-}
-
-// The commit the repository in `source` stands at; none where git names none.
-fn head(source: &Path) -> Option<String> {
-    let named = git(source).args(["rev-parse", "HEAD"]).stderr(Stdio::null()).output().ok()?;
-    named.status.success().then(|| String::from_utf8_lossy(&named.stdout).trim().to_string())
+    Ok(files)
 }
 
 // Puts the repository in `source` at its pinned commit with every patch applied, unless `applied` says it already is and the repository still stands at the commit that left it at.
@@ -168,8 +188,8 @@ fn apply_patches(source: &Path, pin: &str, patches: &[PathBuf], applied: &Path) 
         wanted.push_str(&fs::read_to_string(patch).map_err(|e| of(patch, e))?);
     }
     let marked = |head: &str| format!("{head}\n{wanted}");
-    let stands = head(source).is_some_and(|head| fs::read_to_string(applied).is_ok_and(|have| have == marked(&head)));
-    if stands {
+    let stands = |head: String| fs::read_to_string(applied).is_ok_and(|have| have == marked(&head));
+    if told(source, &STANDS_AT).is_ok_and(stands) {
         return Ok(());
     }
     eprintln!("putting {} patches on {pin} in {}", patches.len(), source.display());
@@ -184,8 +204,7 @@ fn apply_patches(source: &Path, pin: &str, patches: &[PathBuf], applied: &Path) 
     if let Some(parent) = applied.parent() {
         fs::create_dir_all(parent).map_err(|e| of(parent, e))?;
     }
-    let head = head(source).ok_or_else(|| of(source, "git names no commit it stands at"))?;
-    fs::write(applied, marked(&head)).map_err(|e| of(applied, e))
+    fs::write(applied, marked(&told(source, &STANDS_AT)?)).map_err(|e| of(applied, e))
 }
 
 // The symbol a .config line sets or switches off.
@@ -202,16 +221,6 @@ fn merged(base: &str, changes: &str) -> String {
     let kept = base.lines().filter(|line| symbol(line).is_none_or(|name| !named.contains(name)));
     let added = changes.lines().filter(|line| symbol(line).is_some());
     kept.chain(added).flat_map(|line| [line, "\n"]).collect()
-}
-
-// What git tells of the workspace's history.
-fn told(workspace: &Path, asked: &[&str]) -> Result<String> {
-    let output = git(workspace).args(asked).env("TZ", "UTC").output().map_err(|e| format!("git: {e}"))?;
-    if !output.status.success() {
-        let said = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("git {}: {}", asked.join(" "), said.trim()).into());
-    }
-    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
 // The build's number and time as /proc/version tells them: the same on every computer that builds the same commit, where the kernel's own are a count of this computer's builds and the time of this one.
@@ -247,11 +256,11 @@ pub(super) fn build(workspace: &Path) -> Result<Vec<u8>> {
     let modules = workspace.join(MODULES);
     let (applied, modules_applied) = (workspace.join(APPLIED), workspace.join(MODULES_APPLIED));
     let stamp = stamp(workspace)?;
-    fetch_toolchain(&toolchain, workspace)?;
+    fetch_toolchain(&toolchain, &workspace.join(TOOLCHAIN_ARCHIVE.0), TOOLCHAIN_ARCHIVE.1)?;
     fetch_source(&source, UPSTREAM, PIN, &applied)?;
     fetch_source(&modules, MODULES_UPSTREAM, MODULES_PIN, &modules_applied)?;
-    apply_patches(&source, PIN, &patch_files(&workspace.join(PATCHES)), &applied)?;
-    apply_patches(&modules, MODULES_PIN, &patch_files(&workspace.join(MODULE_PATCHES)), &modules_applied)?;
+    apply_patches(&source, PIN, &patch_files(&workspace.join(PATCHES))?, &applied)?;
+    apply_patches(&modules, MODULES_PIN, &patch_files(&workspace.join(MODULE_PATCHES))?, &modules_applied)?;
     fs::create_dir_all(&out).map_err(|e| of(&out, e))?;
     let text = |name: &str| fs::read_to_string(workspace.join(name)).map_err(|e| of(&workspace.join(name), e));
     let config = merged(&text(CONFIG)?, &text(CHANGES)?);
@@ -274,8 +283,7 @@ mod tests {
         fs::write(repository.join("file"), text).unwrap();
         run(git(repository).args(["add", "file"])).unwrap();
         run(git(repository).args(["commit", "-q", "-m", text.trim()])).unwrap();
-        let named = git(repository).args(["rev-parse", "HEAD"]).output().unwrap();
-        String::from_utf8(named.stdout).unwrap().trim().to_string()
+        told(repository, &STANDS_AT).unwrap()
     }
 
     #[test]
@@ -332,8 +340,44 @@ mod tests {
         signing(&source);
         apply_patches(&source, &second, &patches, &applied).unwrap();
         assert_eq!(fs::read_to_string(source.join("file")).unwrap(), "three\n", "and gets them");
-        assert_eq!(patch_files(&root).len(), 1);
-        assert!(patch_files(&root.join("nowhere")).is_empty());
+        assert_eq!(patch_files(&root).unwrap().len(), 1);
+        assert!(
+            patch_files(&root.join("nowhere")).is_err(),
+            "a directory that is not there holds no set to build with"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn toolchain_unpacked_by_archive() {
+        let root = std::env::temp_dir().join(format!("r1-toolchain-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (release, dir) = (root.join("release"), root.join("toolchain"));
+        // An archive of a release whose clang holds `text`, its files under one directory as LLVM packs them, and its checksum.
+        let pack = |text: &str| {
+            let clang = release.join("llvm/bin/clang");
+            fs::create_dir_all(clang.parent().unwrap()).unwrap();
+            fs::write(&clang, text).unwrap();
+            let archive = root.join(format!("{}.tar.zst", text.trim()));
+            let compress = ["--use-compress-program=zstd", "-cf"];
+            run(Command::new("tar").args(compress).arg(&archive).arg("-C").arg(&release).arg("llvm")).unwrap();
+            let sum = super::super::process::checksum(&archive).unwrap();
+            (archive, sum)
+        };
+        let clang = || fs::read_to_string(dir.join("bin/clang")).unwrap();
+        let (first, first_sum) = pack("one\n");
+        fetch_toolchain(&dir, &first, &first_sum).unwrap();
+        assert_eq!(clang(), "one\n", "unpacked from its archive");
+        fs::write(dir.join("bin/clang"), "left alone\n").unwrap();
+        fetch_toolchain(&dir, &first, &first_sum).unwrap();
+        assert_eq!(clang(), "left alone\n", "a release unpacked from that archive is unpacked once");
+        let (second, second_sum) = pack("two\n");
+        fetch_toolchain(&dir, &second, &second_sum).unwrap();
+        assert_eq!(clang(), "two\n", "another archive is unpacked anew into the same directory");
+        fs::remove_file(dir.join(UNPACKED)).unwrap();
+        fs::write(dir.join("bin/clang"), "left alone\n").unwrap();
+        fetch_toolchain(&dir, &second, &second_sum).unwrap();
+        assert_eq!(clang(), "two\n", "and so is a release that records no archive");
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -2,8 +2,7 @@
 
 use super::address::{Peer, ServiceId};
 use super::attachment::Enclosure;
-use super::call::Signal;
-use super::device::{Course, Note};
+use super::call::{Kind, Signal};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -41,6 +40,34 @@ pub struct Outbound {
     pub(crate) target: Target,
     pub(crate) device: Option<u32>,
     pub(crate) signal: Signal,
+}
+
+/// What became of a call, as the call layer tells it (Signal-Desktop's `LocalCallEvent`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Course {
+    // A group's call seen begun, or one the owner joined that rings nobody.
+    Started,
+    // Ringing, in or out: a one-to-one call's offer, a group's ring.
+    Ringing,
+    // Answered, here or on another device; a group's call joined.
+    Accepted,
+    Declined,
+    // Hung up here: an incoming call declined, an outgoing one missed.
+    Hangup,
+    // Hung up by the far side: an incoming call missed, an outgoing one declined.
+    RemoteHangup,
+    Missed,
+}
+
+/// A call as the log knows it: its conversation and id, its kind, whether the owner began it, who rang or began a group's where known, and when, ms of the wall clock.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Note {
+    pub(crate) peer: Peer,
+    pub(crate) call: u64,
+    pub(crate) kind: Kind,
+    pub(crate) is_outgoing: bool,
+    pub(crate) ringer: Option<ServiceId>,
+    pub(crate) at: u64,
 }
 
 /// What the screens and the call layer ask of a stay.

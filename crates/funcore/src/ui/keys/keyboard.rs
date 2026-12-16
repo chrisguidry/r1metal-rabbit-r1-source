@@ -144,12 +144,12 @@ fn to_single_capital(form: &char) -> Option<char> {
 }
 
 impl Keyboard {
-    pub(in crate::ui) fn new(area: Rect, line_length: usize) -> Keyboard {
+    pub(in crate::ui) fn new(area: Rect) -> Keyboard {
         Keyboard {
             area,
             key_width: area.w / COLUMNS,
             key_height: area.h / ROWS,
-            line_length: line_length.max(1),
+            line_length: 1,
             layer: Layer::Lower,
             text: String::new(),
             min_length: 0,
@@ -255,6 +255,14 @@ impl Keyboard {
         core::mem::take(&mut self.text)
     }
 
+    // Stands a text typed already, as much of it as the keys take.
+    pub(in crate::ui) fn set_text(&mut self, text: &str) {
+        self.text.clear();
+        self.text.extend(text.chars().take(self.max_length));
+        self.caret = Edge::still(self.end().1 as f32);
+        self.clock.stir();
+    }
+
     pub(super) fn is_valid(&self) -> bool {
         (self.min_length..=self.max_length).contains(&self.text.chars().count())
     }
@@ -323,7 +331,7 @@ impl Keyboard {
         self.clock.stir();
     }
 
-    fn refuse(&mut self) {
+    pub(in crate::ui) fn refuse(&mut self) {
         self.shake.speed += NUDGE_SPEED;
         self.clock.stir();
     }
@@ -356,6 +364,9 @@ impl Keyboard {
     }
 
     fn set_layer(&mut self, layer: Layer, way: f32) {
+        if self.is_numeric {
+            return self.refuse();
+        }
         self.layer = layer;
         self.stagger(-way * self.key_height as f32 * DROP_SHARE);
         self.is_opening = false;

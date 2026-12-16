@@ -19,13 +19,12 @@ use tables::{BOOK_1, BOOK_2, BOOK_3, BOOK_4, BOOK_5, BOOK_6, BOOK_7, BOOK_8, BOO
 
 /// Samples per packet.
 pub const FRAME: usize = 1024;
-pub const RATE: u32 = 48_000;
+pub(crate) const RATE: u32 = 48_000;
 /// Samples a decoder gives before the first encoded sample.
 pub const DELAY: usize = FRAME;
 pub(crate) const CONFIGURATION: [u8; 2] = [0x11, 0x88];
 const LARGEST_PACKET: usize = 768;
 
-const BANDS: usize = tables::BANDS.len() - 1;
 // The elements of a packet, in the three bits each begins with (4.4.2.1).
 const SINGLE_CHANNEL: u32 = 0;
 const CHANNEL_PAIR: u32 = 1;
@@ -218,10 +217,6 @@ static CODE_BOOKS: [Book; BOOKS] = [
     Book { codes: &BOOK_10, group: 2, largest: 12, is_signed: false },
     Book { codes: &BOOK_11, group: 2, largest: ESCAPE, is_signed: false },
 ];
-
-fn band(number: usize) -> core::ops::Range<usize> {
-    usize::from(tables::BANDS[number])..usize::from(tables::BANDS[number + 1])
-}
 
 fn escape_ones(value: u32) -> u32 {
     u32::BITS - 1 - value.leading_zeros() - ESCAPE_BITS
@@ -433,8 +428,9 @@ mod tests {
         for (limits, tables) in [(TNS_LONG_BANDS, LONG_BANDS), (TNS_SHORT_BANDS, SHORT_BANDS)] {
             assert!(limits.iter().zip(tables).all(|(&limit, bands)| usize::from(limit) < bands.len()));
         }
-        assert_eq!(tables::BANDS.len() - 1, BANDS, "the encoder's bands are those of 48 kHz");
-        assert!(core::ptr::eq(LONG_BANDS[3], &tables::BANDS[..]) && core::ptr::eq(LONG_BANDS[4], &tables::BANDS[..]));
+        assert!(
+            core::ptr::eq(LONG_BANDS[3], &tables::LONG_48[..]) && core::ptr::eq(LONG_BANDS[4], &tables::LONG_48[..])
+        );
     }
 
     #[test]

@@ -6,7 +6,8 @@ use crate::timekeeper::read_location;
 use crate::voiced::{ChoreRunner, Part, Shared, Worker};
 use crate::wifi::radio::{Hold, NetworkDown};
 use r1_funcore::domain::news::request::{self, Change, PROMPT, Reading, Step};
-use r1_funcore::domain::voice::{Phase, Query};
+use r1_funcore::domain::voice::{Query, Voice};
+use r1_funcore::openai::background::Work;
 use r1_funcore::openai::fault::Fault;
 use r1_funcore::openai::transcript::Subject;
 use std::ffi::CStr;
@@ -28,24 +29,33 @@ impl Curator {
 }
 
 impl Taker {
-    // Writes a request said down, has the language model read it into the changes it asks, and reads every feed a change adds: the count of the changes asked, and those of them that stand.
-    fn read(&self, shared: &Shared<Self>, query: Query, down: &NetworkDown) -> Result<(usize, Vec<Change>), Fault> {
+    // Writes a request said down, has the language model read it into the changes it asks, and reads every feed a change adds, in the stay `stay` keeps, which the model's step lets go of where it waits long: the count of the changes asked, and those of them that stand.
+    fn read(
+        &self,
+        shared: &Shared<Self>,
+        query: Query,
+        stay: &mut Option<Hold>,
+    ) -> Result<(usize, Vec<Change>), Fault> {
+        let down = shared.account.keep_hold(stay)?;
         let subject = (Subject::RundownsRequest, PROMPT);
         let unwritten = "news: the request said for the rundowns is not written down";
-        let said = shared.write_down(query, down, subject, unwritten, None)?;
-        shared.set_phase(Phase::Thinking);
+        let said = shared.write_down(query, &down, subject, unwritten, None)?;
+        shared.board.tell(Voice::begin_reading);
         // Two statements: the board's lock, which the main loop takes at this job's news, is let go before the file is read.
         let standing = shared.board.lock().standing().clone();
-        let location = read_location(&self.data);
-        let reply =
-            write::write_rundown_lines(&shared.account, &mut None, &standing.to_input(&said), location.as_ref())
-                .inspect_err(|fault| log!("news: the request for the rundowns is not read: {fault}"))?;
-        shared.set_phase(Phase::Searching);
-        let mut reading = Reading::new(standing, &reply);
+        let (input, location) = (standing.to_input(&said), read_location(&self.data));
+        let reply = write::write_text(&shared.account, stay, Work::RundownLines, &input, |thinking, input| {
+            request::to_request(thinking, input, location.as_ref())
+        })
+        .inspect_err(|fault| log!("news: the request for the rundowns is not read: {fault}"))?;
+        shared.board.tell(Voice::begin_search);
+        let mut reading = Reading::new(standing, &reply.text);
         loop {
             match reading.step() {
                 Step::Read(feeds) => {
-                    let found = gather::check_feeds(feeds, down);
+                    // The stay the model's step left, or one taken anew where it let its own go.
+                    let down = shared.account.keep_hold(stay)?;
+                    let found = gather::check_feeds(feeds, &down);
                     reading.take_found(&found);
                 }
                 Step::Done(asked_count, changes) => {
@@ -70,10 +80,10 @@ impl Worker for Taker {
         shared.account.hold()
     }
 
-    fn turn(&self, shared: &Shared<Self>, hold: &mut Hold, queries: Vec<Query>) {
+    fn turn(&self, shared: &Shared<Self>, stay: &mut Option<Hold>, queries: Vec<Query>) {
         for query in queries {
-            let changes = self.read(shared, query, hold.down());
-            shared.tell(|state| state.take_changes(changes));
+            let changes = self.read(shared, query, stay);
+            shared.board.tell(|state| state.take_changes(changes));
         }
     }
 }
@@ -81,12 +91,12 @@ impl Worker for Taker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync::tests::wait_until;
     use crate::sys::Epoll;
     use crate::wifi::radio::tests::without_networks;
     use r1_funcore::domain::cause::Cause;
     use r1_funcore::domain::news::request::Standing;
-    use r1_funcore::domain::voice::Bid;
-    use std::thread;
+    use r1_funcore::domain::voice::{Bid, Phase};
     use std::time::Duration;
 
     #[test]
@@ -102,9 +112,7 @@ mod tests {
             assert_eq!(epoll.wait(Some(Duration::from_secs(10))).unwrap(), vec![7], "the screen is told");
             phase = curator.latest().phase;
         }
-        while !curator.is_off() {
-            thread::yield_now();
-        }
+        wait_until(|| curator.is_off());
         let report = curator.latest();
         assert_eq!(
             (report.phase, report.changes.len()),

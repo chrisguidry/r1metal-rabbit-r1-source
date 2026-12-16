@@ -227,11 +227,7 @@ impl Ui {
 
     fn lay_key(&mut self) {
         let count = (0..).map_while(|index| self.key_item(index)).count();
-        let grid = &mut self.keying.grid;
-        grid.begin();
-        grid.set_items_at(count, 0);
-        grid.land();
-        self.deal_lines(List::Key, |_| true);
+        self.lay_window(List::Key, count);
     }
 
     pub(crate) fn key_item(&self, index: usize) -> Option<Item> {

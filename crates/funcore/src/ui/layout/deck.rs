@@ -34,7 +34,7 @@ impl Layout for DeckLayout {
             motion: Motion::Deal,
             bar: BarStyle { text: BarText::Plain, has_figure: true, has_selection: true, has_pager: false },
             corner: CornerStyle::Top,
-            home: HomeStyle { has_stages: false, has_hero: true, seat: HomeSeat::Hero, ..STAGE.home },
+            home: HomeStyle { has_stages: false, seat: HomeSeat::Hero, ..STAGE.home },
             ..STAGE
         }
     }

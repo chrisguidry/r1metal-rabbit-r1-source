@@ -45,7 +45,6 @@ impl Layout for CompanionLayout {
                 has_stages: false,
                 words: HomeWords::Sentence,
                 seat: HomeSeat::Square,
-                ..STAGE.home
             },
             ..STAGE
         }

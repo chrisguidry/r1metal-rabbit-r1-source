@@ -31,8 +31,6 @@ const CONSOLE_LINK: &str = "f1";
 const DRIVE_LINK: &str = "f2";
 const FRAMES_LINK: &str = "f3";
 const NETWORK_LINK: &str = "f4";
-// The links of the functions the gadget works without, by `Spared`.
-const SPARED_LINKS: [&str; Spared::ALL.len()] = [NETWORK_LINK, FRAMES_LINK];
 const MUSB_INIT_DONE: &str = "/sys/module/musb_hdrc/parameters/kernel_init_done";
 const MUSB_SAVING: &str = "/sys/devices/platform/mt_usb/saving";
 
@@ -136,7 +134,10 @@ pub fn start(serial: Option<&str>) -> io::Result<String> {
     // What the gadget works without goes out again, in funcore's order, where the controller refuses the gadget with it.
     let mut bound = fs::write(gadget.join("UDC"), &udc);
     for function in Spared::ALL {
-        let link = config.join(SPARED_LINKS[function as usize]);
+        let link = config.join(match function {
+            Spared::Network => NETWORK_LINK,
+            Spared::Frames => FRAMES_LINK,
+        });
         if let Err(e) = &bound
             && link.symlink_metadata().is_ok()
         {

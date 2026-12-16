@@ -25,13 +25,14 @@ impl Device {
         })
     }
 
+    // The upload the service's counts call for, none where nothing is due; none at all where no key could be made.
     pub(in crate::signal) fn renew_keys(
         &mut self,
         crypto: &impl Crypto,
         identity: Identity,
         (one_time_count, kyber_count): (u32, u32),
         now: u64,
-    ) -> Option<(String, UploadedIds)> {
+    ) -> Option<Option<(String, UploadedIds)>> {
         let pair = *self.account.identity(identity)?;
         let ring = self.rings.get_mut(&identity)?;
         self.dirty.insert(File::Ring(identity));
@@ -58,7 +59,7 @@ impl Device {
         }
         if one_time.is_none() && kyber.is_none() && ids == (None, None) {
             ring.checked = now;
-            return None;
+            return Some(None);
         }
         let one_time = one_time.map_or(&[][..], |start| &ring.one_time[start..]);
         let kyber = kyber.map_or(&[][..], |start| &ring.kyber[start..]);
@@ -68,7 +69,7 @@ impl Device {
             ring.signed_keys.first().filter(|_| ids.0.is_some()),
             ring.last_resort.first().filter(|_| ids.1.is_some()),
         );
-        Some((body, ids))
+        Some(Some((body, ids)))
     }
 
     pub(in crate::signal) fn note_uploaded(&mut self, identity: Identity, ids: UploadedIds, now: u64) {

@@ -7,6 +7,7 @@ use r1_funcore::base::time::Moment;
 use r1_funcore::base::time::stamp::parse_compact_day;
 use r1_funcore::domain::chat::recollect::{self, Recollection};
 use r1_funcore::domain::chat::transcript;
+use r1_funcore::openai::background::Work;
 use r1_funcore::storage::CHAT_TALK;
 
 pub(super) fn work(shared: &Shared<Robot>) -> ! {
@@ -38,13 +39,13 @@ fn settle(shared: &Shared<Robot>, slot: &mut Option<Hold>, day: &str, is_kept: b
         return log!("{}", recollect::to_unread_line(day));
     };
     let memory = shared.read_store(|store| store.memory.clone());
-    let request = recollect::to_request(&memory, &moment, &words);
-    let answer = write::write_recollection(&shared.account, slot, &request);
+    let input = recollect::to_input(&memory, &moment, &words);
+    let answer = write::write_text(&shared.account, slot, Work::Recollection, &input, recollect::to_request);
     if !is_kept {
         *slot = None;
     }
     let answer = match answer {
-        Ok(answer) => answer,
+        Ok(answer) => answer.text,
         Err(fault) => return log!("chat: {day} is not settled: {fault}"),
     };
     let data = &shared.job.data;

@@ -2,8 +2,7 @@ use crate::base::pixel::Color;
 use crate::base::time::MINUTES_PER_HOUR;
 use crate::base::time::Moment;
 use crate::gfx::Lettering;
-use crate::gfx::font::Font;
-use crate::gfx::font::LEAN;
+use crate::gfx::font::{Font, LEAN, row_bits, runs};
 use crate::gfx::glyph;
 use alloc::format;
 use alloc::string::String;
@@ -48,38 +47,24 @@ impl Face {
 }
 
 fn to_rectangles(font: &Font, character: char) -> Vec<(u32, u32, u32, u32)> {
-    let (width, height, row_bytes) = (font.width, font.height, font.row_bytes.max(1));
-    let is_lit = |row: &[u8], column: u32| row[column as usize / 8] & (0x80 >> (column % 8)) != 0;
-    // Runs that go on from the row above: left, right, and the row they began in.
+    let (height, mut rows) = (font.height, font.glyph(character).chunks(font.row_bytes));
+    // Runs that go on from the row above: left, length, and the row they began in.
     let mut open: Vec<(u32, u32, u32)> = Vec::new();
     let mut rectangles = Vec::new();
-    let glyph = font.glyph(character);
     for line in 0..=height {
-        let row = glyph.chunks(row_bytes).nth(line as usize).filter(|_| line < height);
-        let mut runs: Vec<(u32, u32)> = Vec::new();
-        let mut column = 0;
-        while let Some(row) = row.filter(|_| column < width) {
-            if !is_lit(row, column) {
-                column += 1;
-                continue;
-            }
-            let left = column;
-            while column < width && is_lit(row, column) {
-                column += 1;
-            }
-            runs.push((left, column));
-        }
+        let row = rows.next().filter(|_| line < height).map_or(0, |row| row_bits(row, font.width as i32));
+        let lit: Vec<(u32, u32)> = runs(row).collect();
         // A run the row above had too goes on; one it does not have ends there, as a rectangle.
-        open.retain(|&(left, right, top)| {
-            let goes_on = runs.contains(&(left, right));
+        open.retain(|&(left, length, top)| {
+            let goes_on = lit.contains(&(left, length));
             if !goes_on {
-                rectangles.push((left, height - line, right - left, line - top));
+                rectangles.push((left, height - line, length, line - top));
             }
             goes_on
         });
-        for (left, right) in runs {
-            if !open.iter().any(|&(start, end, _)| (start, end) == (left, right)) {
-                open.push((left, right, line));
+        for (left, length) in lit {
+            if !open.iter().any(|&(start, run, _)| (start, run) == (left, length)) {
+                open.push((left, length, line));
             }
         }
     }

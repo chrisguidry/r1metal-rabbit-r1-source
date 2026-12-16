@@ -1,5 +1,5 @@
 use super::transform::WINDOWS;
-use crate::base::math::{next_random, sine_cosine, sqrt};
+use crate::base::math::{dot, next_random, sine_cosine, sqrt};
 
 // FFmpeg's seed, so that the two decoders make the same noise.
 pub(super) const SEED: u32 = 0x1F2E_3D4C;
@@ -23,11 +23,8 @@ pub(super) struct Tns {
 
 // 4.6.13: a number for every line, scaled to the energy `gain` squared.
 pub(super) fn noise(state: &mut u32, gain: f32, lines: &mut [f32]) {
-    let mut energy = 0.0f32;
-    for line in lines.iter_mut() {
-        *line = next_random(state) as i32 as f32;
-        energy += *line * *line;
-    }
+    lines.iter_mut().for_each(|line| *line = next_random(state) as i32 as f32);
+    let energy = dot(lines, lines);
     let scale = if energy > 0.0 { gain / sqrt(energy) } else { 0.0 };
     lines.iter_mut().for_each(|line| *line *= scale);
 }

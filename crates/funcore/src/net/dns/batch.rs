@@ -1,4 +1,4 @@
-use super::message::{Answer, TYPE_A, TYPE_AAAA, parse_answer, question, to_frame};
+use super::message::{Answer, TYPE_A, TYPE_AAAA, parse_answer, question};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::net::IpAddr;
@@ -65,20 +65,19 @@ pub struct Batch {
 }
 
 impl Batch {
-    /// The questions for the addresses of names, in one piece as they go over a stream, and the batch that gathers their answers.
-    pub fn new(names: &[String]) -> Result<(Vec<u8>, Batch), BatchError> {
+    /// The questions for the addresses of names, a message each in the order they go, and the batch that gathers their answers.
+    pub fn new(names: &[String]) -> Result<(Vec<Vec<u8>>, Batch), BatchError> {
         if names.len() > MAX_NAMES {
             return Err(BatchError::TooMany);
         }
-        let mut questions = Vec::new();
+        let mut questions = Vec::with_capacity(2 * names.len());
         for (index, name) in names.iter().enumerate() {
             let number = 2 * index as u16;
             let both = (question(number, name, TYPE_A), question(number + 1, name, TYPE_AAAA));
             let (Some(a), Some(aaaa)) = both else {
                 return Err(BatchError::InvalidName);
             };
-            questions.extend(to_frame(&a));
-            questions.extend(to_frame(&aaaa));
+            questions.extend([a, aaaa]);
         }
         let count = 2 * names.len();
         Ok((questions, Batch { answers: alloc::vec![None; count], remaining: count }))
@@ -114,19 +113,18 @@ mod tests {
     fn batch_gathers_answers() {
         let names = ["a.example", "b.example", "c.example"].map(String::from);
         let (questions, mut batch) = Batch::new(&names).unwrap();
-        let frame = |id: u16, name: &str, kind: u16| to_frame(&question(id, name, kind).unwrap());
+        let message = |id: u16, name: &str, kind: u16| question(id, name, kind).unwrap();
         assert_eq!(
             questions,
             [
-                frame(0, "a.example", TYPE_A),
-                frame(1, "a.example", TYPE_AAAA),
-                frame(2, "b.example", TYPE_A),
-                frame(3, "b.example", TYPE_AAAA),
-                frame(4, "c.example", TYPE_A),
-                frame(5, "c.example", TYPE_AAAA)
-            ]
-            .concat(),
-            "all questions in one piece, a name's IPv4 one first"
+                message(0, "a.example", TYPE_A),
+                message(1, "a.example", TYPE_AAAA),
+                message(2, "b.example", TYPE_A),
+                message(3, "b.example", TYPE_AAAA),
+                message(4, "c.example", TYPE_A),
+                message(5, "c.example", TYPE_AAAA)
+            ],
+            "every question in its order, a name's IPv4 one first"
         );
         let v6 = [0x20, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7];
         let v4: [&[u8]; 3] = [&[192, 0, 2, 1], &[192, 0, 2, 2], &[192, 0, 2, 3]];

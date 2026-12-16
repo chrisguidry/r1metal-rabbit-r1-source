@@ -9,6 +9,7 @@ use crate::ui::item::{Aside, Item};
 use crate::ui::keys::Keyboard;
 use crate::ui::robot::Reaction;
 use crate::ui::screen::Screen;
+use crate::ui::speech::write_count;
 use crate::ui::view::lines::List;
 use crate::ui::words::{JOINING, LISTENING};
 use crate::wifi::known::{Access, Change, Entry, Network, Row, TrialError, find_missing, rank, to_rows};
@@ -53,7 +54,7 @@ enum PageLine {
 }
 
 pub(crate) struct Networks {
-    pub(crate) keyboard: Keyboard,
+    pub(super) keyboard: Keyboard,
     pub(super) is_shown: bool,
     name: String,
     change: Option<(Change, Option<Place>)>,
@@ -123,7 +124,7 @@ impl Ui {
     }
 
     /// The number of the pending join, with the change it proves.
-    pub fn joining(&self) -> Option<(u32, &Change)> {
+    pub fn trial_request(&self) -> Option<(u32, &Change)> {
         self.pending_trial().filter(|_| self.is_awake())
     }
 
@@ -203,7 +204,7 @@ impl Ui {
     }
 
     /// The number of the pending pass of listening for networks.
-    pub fn radio(&self) -> Option<u32> {
+    pub fn scan_request(&self) -> Option<u32> {
         self.pending_pass().filter(|_| self.is_awake())
     }
 
@@ -381,15 +382,11 @@ impl Ui {
             self.networks.failure.map(failure_word)
         };
         let networks = self.networks.list.items.map(|count| count.saturating_sub(LIST_ACTIONS));
-        let selection = self.networks.list.selection.checked_sub(LIST_ACTIONS);
-        let _ = match (networks, selection) {
-            (Some(0), _) => word.write_str("NO NETWORKS"),
-            (Some(1), None) => word.write_str("1 NETWORK"),
-            (Some(networks), None) => write!(word, "{networks} NETWORKS"),
-            _ => Ok(()),
-        };
+        let place = networks.and_then(|count| self.entry_place(List::Networks, LIST_ACTIONS, count));
+        if let Some(networks) = networks.filter(|_| place.is_none()) {
+            write_count(word, networks, ("NO NETWORKS", NETWORK_NAME, "NETWORKS"));
+        }
         let count: &'a str = word;
-        let place = networks.zip(selection).filter(|entry| entry.0 > 0).map(|(networks, at)| (at + 1, networks));
         let subject = Some(count).filter(|count| !count.is_empty());
         let words = BarWords { status, place, subject, speech: Some(write_list_speech), ..BarWords::default() };
         View::Lines { list: List::Networks, name: NAME, words }
@@ -404,6 +401,6 @@ impl Ui {
     pub(super) fn view_keyboard(&self) -> View<'_> {
         let subject = Some(self.networks.name.as_str());
         let words = BarWords { subject, speech: Some(write_password_speech), ..BarWords::default() };
-        View::Password { name: PASSWORD_NAME, words, keys: KeyboardId::Password, is_shown: self.networks.is_shown }
+        View::Typed { name: PASSWORD_NAME, words, keys: KeyboardId::Password, secret: Some(self.networks.is_shown) }
     }
 }

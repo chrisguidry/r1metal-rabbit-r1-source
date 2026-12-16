@@ -21,7 +21,6 @@ pub enum Facing {
     Rear,
 }
 
-/// The angle of a way of looking.
 pub const fn angle(facing: Facing) -> u32 {
     match facing {
         Facing::Front => FRONT,

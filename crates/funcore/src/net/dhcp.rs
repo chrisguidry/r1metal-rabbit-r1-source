@@ -1,6 +1,9 @@
 //! DHCP for IPv4 (RFC 2131, 2132, 4039): a station's messages, their resending and the leases held, and a server that lends one host one address.
 
-use super::{ADDRESSES, Address, FRAGMENT_AT, FRAGMENT_BITS, LENGTH_AT, UDP, ipv4_head, parse_ipv4_head, sum};
+use super::{
+    ADDRESSES, Address, FRAGMENT_AT, FRAGMENT_BITS, LENGTH_AT, UDP, UDP_CHECKSUM_AT, ipv4_head, parse_ipv4_head, sum,
+    to_udp_sum,
+};
 use crate::base::bytes::be16;
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -141,12 +144,8 @@ fn udp_packet(source: Address, target: Address, (from, to): (u16, u16), payload:
     datagram.extend(length.to_be_bytes());
     datagram.extend([0, 0]);
     datagram.extend(payload);
-    // A sum of zero is sent as all ones.
-    let checksum = match !udp_sum(&packet[ADDRESSES], &datagram) {
-        0 => 0xFFFF,
-        checksum => checksum,
-    };
-    datagram[6..8].copy_from_slice(&checksum.to_be_bytes());
+    let checksum = to_udp_sum(!udp_sum(&packet[ADDRESSES], &datagram));
+    datagram[UDP_CHECKSUM_AT..UDP_CHECKSUM_AT + 2].copy_from_slice(&checksum.to_be_bytes());
     packet.extend(datagram);
     packet
 }
@@ -166,7 +165,7 @@ fn udp_payload(packet: &[u8], (from, to): (u16, u16)) -> Option<&[u8]> {
     }
     let datagram = udp.get(..usize::from(be16(udp, 4)?)).filter(|datagram| datagram.len() >= UDP_HEAD)?;
     // A datagram sent without a checksum carries zero in its place.
-    if be16(udp, 6)? != 0 && udp_sum(&packet[ADDRESSES], datagram) != 0xFFFF {
+    if be16(udp, UDP_CHECKSUM_AT)? != 0 && udp_sum(&packet[ADDRESSES], datagram) != 0xFFFF {
         return None;
     }
     Some(&datagram[UDP_HEAD..])

@@ -52,8 +52,10 @@ impl Ui {
         if parent.is_some() {
             part = self.tree.level().node(self.tree.level().selection()).map(|node| node.name).or(part);
         }
-        if parent.and_then(Screen::parent).is_some() {
-            part = Some(if self.screen == Some(Screen::Share) { MONTH } else { shelf_names(self.memos.shelf).1 });
+        match self.screen {
+            Some(Screen::Share) => part = Some(MONTH),
+            Some(Screen::Reader) => part = Some(shelf_names(self.memos.shelf).1),
+            _ => {}
         }
         push_lowercase(text, part.unwrap_or(HOME));
     }

@@ -42,12 +42,17 @@ fn config() -> Arc<ServerConfig> {
 pub(crate) struct Connection(StreamOwned<ServerConnection, TcpStream>);
 
 impl Connection {
-    fn handshake(tcp: TcpStream) -> Connection {
-        let mut session = StreamOwned::new(ServerConnection::new(config()).unwrap(), tcp);
+    // The server's side of a handshake, which fails where the client refuses the server's certificate.
+    pub(super) fn try_handshake(tcp: TcpStream) -> io::Result<Connection> {
+        let mut session = StreamOwned::new(ServerConnection::new(config()).map_err(io::Error::other)?, tcp);
         while session.conn.is_handshaking() {
-            session.conn.complete_io(&mut session.sock).unwrap();
+            session.conn.complete_io(&mut session.sock)?;
         }
-        Connection(session)
+        Ok(Connection(session))
+    }
+
+    fn handshake(tcp: TcpStream) -> Connection {
+        Connection::try_handshake(tcp).unwrap()
     }
 
     pub(crate) fn accept(listener: &TcpListener) -> Connection {

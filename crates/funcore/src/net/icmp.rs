@@ -10,9 +10,9 @@ pub(super) const PARAMETER_PROBLEM: u8 = 12;
 // The code of a packet too large to pass whole that may not be cut (RFC 1191).
 pub(super) const TOO_BIG: u8 = 4;
 pub(crate) const HEADER: usize = 8;
-const IDENTIFIER: core::ops::Range<usize> = 4..6;
+pub(super) const IDENTIFIER: core::ops::Range<usize> = 4..6;
 const SEQUENCE: core::ops::Range<usize> = 6..8;
-const CHECKSUM: core::ops::Range<usize> = 2..4;
+pub(super) const CHECKSUM: core::ops::Range<usize> = 2..4;
 const NEXT_MTU: core::ops::Range<usize> = 6..8;
 
 pub(crate) fn checksum(bytes: &[u8]) -> u16 {

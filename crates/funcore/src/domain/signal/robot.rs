@@ -2,12 +2,13 @@
 
 use super::auto::CONTEXT_MESSAGES;
 use super::list::{entry_words, last_of, to_summaries};
+use crate::base::text::to_folded;
 use crate::base::time::offset::to_local;
 use crate::base::time::{MILLIS_PER_SECOND, Moment};
 use crate::signal::address::{Peer, ServiceId};
-use crate::signal::content::Placeholder;
 use crate::signal::conversation::Entry;
 use crate::signal::device::{Device, UNNAMED};
+use crate::signal::placeholder::Placeholder;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
@@ -20,14 +21,17 @@ const NO_CONVERSATIONS: &str = "The user's Signal holds no conversation yet.";
 const NONE_NAMED: &str = "No conversation or contact of the user's Signal is named so.";
 const DRAFTED: &str =
     "The conversation opens with the draft in it once your reply is over; it goes only when the user clicks it.";
+const NONE_CALLABLE: &str = "No contact or group of the user's Signal that a call may go to is named so.";
+const CALL_OPENED: &str = "The choice between an audio and a video call with them opens once your reply is over; the call begins only when the user clicks one.";
 const THE_USER: &str = "the user";
 const IN_AUTO_MODE: &str = "you in auto mode";
 
-/// What the robot asks of Signal: the conversations, or the last messages of one by its name; or the conversation a draft goes to, by its name.
+/// What the robot asks of Signal: the conversations, or the last messages of one by its name; the conversation a draft goes to, by its name; or whom a call goes to, by their name.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Question {
     Read(Option<String>),
     Draft(String),
+    Call(String),
 }
 
 impl core::fmt::Debug for Question {
@@ -36,20 +40,21 @@ impl core::fmt::Debug for Question {
             Question::Read(None) => "Read",
             Question::Read(Some(_)) => "ReadConversation",
             Question::Draft(_) => "Draft",
+            Question::Call(_) => "Call",
         })
     }
 }
 
-/// What the model is told of a readout, and the conversation a draft goes to where one was found for it.
+/// What the model is told of a readout, and the conversation a draft or a call goes to where its name found one.
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct Reply {
     pub told: String,
-    pub draft: Option<Peer>,
+    pub found: Option<Peer>,
 }
 
 impl core::fmt::Debug for Reply {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Reply").field("draft", &self.draft.is_some()).finish_non_exhaustive()
+        f.debug_struct("Reply").field("found", &self.found.is_some()).finish_non_exhaustive()
     }
 }
 
@@ -89,9 +94,24 @@ fn told_entry(entry: &Entry, author: &str, offset: i16) -> String {
     format!("{stamp} {author}: {text}")
 }
 
-// The conversation a name names among the conversations and the contacts a message may go to: the one of that name whatever its letters' case, else the one alone whose name holds it; why none, where none or several do.
+// The one a name names among those listed, names compared as the hand's search compares them: the one of that name, else the one alone whose name holds it; why none, where none, told as `none`, or several do.
+fn pick(listed: &[(Peer, String)], name: &str, none: &str) -> Result<(Peer, String), String> {
+    let wanted = to_folded(name.trim());
+    let same: Vec<&(Peer, String)> = listed.iter().filter(|(_, held)| to_folded(held) == wanted).collect();
+    let holding: Vec<&(Peer, String)> =
+        listed.iter().filter(|(_, held)| !wanted.is_empty() && to_folded(held).contains(&wanted)).collect();
+    match (same.as_slice(), holding.as_slice()) {
+        ([found], _) | ([], [found]) => Ok((*found).clone()),
+        ([], []) => Err(String::from(none)),
+        ([], several) | (several, _) => {
+            let names: Vec<&str> = several.iter().map(|(_, name)| name.as_str()).collect();
+            Err(format!("{} are named so: {}. Ask the user which one is meant.", names.len(), names.join("; ")))
+        }
+    }
+}
+
+// The conversation a name names among the conversations and the contacts a message may go to.
 fn named(device: &Device, name: &str, now_ms: u64) -> Result<(Peer, String), String> {
-    let wanted = name.trim().to_lowercase();
     let summaries = to_summaries(device, now_ms);
     let mut listed: Vec<(Peer, String)> =
         summaries.into_iter().filter_map(|summary| Some((summary.peer, summary.name?))).collect();
@@ -100,17 +120,7 @@ fn named(device: &Device, name: &str, now_ms: u64) -> Result<(Peer, String), Str
             listed.push((peer, name));
         }
     }
-    let same: Vec<&(Peer, String)> = listed.iter().filter(|(_, held)| held.to_lowercase() == wanted).collect();
-    let holding: Vec<&(Peer, String)> =
-        listed.iter().filter(|(_, held)| !wanted.is_empty() && held.to_lowercase().contains(&wanted)).collect();
-    match (same.as_slice(), holding.as_slice()) {
-        ([found], _) | ([], [found]) => Ok((*found).clone()),
-        ([], []) => Err(String::from(NONE_NAMED)),
-        ([], several) | (several, _) => {
-            let names: Vec<&str> = several.iter().map(|(_, name)| name.as_str()).collect();
-            Err(format!("{} are named so: {}. Ask the user which one is meant.", names.len(), names.join("; ")))
-        }
-    }
+    pick(&listed, name, NONE_NAMED)
 }
 
 fn told_conversations(device: &Device, now_ms: u64, offset: i16) -> String {
@@ -146,20 +156,20 @@ fn told_conversation(device: &Device, (peer, name): (Peer, String), offset: i16)
 
 // What Signal answers the robot where no device is held: that it is not linked.
 pub(super) fn unlinked() -> Reply {
-    Reply { told: String::from(NOT_LINKED), draft: None }
+    Reply { told: String::from(NOT_LINKED), found: None }
 }
 
 // What Signal answers the robot once its thread has ended: that it does not run.
 pub(super) fn ended() -> Reply {
-    Reply { told: String::from(ENDED), draft: None }
+    Reply { told: String::from(ENDED), found: None }
 }
 
-/// What Signal answers the robot of the device as it is at `now_ms`, the clock on screen `offset` minutes from UTC: what it reads, marking nothing read; or the conversation a draft goes to, found by its name; that it is not linked, where no device is held.
+/// What Signal answers the robot of the device as it is at `now_ms`, the clock on screen `offset` minutes from UTC: what it reads, marking nothing read; the conversation a draft goes to, found by its name; whom a call goes to, found by their name among those a call may go to; that it is not linked, where no device is held.
 pub fn answer(device: Option<&Device>, question: &Question, now_ms: u64, offset: i16) -> Reply {
     let Some(device) = device else {
         return unlinked();
     };
-    let told = |told: String| Reply { told, draft: None };
+    let told = |told: String| Reply { told, found: None };
     match question {
         Question::Read(None) => told(told_conversations(device, now_ms, offset)),
         Question::Read(Some(name)) => match named(device, name, now_ms) {
@@ -167,7 +177,11 @@ pub fn answer(device: Option<&Device>, question: &Question, now_ms: u64, offset:
             Err(why) => told(why),
         },
         Question::Draft(name) => match named(device, name, now_ms) {
-            Ok((peer, _)) => Reply { told: String::from(DRAFTED), draft: Some(peer) },
+            Ok((peer, _)) => Reply { told: String::from(DRAFTED), found: Some(peer) },
+            Err(why) => told(why),
+        },
+        Question::Call(name) => match pick(&device.callable(now_ms), name, NONE_CALLABLE) {
+            Ok((peer, _)) => Reply { told: String::from(CALL_OPENED), found: Some(peer) },
             Err(why) => told(why),
         },
     }
@@ -197,7 +211,7 @@ mod tests {
     #[test]
     fn not_linked_and_none_named() {
         let question = Question::Read(None);
-        assert_eq!(answer(None, &question, ANSWERED, 0), Reply { told: NOT_LINKED.into(), draft: None });
+        assert_eq!(answer(None, &question, ANSWERED, 0), Reply { told: NOT_LINKED.into(), found: None });
         let empty = Device::unkeyed();
         assert_eq!(answer(Some(&empty), &question, ANSWERED, 0).told, NO_CONVERSATIONS);
         let device = with_lunch();
@@ -250,20 +264,58 @@ mod tests {
         let draft = |name: &str| answer(Some(&device), &Question::Draft(name.into()), ANSWERED, 0);
         let several = draft("ali");
         assert_eq!(
-            (several.told.as_str(), several.draft),
+            (several.told.as_str(), several.found),
             ("2 are named so: Alice; Alina. Ask the user which one is meant.", None),
             "a hidden contact is none a message goes to"
         );
         assert_eq!(
             draft("alina"),
-            Reply { told: DRAFTED.into(), draft: Some(Peer::Contact(BORIS)) },
+            Reply { told: DRAFTED.into(), found: Some(Peer::Contact(BORIS)) },
             "no conversation yet"
         );
-        assert_eq!(draft("ALICE").draft, Some(Peer::Contact(ALICE)), "the name whole wins over names that hold it");
-        assert_eq!(draft("alfred").draft, None, "hidden");
+        assert_eq!(draft("ALICE").found, Some(Peer::Contact(ALICE)), "the name whole wins over names that hold it");
+        assert_eq!(draft("alfred").found, None, "hidden");
         assert_eq!(
             [format!("{:?}", draft("alina")), format!("{:?}", Question::Draft("x".into()))],
-            ["Reply { draft: true, .. }", "Draft"]
+            ["Reply { found: true, .. }", "Draft"]
         );
+    }
+
+    #[test]
+    fn call_by_name() {
+        let device = with_lunch();
+        let call = |name: &str| answer(Some(&device), &Question::Call(name.into()), ANSWERED, 0);
+        assert_eq!(
+            call("alina"),
+            Reply { told: CALL_OPENED.into(), found: Some(Peer::Contact(BORIS)) },
+            "a contact never written to, as a hand finds them under a new call"
+        );
+        assert_eq!(call(" ALICE ").found, Some(Peer::Contact(ALICE)), "the name whole, whatever its letters' case");
+        assert_eq!(
+            (call("ali").told.as_str(), call("ali").found),
+            ("2 are named so: Alice; Alina. Ask the user which one is meant.", None),
+            "several of the name: none is chosen for the user"
+        );
+        let nobody = [call("Zoe"), call("alfred"), call("note to self")];
+        assert!(
+            nobody.iter().all(|reply| reply.told == NONE_CALLABLE && reply.found.is_none()),
+            "nobody of the name, a hidden contact, and the owner's own notes, which no call goes to"
+        );
+        assert_eq!(format!("{:?}", Question::Call("x".into())), "Call", "no name told");
+    }
+
+    #[test]
+    fn names_folded() {
+        let (mut device, emile) = (Device::unkeyed(), ALICE);
+        device.add_named_contact(emile, "\u{C9}mile", false);
+        for name in ["emile", "EMILE", "\u{E9}mi"] {
+            let draft = answer(Some(&device), &Question::Draft(name.into()), ANSWERED, 0);
+            let call = answer(Some(&device), &Question::Call(name.into()), ANSWERED, 0);
+            assert_eq!(
+                (draft.found, call.found),
+                (Some(Peer::Contact(emile)), Some(Peer::Contact(emile))),
+                "{name:?} names \u{C9}mile, whatever its accents, as the hand's search finds him"
+            );
+        }
     }
 }

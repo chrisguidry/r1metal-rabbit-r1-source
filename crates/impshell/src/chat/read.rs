@@ -1,7 +1,7 @@
 use crate::openai::Account;
 use crate::storage::Data;
 use crate::{clock, log, sys};
-use r1_funcore::base::time::Moment;
+
 use r1_funcore::domain::chat::read;
 use r1_funcore::domain::chat::recall::{self, Paper};
 use r1_funcore::domain::chat::tools::{ReadTarget, Readout};
@@ -13,7 +13,7 @@ use r1_funcore::openai::ledger::SummaryKind;
 use r1_funcore::storage::NEWS;
 use r1_funcore::storage::paths::Listed;
 
-pub(super) fn read_target(
+pub(super) fn target(
     mut data: &Data,
     account: &Account,
     (target, day): (ReadTarget, Option<&str>),
@@ -22,12 +22,12 @@ pub(super) fn read_target(
 ) -> String {
     match target {
         ReadTarget::Readout(kind) => readout(kind),
-        ReadTarget::Notes => read::read_entries(&mut data, SummaryKind::Note, day),
-        ReadTarget::Translations => read::read_entries(&mut data, SummaryKind::Talk, day),
+        ReadTarget::Notes => read::entries(&mut data, SummaryKind::Note, day),
+        ReadTarget::Translations => read::entries(&mut data, SummaryKind::Talk, day),
         ReadTarget::News => edition(data, day),
         ReadTarget::Cost => cost(account),
         ReadTarget::About => {
-            read::to_about(&device::to_lines(&device::public_facts(&sys::read_sources(&|| data.room()))))
+            read::to_about(&device::to_lines(&device::public_facts(&sys::read_sources("chat", &|| data.room()))))
         }
         ReadTarget::Settings => settings.to_readout(),
     }
@@ -44,10 +44,7 @@ pub(super) fn papers(mut data: &Data) -> Vec<Paper> {
 
 fn cost(account: &Account) -> String {
     match account.ledger() {
-        Ok(ledger) => {
-            let now = Moment::from_seconds(clock::local());
-            read::to_cost(&to_figures(&ledger, now.year, now.month))
-        }
+        Ok(ledger) => read::to_cost(&to_figures(&ledger, clock::local())),
         Err(e) => read::to_unreadable(&e.to_string()),
     }
 }
@@ -64,7 +61,7 @@ fn edition(data: &Data, day: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use r1_funcore::domain::chat::read::NOTHING;
+    use r1_funcore::openai::chat::request::NOTHING;
 
     #[test]
     fn unreadable_and_readout_targets() {
@@ -72,8 +69,8 @@ mod tests {
         let account = Account::new(Data::unusable(), radio.online());
         let settings = Settings::default();
         let empty = |_| String::new();
-        let read = |target, day, readout: &dyn Fn(Readout) -> String| {
-            read_target(&data, &account, (target, day), &settings, readout)
+        let read = |read_target, day, readout: &dyn Fn(Readout) -> String| {
+            target(&data, &account, (read_target, day), &settings, readout)
         };
         assert!(read(ReadTarget::Notes, None, &empty).starts_with("They cannot be read: "));
         assert_eq!(read(ReadTarget::News, Some("20261016"), &empty), "No edition of 20261016.");

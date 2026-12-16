@@ -1,6 +1,7 @@
 //! Automatic exposure and white balance: from what the frames measure to what the sensor is set to and how its colours are weighed.
 
 use super::{BLUE, GREEN, RED, UNITY};
+use crate::base::math::gcd;
 use crate::base::time::MICROS_PER_SECOND;
 use crate::hw::camera::balance;
 use crate::hw::camera::balance::Estimate;
@@ -84,10 +85,7 @@ impl Pace {
 
     pub(super) const fn clock(self) -> (u32, u32) {
         let frame = LINE_LENGTH * self.frame_lines as u64;
-        let (mut divisor, mut remainder) = (PIXEL_CLOCK_HZ, frame);
-        while remainder != 0 {
-            (divisor, remainder) = (remainder, divisor % remainder);
-        }
+        let divisor = gcd(PIXEL_CLOCK_HZ, frame);
         ((frame / divisor) as u32, (PIXEL_CLOCK_HZ / divisor) as u32)
     }
 }
@@ -390,7 +388,6 @@ mod tests {
         assert_eq!(lines_micros(FLICKER_LINES), 10_001);
         assert_eq!(Pace::STILL.frame_periods(), 3);
         assert_eq!(START, Exposure { lines: 2274, gain: 64 });
-        assert_eq!(TARGET, 172);
         assert_eq!(START.frame_micros(Pace::STILL), 33_329, "30 frames a second");
         assert_eq!(
             Exposure { lines: 4548, gain: 64 }.frame_micros(Pace::STILL),
@@ -708,7 +705,7 @@ mod tests {
             (to_target(172, None), to_target(172, Some(344)), to_target(172, Some(952)), to_target(200, Some(600))),
             (TARGET, TARGET_HIGH, TARGET, 271)
         );
-        assert_eq!((BRIGHT_AIM, TARGET_HIGH), (815, 344));
+        assert_eq!((TARGET, BRIGHT_AIM, TARGET_HIGH), (172, 815, 344));
         let flat = |exposure: Exposure, top: u32| {
             let measure = scene(5_000, exposure, [100, 100]);
             let green = measure.means().unwrap()[1];

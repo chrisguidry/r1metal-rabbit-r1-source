@@ -6,7 +6,7 @@ use crate::wifi::nl80211::Socket;
 use crate::wifi::{Preempt, iface};
 use r1_funcore::wifi::credential::{Credential, NO_CURVE};
 use r1_funcore::wifi::join::{
-    Action, Attempt, JoinError, Next, to_lost_line, to_rsn_line, to_skipped_line, to_unread_line, to_untaken_line,
+    self, Action, Attempt, Next, to_lost_line, to_rsn_line, to_skipped_line, to_unread_line, to_untaken_line,
 };
 use r1_funcore::wifi::netlink::{self, Quality};
 use r1_funcore::wifi::scan::Network;
@@ -42,9 +42,10 @@ impl Association {
         address: Option<[u8; 6]>,
         preempt: &Preempt,
         limit: Duration,
-    ) -> io::Result<Result<Association, JoinError>> {
+    ) -> io::Result<Result<Association, join::Error>> {
         let start = Instant::now();
-        let interface = sys::iface::index(iface::NAME, true)?;
+        sys::iface::up(iface::NAME)?;
+        let interface = sys::iface::index(iface::NAME)?;
         if let Some(address) = address {
             sys::iface::set_hardware_address(iface::NAME, address)?;
         }
@@ -55,7 +56,7 @@ impl Association {
         };
         let curve =
             if attempt.uses_sae() { Some(P256::new().ok_or_else(|| io::Error::other(NO_CURVE))?) } else { None };
-        let frames = iface::packet_socket(interface, HANDSHAKE)?;
+        let frames = sys::iface::open_packets_on(iface::NAME, HANDSHAKE, libc::SOCK_DGRAM)?;
         let (mut events, commands) = (Socket::open()?, Socket::open()?);
         let family = events.wireless_family()?;
         events.listen(family.links)?;
@@ -64,7 +65,7 @@ impl Association {
         }
         // A wish that came while the join was set up has it give way before the network hears of it, which would only be told to forget it.
         if preempt.is_pending() {
-            return Ok(Err(JoinError::GaveWay));
+            return Ok(Err(join::Error::GaveWay));
         }
         // The request goes out over the socket that hears the news and owns the link from then on; the kernel's answer to it comes among the news.
         events.send(
@@ -100,10 +101,10 @@ impl Association {
         }
     }
 
-    fn settle(&mut self, start: Instant, preempt: &Preempt, limit: Duration) -> io::Result<Result<(), JoinError>> {
+    fn settle(&mut self, start: Instant, preempt: &Preempt, limit: Duration) -> io::Result<Result<(), join::Error>> {
         let mut epoll = Epoll::new()?;
         epoll.add(self.events.fd(), EVENTS)?;
-        epoll.add(preempt.nudge.fd(), NUDGE)?;
+        epoll.add(preempt.mailbox.nudge_fd(), NUDGE)?;
         loop {
             let wait = match self.attempt.next(start.elapsed(), limit) {
                 Next::Wait(wait) => wait,
@@ -116,7 +117,7 @@ impl Association {
             };
             let ready = epoll.wait(Some(wait))?;
             if ready.contains(&NUDGE) && preempt.should_yield() {
-                return Ok(Err(JoinError::GaveWay));
+                return Ok(Err(join::Error::GaveWay));
             }
             if ready.contains(&EVENTS) {
                 match self.read_events()? {
@@ -142,6 +143,10 @@ impl Association {
 
     pub(super) fn station(&self) -> [u8; 6] {
         self.attempt.station
+    }
+
+    pub(super) fn access_point(&self) -> [u8; 6] {
+        self.attempt.access_point
     }
 
     fn read_events(&mut self) -> io::Result<Option<LinkEvent>> {
@@ -183,7 +188,7 @@ impl Association {
         Ok(event)
     }
 
-    fn read_loss(&mut self) -> io::Result<Option<JoinError>> {
+    fn read_loss(&mut self) -> io::Result<Option<join::Error>> {
         Ok(match self.read_events()? {
             Some(LinkEvent::Lost(error)) => Some(error),
             _ => None,
@@ -191,7 +196,7 @@ impl Association {
     }
 
     // Reads the news of a joined link where its frames or its events are ready, while a step of its join waits: the loss they tell of, if any.
-    pub(super) fn read_news(&mut self, is_frames: bool, is_events: bool) -> io::Result<Option<JoinError>> {
+    pub(super) fn read_news(&mut self, is_frames: bool, is_events: bool) -> io::Result<Option<join::Error>> {
         if is_frames {
             self.read_frames()?;
         }
@@ -274,5 +279,5 @@ impl Association {
 
 enum LinkEvent {
     Joined,
-    Lost(JoinError),
+    Lost(join::Error),
 }

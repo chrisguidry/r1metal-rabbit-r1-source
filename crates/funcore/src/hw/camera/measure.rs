@@ -86,7 +86,6 @@ impl Measure {
             .fold([0; 3], |sums, zone| core::array::from_fn(|colour| sums[colour] + u64::from(zone.sums[colour])))
     }
 
-    /// The quads looked at.
     pub fn quads(&self) -> u32 {
         self.zones.iter().flatten().map(|zone| zone.quads).sum()
     }

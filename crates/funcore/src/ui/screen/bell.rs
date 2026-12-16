@@ -1,7 +1,7 @@
 use super::action::Action;
 use super::bar::BarWords;
 use super::voice::{RequestLine, RequestList, VoiceId};
-use super::{BACKWARD, FORWARD, Screen, View, WindowContent};
+use super::{BACKWARD, FORWARD, Screen, View, WindowContent, take_changed};
 use crate::base::time::{NANOS_PER_SECOND, write_duration};
 use crate::domain::bell::state::{Report, Standing};
 use crate::domain::bell::{Bell, Change, Entry, Kind, RING_S};
@@ -18,7 +18,7 @@ use crate::ui::item::{Aside, Item};
 use crate::ui::robot::Reaction;
 use crate::ui::view::lines::List;
 use crate::ui::view::window::Window;
-use crate::ui::words::{RINGING, WHAT_YOU_SAY};
+use crate::ui::words::{NEW, RINGING, WHAT_YOU_SAY};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
@@ -30,7 +30,6 @@ const REMINDER: &str = "REMINDER";
 const TIMER: &str = "TIMER";
 pub(super) const NONE_SET: &str = "NONE SET";
 const RINGS: &str = "RINGS";
-const NEW: &str = "NEW";
 const HOLD_AND_SAY: &str = "HOLD AND SAY WHEN";
 const SET: &str = "SET";
 const TEXT: &str = "TEXT";
@@ -152,11 +151,8 @@ impl Ui {
 
     /// The bell to keep, where it changed since it was last taken, once what an earlier run kept is read.
     pub fn take_changed_bell(&mut self) -> Option<Bell> {
-        if !self.bells.is_changed || !self.are_settled() {
-            return None;
-        }
-        self.bells.is_changed = false;
-        Some(self.bells.set.clone())
+        let is_settled = self.are_settled();
+        take_changed(&self.bells.set, &mut self.bells.is_changed, is_settled)
     }
 
     /// Rings what is due at `utc`, in a window over what shows.
@@ -178,10 +174,7 @@ impl Ui {
 
     // Raises the window of what rang over what shows, once neither the passphrase's, the key's nor a ringing call's window stands.
     pub(in crate::ui) fn show_ring(&mut self, now_ns: u64) {
-        let is_barred = self.safe.is_shut
-            || self.safe.window.is_open
-            || self.keying.window.is_open
-            || self.screen == Some(Screen::Incoming);
+        let is_barred = self.is_rise_barred() || self.screen == Some(Screen::Incoming);
         if self.bells.rung.is_empty() || self.bells.window.is_open || is_barred {
             return;
         }
@@ -196,12 +189,7 @@ impl Ui {
     }
 
     pub(in crate::ui) fn lay_ring(&mut self) {
-        let count = self.bells.rung.len();
-        let grid = &mut self.bells.grid;
-        grid.begin();
-        grid.set_items_at(count, 0);
-        grid.land();
-        self.deal_lines(List::Ring, |_| true);
+        self.lay_window(List::Ring, self.bells.rung.len());
     }
 
     pub(in crate::ui) fn close_ring(&mut self) {
@@ -441,10 +429,10 @@ impl Ui {
     pub(super) fn view_bell<'a>(&'a self, word: &'a mut String, now_ns: u64) -> View<'a> {
         let has_status = self.bells.request.voice.write_word(now_ns, word);
         let status: &'a str = word;
-        let (count, selection) = (self.bells.listed.len(), self.bells.list.selection.checked_sub(FIRST_ENTRY));
+        let count = self.bells.listed.len();
         let words = BarWords {
             status: has_status.then_some(status),
-            place: selection.filter(|_| count > 0).map(|at| (at + 1, count)),
+            place: self.entry_place(List::Bell, FIRST_ENTRY, count),
             subject: (count == 0).then_some(NONE_SET),
             speech: Some(write_list_speech),
             ..BarWords::default()

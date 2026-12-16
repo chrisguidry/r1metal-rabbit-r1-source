@@ -240,6 +240,10 @@ mod tests {
         assert!(!pass.add_power(None));
         assert!(pass.add_power(Some(Power::PowerOff)) && !pass.add_power(Some(Power::Reboot)));
         assert_eq!(pass.to_exit(), Some(Power::PowerOff));
+    }
+
+    #[test]
+    fn exit_lines() {
         assert_eq!(
             [Power::PowerOff, Power::Reboot, Power::Bootloader].map(to_exit_line),
             ["PowerOff requested", "Reboot requested", "Bootloader requested"],

@@ -3,6 +3,7 @@ use super::{
     FORGOTTEN_LINE, GATEWAY, HOST, MASK, NO_ADDRESS, NO_NAT64_LINE, NO_NUMBER_LINE, Standing, UNFIT_LINE,
     UNROUTED_LINE, to_kept_line, to_link_line, to_refused_line, to_routed_line, to_unfound_line, to_untranslated_line,
 };
+use crate::base::handoff::Hold;
 use crate::cell::link::{OWN_ADDRESS, Routed};
 use crate::net::arp;
 use crate::net::dhcp::{FIRST_WAIT, Server};
@@ -26,9 +27,11 @@ const FIND_AGAIN: Duration = REKEY_TIMEOUT;
 /// What the forwarder's thread does next, one effect each.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Step {
-    // Holds the network, and waits for it; `Machine::take_hold` takes what came of it.
-    Hold,
-    // Lets go of the hold; what the stay still brings is forwarded until it ends.
+    // Asks for the network on a thread beside the forwarder's, by the asking's number; `Answer::Held` tells by that number that the radio answered.
+    Hold(u32),
+    // Takes what the asking of that number came to; `Machine::take_hold` takes it.
+    TakeHold(u32),
+    // Lets go of the hold, and of an asking for one not yet taken; what the stay still brings is forwarded until it ends.
     Release,
     // Watches for the end of the stay held.
     Watch,
@@ -36,16 +39,16 @@ pub enum Step {
     OpenLte(u16),
     // Lets go of what stands of a stay: its watch, its sockets, the relay; the hold goes by `Release` alone.
     Close,
-    // A frame for the host's link.
-    ToHost(Vec<u8>),
+    // A frame for the host's link: its head, and the packet behind it, which go out as one.
+    ToHost { head: [u8; ethernet::HEAD], packet: Vec<u8> },
     // A packet for the device's own stack.
     ToOwn(Vec<u8>),
     // A packet for the modem's interface.
     ToLte(Vec<u8>),
     // A datagram for the tunnel's peer.
     ToPeer(Vec<u8>),
-    // Has a thread beside the forwarder find the translation of a network of IPv6 alone; its `Answer` comes with the wishes.
-    Translate,
+    // Has a thread beside the forwarder find the translation of a network of IPv6 alone, its `Answer` coming with the wishes, or stops it.
+    Translate(bool),
     // Has a thread beside the forwarder look the peer's name up; its `Answer` comes with the wishes.
     Resolve(String),
     // Opens the tunnel's socket toward the first of these addresses, one at the least, that the stay reaches; `Machine::take_connected` takes what came of it.
@@ -61,13 +64,6 @@ pub enum Step {
     Log(String),
     // Waits for news, that long at the most.
     Wait(Option<Duration>),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Hold {
-    None,
-    Asked,
-    Held,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -87,6 +83,7 @@ struct Stay {
     number: u64,
     routed: Option<Routed>,
     is_open: bool,
+    is_translating: bool,
 }
 
 /// The forwarder: what it is asked for, the host's link, the stay it forwards for, the flows and the tunnel.
@@ -94,9 +91,10 @@ pub struct Machine {
     hardware: Hardware,
     is_wanted: bool,
     uses_tunnel: bool,
+    is_route_asked: bool,
     config: Option<Config>,
     keeping: VecDeque<(Config, Asker)>,
-    stored: Option<(Asker, Result<(), String>)>,
+    stored: Vec<(Asker, Result<(), String>)>,
     is_host_up: bool,
     host: Option<Hardware>,
     hold: Hold,
@@ -121,12 +119,13 @@ impl Machine {
             hardware,
             is_wanted: false,
             uses_tunnel: false,
+            is_route_asked: false,
             config,
             keeping: VecDeque::new(),
-            stored: None,
+            stored: Vec::new(),
             is_host_up: false,
             host: None,
-            hold: Hold::None,
+            hold: Hold::default(),
             refused: None,
             stay: None,
             nat: Nat::new(HOST, GATEWAY, OWN_ADDRESS),
@@ -160,15 +159,15 @@ impl Machine {
         self.config.is_some()
     }
 
-    // Takes what keeping a config came to, with who handed it over.
-    pub(super) const fn take_stored(&mut self) -> Option<(Asker, Result<(), String>)> {
-        self.stored.take()
+    // Takes what keeping each config came to, with who handed it over, in order.
+    pub(super) fn take_stored(&mut self) -> Vec<(Asker, Result<(), String>)> {
+        core::mem::take(&mut self.stored)
     }
 
     // How the router stands at `now`.
     pub(super) fn standing(&self, now: Duration) -> Standing {
         let is_up = self.tunnel == Tunnel::Up && self.peer.as_ref().is_some_and(|peer| peer.is_up(now));
-        match (self.is_wanted, self.is_host_up, self.is_open() && self.hold == Hold::Held) {
+        match (self.is_wanted, self.is_host_up, self.is_open() && self.hold.is_held()) {
             (false, ..) => Standing::Off,
             (true, false, _) => Standing::Alone,
             (true, true, false) => Standing::Joining,
@@ -234,15 +233,27 @@ impl Machine {
         self.server = Some(Server { address: GATEWAY.octets(), lent: HOST.octets(), mask: MASK.octets(), mtu });
     }
 
-    fn open(&mut self, kind: u16) {
-        let Some((stay, routed)) = self.stay.as_mut().and_then(|stay| stay.routed.map(|routed| (stay, routed))) else {
+    // Makes the way of the stay held where it has none: the modem's interface opened for IPv4, or in a network of IPv6 alone the translation found first.
+    fn make_way(&mut self) {
+        let Some(stay) = self.stay.as_mut().filter(|stay| !stay.is_open) else {
             return;
         };
-        stay.is_open = true;
-        self.nat.set_lte(Some(routed.to_outside()));
-        self.set_server(routed);
-        self.steps.push_back(Step::OpenLte(kind));
-        self.log(to_routed_line(routed.to_outside().mtu));
+        match stay.routed {
+            Some(Routed { address: Some(_), .. }) => self.steps.push_back(Step::OpenLte(ethernet::IPV4)),
+            Some(Routed { address: None, .. }) => {
+                stay.is_translating = true;
+                self.steps.push_back(Step::Translate(true));
+            }
+            None => self.log(UNROUTED_LINE),
+        }
+    }
+
+    // Stops the finding of a translation, whose thread holds the stay with a share of the hold.
+    fn stop_translation(&mut self) {
+        if let Some(stay) = self.stay.as_mut().filter(|stay| stay.is_translating) {
+            stay.is_translating = false;
+            self.steps.push_back(Step::Translate(false));
+        }
     }
 
     fn close(&mut self) {
@@ -257,18 +268,18 @@ impl Machine {
     // Brings what is held, relayed and tunnelled to what is wanted, and tells the log where the router's standing changed.
     fn settle(&mut self, crypto: &impl Crypto, now: Duration) {
         let may_ask = self.refused.is_none_or(|at| now.saturating_sub(at) >= ASK_AGAIN);
-        match (self.is_routing(), self.hold) {
-            (true, Hold::None) if may_ask => {
-                self.hold = Hold::Asked;
-                self.steps.push_back(Step::Hold);
+        if self.is_routing() {
+            // A stay asked for before the radio is asked to route it is joined unrouted, and ended again once it is.
+            if self.hold.is_free() && may_ask && self.is_route_asked {
+                let number = self.hold.ask();
+                self.steps.push_back(Step::Hold(number));
             }
-            (false, Hold::Held) => {
-                self.hold = Hold::None;
-                self.steps.push_back(Step::Release);
-            }
-            _ => {}
+        } else if self.hold.is_held() {
+            self.hold.release();
+            self.steps.push_back(Step::Release);
+            self.stop_translation();
         }
-        let serves = self.is_routing() && self.hold == Hold::Held && self.is_open();
+        let serves = self.is_routing() && self.hold.is_held() && self.is_open();
         let relays = serves && !self.uses_tunnel;
         if core::mem::replace(&mut self.is_relaying, relays) != relays {
             self.steps.push_back(Step::Relay(relays));
@@ -294,6 +305,7 @@ impl Machine {
             self.nat.forget_host();
             self.refused = None;
         }
+        self.is_route_asked = wishes.is_route_asked;
         for order in wishes.orders {
             match order {
                 Order::Keep(config, asker) => {
@@ -307,6 +319,11 @@ impl Machine {
             match answer {
                 Answer::Endpoint(stay, found) => self.take_endpoint(stay, found, now),
                 Answer::Translation(stay, found) => self.take_translation(crypto, stay, found),
+                Answer::Held(number) => {
+                    if self.hold.is_asking(number) {
+                        self.steps.push_back(Step::TakeHold(number));
+                    }
+                }
             }
         }
         self.settle(crypto, now);
@@ -335,14 +352,15 @@ impl Machine {
     }
 
     fn take_translation(&mut self, crypto: &impl Crypto, stay: u64, found: Result<Option<(Ipv6Addr, Prefix)>, String>) {
-        if !self.is_of_stay(stay) || self.is_open() {
+        let Some(asked) = self.stay.as_mut().filter(|asked| asked.number == stay && asked.is_translating) else {
             return;
-        }
+        };
+        asked.is_translating = false;
         let mut number = [0u8; NUMBER_BYTES];
         match found {
             Ok(Some((kernel, prefix))) if crypto.random(&mut number) => {
                 self.translator = Some(Translator::new(kernel, number, prefix));
-                self.open(ethernet::IPV6);
+                self.steps.push_back(Step::OpenLte(ethernet::IPV6));
             }
             Ok(Some(_)) => self.log(NO_NUMBER_LINE),
             Ok(None) => self.log(NO_NAT64_LINE),
@@ -361,7 +379,7 @@ impl Machine {
             self.drop_tunnel();
             self.log(to_kept_line());
         }
-        self.stored = Some((asker, result));
+        self.stored.push((asker, result));
         self.settle(crypto, now);
     }
 
@@ -385,26 +403,60 @@ impl Machine {
         self.settle(crypto, now);
     }
 
-    /// Takes what holding the network came to: the stay's number with what a routed one took off the modem's interface, or why there is none.
-    pub fn take_hold(&mut self, crypto: &impl Crypto, held: Result<(u64, Option<Routed>), String>, now: Duration) {
+    /// Takes what the asking of that number came to: the stay's number with what a routed one took off the modem's interface, or why there is none; true where the hold is the forwarder's to keep, which one of an asking let go of is not.
+    pub fn take_hold(
+        &mut self,
+        crypto: &impl Crypto,
+        number: u32,
+        held: Result<(u64, Option<Routed>), String>,
+        now: Duration,
+    ) -> bool {
+        let is_held = held.is_ok();
+        if !self.hold.take(number, is_held) {
+            return false;
+        }
         match held {
             Ok((number, routed)) => {
-                (self.hold, self.refused) = (Hold::Held, None);
-                if !self.is_of_stay(number) {
+                self.refused = None;
+                if self.is_of_stay(number) {
+                    // A stay held anew makes the way it has not, where its opening or its translation failed or was stopped.
+                    self.make_way();
+                } else {
                     self.close();
-                    self.stay = Some(Stay { number, routed, is_open: false });
+                    self.stay = Some(Stay { number, routed, is_open: false, is_translating: false });
                     self.steps.push_back(Step::Watch);
-                    match routed {
-                        Some(Routed { address: Some(_), .. }) => self.open(ethernet::IPV4),
-                        Some(Routed { address: None, .. }) => self.steps.push_back(Step::Translate),
-                        None => self.log(UNROUTED_LINE),
-                    }
                 }
             }
             Err(reason) => {
-                (self.hold, self.refused) = (Hold::None, Some(now));
+                self.refused = Some(now);
                 self.log(to_refused_line(&reason));
             }
+        }
+        self.settle(crypto, now);
+        is_held
+    }
+
+    /// Takes whether the stay's end is watched: its way is made then, and a stay whose end is not is let go of and asked for anew as a refused one is.
+    pub fn take_watched(&mut self, crypto: &impl Crypto, is_watched: bool, now: Duration) {
+        if is_watched {
+            self.make_way();
+        } else {
+            self.close();
+            self.hold.release();
+            self.refused = Some(now);
+            self.steps.push_back(Step::Release);
+        }
+        self.settle(crypto, now);
+    }
+
+    /// Takes whether the modem's interface opened for the stay: the host is lent its address and served from then on.
+    pub fn take_opened(&mut self, crypto: &impl Crypto, is_open: bool, now: Duration) {
+        let opened = self.stay.as_mut().filter(|_| is_open).and_then(|stay| stay.routed.map(|routed| (stay, routed)));
+        if let Some((stay, routed)) = opened {
+            stay.is_open = true;
+            self.nat.set_lte(Some(routed.to_outside()));
+            self.set_server(routed);
+            self.log(to_routed_line(routed.to_outside().mtu));
         }
         self.settle(crypto, now);
     }
@@ -412,7 +464,7 @@ impl Machine {
     /// Takes the end of the stay.
     pub fn take_down(&mut self, crypto: &impl Crypto, now: Duration) {
         self.close();
-        if core::mem::replace(&mut self.hold, Hold::None) == Hold::Held {
+        if self.hold.release() {
             self.steps.push_back(Step::Release);
         }
         self.refused = None;
@@ -446,7 +498,7 @@ impl Machine {
             match step {
                 wireguard::Step::Send(datagram) => self.steps.push_back(Step::ToPeer(datagram)),
                 wireguard::Step::Deliver(packet) => {
-                    let emits = self.nat.take_tunnel(&packet, now);
+                    let emits = self.nat.take_tunnel(packet, now);
                     self.emit_plain(emits);
                 }
                 wireguard::Step::Lost => {
@@ -457,9 +509,9 @@ impl Machine {
         }
     }
 
-    fn hand_host(&mut self, kind: Kind, payload: &[u8]) {
-        let frame = ethernet::to_frame(self.host.unwrap_or(BROADCAST), self.hardware, kind, payload);
-        self.steps.push_back(Step::ToHost(frame));
+    // A frame for a station of the host's link, its packet handed on where it lies.
+    fn hand_host(&mut self, target: Hardware, kind: Kind, packet: Vec<u8>) {
+        self.steps.push_back(Step::ToHost { head: ethernet::to_head(target, self.hardware, kind), packet });
     }
 
     // Hands on a packet the translation gives for any way but the tunnel, which a packet enters through `emit` alone.
@@ -473,7 +525,7 @@ impl Machine {
                 self.steps.extend(packet.map(Step::ToLte));
             }
             Sink::Own => self.steps.push_back(Step::ToOwn(packet)),
-            Sink::Host => self.hand_host(Kind::Ipv4, &packet),
+            Sink::Host => self.hand_host(self.host.unwrap_or(BROADCAST), Kind::Ipv4, packet),
             Sink::Tunnel => {}
         }
     }
@@ -503,16 +555,14 @@ impl Machine {
         match kind {
             Kind::Arp => {
                 if let Some((asker, reply)) = arp::answer(payload, GATEWAY.octets(), self.hardware) {
-                    self.steps.push_back(Step::ToHost(ethernet::to_frame(asker, self.hardware, Kind::Arp, &reply)));
+                    self.hand_host(asker, Kind::Arp, reply);
                 }
             }
             Kind::Ipv4 => {
                 self.host = Some(sender);
                 // A host is lent its address once its packets have a way.
                 match self.server.as_ref().and_then(|server| server.answer(payload)) {
-                    Some(reply) => {
-                        self.steps.push_back(Step::ToHost(ethernet::to_frame(BROADCAST, self.hardware, kind, &reply)));
-                    }
+                    Some(reply) => self.hand_host(BROADCAST, kind, reply),
                     None => {
                         let emits = self.nat.take_host(self.path(), payload, now);
                         self.emit(crypto, emits, now, utc);
@@ -531,10 +581,11 @@ impl Machine {
 
     /// Takes a packet that came over the modem's interface.
     pub fn take_lte(&mut self, packet: &[u8], now: Duration) {
-        let emits = match self.translator {
-            Some(translator) => translator.to_ipv4(packet).map(|packet| self.nat.take_lte(&packet, now)),
-            None => Some(self.nat.take_lte(packet, now)),
+        let packet = match self.translator {
+            Some(translator) => translator.to_ipv4(packet),
+            None => Some(packet.to_vec()),
         };
+        let emits = packet.map(|packet| self.nat.take_lte(packet, now));
         self.emit_plain(emits.unwrap_or_default());
     }
 
@@ -576,6 +627,7 @@ impl Machine {
 mod tests {
     use super::*;
     use crate::net::dns::nat64::tests::prefix;
+    use crate::net::ethernet::tests::to_frame;
     use crate::net::wireguard::config::tests::TEXT;
     use crate::net::wireguard::tests::Toy;
     use alloc::vec;
@@ -615,23 +667,37 @@ mod tests {
     }
 
     fn frame(packet: &[u8]) -> Vec<u8> {
-        ethernet::to_frame(HARDWARE, HOST_HARDWARE, Kind::Ipv4, packet)
+        to_frame(HARDWARE, HOST_HARDWARE, Kind::Ipv4, packet)
     }
 
-    // The steps up to the next wait, the log's lines left out.
+    // The one frame for the host among steps, as its link carries it: the head, then the packet.
+    fn host_frame(steps: &[Step]) -> Vec<u8> {
+        let [Step::ToHost { head, packet }] = steps else { panic!("not one frame: {steps:?}") };
+        [&head[..], packet].concat()
+    }
+
+    // The steps up to the next wait, the log's lines left out, the stay's end watched and the modem's interface opened as asked.
     fn drain(machine: &mut Machine, crypto: &Toy, now: Duration) -> Vec<Step> {
         let mut steps = Vec::new();
         loop {
             match machine.next(crypto, now, UTC + now) {
                 Step::Wait(_) => return steps,
                 Step::Log(_) => {}
-                step => steps.push(step),
+                step => {
+                    match step {
+                        Step::Watch => machine.take_watched(crypto, true, now),
+                        Step::OpenLte(_) => machine.take_opened(crypto, true, now),
+                        _ => {}
+                    }
+                    steps.push(step);
+                }
             }
         }
     }
 
+    // What the main loop hands over once it has asked the radio to route every stay.
     fn wishes(is_wanted: bool, uses_tunnel: bool) -> Wishes {
-        Wishes { is_wanted, uses_tunnel, ..Wishes::default() }
+        Wishes { is_wanted, uses_tunnel, is_route_asked: true, ..Wishes::default() }
     }
 
     // A machine wanted, its host's link up and its stay routed over a connection of IPv4.
@@ -639,8 +705,8 @@ mod tests {
         let mut machine = Machine::new(HARDWARE, config);
         machine.take_wishes(crypto, wishes(true, uses_tunnel), second(1));
         machine.take_link(crypto, true, second(1));
-        assert_eq!(drain(&mut machine, crypto, second(1)), [Step::Hold]);
-        machine.take_hold(crypto, Ok((7, Some(Routed { address: Some(LTE), mtu: 1500 }))), second(1));
+        assert_eq!(drain(&mut machine, crypto, second(1)), [Step::Hold(1)]);
+        machine.take_hold(crypto, 1, Ok((7, Some(Routed { address: Some(LTE), mtu: 1500 }))), second(1));
         machine
     }
 
@@ -653,9 +719,9 @@ mod tests {
         assert_eq!(drain(&mut machine, &crypto, second(0)), [], "a host on a device that is no modem holds nothing");
         machine.take_wishes(&crypto, wishes(true, false), second(1));
         assert!(machine.is_routing());
-        assert_eq!(drain(&mut machine, &crypto, second(1)), [Step::Hold]);
+        assert_eq!(drain(&mut machine, &crypto, second(1)), [Step::Hold(1)]);
         assert_eq!(machine.standing(second(1)), Standing::Joining);
-        machine.take_hold(&crypto, Ok((7, Some(Routed { address: Some(LTE), mtu: 1500 }))), second(2));
+        machine.take_hold(&crypto, 1, Ok((7, Some(Routed { address: Some(LTE), mtu: 1500 }))), second(2));
         assert_eq!(
             drain(&mut machine, &crypto, second(2)),
             [Step::Watch, Step::OpenLte(0x0800), Step::Relay(true)],
@@ -672,8 +738,8 @@ mod tests {
         machine.take_own(&udp(OWN_ADDRESS, FAR, (5000, 443), b"own"), second(3));
         assert!(matches!(&drain(&mut machine, &crypto, second(3))[..], [Step::ToLte(_)]));
         machine.take_link(&crypto, true, second(4));
-        assert_eq!(drain(&mut machine, &crypto, second(4)), [Step::Hold]);
-        machine.take_hold(&crypto, Ok((7, Some(Routed { address: Some(LTE), mtu: 1500 }))), second(4));
+        assert_eq!(drain(&mut machine, &crypto, second(4)), [Step::Hold(2)]);
+        machine.take_hold(&crypto, 2, Ok((7, Some(Routed { address: Some(LTE), mtu: 1500 }))), second(4));
         assert_eq!(
             drain(&mut machine, &crypto, second(4)),
             [Step::Relay(true)],
@@ -682,15 +748,54 @@ mod tests {
         machine.take_down(&crypto, second(5));
         assert_eq!(
             drain(&mut machine, &crypto, second(5)),
-            [Step::Close, Step::Release, Step::Hold],
+            [Step::Close, Step::Release, Step::Hold(3)],
             "a stay that ended is let go of whole, its hold too, and asked for anew at once"
         );
-        machine.take_hold(&crypto, Ok((8, None)), second(6));
+        machine.take_hold(&crypto, 3, Ok((8, None)), second(6));
         assert_eq!(drain(&mut machine, &crypto, second(6)), [Step::Watch], "a stay that is not routed is waited out");
         assert_eq!(machine.standing(second(6)), Standing::Joining);
         machine.take_wishes(&crypto, wishes(false, false), second(7));
         assert_eq!(drain(&mut machine, &crypto, second(7)), [Step::Release]);
         assert_eq!(machine.standing(second(7)), Standing::Off);
+    }
+
+    #[test]
+    fn hold_asked_once_radio_routes() {
+        let crypto = Toy::default();
+        let routed = || Ok((7, Some(Routed { address: Some(LTE), mtu: 1500 })));
+        let mut machine = Machine::new(HARDWARE, None);
+        machine.take_link(&crypto, true, second(0));
+        let unasked = Wishes { is_wanted: true, ..Wishes::default() };
+        machine.take_wishes(&crypto, unasked, second(1));
+        assert!(machine.is_routing(), "a host is served, which the board tells the main loop");
+        assert_eq!(
+            drain(&mut machine, &crypto, second(1)),
+            [],
+            "no stay is asked for before the radio is asked to route it"
+        );
+        machine.take_wishes(&crypto, wishes(true, false), second(1));
+        assert_eq!(drain(&mut machine, &crypto, second(1)), [Step::Hold(1)], "asked once it is");
+        let answered = |number| Wishes { answers: vec![Answer::Held(number)], ..wishes(true, false) };
+        machine.take_wishes(&crypto, answered(1), second(2));
+        assert_eq!(drain(&mut machine, &crypto, second(2)), [Step::TakeHold(1)], "the radio's answer is taken");
+        assert!(machine.take_hold(&crypto, 1, routed(), second(2)), "and its hold kept");
+        assert_eq!(drain(&mut machine, &crypto, second(2)), [Step::Watch, Step::OpenLte(0x0800), Step::Relay(true)]);
+        machine.take_link(&crypto, false, second(3));
+        machine.take_link(&crypto, true, second(3));
+        assert_eq!(drain(&mut machine, &crypto, second(3)), [Step::Release, Step::Relay(false), Step::Hold(2)]);
+        machine.take_down(&crypto, second(4));
+        assert_eq!(
+            drain(&mut machine, &crypto, second(4)),
+            [Step::Close, Step::Release, Step::Hold(3)],
+            "a stay that ends while one is asked for: the asking is let go of, and another made"
+        );
+        machine.take_wishes(&crypto, answered(2), second(4));
+        assert_eq!(drain(&mut machine, &crypto, second(4)), [], "the answer of an asking let go of is nobody's");
+        assert!(!machine.take_hold(&crypto, 2, routed(), second(4)), "nor is its hold kept");
+        assert_eq!(machine.standing(second(4)), Standing::Joining);
+        machine.take_wishes(&crypto, answered(3), second(5));
+        assert_eq!(drain(&mut machine, &crypto, second(5)), [Step::TakeHold(3)]);
+        assert!(!machine.take_hold(&crypto, 3, Err("the modem is not ready".into()), second(5)), "no hold to keep");
     }
 
     #[test]
@@ -701,13 +806,50 @@ mod tests {
         machine.take_link(&crypto, false, second(2));
         assert_eq!(drain(&mut machine, &crypto, second(2)), [Step::Release, Step::Relay(false)]);
         machine.take_link(&crypto, true, second(3));
-        assert_eq!(drain(&mut machine, &crypto, second(3)), [Step::Hold]);
-        machine.take_hold(&crypto, Ok((8, Some(Routed { address: Some(LTE), mtu: 1500 }))), second(3));
+        assert_eq!(drain(&mut machine, &crypto, second(3)), [Step::Hold(2)]);
+        machine.take_hold(&crypto, 2, Ok((8, Some(Routed { address: Some(LTE), mtu: 1500 }))), second(3));
         assert_eq!(
             drain(&mut machine, &crypto, second(3)),
             [Step::Close, Step::Watch, Step::OpenLte(0x0800), Step::Relay(true)],
             "what stood of the stay before is let go of, and the hold taken for the new one stands: no release follows"
         );
+    }
+
+    #[test]
+    fn way_follows_outcomes() {
+        let crypto = Toy::default();
+        let routed = || Ok((7, Some(Routed { address: Some(LTE), mtu: 1500 })));
+        let mut machine = Machine::new(HARDWARE, None);
+        machine.take_wishes(&crypto, wishes(true, false), second(1));
+        machine.take_link(&crypto, true, second(1));
+        assert_eq!(drain(&mut machine, &crypto, second(1)), [Step::Hold(1)]);
+        machine.take_hold(&crypto, 1, routed(), second(1));
+        assert_eq!(machine.next(&crypto, second(1), UTC), Step::Watch);
+        machine.take_watched(&crypto, false, second(1));
+        assert_eq!(
+            drain(&mut machine, &crypto, second(1)),
+            [Step::Close, Step::Release],
+            "a stay whose end is not watched is let go of"
+        );
+        assert_eq!(drain(&mut machine, &crypto, second(4)), [], "and asked for anew as a refused one is");
+        assert_eq!(drain(&mut machine, &crypto, second(5)), [Step::Hold(2)]);
+        machine.take_hold(&crypto, 2, routed(), second(5));
+        assert_eq!(machine.next(&crypto, second(5), UTC), Step::Watch);
+        machine.take_watched(&crypto, true, second(5));
+        assert_eq!(machine.next(&crypto, second(5), UTC), Step::OpenLte(0x0800));
+        machine.take_opened(&crypto, false, second(5));
+        assert_eq!(drain(&mut machine, &crypto, second(5)), [], "no relay for a way that did not open");
+        assert_eq!(machine.standing(second(5)), Standing::Joining, "nor a standing of one");
+        machine.take_link(&crypto, false, second(6));
+        machine.take_link(&crypto, true, second(6));
+        assert_eq!(drain(&mut machine, &crypto, second(6)), [Step::Release, Step::Hold(3)]);
+        machine.take_hold(&crypto, 3, routed(), second(6));
+        assert_eq!(
+            drain(&mut machine, &crypto, second(6)),
+            [Step::OpenLte(0x0800), Step::Relay(true)],
+            "the same stay held anew opens the way it had not"
+        );
+        assert_eq!(machine.standing(second(6)), Standing::Lte);
     }
 
     #[test]
@@ -727,18 +869,18 @@ mod tests {
         let mut machine = Machine::new(HARDWARE, None);
         machine.take_wishes(&crypto, wishes(true, false), second(1));
         machine.take_link(&crypto, true, second(1));
-        assert_eq!(drain(&mut machine, &crypto, second(1)), [Step::Hold]);
-        machine.take_hold(&crypto, Err("the modem is not ready".into()), second(2));
+        assert_eq!(drain(&mut machine, &crypto, second(1)), [Step::Hold(1)]);
+        machine.take_hold(&crypto, 1, Err("the modem is not ready".into()), second(2));
         assert_eq!(drain(&mut machine, &crypto, second(2)), []);
         let asking = frame(&udp(Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST, (68, 67), b"lease"));
         machine.take_frame(&crypto, &asking, second(5), UTC);
         assert_eq!(drain(&mut machine, &crypto, second(5)), [], "none before the host itself would ask again");
         machine.take_frame(&crypto, &asking, second(6), UTC);
-        assert_eq!(drain(&mut machine, &crypto, second(6)), [Step::Hold], "four seconds on, its next frame asks");
-        machine.take_hold(&crypto, Err("the modem is not ready".into()), second(6));
+        assert_eq!(drain(&mut machine, &crypto, second(6)), [Step::Hold(2)], "four seconds on, its next frame asks");
+        machine.take_hold(&crypto, 2, Err("the modem is not ready".into()), second(6));
         machine.take_link(&crypto, false, second(7));
         machine.take_link(&crypto, true, second(7));
-        assert_eq!(drain(&mut machine, &crypto, second(7)), [Step::Hold], "a link that comes up anew asks at once");
+        assert_eq!(drain(&mut machine, &crypto, second(7)), [Step::Hold(3)], "a link that comes up anew asks at once");
     }
 
     #[test]
@@ -748,9 +890,8 @@ mod tests {
         drain(&mut machine, &crypto, second(1));
         let mut ask = vec![0, 1, 0x08, 0x00, 6, 4, 0, 1];
         ask.extend([&HOST_HARDWARE[..], &HOST.octets(), &[0; 6], &GATEWAY.octets()].concat());
-        machine.take_frame(&crypto, &ethernet::to_frame(BROADCAST, HOST_HARDWARE, Kind::Arp, &ask), second(2), UTC);
-        let steps = drain(&mut machine, &crypto, second(2));
-        let [Step::ToHost(answer)] = &steps[..] else { panic!("not one frame: {steps:?}") };
+        machine.take_frame(&crypto, &to_frame(BROADCAST, HOST_HARDWARE, Kind::Arp, &ask), second(2), UTC);
+        let answer = host_frame(&drain(&mut machine, &crypto, second(2)));
         assert_eq!(
             (&answer[..6], &answer[6..12], &answer[12..14], &answer[22..28]),
             (&HOST_HARDWARE[..], &HARDWARE[..], &[0x08, 0x06][..], &HARDWARE[..]),
@@ -765,8 +906,7 @@ mod tests {
             "from the connection's address, the host's port kept"
         );
         machine.take_lte(&udp(FAR, LTE, (443, 5000), b"back"), second(3));
-        let steps = drain(&mut machine, &crypto, second(3));
-        let [Step::ToHost(back)] = &steps[..] else { panic!("not one frame: {steps:?}") };
+        let back = host_frame(&drain(&mut machine, &crypto, second(3)));
         assert_eq!(
             (&back[..6], &back[14 + 12..14 + 16], &back[14 + 16..14 + 20]),
             (&HOST_HARDWARE[..], &FAR.octets()[..], &HOST.octets()[..]),
@@ -783,7 +923,15 @@ mod tests {
             "the host's lookups go to the relay, on the device itself"
         );
         machine.take_own(&udp(OWN_ADDRESS, HOST, (53, 5300), b"answer"), second(3));
-        assert!(matches!(&drain(&mut machine, &crypto, second(3))[..], [Step::ToHost(_)]), "and its answers back");
+        assert!(matches!(&drain(&mut machine, &crypto, second(3))[..], [Step::ToHost { .. }]), "and its answers back");
+        let packet = udp(FAR, HOST, (443, 5000), b"more");
+        let place = packet.as_ptr();
+        machine.hand_on(Emit { sink: Sink::Host, packet });
+        let steps = drain(&mut machine, &crypto, second(3));
+        assert!(
+            matches!(&steps[..], [Step::ToHost { packet, .. }] if packet.as_ptr() == place),
+            "a packet for the host goes on where it lies, its frame's head beside it"
+        );
         let mut other = frame(&udp(HOST, FAR, (5000, 443), b"out"));
         other[12..14].copy_from_slice(&[0x86, 0xDD]);
         machine.take_frame(&crypto, &other, second(3), UTC);
@@ -856,7 +1004,10 @@ mod tests {
         let steps = steps_of_host_frames(&mut machine, &crypto, second(2));
         assert!(no_plain_way(&steps), "while the handshake is under way: {steps:?}");
         machine.take_down(&crypto, second(3));
-        assert_eq!(drain(&mut machine, &crypto, second(3)), [Step::Disconnect, Step::Close, Step::Release, Step::Hold]);
+        assert_eq!(
+            drain(&mut machine, &crypto, second(3)),
+            [Step::Disconnect, Step::Close, Step::Release, Step::Hold(2)]
+        );
         assert_eq!(steps_of_host_frames(&mut machine, &crypto, second(3)), [], "nor without a stay");
     }
 
@@ -892,13 +1043,13 @@ mod tests {
         assert!(!shown.contains("ERER"), "a step tells no key where it is formatted: {shown}");
         assert!(!machine.has_config(), "kept once its file is written");
         machine.take_kept(&crypto, Err("no room".into()), second(2));
-        assert_eq!(machine.take_stored(), Some((Asker::Console, Err("no room".into()))));
+        assert_eq!(machine.take_stored(), [(Asker::Console, Err("no room".into()))]);
         assert!(!machine.has_config() && drain(&mut machine, &crypto, second(2)).is_empty());
         let order = Order::Keep(config(), Asker::Window);
         machine.take_wishes(&crypto, Wishes { orders: vec![order], ..wishes(true, true) }, second(3));
         drain(&mut machine, &crypto, second(3));
         machine.take_kept(&crypto, Ok(()), second(3));
-        assert_eq!((machine.take_stored(), machine.take_stored()), (Some((Asker::Window, Ok(()))), None));
+        assert_eq!((machine.take_stored(), machine.take_stored()), (vec![(Asker::Window, Ok(()))], Vec::new()));
         assert!(machine.has_config());
         assert_eq!(
             drain(&mut machine, &crypto, second(3)),
@@ -915,14 +1066,31 @@ mod tests {
     }
 
     #[test]
+    fn keeps_of_both_askers() {
+        let crypto = Toy::default();
+        let mut machine = routing(&crypto, true, None);
+        drain(&mut machine, &crypto, second(1));
+        let orders = vec![Order::Keep(config(), Asker::Window), Order::Keep(config(), Asker::Console)];
+        machine.take_wishes(&crypto, Wishes { orders, ..wishes(true, true) }, second(2));
+        assert_eq!(drain(&mut machine, &crypto, second(2)), [Step::Keep(config()), Step::Keep(config())]);
+        machine.take_kept(&crypto, Ok(()), second(2));
+        machine.take_kept(&crypto, Err("no room".into()), second(2));
+        assert_eq!(
+            machine.take_stored(),
+            [(Asker::Window, Ok(())), (Asker::Console, Err("no room".into()))],
+            "the window's and the console's handed over in one pass: each asker told what its keep came to"
+        );
+    }
+
+    #[test]
     fn network_of_ipv6_alone_translated() {
         let crypto = Toy::default();
         let mut machine = Machine::new(HARDWARE, None);
         machine.take_wishes(&crypto, wishes(true, false), second(1));
         machine.take_link(&crypto, true, second(1));
         drain(&mut machine, &crypto, second(1));
-        machine.take_hold(&crypto, Ok((7, Some(Routed { address: None, mtu: 1500 }))), second(1));
-        assert_eq!(drain(&mut machine, &crypto, second(1)), [Step::Watch, Step::Translate]);
+        machine.take_hold(&crypto, 1, Ok((7, Some(Routed { address: None, mtu: 1500 }))), second(1));
+        assert_eq!(drain(&mut machine, &crypto, second(1)), [Step::Watch, Step::Translate(true)]);
         assert_eq!(machine.standing(second(1)), Standing::Joining, "no way before the translation is known");
         let kernel: Ipv6Addr = "2001:db8:1:2::1".parse().unwrap();
         let other = Answer::Translation(6, Ok(Some((kernel, prefix("64:ff9b::", 96)))));
@@ -945,15 +1113,49 @@ mod tests {
         back[24..40].copy_from_slice(&from);
         back[40..44].copy_from_slice(&[0x01, 0xBB, 0x13, 0x88]);
         machine.take_lte(&back, second(3));
-        assert!(matches!(&drain(&mut machine, &crypto, second(3))[..], [Step::ToHost(_)]), "and back as IPv4");
+        assert!(matches!(&drain(&mut machine, &crypto, second(3))[..], [Step::ToHost { .. }]), "and back as IPv4");
         let mut silent = Machine::new(HARDWARE, None);
         silent.take_wishes(&crypto, wishes(true, false), second(1));
         silent.take_link(&crypto, true, second(1));
-        silent.take_hold(&crypto, Ok((7, Some(Routed { address: None, mtu: 1500 }))), second(1));
+        silent.take_hold(&crypto, 1, Ok((7, Some(Routed { address: None, mtu: 1500 }))), second(1));
         drain(&mut silent, &crypto, second(1));
         let none = Answer::Translation(7, Ok(None));
         silent.take_wishes(&crypto, Wishes { answers: vec![none], ..wishes(true, false) }, second(2));
         assert_eq!(drain(&mut silent, &crypto, second(2)), [], "a network that tells no NAT64 gives the host no way");
+    }
+
+    #[test]
+    fn translation_with_hold() {
+        let crypto = Toy::default();
+        let ipv6_alone = || Ok((7, Some(Routed { address: None, mtu: 1500 })));
+        let mut machine = Machine::new(HARDWARE, None);
+        machine.take_wishes(&crypto, wishes(true, false), second(1));
+        machine.take_link(&crypto, true, second(1));
+        drain(&mut machine, &crypto, second(1));
+        machine.take_hold(&crypto, 1, ipv6_alone(), second(1));
+        assert_eq!(drain(&mut machine, &crypto, second(1)), [Step::Watch, Step::Translate(true)]);
+        machine.take_link(&crypto, false, second(2));
+        assert_eq!(
+            drain(&mut machine, &crypto, second(2)),
+            [Step::Release, Step::Translate(false)],
+            "the host gone: the finding is stopped with the hold, so that its share holds the stay no more"
+        );
+        let found = Answer::Translation(7, Ok(Some(("2001:db8:1:2::1".parse().unwrap(), prefix("64:ff9b::", 96)))));
+        let answered = || Wishes { answers: vec![found.clone()], ..wishes(true, false) };
+        machine.take_wishes(&crypto, answered(), second(2));
+        assert_eq!(drain(&mut machine, &crypto, second(2)), [], "what a stopped finding found is nobody's");
+        machine.take_link(&crypto, true, second(3));
+        assert_eq!(drain(&mut machine, &crypto, second(3)), [Step::Hold(2)]);
+        machine.take_hold(&crypto, 2, ipv6_alone(), second(3));
+        assert_eq!(
+            drain(&mut machine, &crypto, second(3)),
+            [Step::Translate(true)],
+            "the same stay held anew, without a way: its translation is found anew"
+        );
+        machine.take_wishes(&crypto, answered(), second(4));
+        assert_eq!(drain(&mut machine, &crypto, second(4)), [Step::OpenLte(0x86DD), Step::Relay(true)]);
+        machine.take_wishes(&crypto, answered(), second(5));
+        assert_eq!(drain(&mut machine, &crypto, second(5)), [], "and taken once");
     }
 
     #[test]

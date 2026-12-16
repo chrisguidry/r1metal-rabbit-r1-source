@@ -59,7 +59,8 @@ const fn to_turn(orientation: u8) -> Turn {
     Turn { quarters, is_mirrored }
 }
 
-pub(crate) fn shown_size((width, height): (usize, usize), orientation: u8) -> (usize, usize) {
+/// The size a picture of `size` stands at once oriented as the tag says, or is stored at to stand at `size`: its sides swapped where the turn is of a quarter.
+pub fn shown_size((width, height): (usize, usize), orientation: u8) -> (usize, usize) {
     if to_turn(orientation).is_sideways() { (height, width) } else { (width, height) }
 }
 

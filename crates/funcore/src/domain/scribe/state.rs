@@ -20,6 +20,7 @@ pub enum Model {
 pub struct Report {
     writing: Option<Entry>,
     summing: Option<Entry>,
+    /// An entry's words or its summary were written.
     pub has_changed: bool,
     /// Entries that got what they lacked.
     pub kept_count: u32,
@@ -38,12 +39,12 @@ impl Report {
 /// State shared by the scribe's thread and the main loop.
 #[derive(Default)]
 pub struct State {
-    pub backlog: Backlog<Entry, Model>,
+    backlog: Backlog<Entry, Model>,
     /// The note being recorded, left alone until its sound is whole.
     pub recording: Option<String>,
     /// The page colours.
     pub roles: Roles,
-    pub report: Report,
+    report: Report,
 }
 
 impl Holder for State {
@@ -56,6 +57,31 @@ impl Holder for State {
 }
 
 impl State {
+    /// Takes a new entry, to be written at once.
+    pub fn add_new(&mut self, entry: Entry) {
+        self.backlog.add_new(entry);
+    }
+
+    /// Drops a deleted entry; one being written stays.
+    pub fn forget(&mut self, entry: &Entry) {
+        self.backlog.forget(entry);
+    }
+
+    /// Sets whether a notes or translator screen shows; true where one opened, which retries every entry.
+    pub fn set_wanted(&mut self, is_wanted: bool) -> bool {
+        self.backlog.set_wanted(is_wanted)
+    }
+
+    /// Notes the model an entry being written is with.
+    pub fn set_model(&mut self, entry: &Entry, model: Model) {
+        self.backlog.set_busy(entry, model);
+    }
+
+    /// Notes that an entry's words were written.
+    pub fn note_written(&mut self) {
+        self.report.has_changed = true;
+    }
+
     /// Takes an entry's outcome; the screen hears the reason if the entry is new or the work stalls.
     pub fn take_outcome(&mut self, entry: &Entry, outcome: &Result<bool, Fault>, is_new: bool) {
         let is_stalled = outcome.as_ref().is_err_and(Fault::is_stalling);

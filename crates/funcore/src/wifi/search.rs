@@ -2,9 +2,9 @@
 
 use crate::wifi::known::Known;
 use crate::wifi::netlink::Channel;
+use crate::wifi::places;
 use crate::wifi::places::Place;
 use crate::wifi::places::Places;
-use crate::wifi::places::scan_places;
 use crate::wifi::scan::Network;
 use crate::wifi::scan::Scan;
 use alloc::vec;
@@ -62,7 +62,7 @@ pub fn find_known(scanner: &mut impl Scanner, known: &Known, places: &Places, is
         return (ScanOutcome::Found(Vec::new()), false);
     }
     let mut look_count = 0;
-    let result = scan_places(known, places, |channels| {
+    let result = places::scan(known, places, |channels| {
         look_count += 1;
         look_on(scanner, channels)
     });
@@ -81,20 +81,29 @@ pub fn find_known(scanner: &mut impl Scanner, known: &Known, places: &Places, is
     }
 }
 
-/// Looks for `known` where it was joined before alone: whether one of them is heard; none where the look gave way or could not be made.
-pub fn hear_known(scanner: &mut impl Scanner, known: &Known, places: &Places) -> Option<bool> {
+/// A look nobody waits for that gave way to a request.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Preemption;
+
+/// Looks for `known` where it was joined before alone: whether one of them is heard; none where the look could not be made.
+pub fn hear_known(scanner: &mut impl Scanner, known: &Known, places: &Places) -> Result<Option<bool>, Preemption> {
     match find_known(scanner, known, places, true).0 {
-        ScanOutcome::Found(networks) => Some(known.find_default(&networks).is_some()),
-        ScanOutcome::GaveWay | ScanOutcome::Failed => None,
+        ScanOutcome::Found(networks) => Ok(Some(known.find_default(&networks).is_some())),
+        ScanOutcome::Failed => Ok(None),
+        ScanOutcome::GaveWay => Err(Preemption),
     }
 }
 
 /// The place to keep for the last join's network, one of `known`, on its low band channel, where a look there hears it well.
-pub fn to_low_band(scanner: &mut impl Scanner, known: &Known, places: &Places) -> Option<Place> {
-    let place = places.last()?;
-    let low_band = place.to_low_band()?;
-    let networks = look_on(scanner, &[low_band.frequency]).ok()?;
-    known.is_heard_well(&networks, &place.network).then_some(low_band)
+pub fn to_low_band(scanner: &mut impl Scanner, known: &Known, places: &Places) -> Result<Option<Place>, Preemption> {
+    let Some((place, low_band)) = places.last().and_then(|place| Some((place, place.to_low_band()?))) else {
+        return Ok(None);
+    };
+    match look_on(scanner, &[low_band.frequency]) {
+        Ok(networks) => Ok(known.is_heard_well(&networks, &place.network).then_some(low_band)),
+        Err(ScanOutcome::GaveWay) => Err(Preemption),
+        Err(_) => Ok(None),
+    }
 }
 
 #[cfg(test)]
@@ -174,14 +183,14 @@ mod tests {
             Place { network: Entry { name: "home".into(), is_locked: true }, frequency: 2412, other_band: None };
         places.add_if_known(place, &known);
         let mut air = Air::new(vec![found(&[beacon("home", 1, 2412, -50)])]);
-        assert_eq!(hear_known(&mut air, &known, &places), Some(true));
+        assert_eq!(hear_known(&mut air, &known, &places), Ok(Some(true)));
         let mut air = Air::new(vec![found(&[]), found(&[beacon("cafe", 2, 2412, -40)])]);
-        assert_eq!(hear_known(&mut air, &known, &places), Some(false), "another network there is none of them");
+        assert_eq!(hear_known(&mut air, &known, &places), Ok(Some(false)), "another network there is none of them");
         assert_eq!(air.scans.len(), 2, "and no look goes past the places");
         let mut air = Air::new(vec![ScanOutcome::GaveWay]);
-        assert_eq!(hear_known(&mut air, &known, &places), None, "a look that gave way says nothing");
+        assert_eq!(hear_known(&mut air, &known, &places), Err(Preemption), "a look that gave way says so");
         let mut air = Air::new(vec![ScanOutcome::Failed]);
-        assert_eq!(hear_known(&mut air, &known, &places), None, "nor one that could not be made");
+        assert_eq!(hear_known(&mut air, &known, &places), Ok(None), "and one that could not be made says nothing");
     }
 
     #[test]
@@ -213,11 +222,16 @@ mod tests {
             Place { network: Entry { name: "home".into(), is_locked: true }, frequency: 5180, other_band: Some(2412) };
         places.add_if_known(place, &known);
         let mut air = Air::new(vec![found(&[beacon("home", 1, 2412, -50)])]);
-        assert_eq!(to_low_band(&mut air, &known, &places).map(|place| place.frequency), Some(2412));
+        let turned = to_low_band(&mut air, &known, &places);
+        assert_eq!(turned.map(|place| place.map(|place| place.frequency)), Ok(Some(2412)));
         let mut air = Air::new(vec![found(&[beacon("home", 1, 2412, -80)])]);
-        assert_eq!(to_low_band(&mut air, &known, &places), None);
+        assert_eq!(to_low_band(&mut air, &known, &places), Ok(None));
         let mut air = Air::new(Vec::new());
-        assert_eq!(to_low_band(&mut air, &known, &Places::default()), None);
+        assert_eq!(to_low_band(&mut air, &known, &Places::default()), Ok(None));
         assert!(air.scans.is_empty(), "no place to turn, no look");
+        let mut air = Air::new(vec![ScanOutcome::GaveWay]);
+        assert_eq!(to_low_band(&mut air, &known, &places), Err(Preemption), "a look that gave way says so");
+        let mut air = Air::new(vec![ScanOutcome::Failed]);
+        assert_eq!(to_low_band(&mut air, &known, &places), Ok(None), "one that could not be made keeps no place");
     }
 }

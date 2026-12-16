@@ -285,6 +285,10 @@ mod tests {
             sums[0][at],
             frames[0].plane(0)[at]
         );
+    }
+
+    #[test]
+    fn fine_samples() {
         let mut fine = [0u16; 3];
         to_fine(&[-3.0, 100.25, 5000.0], &mut fine);
         assert_eq!(

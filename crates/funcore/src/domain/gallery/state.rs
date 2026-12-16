@@ -6,7 +6,7 @@ use super::show::Show;
 use super::{Errand, Kind, Note, RollRequest, Sending};
 use crate::base::handoff::{Handover, Request};
 use crate::domain::magic::Order;
-use crate::domain::tally::{HomeView, Tally};
+use crate::domain::tally::{HomeView, Rolls};
 use crate::gfx::Picture;
 use crate::input::pose::Pose;
 use alloc::string::String;
@@ -42,7 +42,7 @@ pub struct Report {
     /// Thumbnails the screen has not taken.
     pub thumbnails: Vec<RoundThumbnail>,
     /// The tally of the rolls for home.
-    pub tally: Option<Tally>,
+    pub tally: Option<Rolls>,
     /// The pixel cam's orders.
     pub orders: Vec<Order>,
     /// The item a stamp asked to send on Signal.
@@ -192,7 +192,7 @@ impl State {
     }
 
     /// Takes the tally of the rolls for home.
-    pub fn take_count(&mut self, tally: Tally) {
+    pub fn take_count(&mut self, tally: Rolls) {
         self.request.is_busy = false;
         self.report.tally = Some(tally);
     }
@@ -417,7 +417,7 @@ mod tests {
         state.request.set(None);
         state.home.set(true, 3);
         assert_eq!((state.take_job(), state.request.is_busy), (Some(Job::Count), true));
-        state.take_count(Tally { photos: 4, ..Tally::default() });
+        state.take_count(Rolls { photos: 4, ..Rolls::default() });
         assert!(!state.request.is_busy, "a look rests once it has counted");
         let tally = state.take_report(None, &mut Picture::default()).tally;
         assert_eq!(

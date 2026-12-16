@@ -41,12 +41,13 @@ pub(crate) const COST: &str = "COST";
 pub(crate) const POWER: &str = "POWER";
 pub(crate) const ABOUT: &str = "ABOUT";
 pub(crate) const DEBUG: &str = "DEBUG";
-pub(crate) const ROBOT: &str = "ROBOT";
+pub(super) const ROBOT: &str = "ROBOT";
 pub(crate) const EVERYTHING: &str = "EVERYTHING";
 pub(super) const FEATURES: &str = "FEATURES";
 pub(super) const TOOLS: &str = "TOOLS";
 pub(crate) const WEB_SEARCH: &str = "WEB SEARCH";
 pub(crate) const DEVICE: &str = "DEVICE";
+pub(crate) const HUE: &str = "HUE";
 pub(crate) const NOTES: &str = "NOTES";
 pub(crate) const CHAT_MODEL: &str = "CHAT MODEL";
 pub(crate) const CHAT_REASONING: &str = "CHAT REASONING";
@@ -68,7 +69,8 @@ pub(crate) const UNLINK: &str = "UNLINK";
 pub(crate) const SUMMARIZE_MODEL: &str = "SUMMARIZE MODEL";
 pub(crate) const SUMMARIZE_REASONING: &str = "SUMMARIZE REASONING";
 pub(crate) const EDITION: &str = "EDITION";
-pub(crate) const RUNDOWNS: &str = "RUNDOWNS";
+pub(crate) const RUNDOWNS: &str = "SECTIONS";
+pub(crate) const SPELLINGS: &str = "SPELLINGS";
 pub(crate) const REQUEST_MODEL: &str = "REQUEST MODEL";
 pub(crate) const REQUEST_REASONING: &str = "REQUEST REASONING";
 pub(crate) const MODEL: &str = "MODEL";
@@ -174,6 +176,7 @@ pub enum Scene {
     Conversation { is_typing: bool },
     Calls,
     CallChoice,
+    CallSearch,
     Call { is_video: bool },
     Incoming,
     Finder(Kind),
@@ -189,6 +192,8 @@ pub enum Scene {
     Ring,
     Rundowns,
     Rundown,
+    Spellings,
+    Spelling,
     Key(KeyStep),
     Tunnel(KeyStep),
     Safe(SafeStep),
@@ -250,6 +255,7 @@ impl Scene {
             Scene::Conversation { is_typing } => ("CONVERSATION", keys_word(is_typing)),
             Scene::Calls => (CALLS, ""),
             Scene::CallChoice => (CALLS, "CHOICE"),
+            Scene::CallSearch => ("KEYBOARD", "CALL SEARCH"),
             Scene::Call { is_video } => ("CALL", if is_video { VIDEO } else { "" }),
             Scene::Incoming => ("CALL", "INCOMING"),
             Scene::Finder(kind) => ("VIEWFINDER", kind_word(kind)),
@@ -265,6 +271,8 @@ impl Scene {
             Scene::Ring => (BELL, "RINGS"),
             Scene::Rundowns => (RUNDOWNS, ""),
             Scene::Rundown => (RUNDOWNS, "ENTRY"),
+            Scene::Spellings => (SPELLINGS, ""),
+            Scene::Spelling => ("KEYBOARD", "SPELLING"),
             Scene::Key(step) => ("KEY", step.to_word()),
             Scene::Tunnel(step) => (TUNNEL, step.to_word()),
             Scene::Safe(step) => ("SAFE", step.to_word()),
@@ -319,6 +327,7 @@ mod tests {
             (Scene::Conversation { is_typing: true }, ("CONVERSATION", "KEYS")),
             (Scene::Calls, ("CALLS", "")),
             (Scene::CallChoice, ("CALLS", "CHOICE")),
+            (Scene::CallSearch, ("KEYBOARD", "CALL SEARCH")),
             (Scene::Call { is_video: false }, ("CALL", "")),
             (Scene::Call { is_video: true }, ("CALL", "VIDEO")),
             (Scene::Incoming, ("CALL", "INCOMING")),
@@ -333,8 +342,10 @@ mod tests {
             (Scene::Bell, ("BELL", "")),
             (Scene::BellEntry, ("BELL", "ENTRY")),
             (Scene::Ring, ("BELL", "RINGS")),
-            (Scene::Rundowns, ("RUNDOWNS", "")),
-            (Scene::Rundown, ("RUNDOWNS", "ENTRY")),
+            (Scene::Rundowns, ("SECTIONS", "")),
+            (Scene::Rundown, ("SECTIONS", "ENTRY")),
+            (Scene::Spellings, ("SPELLINGS", "")),
+            (Scene::Spelling, ("KEYBOARD", "SPELLING")),
         ];
         for (scene, words) in table {
             assert_eq!(scene.to_words(), words, "{scene:?}");

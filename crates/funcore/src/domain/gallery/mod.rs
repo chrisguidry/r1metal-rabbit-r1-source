@@ -12,7 +12,7 @@ pub mod stills;
 
 use crate::base::time::Moment;
 use crate::base::time::stamp::parse_stamp;
-use crate::domain::tally::Tally;
+use crate::domain::tally::Rolls;
 use crate::gfx::store::AsPicture;
 use crate::gfx::{Picture, turned_size};
 use crate::input::pose::Pose;
@@ -26,7 +26,7 @@ use items::Item;
 pub const NO_PIXEL_PHOTO: &str = "no photo of the pixel cam's";
 
 fn to_size_text(picture: &Picture) -> String {
-    format!("{}x{}", picture.width, picture.words.len() / picture.width.max(1))
+    format!("{}x{}", picture.width, picture.height())
 }
 
 /// The log line of a thumbnail made in `ms`.
@@ -211,11 +211,11 @@ impl RollRequest {
 }
 
 /// The tally of the rolls for home.
-pub fn count_rolls(photos: &[Item], videos: &[Item], now_s: u64) -> Tally {
+pub fn count_rolls(photos: &[Item], videos: &[Item], now_s: u64) -> Rolls {
     let today = Moment::from_seconds(now_s);
     let is_today = |moment: &Moment| (moment.year, moment.month, moment.day) == (today.year, today.month, today.day);
     let photos_today = photos.iter().filter_map(|item| parse_stamp(&item.original)).filter(is_today).count();
-    Tally { photos: photos.len(), photos_today, videos: videos.len(), ..Tally::default() }
+    Rolls { photos: photos.len(), photos_today, videos: videos.len() }
 }
 
 #[cfg(test)]
@@ -272,6 +272,10 @@ mod tests {
             poses.map(|pose| (view_size(Pose::Upright), view_size(pose))),
             "a photo stands in the upright room however the device is held, a video turns with it"
         );
+    }
+
+    #[test]
+    fn unreadable_thumbnail() {
         let unreadable = Thumbnail::unreadable("a.jpg");
         assert_eq!(
             (unreadable.picture.words.len(), unreadable.label, unreadable.size, unreadable.file.as_str()),
@@ -290,7 +294,7 @@ mod tests {
         let noon = Moment { year: 2026, month: 10, day: 10, weekday: 0, hour: 12, minute: 0, second: 0 }.to_seconds();
         assert_eq!(
             count_rolls(&photos, &videos, noon),
-            Tally { photos: 4, photos_today: 2, videos: 1, ..Tally::default() },
+            Rolls { photos: 4, photos_today: 2, videos: 1 },
             "a photo of the day before and a file of no time are none of today's"
         );
     }

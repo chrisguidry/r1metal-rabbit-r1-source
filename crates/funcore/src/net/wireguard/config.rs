@@ -16,6 +16,8 @@ const INTERFACE: &str = "[interface]";
 const PEER: &str = "[peer]";
 const COMMENT: char = '#';
 const EVERYTHING: &str = "0.0.0.0/0";
+// What `wg` takes for no keepalive, beside 0.
+const OFF: &str = "off";
 // The owner's bound on what a tunnel carries in one packet.
 const MOST_MTU: usize = 1384;
 // What every host of IPv4 takes whole (RFC 791).
@@ -111,14 +113,19 @@ fn entries(list: &str) -> impl Iterator<Item = &str> {
     list.split(',').map(str::trim).filter(|entry| !entry.is_empty())
 }
 
-// The first IPv4 address of a list, each entry with the length of its prefix or without.
-fn first_ipv4(list: &str) -> Option<Ipv4Addr> {
-    entries(list).find_map(|entry| entry.split('/').next()?.parse().ok())
+// The IPv4 address of a list's entry, with the length of its prefix or without.
+fn ipv4(entry: &str) -> Option<Ipv4Addr> {
+    entry.split('/').next()?.parse().ok()
 }
 
 // The value of a key of one section, whatever its case and the spaces about its `=`.
 fn find<'a>(section: &[(&'a str, &'a str)], key: &str) -> Option<&'a str> {
     section.iter().find(|(name, _)| name.eq_ignore_ascii_case(key)).map(|(_, value)| *value)
+}
+
+// The entries of every line of a key that lists: `wg-quick` adds the lines of one name up.
+fn listed<'a>(section: &'a [(&'a str, &'a str)], key: &'a str) -> impl Iterator<Item = &'a str> {
+    section.iter().filter(move |(name, _)| name.eq_ignore_ascii_case(key)).flat_map(|(_, list)| entries(list))
 }
 
 impl Config {
@@ -162,17 +169,21 @@ impl Config {
                 .map_err(|_| Flaw::NotAConfig),
             None => Ok(None),
         };
+        let keepalive = match find(peer, "PersistentKeepalive") {
+            Some(text) if text.eq_ignore_ascii_case(OFF) => None,
+            _ => number(peer, "PersistentKeepalive")?,
+        };
         let config = Config {
             private,
-            address: find(&interface, "Address").and_then(first_ipv4).ok_or(Flaw::NoAddress)?,
-            resolver: find(&interface, "DNS").and_then(first_ipv4).ok_or(Flaw::NoResolver)?,
+            address: listed(&interface, "Address").find_map(ipv4).ok_or(Flaw::NoAddress)?,
+            resolver: listed(&interface, "DNS").find_map(ipv4).ok_or(Flaw::NoResolver)?,
             mtu: number(&interface, "MTU")?,
             peer: public,
             preshared,
             endpoint,
-            keepalive: number(peer, "PersistentKeepalive")?,
+            keepalive,
         };
-        if !find(peer, "AllowedIPs").is_some_and(|list| entries(list).any(|entry| entry == EVERYTHING)) {
+        if !listed(peer, "AllowedIPs").any(|entry| entry == EVERYTHING) {
             return Err(Flaw::NotWhole);
         }
         if config.mtu.is_some_and(|mtu| usize::from(mtu) < LEAST_MTU) {
@@ -270,6 +281,17 @@ pub(crate) mod tests {
             TEXT.replace("presharedkey=MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM=\n", "").replace("MTU = 1300\n", "");
         let plain = Config::parse(&plain.replace("PersistentKeepalive = 25", "PersistentKeepalive = 0")).unwrap();
         assert_eq!((plain.preshared, plain.mtu, plain.keepalive()), (None, None, None));
+        let in_lines = TEXT
+            .replace("Address = fd00::2/128, 10.2.0.2/32", "Address = fd00::2/128\nAddress = 10.2.0.2/32")
+            .replace("DNS = 10.2.0.1, example.org", "DNS = fd00::1\nDNS = 10.2.0.1")
+            .replace("AllowedIPs = 0.0.0.0/0, ::/0", "AllowedIPs = ::/0\nAllowedIPs = 0.0.0.0/0")
+            .replace("PersistentKeepalive = 25", "PersistentKeepalive = Off");
+        let in_lines = Config::parse(&in_lines).unwrap();
+        assert_eq!(
+            (in_lines.address, in_lines.resolver, in_lines.keepalive()),
+            (config.address, config.resolver, None),
+            "a list in several lines of one name is one list, and a keepalive that is off is none"
+        );
         let by_address = Config::parse(&TEXT.replace("vpn.example.org:51820", "[2001:db8::9]:443")).unwrap();
         assert_eq!(by_address.endpoint, Endpoint { host: "2001:db8::9".into(), port: 443 });
         assert_eq!(by_address.endpoint.to_text(), "[2001:db8::9]:443");

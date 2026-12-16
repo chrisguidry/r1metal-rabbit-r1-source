@@ -1,13 +1,13 @@
 use super::{Context, Shared};
-use crate::media::still::decode;
+use crate::media::still::{Still, decode};
 use crate::storage::Data;
 use crate::{log, sys};
 use r1_funcore::codec::jpeg::Jpeg;
 use r1_funcore::domain::gallery::items::Item;
 use r1_funcore::domain::gallery::state::Open;
-use r1_funcore::domain::gallery::stills::{self, Cache, Next, Still};
+use r1_funcore::domain::gallery::stills::{self, Cache, Next};
 use r1_funcore::domain::gallery::{Kind, Label, Thumbnail};
-use r1_funcore::gfx::{to_cover, to_fit};
+use r1_funcore::gfx::{Picture, to_cover, to_fit};
 use r1_funcore::storage::PICTURES;
 use std::io::{self, Read};
 use std::time::Instant;
@@ -28,7 +28,7 @@ pub(super) fn read(data: &Data, name: &str, bytes: &mut Vec<u8>) -> io::Result<(
 pub(super) fn photo_size(data: &Data, name: &str) -> io::Result<(usize, usize)> {
     let mut bytes = Vec::new();
     read(data, name, &mut bytes)?;
-    Jpeg::read(&bytes).map(|jpeg| jpeg.size()).map_err(|e| sys::invalid(e.to_string()))
+    Jpeg::read(&bytes).map(|jpeg| jpeg.upright_size()).map_err(|e| sys::invalid(e.to_string()))
 }
 
 // Reads a photo's file into buffers of the decoders', which get them back, and gives what `decode` makes of its bytes with their planes.
@@ -44,7 +44,7 @@ fn with_file<T>(
     result
 }
 
-fn load_picture(context: Context, name: &str, screen: (usize, usize)) -> Option<Still> {
+fn load_picture(context: Context, name: &str, screen: (usize, usize)) -> Option<Picture> {
     let start = Instant::now();
     let result = with_file(context, name, |bytes, planes| {
         let read_time = start.elapsed();
@@ -53,7 +53,7 @@ fn load_picture(context: Context, name: &str, screen: (usize, usize)) -> Option<
             .map_err(|e| sys::invalid(e.to_string()))?;
         let decode_time = start.elapsed() - read_time;
         log!("{}", stills::to_decoded_line(name, bytes.len(), read_time, &still.picture, decode_time));
-        Ok(still)
+        Ok(still.picture)
     });
     result.inspect_err(|e| log!("gallery: {name}: {e}")).ok()
 }
@@ -91,7 +91,7 @@ pub(super) fn show_pictures(shared: &Shared, context: Context, items: &[Item], g
             Next::Show(file) => {
                 let shown = (at, items[at].original.as_str());
                 match cache.picture(file) {
-                    Some(still) => shared.show(&mut still.picture.clone(), Kind::Photo, shown),
+                    Some(picture) => shared.show(&mut picture.clone(), Kind::Photo, shown),
                     None => shared.show_unreadable(Kind::Photo, shown),
                 }
                 cache.mark_shown(at, request.turn, file);
@@ -164,6 +164,14 @@ mod tests {
             decode(grey, |size| size, FORMAT, None, &mut Default::default()).unwrap().picture.words,
             "planes that held a picture in colour before leave nothing of it in a grey one"
         );
+    }
+
+    #[test]
+    fn buffer_reuse() {
+        let decoders = decoders();
+        let mut buffers = decoders.take_buffers();
+        let file = include_bytes!("../../../funcore/assets/jpeg/colours_420.jpg");
+        decode(file, |size| size, FORMAT, None, &mut buffers.planes).unwrap();
         decoders.put_buffers(buffers);
         let count = lock(&decoders.buffers).len();
         let buffers = decoders.take_buffers();

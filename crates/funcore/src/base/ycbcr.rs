@@ -57,7 +57,7 @@ pub(crate) fn jfif_chroma<const BITS: u32>(four: [[i32; 3]; 4]) -> [u8; 2] {
 }
 
 #[inline(always)]
-fn weigh(weights: [i32; 3], [red, green, blue]: [i32; 3]) -> i32 {
+pub(crate) fn weigh(weights: [i32; 3], [red, green, blue]: [i32; 3]) -> i32 {
     weights[0] * red + weights[1] * green + weights[2] * blue
 }
 

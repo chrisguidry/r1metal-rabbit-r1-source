@@ -1,8 +1,7 @@
-use super::card::{self, Direction};
+use super::card::{self, Direction, RATE};
 use super::{FULL_SCALE, decibels};
 use crate::base::fft::{Complex, Real, rotate};
 use crate::base::math::{dot, sine_cosine, sqrt, to_sample};
-use crate::codec::aac::RATE;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -666,8 +665,10 @@ impl Canceller {
     // Gives the foreground the learning filter's weights where its error is less beyond chance, and the learning filter the foreground's where its error is more by twice that: the test is Speex's.
     fn compare(&mut self) {
         let (foreground, learning) = (dot(&self.error, &self.error), dot(&self.learning_error, &self.learning_error));
-        let differences = self.estimate.iter().zip(&self.learning_estimate).map(|(one, other)| one - other);
-        let apart: f32 = differences.map(|difference| difference * difference).sum();
+        for ((difference, one), other) in self.frame.iter_mut().zip(&self.estimate).zip(&self.learning_estimate) {
+            *difference = one - other;
+        }
+        let apart = dot(&self.frame[..HOP], &self.frame[..HOP]);
         // Less error by chance comes of the foreground's error along the estimates' difference, whose variance their powers' product bounds.
         let (gain, spread) = (foreground - learning, foreground * apart);
         let filter = &mut self.filter;
@@ -802,16 +803,13 @@ impl Canceller {
     // Sets each bin's gain from its error and the echo left in it.
     fn suppress(&mut self, is_far: bool) {
         // The frame's error in step with the estimate, the echo a loud peak's clipping leaves, which near sound does not follow: its power, at most the error's, and the estimate's.
-        let (mut along, mut square) = (0.0f32, 0.0f32);
-        for (at, &weight) in self.suppressor.window.iter().enumerate() {
-            let (error, estimate) = if at < HOP {
-                (self.last_error[at], self.last_estimate[at])
-            } else {
-                (self.error[at - HOP], self.estimate[at - HOP])
-            };
-            let weighted = weight * weight * estimate;
-            (along, square) = (along + weighted * error, square + weighted * estimate);
+        let estimates = self.last_estimate.iter().chain(&self.estimate);
+        for ((weighted, &weight), &estimate) in self.frame.iter_mut().zip(&self.suppressor.window).zip(estimates) {
+            *weighted = weight * weight * estimate;
         }
+        let (early, late) = self.frame.split_at(HOP);
+        let along = dot(early, &self.last_error) + dot(late, &self.error);
+        let square = dot(early, &self.last_estimate) + dot(late, &self.estimate);
         let in_step = if square > 0.0 { along * along / square } else { 0.0 };
         let (last, now) = (core::mem::take(&mut self.last_error), core::mem::take(&mut self.error));
         let mut error_bins = core::mem::take(&mut self.suppressor.error_bins);
@@ -835,7 +833,8 @@ impl Canceller {
         let louder = if suppressor.mean_total > 0.0 { total / suppressor.mean_total } else { 0.0 };
         // A bin of a frame at full scale under the window holds at most the frame's samples squared.
         let bound = DIVERGED * (SIZE * SIZE) as f32;
-        let (mut before, mut after) = (0.0f32, 0.0f32);
+        let before = dot(suppressor.error_bins.as_flattened(), suppressor.error_bins.as_flattened());
+        let mut after = 0.0f32;
         for bin in 0..KEPT {
             let error = power(suppressor.error_bins[bin]);
             let estimate = power(suppressor.estimate_bins[bin]);
@@ -861,7 +860,7 @@ impl Canceller {
             let gain = if near + echo > 0.0 { (near / (near + echo)).max(FLOOR) } else { 1.0 };
             suppressor.gains[bin] = gain;
             suppressor.clean[bin] = gain * gain * error;
-            (before, after) = (before + error, after + gain * gain * error);
+            after += gain * gain * error;
         }
         if is_far && before > 0.0 {
             self.passed += LEAK_RATE * (after / before - self.passed);

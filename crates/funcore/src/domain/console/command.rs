@@ -36,9 +36,9 @@ pub const VERBS: [&str; 19] = [
     "at",
 ];
 /// The verbs of the debug shell.
-pub const SHELL_VERBS: [&str; 16] = [
+pub const SHELL_VERBS: [&str; 17] = [
     "ls", "cat", "dmesg", "write", "rm", "mkdir", "rmdir", "read", "append", "sum", "unlock", "lock", "stage",
-    "commit", "tunnel", "bench",
+    "commit", "tunnel", "bench", "profile",
 ];
 
 /// The most bytes one `read` asks for: as base64 they make one line of 64 KiB.
@@ -54,6 +54,7 @@ pub enum Refusal {
     NoModem,
     NoShellThread,
     NoShell,
+    NoProfile,
 }
 
 impl Refusal {
@@ -67,6 +68,7 @@ impl Refusal {
             Refusal::NoModem => crate::cell::modem::NOT_READY,
             Refusal::NoShellThread => "the shell has no thread",
             Refusal::NoShell => "built without the debug shell",
+            Refusal::NoProfile => "built without recording a profile",
         }
     }
 }
@@ -130,6 +132,8 @@ pub enum Command {
     Tunnel(String),
     // Times a call's pictures coded and decoded, and each vector kernel against its plain body.
     Bench,
+    // Writes what a build of `-Cprofile-generate` has counted so far into its profile.
+    Profile,
     Input(Event),
     // Holds until the accelerometer tells of another pose.
     Pose(Pose),
@@ -160,6 +164,8 @@ impl core::fmt::Debug for Command {
             Command::Pin(_) => f.write_str("pin (given)"),
             Command::Unlock(_) => f.write_str("unlock (given)"),
             Command::Tunnel(_) => f.write_str("tunnel (given)"),
+            Command::Write { path, text } => write!(f, "write {path} ({} bytes)", text.len()),
+            Command::Append { path, data } => write!(f, "append {path} ({} bytes)", data.len()),
             Command::At(text) => write!(f, "at {}", at::name_of(text)),
             command => f.write_str(&command.encode()),
         }
@@ -265,6 +271,7 @@ impl Command {
             "commit" => no_argument(Command::Commit),
             "tunnel" => path().map(Command::Tunnel),
             "bench" => no_argument(Command::Bench),
+            "profile" => no_argument(Command::Profile),
             "input" => {
                 let mut fields = words(rest);
                 let mut word = || fields.next().ok_or(ParseError::MissingArgument);
@@ -347,6 +354,7 @@ impl Command {
             | Command::Commit
             | Command::Tunnel(_)
             | Command::Bench
+            | Command::Profile
             | Command::Input(_)
             | Command::Pose(_)
             | Command::Clock { .. }
@@ -404,7 +412,8 @@ impl Command {
             | Command::Stage
             | Command::Commit
             | Command::Tunnel(_)
-            | Command::Bench => true,
+            | Command::Bench
+            | Command::Profile => true,
             Command::Ping(_)
             | Command::Reboot
             | Command::Bootloader
@@ -457,6 +466,7 @@ impl Command {
             Command::Commit => "commit".into(),
             Command::Tunnel(code) => format!("tunnel {code}"),
             Command::Bench => "bench".into(),
+            Command::Profile => "profile".into(),
             Command::Input(Event::PttDown) => "input ptt down".into(),
             Command::Input(Event::PttUp) => "input ptt up".into(),
             Command::Input(Event::Wheel(detents)) => format!("input wheel {detents}"),
@@ -514,6 +524,7 @@ mod tests {
             Command::Commit,
             Command::Tunnel("W0ludGVyZmFjZV0K".into()),
             Command::Bench,
+            Command::Profile,
             Command::Input(Event::PttDown),
             Command::Input(Event::PttUp),
             Command::Input(Event::Wheel(-3)),
@@ -554,6 +565,10 @@ mod tests {
         for verb in VERBS.iter().chain(&SHELL_VERBS) {
             assert_ne!(Command::parse(verb), Err(ParseError::UnknownVerb), "{verb}");
         }
+    }
+
+    #[test]
+    fn told_without_secrets() {
         assert_eq!(
             (format!("{:?}", Command::Key(Some("sk-proj-Fake0Key_-9".into()))), format!("{:?}", Command::Key(None))),
             ("key (given)".into(), "key".into()),
@@ -570,6 +585,14 @@ mod tests {
             format!("{:?}", Command::At("AT+CPIN=\"1234\"".into())),
             "at AT+CPIN",
             "nor the arguments of an AT command, which may hold one"
+        );
+        assert_eq!(
+            [
+                format!("{:?}", Command::Write { path: "/data/.r1metal/openai/key".into(), text: "sk-x".into() }),
+                format!("{:?}", Command::Append { path: "/data/.r1metal/wifi/networks".into(), data: "eA==".into() }),
+            ],
+            ["write /data/.r1metal/openai/key (4 bytes)", "append /data/.r1metal/wifi/networks (4 bytes)"],
+            "nor what a file is written with, which may be a key"
         );
     }
 
@@ -604,9 +627,10 @@ mod tests {
         );
     }
 
-    const EVERY_VERB: [&str; 36] = [
+    const EVERY_VERB: [&str; 37] = [
         "tunnel W0ludGVyZmFjZV0K",
         "bench",
+        "profile",
         "sum /a",
         "unlock opening",
         "lock",
@@ -652,7 +676,7 @@ mod tests {
 
     #[test]
     fn file_verb_paths() {
-        let pathless = ["dmesg", "unlock", "lock", "stage", "commit", "tunnel", "bench"];
+        let pathless = ["dmesg", "unlock", "lock", "stage", "commit", "tunnel", "bench", "profile"];
         for (line, verb, command) in every_verb() {
             let is_file_verb = SHELL_VERBS.contains(&verb) && !pathless.contains(&verb);
             assert_eq!(command.path(), is_file_verb.then_some("/a"), "{line}: a verb on files alone has a path");
@@ -724,6 +748,7 @@ mod tests {
         assert_eq!(Command::parse("stage now"), Err(ParseError::UnexpectedArgument));
         assert_eq!(Command::parse("commit now"), Err(ParseError::UnexpectedArgument));
         assert_eq!(Command::parse("tunnel"), Err(ParseError::MissingArgument));
+        assert_eq!(Command::parse("profile now"), Err(ParseError::UnexpectedArgument));
         assert_eq!(Command::parse("input"), Err(ParseError::MissingArgument));
         assert_eq!(Command::parse("input ptt"), Err(ParseError::MissingArgument));
         assert_eq!(Command::parse("input ptt sideways"), Err(ParseError::UnexpectedArgument));

@@ -195,6 +195,12 @@ impl Crew {
         Crew::with_cores(name, &cores[1..])
     }
 
+    /// True where threads beside the caller started.
+    #[cfg(feature = "debug-shell")]
+    pub fn has_threads(&self) -> bool {
+        !self.threads.is_empty()
+    }
+
     fn start(name: &str, cores: impl ExactSizeIterator<Item = Option<usize>>) -> io::Result<Crew> {
         let shared = Arc::new(Shared {
             state: Mutex::new(Roster::new(cores.len())),
@@ -286,6 +292,7 @@ impl Drop for Crew {
 mod tests {
     use super::*;
     use crate::alloc_count;
+    use crate::sync::tests::wait_until;
     use r1_funcore::base::crew::Handoff;
     use std::collections::{HashMap, HashSet};
 
@@ -309,9 +316,7 @@ mod tests {
     #[test]
     fn small_job_uses_first_threads() {
         let crew = Crew::new("test", 6).unwrap();
-        while crew.shared.state().idle().len() < 6 {
-            thread::yield_now();
-        }
+        wait_until(|| crew.shared.state().idle().len() == 6);
         let (workers, idle_lists) = (Mutex::new(HashSet::new()), Mutex::new(HashSet::new()));
         for _ in 0..50 {
             let (count, ready) = (Mutex::new(0), Condvar::new());
@@ -327,9 +332,7 @@ mod tests {
             });
             crew.work(parts);
             // The threads that served are asleep again before the next job asks, as they are between two frames.
-            while crew.shared.state().idle().len() < 6 {
-                thread::yield_now();
-            }
+            wait_until(|| crew.shared.state().idle().len() == 6);
         }
         let (workers, idle_lists) = (workers.into_inner().unwrap(), idle_lists.into_inner().unwrap());
         assert_eq!(workers.len(), 3, "the caller and two of the six, the same two for all fifty jobs");
@@ -398,6 +401,11 @@ mod tests {
             assert!(slice.iter().all(|&value| value == 200 * (1 + number as u32)), "part {number}");
         }
         assert_eq!(threads.into_inner().unwrap().len(), parts, "the caller and each thread of the crew took part");
+    }
+
+    #[test]
+    fn for_each_item_counts() {
+        let crew = Crew::new("test", 3).unwrap();
         let mut empty: [u32; 0] = [];
         crew.for_each(&mut empty, |_, _| unreachable!("a job of nothing has no part"));
         let mut values = [0u32; 64];

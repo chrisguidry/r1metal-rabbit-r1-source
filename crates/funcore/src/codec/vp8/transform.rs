@@ -127,10 +127,8 @@ pub(super) fn forward_wht(input: &[i16; 16]) -> [i16; 16] {
 pub(super) fn add_residue(residue: &[i16; 16], plane: &mut [u8], at: usize, stride: usize) {
     for (line, values) in residue.as_chunks::<4>().0.iter().enumerate() {
         let start = at + line * stride;
-        if let Some(pixels) = plane.get_mut(start..start + 4) {
-            for (pixel, &value) in pixels.iter_mut().zip(values) {
-                *pixel = (i32::from(*pixel) + i32::from(value)).clamp(0, 255) as u8;
-            }
+        for (pixel, &value) in plane[start..start + 4].iter_mut().zip(values) {
+            *pixel = (i32::from(*pixel) + i32::from(value)).clamp(0, 255) as u8;
         }
     }
 }
@@ -141,10 +139,8 @@ pub(super) fn add_dc(dc: i16, plane: &mut [u8], at: usize, stride: usize) {
     let value = (i32::from(dc) + DCT_ROUNDING) >> DCT_SHIFT;
     for line in 0..4 {
         let start = at + line * stride;
-        if let Some(pixels) = plane.get_mut(start..start + 4) {
-            for pixel in pixels {
-                *pixel = (i32::from(*pixel) + value).clamp(0, 255) as u8;
-            }
+        for pixel in &mut plane[start..start + 4] {
+            *pixel = (i32::from(*pixel) + value).clamp(0, 255) as u8;
         }
     }
 }

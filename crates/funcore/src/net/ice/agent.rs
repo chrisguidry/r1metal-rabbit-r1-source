@@ -1,7 +1,7 @@
 use super::candidate::Candidate;
 use super::{Role, Socket, State, Step, to_state_line};
 use crate::net::rtp::is_version;
-use crate::net::stun::{Class, Crypto, Frames, Message, Transaction, is_message, prefixed};
+use crate::net::stun::{Class, Crypto, Frames, Message, Timer, Transaction, is_message, prefixed};
 use crate::net::turn::{self, Client};
 use alloc::borrow::Cow;
 use alloc::collections::VecDeque;
@@ -105,10 +105,7 @@ pub(super) struct Check {
     pub(super) bytes: Vec<u8>,
     pub(super) via: Via,
     pub(super) to: SocketAddr,
-    pub(super) first: Duration,
-    pub(super) next: Duration,
-    pub(super) sent: u32,
-    pub(super) rto: Duration,
+    pub(super) timer: Timer,
     // The PRIORITY it carried, a peer-reflexive candidate's that its answer finds (RFC 8445, 7.2.5.3.1).
     pub(super) priority: u32,
     // The role it was sent under, which an answer of a role conflict has this side leave (RFC 8445, 7.2.5.1).
@@ -133,6 +130,8 @@ pub(super) struct Relay {
     pub(super) client: Client,
     pub(super) frames: Option<Frames>,
     pub(super) is_open: bool,
+    // When its socket is given up where it has not opened, counted from the first pass after it was asked for.
+    pub(super) open_by: Option<Duration>,
     pub(super) candidate: Option<u32>,
     pub(super) preference: u32,
     pub(super) permitted: Vec<IpAddr>,
@@ -147,6 +146,8 @@ pub(super) struct Stream {
     pub(super) far: SocketAddr,
     pub(super) frames: Frames,
     pub(super) is_open: bool,
+    // When it is given up where it has not connected, counted as a relay's socket's is.
+    pub(super) open_by: Option<Duration>,
 }
 
 // A far side, which checks this side's candidates under its own credentials (a device that answered the offer, a server): the owner's number for it, none while only checks that named its user fragment made it known; its credentials, its triggered checks, its nominations, its selected pair and how it stands.
@@ -209,6 +210,10 @@ pub struct Agent {
     ids: u32,
     sockets: u32,
     pub(super) is_closed: bool,
+    // Something came that changes what `tick` reads, so its next pass runs whatever is due.
+    pub(super) is_stirred: bool,
+    // When `tick` is next due, as its last pass reckoned; none while nothing is.
+    pub(super) due: Option<Duration>,
     pub(super) steps: VecDeque<Step>,
 }
 
@@ -250,6 +255,8 @@ impl Agent {
             ids: 0,
             sockets: 0,
             is_closed: false,
+            is_stirred: false,
+            due: None,
             steps: VecDeque::new(),
         })
     }
@@ -464,6 +471,7 @@ impl Agent {
     ) {
         let Some(base) = self.base_of(via) else { return };
         if is_message(&bytes) {
+            self.is_stirred = true;
             let Some(message) = Message::parse(&bytes) else { return };
             match message.class {
                 Class::Request => self.serve(crypto, via, base, from, &message, now),
@@ -487,7 +495,9 @@ impl Agent {
 
     /// The agent's next step at `now`, what is due done first; none while nothing is to be done.
     pub fn next(&mut self, crypto: &impl Crypto, now: Duration) -> Option<Step> {
-        if self.steps.is_empty() && !self.is_closed {
+        // A packet of media in or out changes nothing `tick` reads: its step goes without a pass.
+        let is_due = self.is_stirred || self.due.is_some_and(|due| now >= due);
+        if self.steps.is_empty() && !self.is_closed && is_due {
             self.tick(crypto, now);
         }
         self.steps.pop_front()

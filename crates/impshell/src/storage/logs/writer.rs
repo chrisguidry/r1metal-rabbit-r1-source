@@ -281,9 +281,6 @@ mod tests {
             "without a writer that is on, nothing is taken and nothing waited for"
         );
         let mut writer = Writer::default();
-        writer.set_status(&shared, Status::Undecided);
-        writer.set_status(&shared, Status::Undecided);
-        assert_eq!((handle.latest(), handle.latest()), (Some(Status::Undecided), None), "a state is told once");
         shared.board.lock().queue.begin(0);
         shared.board.lock().queue.lines.of_mut(LineFile::Frames).push_str("a frame\n");
         lock(&shared.overflow).lines.of_mut(LineFile::Frames).push_str("a frame parked\n");
@@ -300,6 +297,16 @@ mod tests {
             writer.lines.of(LineFile::Frames).is_empty(),
             "what a failed pass had taken over is not written into a later folder"
         );
+    }
+
+    #[test]
+    fn status_told_once() {
+        let shared = Arc::new(Shared::new().unwrap());
+        let handle = Logs::new(Arc::clone(&shared));
+        let mut writer = Writer::default();
+        writer.set_status(&shared, Status::Undecided);
+        writer.set_status(&shared, Status::Undecided);
+        assert_eq!((handle.latest(), handle.latest()), (Some(Status::Undecided), None), "a state is told once");
     }
 
     #[test]

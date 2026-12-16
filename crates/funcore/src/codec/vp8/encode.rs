@@ -1,11 +1,8 @@
 use super::choose::{self, Choice, Inputs, ModeCosts};
-use super::cost::{ONE_BIT, bool_cost, counts_cost, weigh};
-use super::decode::{BORDER, dequantization, filter_level};
+use super::cost::{self, ONE_BIT, weigh};
 use super::filter::{self, Kind, Strength};
-use super::frame::{CHROMA_BLOCK, MACROBLOCK, SUBBLOCKS, side};
-use super::header::{
-    self, COPY_NONE, Deltas, Header, LF_DELTAS, MOST_PARTITIONS, Probabilities, Quantizers, State, Tag,
-};
+use super::frame::{self, CHROMA_BLOCK, MACROBLOCK, SUBBLOCKS, side};
+use super::header::{self, COPY_NONE, Header, MOST_PARTITIONS, Probabilities, Quantizers, State, Tag};
 use super::inter::Filter;
 use super::intra::{ABOVE_EDGE, ABOVE_RIGHT};
 use super::modes::{
@@ -16,12 +13,12 @@ use super::quantize::{Coder, Steps};
 use super::reconstruct::{self, line_bytes};
 use super::search;
 use super::tables::{
-    AC_QLOOKUP, B_PRED, COEFF_UPDATE_PROBS, MV_UPDATE_PROBS, QINDEX_RANGE, SPLITMV, UV_MODE_TREE, YMODE_TREE,
+    AC_QLOOKUP, COEFF_UPDATE_PROBS, MV_UPDATE_PROBS, QINDEX_RANGE, SPLITMV, UV_MODE_PATHS, YMODE_PATHS,
 };
 use super::tokens::{self, CONTEXTS, Counts, Levels, Residue, Sink, Writer};
 use crate::base::crew::{Handoff, Part, Row, Rows, Wave, Work};
 use crate::codec::Flaw;
-use crate::codec::boolean::{BoolEncoder, EVEN, path, probability_of};
+use crate::codec::boolean::{BoolEncoder, EVEN, probability_of};
 use crate::codec::picture::{Frame, Geometry, Picture, check_size, extend_plane};
 use alloc::boxed::Box;
 use alloc::format;
@@ -35,16 +32,14 @@ use core::time::Duration;
 const BYTES_PER_PARTITION: u64 = 2048;
 // The rows of macroblocks a band of decisions takes; a band is decided by itself, its first row from the last frame's records above it, which costs 0.03 dB at bands of 8 rows against one band and 0.09 dB at 4 (measured).
 const BAND_ROWS: usize = 8;
-// The tile rows of a macroblock's height an interpolation job fills: nine jobs at 640x480, one past the chip's cores.
-const INTERPOLATION_TILES: usize = 4;
+// The rows of a macroblock's height an interpolation job fills: eight jobs at 640x480, two rounds of the four large cores a call's pictures are coded on.
+const INTERPOLATION_ROWS: usize = 4;
 // The frames after which the golden frame is refreshed by the frame coded; every 10 coded the test scenes alike (measured).
 const GOLDEN_INTERVAL: u32 = 30;
 // What a bit is worth in 256ths of an absolute difference, per step of the AC quantizer; 20 to 32 coded the test scenes best, 48 and 72 worse (measured).
 const LAMBDA_PER_STEP: u32 = 24;
 // The loop filter's level is the quantizer index over this; over 8 / 3 and over 8 the test scenes coded worse (measured).
 const LEVEL_DIVISOR: i32 = 4;
-// The loop filter's deltas by reference and by mode stay off: libvpx's, sent at each key frame, gained nothing on the test scenes (measured).
-const DELTAS: Deltas = Deltas { is_enabled: false, reference: [0; LF_DELTAS], mode: [0; LF_DELTAS] };
 // A probability update's value: eight bits for a coefficient's and a mode's, seven for a vector's (RFC 6386, 13.4, 9.10 and 17.2).
 const COEFFICIENT_UPDATE_BITS: u32 = 8;
 const MV_UPDATE_BITS: u32 = 7;
@@ -74,7 +69,7 @@ pub struct Request {
 
 // A coded frame.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub(crate) struct Coded {
+pub(crate) struct Output {
     // The frame's bytes; their count is what a rate controller weighs.
     pub(crate) frame: Vec<u8>,
     // A key frame: asked for, or the first of a stream or of a new size.
@@ -91,18 +86,17 @@ pub struct Encoder {
     geometries: [Geometry; 3],
     source: Frame,
     // The frame being coded, and the frames coded before it that the last and golden frames are among.
-    coding: Frame,
+    current: Frame,
     frames: [Frame; 2],
     last: usize,
     golden: usize,
+    // The last frame's half-pel planes, as far as a search reaches, and the room each job that fills them works in.
     halves: [Vec<u8>; 3],
+    middles: Vec<Vec<u8>>,
     has_reference: bool,
     since_golden: u32,
     header: Header,
     state: State,
-    // What the loop filter's levels are taken from: the state, its deltas off.
-    filtering: State,
-    start: Probabilities,
     mode_costs: ModeCosts,
     mv_costs: MvCosts,
     probabilities: Probabilities,
@@ -115,21 +109,21 @@ pub struct Encoder {
     vectors: Vec<Mv>,
     strengths: Vec<Strength>,
     above: Vec<[u8; CONTEXTS]>,
-    handed: Handed,
+    handoffs: Handoffs,
     tallies: Vec<Tally>,
     partitions: [Vec<u8>; MOST_PARTITIONS],
 }
 
 // What the rows of a step that runs them at once hand to the rows below them, each row its own: the coding's last line of each plane as `Lines` keeps it, the tokens' contexts and the records below each macroblock, and the loop filter's last luma lines.
 #[derive(Default)]
-struct Handed {
+struct Handoffs {
     lines: [Handoff; 3],
     contexts: Handoff,
     records: Handoff,
     edges: Handoff,
 }
 
-impl Handed {
+impl Handoffs {
     fn resize(&mut self, geometries: &[Geometry; 3], (rows, columns): (usize, usize)) {
         for (plane, (lines, &geometry)) in self.lines.iter_mut().zip(geometries).enumerate() {
             lines.resize(rows * Handoff::room(line_bytes(plane, geometry)));
@@ -155,17 +149,17 @@ struct Tally {
 
 impl Tally {
     // Counts what `record` codes beside its tokens, its neighbours and place as `Neighbours::differences` takes them.
-    fn count(&mut self, header: &Header, record: &Macroblock, (neighbours, position): Placed<'_>) {
+    fn count(&mut self, header: &Header, record: &Macroblock, (neighbours, position): Place<'_>) {
         self.skips[usize::from(record.skip)] += 1;
         if header.is_key {
             return;
         }
         self.intras[usize::from(record.reference != INTRA_FRAME)] += 1;
         if record.reference == INTRA_FRAME {
-            let (steps, depth) = path(&YMODE_TREE, record.y_mode);
-            steps[..depth].iter().for_each(|&(node, bit)| self.y_modes[node / 2][usize::from(bit)] += 1);
-            let (steps, depth) = path(&UV_MODE_TREE, record.uv_mode);
-            steps[..depth].iter().for_each(|&(node, bit)| self.uv_modes[node / 2][usize::from(bit)] += 1);
+            let (steps, depth) = YMODE_PATHS.to(record.y_mode);
+            steps[..*depth].iter().for_each(|&(node, bit)| self.y_modes[node / 2][usize::from(bit)] += 1);
+            let (steps, depth) = UV_MODE_PATHS.to(record.uv_mode);
+            steps[..*depth].iter().for_each(|&(node, bit)| self.uv_modes[node / 2][usize::from(bit)] += 1);
             return;
         }
         self.lasts[usize::from(record.reference != LAST_FRAME)] += 1;
@@ -200,7 +194,7 @@ impl Tally {
 }
 
 // A macroblock's neighbours, and its place and the frame's size, as `Neighbours::context` takes them.
-type Placed<'a> = (&'a Neighbours<'a>, ((usize, usize), (usize, usize)));
+type Place<'a> = (&'a Neighbours<'a>, ((usize, usize), (usize, usize)));
 
 // What the coding left of its macroblocks that their tokens are walked by: the records, the levels, and the contexts above each.
 type Tokens<'a> = (&'a Grid, &'a [Levels], &'a [[u8; CONTEXTS]]);
@@ -218,7 +212,7 @@ fn write_rows<S: Sink>(
         let mut left = [0; CONTEXTS];
         for (column, above) in contexts.iter_mut().enumerate() {
             let record = grid.get(row, column);
-            let has_y2 = record.y_mode != B_PRED && record.y_mode != SPLITMV;
+            let has_y2 = record.has_y2();
             if record.skip {
                 tokens::skip(has_y2, (&mut left, above));
             } else {
@@ -283,7 +277,7 @@ impl Chroma<'_> {
     fn run(self) {
         if self.level > 0 {
             for (row, strengths) in self.strengths.chunks(self.columns).enumerate() {
-                filter::filter_plane_row((&mut *self.plane, self.geometry), true, row, strengths, self.kind);
+                filter::plane_row((&mut *self.plane, self.geometry), true, row, strengths, self.kind);
             }
         }
         extend_plane(self.plane, self.geometry);
@@ -292,9 +286,9 @@ impl Chroma<'_> {
 
 // What every row of the coding reads: the frame's settings, its source, its mode and vector costs, and what the rows hand over.
 #[derive(Clone, Copy)]
-struct Coding<'a> {
+struct Basis<'a> {
     header: &'a Header,
-    filtering: &'a State,
+    state: &'a State,
     source: &'a Frame,
     geometries: &'a [Geometry; 3],
     steps: &'a Steps,
@@ -303,13 +297,13 @@ struct Coding<'a> {
     lambda: u32,
     intra_cost: u32,
     size: (usize, usize),
-    handed: &'a Handed,
+    handoffs: &'a Handoffs,
 }
 
 // A row of macroblocks the coding codes in order, at the same time as the rows above and below it: what the row above handed it, its decisions, and what it fills in, its macroblocks' records behind the border's.
 struct CodeRow<'a> {
     row: usize,
-    coding: Coding<'a>,
+    basis: Basis<'a>,
     choices: &'a [Choice],
     levels: &'a mut [Levels],
     records: &'a mut [Macroblock],
@@ -323,8 +317,8 @@ struct CodeRow<'a> {
 impl CodeRow<'_> {
     // Codes the row's macroblocks in order, those the band predicted within the frame or whose intra modes cost less than its choice by the edges the coding reconstructs reconstructed by the decoder's own code, each once the row above has handed over what it reads, and hands on what the row below reads.
     fn run(self, rows: &dyn Rows) {
-        let CodeRow { row, coding, choices, levels, records, mut planes, above, strengths } = self;
-        let Coding { header, filtering, source, geometries, steps, costs, lambda, intra_cost, size, handed } = coding;
+        let CodeRow { row, basis, choices, levels, records, mut planes, above, strengths } = self;
+        let Basis { header, state, source, geometries, steps, costs, lambda, intra_cost, size, handoffs } = basis;
         let ([luma, chroma, _], columns) = (*geometries, size.1);
         let line_at = |row: usize, plane: usize| row * Handoff::room(line_bytes(plane, geometries[plane]));
         let (context_at, record_at) = (
@@ -344,14 +338,14 @@ impl CodeRow<'_> {
         for column in 0..columns {
             rows.wait(row, column);
             if let Some(up) = row.checked_sub(1) {
-                handed.lines[0].take(line_at(up, 0) + column * MACROBLOCK, &mut luma_above[..reach]);
+                handoffs.lines[0].take(line_at(up, 0) + column * MACROBLOCK, &mut luma_above[..reach]);
                 for (index, line) in chroma_above.iter_mut().enumerate() {
-                    handed.lines[1 + index].take(line_at(up, 1 + index) + column * CHROMA_BLOCK, line);
+                    handoffs.lines[1 + index].take(line_at(up, 1 + index) + column * CHROMA_BLOCK, line);
                 }
-                handed.contexts.take(context_at(up, column), &mut above[column]);
+                handoffs.contexts.take(context_at(up, column), &mut above[column]);
                 if !header.is_key {
                     let mut bytes = [0; HANDED_BYTES];
-                    handed.records.take(record_at(up, column), &mut bytes);
+                    handoffs.records.take(record_at(up, column), &mut bytes);
                     above_left = core::mem::replace(&mut above_record, Macroblock::from_handed(&bytes));
                 }
             }
@@ -362,7 +356,7 @@ impl CodeRow<'_> {
             if let Some(intra) = choice.intra {
                 let from = (&source.planes[0][..], luma.at(column * MACROBLOCK, row * MACROBLOCK), luma.stride);
                 let edges = (&planes[0][..], luma_at, luma.stride);
-                let (y_mode, cost) = choose::choose_whole(from, edges, (&luma_above, has), (costs.0, lambda));
+                let (y_mode, cost) = choose::whole_mode(from, edges, (&luma_above, has), (costs.0, lambda));
                 if cost + intra_cost < choice.cost {
                     record = Macroblock { y_mode, modes: [subblock_mode(y_mode); SUBBLOCKS], ..intra };
                 }
@@ -387,7 +381,7 @@ impl CodeRow<'_> {
                 let modes = choose::inter_mode_costs(&context);
                 record.y_mode = choose::label(&context, &modes, record.mvs[0], costs.1).0;
             }
-            let has_y2 = record.y_mode != B_PRED && record.y_mode != SPLITMV;
+            let has_y2 = record.has_y2();
             let is_coded = levels[column].is_coded(has_y2);
             record.skip = !is_coded;
             let mut context = above[column];
@@ -396,18 +390,17 @@ impl CodeRow<'_> {
             } else {
                 tokens::skip(has_y2, (&mut left, &mut context));
             }
-            let level = filter_level(header, filtering, &record);
-            strengths[column] = Strength::new(level, header.sharpness, header.is_key, is_coded || !has_y2);
+            strengths[column] = Strength::of(header, state, &record, is_coded);
             records[column + 1] = record;
             for (plane, geometry) in [luma, chroma, chroma].into_iter().enumerate() {
                 let side = side(plane);
                 let last = (side - 1) * geometry.stride + geometry.border + column * side;
                 let pixels = &planes[plane][last..last + side];
-                reconstruct::hand_line(&handed.lines[plane], line_at(row, plane), pixels, (column, columns), plane);
+                reconstruct::hand_line(&handoffs.lines[plane], line_at(row, plane), pixels, (column, columns), plane);
             }
-            handed.contexts.put(context_at(row, column), &context);
+            handoffs.contexts.put(context_at(row, column), &context);
             if !header.is_key {
-                handed.records.put(record_at(row, column), &record.to_handed());
+                handoffs.records.put(record_at(row, column), &record.to_handed());
             }
             rows.note(row, column + 1);
         }
@@ -421,8 +414,8 @@ fn lines_of(plane: &mut [u8], geometry: Geometry, lines: usize) -> core::slice::
 
 // The probability a bool of `counts` is coded with: `kept`, or `wanted` where it saves more than updating to it costs, the update's flag at `update` and its `bits` of value.
 fn updated(kept: u8, wanted: u8, counts: [u32; 2], (update, bits): (u8, u32)) -> u8 {
-    let price = bits * ONE_BIT + bool_cost(update, true);
-    if counts_cost(kept, counts) + bool_cost(update, false) > counts_cost(wanted, counts) + price {
+    let price = bits * ONE_BIT + cost::of_bool(update, true);
+    if cost::of_counts(kept, counts) + cost::of_bool(update, false) > cost::of_counts(wanted, counts) + price {
         wanted
     } else {
         kept
@@ -432,10 +425,10 @@ fn updated(kept: u8, wanted: u8, counts: [u32; 2], (update, bits): (u8, u32)) ->
 // The probabilities of a tree's nodes that fit how often each branch was taken, where they save more than `bits` costs.
 fn tree_update<const NODES: usize>(kept: [u8; NODES], counts: &[[u32; 2]; NODES], bits: u32) -> [u8; NODES] {
     let wanted: [u8; NODES] = core::array::from_fn(|node| probability_of(counts[node]));
-    let cost = |probabilities: &[u8; NODES]| -> u32 {
-        probabilities.iter().zip(counts).map(|(&probability, &counts)| counts_cost(probability, counts)).sum()
+    let of_tree = |probabilities: &[u8; NODES]| -> u32 {
+        probabilities.iter().zip(counts).map(|(&probability, &counts)| cost::of_counts(probability, counts)).sum()
     };
-    if cost(&kept) > cost(&wanted) + bits * ONE_BIT { wanted } else { kept }
+    if of_tree(&kept) > of_tree(&wanted) + bits * ONE_BIT { wanted } else { kept }
 }
 
 /// A step of a frame's coding, in the order the steps run: jobs that may run at once, the code's rows a wave, the probabilities one job, and the ends' luma rows a wave beside their other jobs.
@@ -507,7 +500,7 @@ impl Laps {
 impl Encoder {
     // Codes one picture in one go, the steps run in order on the caller's thread.
     #[cfg(test)]
-    fn encode(&mut self, picture: &Picture<'_>, request: Request) -> Result<Coded, Flaw> {
+    fn encode(&mut self, picture: &Picture<'_>, request: Request) -> Result<Output, Flaw> {
         self.begin(picture, request)?;
         self.code_steps(|_, work| work.in_order());
         Ok(self.finish())
@@ -538,18 +531,15 @@ impl Encoder {
     }
 
     fn resize(&mut self, (width, height): (usize, usize)) {
-        let (columns, rows) = (width.div_ceil(MACROBLOCK), height.div_ceil(MACROBLOCK));
+        let ((columns, rows), geometries) = frame::layout(width, height);
         (self.width, self.height, self.columns, self.rows) = (width, height, columns, rows);
-        let luma = Geometry::new(columns * MACROBLOCK, rows * MACROBLOCK, BORDER);
-        let chroma = Geometry::new(columns * CHROMA_BLOCK, rows * CHROMA_BLOCK, BORDER / 2);
-        self.geometries = [luma, chroma, chroma];
-        for frame in self.frames.iter_mut().chain([&mut self.coding, &mut self.source]) {
+        self.geometries = geometries;
+        for frame in self.frames.iter_mut().chain([&mut self.current, &mut self.source]) {
             frame.allocate(&self.geometries);
         }
         (self.last, self.golden) = (0, 0);
         for plane in &mut self.halves {
-            plane.clear();
-            plane.resize(luma.bytes(), 0);
+            plane.resize(geometries[0].bytes(), 0);
         }
         let count = columns * rows;
         self.grid.resize(columns, rows);
@@ -559,7 +549,7 @@ impl Encoder {
         self.vectors = vec![Mv::default(); count];
         self.strengths = vec![Strength::default(); count];
         self.above = vec![[0; CONTEXTS]; count];
-        self.handed.resize(&self.geometries, (rows, columns));
+        self.handoffs.resize(&self.geometries, (rows, columns));
         self.tallies.clear();
         self.tallies.resize_with(rows.div_ceil(BAND_ROWS), Tally::default);
         self.has_reference = false;
@@ -627,11 +617,13 @@ impl Encoder {
         if is_key {
             self.references = [EVEN; 3];
         }
-        self.start = if is_key { Probabilities::default() } else { self.state.probabilities };
-        self.mode_costs = ModeCosts::new(is_key, &self.start);
-        self.mv_costs = mv_costs(&self.start.mv);
-        self.steps = Steps::new(&dequantization(&self.header, &self.state)[0]);
-        self.filtering = State { deltas: DELTAS, ..self.state };
+        // No frame keeps its probabilities past itself (`refresh_entropy` is off): each starts from the defaults, and the vectors' costs at them are made once.
+        let start = Probabilities::default();
+        self.mode_costs = ModeCosts::new(is_key, &start);
+        if self.mv_costs[0].is_empty() {
+            self.mv_costs = mv_costs(&start.mv);
+        }
+        self.steps = Steps::new(&tokens::dequantization(&self.header, &self.state)[0]);
         self.lambda = ac_step(request.quantizer) * LAMBDA_PER_STEP;
         Ok(())
     }
@@ -641,16 +633,16 @@ impl Encoder {
         if self.header.is_key {
             return Vec::new();
         }
-        let geometry = self.geometries[0];
-        let job = INTERPOLATION_TILES * MACROBLOCK * geometry.stride;
+        let (geometry, lines) = (self.geometries[0], INTERPOLATION_ROWS * MACROBLOCK);
         let reference = (&self.frames[self.last].planes[0][..], geometry);
-        let [across, down, both] = &mut self.halves;
-        let jobs = across.chunks_mut(job).zip(down.chunks_mut(job)).zip(both.chunks_mut(job));
+        let planes = self.halves.each_mut().map(|plane| search::reached(plane, geometry));
+        let [across, down, both] = planes.map(|plane| plane.chunks_mut(lines * geometry.stride));
+        self.middles.resize_with(across.len(), Vec::new);
+        let jobs = across.zip(down).zip(both).zip(&mut self.middles);
         jobs.enumerate()
-            .map(|(index, ((across, down), both))| {
-                let first = index * INTERPOLATION_TILES;
-                let tiles = first..first + across.len() / (MACROBLOCK * geometry.stride);
-                Box::new(move || search::interpolate(reference, tiles, [across, down, both])) as Part<'_>
+            .map(|(index, (((across, down), both), middle))| {
+                let first = geometry.border - MACROBLOCK + index * lines;
+                Box::new(move || search::interpolate(reference, first, [across, down, both], middle)) as Part<'_>
             })
             .collect()
     }
@@ -676,7 +668,7 @@ impl Encoder {
             size: (self.rows, self.columns),
         };
         let (columns, band) = (self.columns, BAND_ROWS * self.columns);
-        let [luma, u, v] = &mut self.coding.planes;
+        let [luma, u, v] = &mut self.current.planes;
         let [luma_geometry, u_geometry, v_geometry] = self.geometries;
         let planes = lines_of(luma, luma_geometry, BAND_ROWS * MACROBLOCK)
             .zip(lines_of(u, u_geometry, BAND_ROWS * CHROMA_BLOCK))
@@ -694,23 +686,22 @@ impl Encoder {
 
     // The rows of macroblocks the coding codes at once, each from what the row above hands it.
     fn code_rows(&mut self) -> Wave<'_> {
-        let Encoder {
-            header, filtering, grid, choices, levels, coding, geometries, source, steps, columns, rows, ..
-        } = self;
-        let Encoder { mode_costs, mv_costs, lambda, references, above, strengths, handed, .. } = self;
-        let frame = Coding {
+        let Encoder { header, state, grid, choices, levels, current, geometries, source, steps, columns, rows, .. } =
+            self;
+        let Encoder { mode_costs, mv_costs, lambda, references, above, strengths, handoffs, .. } = self;
+        let basis = Basis {
             header,
-            filtering,
+            state,
             source,
             geometries,
             steps,
             costs: (mode_costs, mv_costs),
             lambda: *lambda,
-            intra_cost: weigh(*lambda, bool_cost(references[0], false)),
+            intra_cost: weigh(*lambda, cost::of_bool(references[0], false)),
             size: (*rows, *columns),
-            handed,
+            handoffs,
         };
-        let [luma, u, v] = &mut coding.planes;
+        let [luma, u, v] = &mut current.planes;
         let planes = lines_of(luma, geometries[0], MACROBLOCK)
             .zip(lines_of(u, geometries[1], CHROMA_BLOCK))
             .zip(lines_of(v, geometries[2], CHROMA_BLOCK));
@@ -721,7 +712,7 @@ impl Encoder {
             .enumerate()
             .map(|(row, ((((choices, levels), records), (((luma, u), v), above)), strengths))| {
                 let planes = [luma, u, v];
-                let code = CodeRow { row, coding: frame, choices, levels, records, planes, above, strengths };
+                let code = CodeRow { row, basis, choices, levels, records, planes, above, strengths };
                 Box::new(move |rows: &dyn Rows| code.run(rows)) as Row<'_>
             })
             .collect();
@@ -735,7 +726,7 @@ impl Encoder {
         self.tallies.iter().for_each(|band| tally.add(band));
         let Tally { counts, skips, intras, lasts, goldens, y_modes, uv_modes, mvs } = tally;
         let header = &mut self.header;
-        let kept = self.start;
+        let kept = Probabilities::default();
         let mut probabilities = kept;
         let coefficients = probabilities.coeff.iter_mut().flatten().flatten().flatten();
         let counted = counts.iter().flatten().flatten().flatten();
@@ -747,7 +738,7 @@ impl Encoder {
         // The tokens' bytes at the probabilities they are written with, their signs and extra bits left out.
         let coefficients = probabilities.coeff.iter().flatten().flatten().flatten();
         let costs = coefficients.zip(counts.iter().flatten().flatten().flatten());
-        let bits = costs.map(|(&probability, &counts)| u64::from(counts_cost(probability, counts))).sum::<u64>();
+        let bits = costs.map(|(&probability, &counts)| u64::from(cost::of_counts(probability, counts))).sum::<u64>();
         let wanted = (bits / u64::from(ONE_BIT * u8::BITS)).div_ceil(BYTES_PER_PARTITION) as usize;
         header.partitions = 1 << wanted.clamp(1, MOST_PARTITIONS).min(self.rows).ilog2();
         if !header.is_key {
@@ -770,7 +761,7 @@ impl Encoder {
 
     // The work that ends a frame: the luma's loop filter row by row at once, the luma's edges handed between its rows, and beside it the token partitions and each chroma plane's loop filter.
     fn ends(&mut self) -> Wave<'_> {
-        let Encoder { header, partitions, coding, geometries, handed, .. } = self;
+        let Encoder { header, partitions, current, geometries, handoffs, .. } = self;
         let coded = (&self.grid, &self.levels[..], &self.above[..]);
         let (probabilities, strengths) = (&self.probabilities, &self.strengths);
         let (count, size, columns) = (header.partitions, (self.rows, self.columns), self.columns);
@@ -778,19 +769,19 @@ impl Encoder {
             let partition = Partition { index, count, coded, probabilities, size, out };
             Box::new(move || partition.run()) as Part<'_>
         });
-        let [luma, u, v] = &mut coding.planes;
+        let [luma, u, v] = &mut current.planes;
         let (level, kind, [geometry, chroma_geometry, _]) = (header.level, header.kind, *geometries);
         let chroma = [u, v].into_iter().map(|plane| {
             let chroma = Chroma { plane, geometry: chroma_geometry, strengths, columns, level, kind };
             Box::new(move || chroma.run()) as Part<'_>
         });
         let beside = partitions.chain(chroma).collect();
-        let edges = &handed.edges;
+        let edges = &handoffs.edges;
         let rows = if level > 0 {
             let rows = lines_of(luma, geometry, MACROBLOCK).zip(strengths.chunks(columns)).enumerate();
             rows.map(|(row, (pixels, strengths))| {
                 Box::new(move |rows: &dyn Rows| {
-                    filter::filter_luma_row((pixels, geometry), row, (strengths, kind), (edges, rows));
+                    filter::luma_row((pixels, geometry), row, (strengths, kind), (edges, rows));
                 }) as Row<'_>
             })
             .collect()
@@ -801,14 +792,14 @@ impl Encoder {
     }
 
     // Ends the frame: its luma's edges the rows handed between them put back and its border, its first partition, its bytes, and the references the next frame is predicted from.
-    pub(crate) fn finish(&mut self) -> Coded {
-        let (luma, geometry) = (&mut self.coding.planes[0], self.geometries[0]);
+    pub(crate) fn finish(&mut self) -> Output {
+        let (luma, geometry) = (&mut self.current.planes[0], self.geometries[0]);
         if self.header.level > 0 {
-            filter::put_back(luma, geometry, self.rows, &self.handed.edges);
+            filter::put_back(luma, geometry, self.rows, &self.handoffs.edges);
         }
         extend_plane(luma, geometry);
         let mut encoder = BoolEncoder::new();
-        header::write(&mut encoder, &self.header, &mut self.state, &self.probabilities, &DELTAS);
+        header::write(&mut encoder, &self.header, &mut self.state, &self.probabilities);
         for row in 0..self.rows {
             for column in 0..self.columns {
                 self.grid.write(&mut encoder, &self.header, &self.state, (row, column));
@@ -832,13 +823,13 @@ impl Encoder {
         // The frame coded is the last frame from now on, and the golden one where refreshed: it takes the place of a frame no longer read, which is coded into next.
         let other = (self.last + 1) % self.frames.len();
         let place = if self.header.refresh_golden || self.last != self.golden { self.last } else { other };
-        core::mem::swap(&mut self.coding, &mut self.frames[place]);
+        core::mem::swap(&mut self.current, &mut self.frames[place]);
         self.last = place;
         if self.header.refresh_golden {
             self.golden = place;
         }
         self.has_reference = true;
-        Coded { frame, is_key: self.header.is_key }
+        Output { frame, is_key: self.header.is_key }
     }
 
     // The picture the frame coded last reconstructs, as a decoder shows it.
@@ -1019,7 +1010,7 @@ mod tests {
     fn key_frame_on_demand() {
         let size = (64, 48);
         let mut encoder = Encoder::default();
-        let frames: Vec<(Coded, Vec<u8>)> = (0..8)
+        let frames: Vec<(Output, Vec<u8>)> = (0..8)
             .map(|index| {
                 let planes = scene(size, index, 4);
                 let coded = encoder.encode(&picture(&planes, size), Request { is_key: index == 5, quantizer: 30 });
@@ -1042,9 +1033,15 @@ mod tests {
     fn loss_keeps_probabilities() {
         let size = (64, 48);
         let mut encoder = Encoder::default();
-        let frames: Vec<Coded> = (0..6)
+        let frames: Vec<Output> = (0..6)
             .map(|index| {
-                encoder.encode(&picture(&scene(size, index, 4), size), Request { is_key: false, quantizer: 20 })
+                let coded =
+                    encoder.encode(&picture(&scene(size, index, 4), size), Request { is_key: false, quantizer: 20 });
+                assert!(
+                    encoder.state.probabilities == Probabilities::default(),
+                    "frame {index}: the next starts from the defaults, which the vectors' costs are made at once"
+                );
+                coded
             })
             .collect::<Result<_, _>>()
             .unwrap();

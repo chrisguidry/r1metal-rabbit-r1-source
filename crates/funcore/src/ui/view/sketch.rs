@@ -2,6 +2,7 @@ use crate::gfx::Picture;
 use crate::gfx::palette::Roles;
 use crate::gfx::theme::{THEMES, Theme};
 use crate::ui::Ui;
+use crate::ui::grid::Grid;
 use crate::ui::kit::paint_picture;
 use crate::ui::list::LinePicture;
 use crate::ui::picture::sketch::Sketch;
@@ -9,7 +10,28 @@ use crate::ui::screen::themes::IN_USE;
 use crate::ui::words::theme_name;
 use alloc::vec::Vec;
 
+const COLUMNS: usize = 3;
+const ROWS: usize = 2;
+
 impl Ui {
+    pub(in crate::ui) fn cards_grid(&self) -> Grid {
+        self.board_grid(COLUMNS, ROWS)
+    }
+
+    // The cards' grid in the layout a theme just picked brings, on the card it stood on: renewed where its places stand as they stood, else laid anew and landed.
+    pub(in crate::ui) fn relay_cards(&mut self) {
+        let grid = self.cards_grid();
+        let current = &self.themes.cards_grid;
+        if grid.rest_area(0) == current.rest_area(0) && grid.place_size() == current.place_size() {
+            self.themes.cards_grid.renew();
+        } else {
+            let selection = self.themes.cards_grid.selection;
+            self.themes.cards_grid = grid;
+            self.themes.cards_grid.set_items_at(THEMES.len(), selection);
+            self.themes.cards_grid.land();
+        }
+    }
+
     pub(in crate::ui) fn deal_card(&mut self, place: usize) {
         let mask = 1 << place;
         if self.themes.cards_due & mask == 0 {
@@ -49,9 +71,10 @@ impl Ui {
         let caret = core::mem::replace(&mut self.caret.is_lit, true);
         let draw_ns = core::mem::replace(&mut self.ticking.draw_ns, self.ticking.start_ns);
         let (lists, rail) = (core::mem::take(&mut self.lists), core::mem::take(&mut self.rail));
+        // The bar's text is scratch of every draw, which the typed bar is read by between frames.
+        let bar_text = self.bar_text.take();
         let tree = self.grow_tree();
         let tree = core::mem::replace(&mut self.tree, tree);
-        self.show_robot_place();
         self.deal_menu();
         if let Some(home) = self.tree.levels[0].menu_mut() {
             home.land();
@@ -65,6 +88,7 @@ impl Ui {
             }
         });
         (self.tree, self.dial, self.lists, self.rail) = (tree, dial, lists, rail);
+        self.bar_text.replace(bar_text);
         (self.settings.theme, self.roles, self.screen, self.caret.is_lit, self.ticking.draw_ns) =
             (previous_theme, roles, screen, caret, draw_ns);
         self.set_ruler();

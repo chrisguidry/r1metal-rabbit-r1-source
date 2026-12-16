@@ -2,11 +2,11 @@ use super::*;
 use crate::base::bytes::be16;
 use crate::net::stun::tests::Exact;
 use crate::net::stun::{
-    ALLOCATE, ALLOCATION_MISMATCH, Attribute, BAD_REQUEST, CHANNEL_BIND, CREATE_PERMISSION, Class, Crypto, DATA_METHOD,
-    DONT_FRAGMENT, FAMILY_UNSUPPORTED, FORBIDDEN, Frames, Framing, INSUFFICIENT_CAPACITY, IPV4, IPV6, Integrity,
-    Message, PEER_FAMILY_MISMATCH, QUOTA_REACHED, REFRESH, REQUESTED_ADDRESS_FAMILY, REQUESTED_TRANSPORT, SEND,
-    SERVER_ERROR, STALE_NONCE, STREAM_WAIT, TRANSPORT_UNSUPPORTED, TRY_ALTERNATE, Transport, UDP, UNAUTHENTICATED,
-    UNKNOWN_ATTRIBUTE, WRONG_CREDENTIALS, Writer, family_of,
+    ALLOCATE, ALLOCATION_MISMATCH, Attribute, BAD_REQUEST, CHANNEL_BIND, CHANNEL_NUMBER, CREATE_PERMISSION, Class,
+    Crypto, DATA_METHOD, DONT_FRAGMENT, FAMILY_UNSUPPORTED, FORBIDDEN, Frames, Framing, INSUFFICIENT_CAPACITY, IPV4,
+    IPV6, Integrity, Message, PEER_FAMILY_MISMATCH, QUOTA_REACHED, REFRESH, REQUESTED_ADDRESS_FAMILY,
+    REQUESTED_TRANSPORT, SEND, SERVER_ERROR, STALE_NONCE, STREAM_WAIT, TRANSPORT_UNSUPPORTED, TRY_ALTERNATE, Transport,
+    UDP, UNAUTHENTICATED, UNKNOWN_ATTRIBUTE, WRONG_CREDENTIALS, Writer, family_of,
 };
 use alloc::format;
 use alloc::string::ToString;
@@ -21,6 +21,8 @@ const PASSWORD: &str = "c2VjcmV0";
 const PERMISSION_LIFE: Duration = Duration::from_secs(300);
 const CHANNEL_LIFE: Duration = Duration::from_secs(600);
 const COOKIE: &str = "obMatJos2gAAA";
+// No bound on a test client's permissions: the agent that holds a client bounds them, and no test of the client asks for many.
+const PERMISSIONS: usize = usize::MAX;
 
 // What the relay sends: a message to a client's transport address, or a datagram from a relayed address to a peer.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -172,10 +174,10 @@ impl Relay {
         if message.class == Class::Indication {
             if message.method == SEND
                 && let Some(allocation) = self.allocations.iter().find(|allocation| allocation.client == client)
-                && let (Some(peer), Some(data)) = (message.peers.first(), message.data)
+                && let (Some(peer), Some(data)) = (message.peer, message.data)
                 && allocation.permissions.iter().any(|(ip, until)| *ip == peer.ip() && *until > now)
             {
-                return vec![Out::Peer { from: allocation.relayed, to: *peer, data: data.to_vec() }];
+                return vec![Out::Peer { from: allocation.relayed, to: peer, data: data.to_vec() }];
             }
             return vec![];
         }
@@ -278,15 +280,15 @@ impl Relay {
                     return fail(self, ALLOCATION_MISMATCH);
                 };
                 let family = family_of(self.allocations[at].relayed.ip());
-                if message.peers.is_empty() {
+                let Some(peer) = message.peer else {
                     return fail(self, BAD_REQUEST);
-                }
-                if message.peers.iter().any(|peer| family_of(peer.ip()) != family) {
+                };
+                if family_of(peer.ip()) != family {
                     return fail(self, PEER_FAMILY_MISMATCH);
                 }
                 let allocation = &mut self.allocations[at];
                 if message.method == CHANNEL_BIND {
-                    let (Some(number), peer) = (message.channel, message.peers[0]) else {
+                    let Some(number) = message.find(CHANNEL_NUMBER).and_then(|value| be16(value, 0)) else {
                         return fail(self, BAD_REQUEST);
                     };
                     let taken = allocation
@@ -299,10 +301,8 @@ impl Relay {
                     allocation.channels.retain(|(bound, _, _)| *bound != number);
                     allocation.channels.push((number, peer, now + CHANNEL_LIFE));
                 }
-                for peer in &message.peers {
-                    allocation.permissions.retain(|(ip, _)| *ip != peer.ip());
-                    allocation.permissions.push((peer.ip(), now + PERMISSION_LIFE));
-                }
+                allocation.permissions.retain(|(ip, _)| *ip != peer.ip());
+                allocation.permissions.push((peer.ip(), now + PERMISSION_LIFE));
                 out(self.reply(&message, Class::Success, &[], Some(&key)))
             }
             _ => fail(self, BAD_REQUEST),
@@ -354,7 +354,7 @@ const PEER: &str = "203.0.113.50:6000";
 
 fn link(transport: Transport, cut: usize) -> Link {
     let relay = Relay::new(RELAY.parse().unwrap(), "192.0.2.15".parse().unwrap(), "2001:db8::15".parse().unwrap());
-    let client = Client::new(relay.server(transport), IPV4);
+    let client = Client::new(relay.server(transport), IPV4, PERMISSIONS);
     let stream =
         (transport != Transport::Udp).then(|| (Frames::new(Framing::Messages), Frames::new(Framing::Messages)));
     Link {
@@ -571,7 +571,7 @@ fn allocate_errors() {
     );
     assert_eq!(refused(Transport::Udp, |relay| relay.offers_ipv6 = false).len(), 1, "an IPv4 allocation needs no IPv6");
     let mut link = link(Transport::Udp, usize::MAX);
-    link.client = Client::new(link.relay.server(Transport::Udp), IPV6);
+    link.client = Client::new(link.relay.server(Transport::Udp), IPV6, PERMISSIONS);
     link.relay.offers_ipv6 = false;
     link.start(second(1));
     assert_eq!(
@@ -582,13 +582,13 @@ fn allocate_errors() {
     let mut wrong = self::link(Transport::Udp, usize::MAX);
     let mut server = wrong.relay.server(Transport::Udp);
     server.password = "wrong".to_string();
-    wrong.client = Client::new(server, IPV4);
+    wrong.client = Client::new(server, IPV4, PERMISSIONS);
     wrong.start(second(1));
     assert_eq!(wrong.take_events(), [Event::Failed(Failure::Refused(UNAUTHENTICATED))], "a credential refused twice");
     let mut expired = self::link(Transport::Udp, usize::MAX);
     let mut server = expired.relay.server(Transport::Udp);
     server.expires = second(1);
-    expired.client = Client::new(server, IPV4);
+    expired.client = Client::new(server, IPV4, PERMISSIONS);
     expired.start(second(1));
     assert_eq!(
         (expired.take_events(), expired.sent),
@@ -634,7 +634,7 @@ fn mismatch_and_redirect() {
 fn timeouts() {
     let crypto = Exact(Cell::new(3));
     let relay = Relay::new(RELAY.parse().unwrap(), "192.0.2.15".parse().unwrap(), "2001:db8::15".parse().unwrap());
-    let mut client = Client::new(relay.server(Transport::Udp), IPV4);
+    let mut client = Client::new(relay.server(Transport::Udp), IPV4, PERMISSIONS);
     assert_eq!(client.start(&crypto, Duration::ZERO).len(), 1);
     let mut sent = vec![Duration::ZERO];
     let mut now = Duration::ZERO;
@@ -652,7 +652,7 @@ fn timeouts() {
     let millis: Vec<u128> = sent.iter().map(Duration::as_millis).collect();
     assert_eq!(millis, [0, 500, 1500, 3500, 7500, 15_500, 31_500], "RFC 8489, 6.2.1: seven requests");
     assert_eq!(failed, Some((Failure::Timeout, Duration::from_millis(39_500))), "and given up 39.5 s after the first");
-    let mut stream = Client::new(relay.server(Transport::Tcp), IPV4);
+    let mut stream = Client::new(relay.server(Transport::Tcp), IPV4, PERMISSIONS);
     stream.start(&crypto, Duration::ZERO);
     assert_eq!(stream.next_wait(Duration::ZERO), Some(Duration::from_millis(39_500)), "a stream retransmits nothing");
     assert_eq!(stream.tick(&crypto, Duration::from_millis(39_500)), [Event::Failed(Failure::Timeout)]);
@@ -699,6 +699,10 @@ fn refresh_integrity_failures() {
         [Event::Failed(Failure::Unverified)],
         "over a stream an answer whose integrity does not hold ends it"
     );
+}
+
+#[test]
+fn unknown_required_attribute() {
     let mut unknown = self::link(Transport::Udp, usize::MAX);
     let events = unknown.client.start(&unknown.crypto, second(1));
     let Some(Event::Send(request)) = events.first() else { panic!("no request") };
@@ -837,7 +841,7 @@ fn stale_nonce_downgraded() {
 fn requested_family() {
     let first_request = |family| {
         let mut link = link(Transport::Udp, usize::MAX);
-        link.client = Client::new(link.relay.server(Transport::Udp), family);
+        link.client = Client::new(link.relay.server(Transport::Udp), family, PERMISSIONS);
         let events = link.client.start(&link.crypto, second(1));
         let Some(Event::Send(request)) = events.first() else { panic!("no request") };
         Message::parse(request).unwrap().find(REQUESTED_ADDRESS_FAMILY).map(<[u8]>::to_vec)
@@ -849,7 +853,7 @@ fn requested_family() {
     );
     let unknowing = |family| {
         let mut link = link(Transport::Tls, usize::MAX);
-        link.client = Client::new(link.relay.server(Transport::Tls), family);
+        link.client = Client::new(link.relay.server(Transport::Tls), family, PERMISSIONS);
         link.relay.knows_family = false;
         link.start(second(1));
         link.take_events()

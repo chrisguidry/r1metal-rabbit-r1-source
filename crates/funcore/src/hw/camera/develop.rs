@@ -12,7 +12,7 @@ use crate::hw::camera::GREEN;
 use crate::hw::camera::LIGHT_STEPS;
 use crate::hw::camera::RED;
 use crate::hw::camera::UNITY;
-use crate::hw::camera::burst::Merged;
+use crate::hw::camera::burst::Merge;
 use crate::hw::camera::exposure::TARGET;
 use crate::hw::camera::frame::WHITE;
 use crate::hw::camera::fusion::GainMap;
@@ -23,7 +23,6 @@ use crate::hw::camera::raw::Square;
 use crate::hw::camera::shading::Axis;
 use crate::hw::camera::shading::Correction;
 use crate::hw::camera::shading::Lens;
-use crate::hw::camera::shading::Span;
 use crate::hw::camera::shading::lift_code;
 use crate::hw::camera::tone::Recipe;
 use crate::hw::camera::tone::tone_curve;
@@ -55,7 +54,7 @@ fn walk(view: Square, turn: Turn) -> ((i32, i32), (i32, i32), (i32, i32)) {
 }
 
 #[derive(Clone, Copy)]
-struct Turned<'a> {
+struct Walk<'a> {
     planes: &'a Planes,
     side: i32,
     origin: (i32, i32),
@@ -63,7 +62,7 @@ struct Turned<'a> {
     v_step: (i32, i32),
 }
 
-impl Turned<'_> {
+impl Walk<'_> {
     fn place(&self, u: i32, v: i32) -> (usize, usize) {
         let mirror = |at: i32| reflect_101(at as isize, self.side as usize);
         let x = self.origin.0 + u * self.u_step.0 + v * self.v_step.0;
@@ -88,7 +87,7 @@ impl Turned<'_> {
 }
 
 // How far the colour matrix goes, in 1024ths: all of the way where the merge's mid-grey is clean, none where it is barely acceptable.
-fn strength(merged: &Merged, recipe: &Recipe, under: i32) -> i32 {
+fn strength(merged: &Merge, recipe: &Recipe, under: i32) -> i32 {
     let grey =
         TARGET as f32 * UNITY as f32 / recipe.gains[GREEN].max(1) as f32 * UNITY as f32 / under.max(UNITY) as f32;
     let deviation = sqrt(merged.noise.variance(grey) / merged.frames.max(1) as f32);
@@ -104,15 +103,15 @@ fn correction(lens: Lens, view: Square, turn: Turn) -> Correction {
     let (origin, u_step, v_step) = walk(view, turn);
     let area = lens.area;
     let (axis, first, is_backward) = if u_step.0 != 0 {
-        (Axis::Horizontal, area.left + area.scale * view.left, u_step.0 < 0)
+        (Axis::Horizontal, view.left, u_step.0 < 0)
     } else {
-        (Axis::Vertical, area.top + area.scale * view.top, u_step.1 < 0)
+        (Axis::Vertical, view.top, u_step.1 < 0)
     };
-    let span = Span::evenly(axis, first, area.scale * view.side, view.side as usize, is_backward);
+    let span = area.span(axis, (first, view.side), view.side as usize, is_backward);
     let lines = (0..view.side as i32)
         .map(|v| match axis {
-            Axis::Horizontal => area.top + area.scale * (view.top + (origin.1 + v * v_step.1) as u32),
-            Axis::Vertical => area.left + area.scale * (view.left + (origin.0 + v * v_step.0) as u32),
+            Axis::Horizontal => area.at(Axis::Vertical, view.top + (origin.1 + v * v_step.1) as u32),
+            Axis::Vertical => area.at(Axis::Horizontal, view.left + (origin.0 + v * v_step.0) as u32),
         })
         .collect();
     Correction { shading: lens.shading, axis, span, lines }
@@ -134,7 +133,7 @@ pub struct Developer {
 impl Developer {
     /// A developer of `merged`, turned by `turn`, by a recipe, taken `under` (in 1024ths) below the light the recipe asks for, making up for a lens's shading over the square of the frame it names, its tone map made in parts `run` may run at once; none where the square is empty.
     pub fn new(
-        merged: &Merged,
+        merged: &Merge,
         turn: Turn,
         recipe: Recipe,
         under: i32,
@@ -165,7 +164,7 @@ impl Developer {
 
     fn fill_in(
         &self,
-        turned: &Turned<'_>,
+        turned: &Walk<'_>,
         v: i32,
         rows: [&[u16]; RAW_LINES],
         gains: &[Vec<u16>; 3],
@@ -204,7 +203,7 @@ impl Developer {
     }
 
     /// Develops the photo's lines `lines` (even ends) of the merge into `luma` and `chroma`.
-    pub fn develop(&self, merged: &Merged, lines: Range<usize>, luma: &mut [u8], chroma: &mut [u8]) {
+    pub fn develop(&self, merged: &Merge, lines: Range<usize>, luma: &mut [u8], chroma: &mut [u8]) {
         let side = self.side;
         assert!(
             lines.start <= lines.end
@@ -217,7 +216,7 @@ impl Developer {
         assert_eq!(2 * merged.planes.side(), side, "a merge of the developer's size");
         let square = Square { left: 0, top: 0, side: side as u32 };
         let (origin, u_step, v_step) = walk(square, self.turn);
-        let turned = Turned { planes: &merged.planes, side: side as i32, origin, u_step, v_step };
+        let turned = Walk { planes: &merged.planes, side: side as i32, origin, u_step, v_step };
         let mut raw_lines = vec![vec![0u16; side + 2 * REACH as usize]; RAW_LINES];
         let mut raw_numbers: [Option<i32>; RAW_LINES] = [None; RAW_LINES];
         let mut colour_line = vec![[0u16; 3]; side];
@@ -296,7 +295,7 @@ mod tests {
     const UPRIGHT: Turn = Turn { quarters: 0, is_mirrored: false };
     const FRAME: Frame = Frame::whole(64, 40);
 
-    fn develop_whole(developer: &Developer, merge: &Merged) -> (Vec<u8>, Vec<u8>) {
+    fn develop_whole(developer: &Developer, merge: &Merge) -> (Vec<u8>, Vec<u8>) {
         let side = developer.side;
         let (mut luma, mut chroma) = (vec![0u8; side * side], vec![0u8; side * side / 2]);
         developer.develop(merge, 0..side, &mut luma, &mut chroma);

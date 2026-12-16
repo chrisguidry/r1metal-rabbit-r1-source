@@ -101,6 +101,10 @@ mod tests {
     fn nearest_step() {
         assert_eq!([4, 5, 14, 15, 84, 85, 96].map(gain), [0, gain(10), gain(10), gain(20), gain(80), gain(90), UNITY]);
         assert_eq!([101, 150, u8::MAX].map(gain), [UNITY; 3]);
+    }
+
+    #[test]
+    fn levels_line() {
         assert_eq!(to_levels_line(70, 40), "volume: 70 %, sounds 40 %");
     }
 }

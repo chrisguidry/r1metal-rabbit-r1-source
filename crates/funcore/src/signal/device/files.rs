@@ -11,8 +11,9 @@ use crate::base::proto::Message;
 use crate::base::proto::Writer;
 use crate::signal::attachment::ATTACHMENTS;
 use crate::signal::conversation::Conversation;
+use crate::signal::to_tagged_line;
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -33,7 +34,9 @@ pub fn to_removed<'a>(names: &'a [String], skip: Option<&str>) -> Vec<&'a str> {
 
 /// The log line of an unlink that left `count` things behind.
 pub fn to_unforgotten_line(count: usize, first: &impl Display) -> String {
-    format!("signal: {count} of what the account kept is not taken away, which the next start tries again: {first}")
+    to_tagged_line(&format!(
+        "{count} of what the account kept is not taken away, which the next start tries again: {first}"
+    ))
 }
 
 /// What the partition holds of Signal.
@@ -175,8 +178,6 @@ impl Device {
         });
         let last_entry_time = held.max().unwrap_or(0);
         let mut device = Device {
-            account,
-            rings,
             sessions,
             sender_keys,
             identities,
@@ -186,24 +187,14 @@ impl Device {
             storage_version,
             storage_read_at,
             has_listed_groups,
-            last_stamp: 0,
             last_entry_time,
-            dirty: BTreeSet::new(),
-            deferred_orders: Vec::new(),
             sent_records,
-            retry_counts: BTreeMap::new(),
             blocklist: file(File::Blocked).and_then(Blocklist::read).unwrap_or_default(),
             certificates: file(File::Certificates).and_then(Certificates::read).unwrap_or_default(),
-            owed_receipts: Vec::new(),
-            owed_profile_keys: BTreeSet::new(),
             is_synced,
-            is_storage_due: false,
             early_contents,
-            is_credential_stale: false,
-            is_dropped: false,
             calls: file(File::Calls).map_or_else(Vec::new, calls::read),
-            relays: None,
-            owed_hangups: Vec::new(),
+            ..Device::empty(account, rings)
         };
         device.add_own_identities();
         Some(device)

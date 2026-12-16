@@ -15,7 +15,6 @@ use crate::signal::device::{Incoming, Membership};
 use crate::signal::service::Relay;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use core::net::IpAddr;
 use core::time::Duration;
 
 // The most far frames that wait to be decoded: libwebrtc's, past which its low-latency path stops pacing frames to its decoder to catch up (video_stream_buffer_controller.cc, `kZeroPlayoutDelayMaxDecodeQueueSize`).
@@ -24,21 +23,21 @@ const MOST_WAITING: usize = 8;
 /// What the thread asked of the world beside its sockets, as it was found.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Answer {
-    // The addresses the device holds in the stay the call's hold made.
-    Addresses(Vec<IpAddr>),
     // What the calling server answered the request of that number: its head and its body; none where no answer came.
     Fetched(u32, Option<(Head, Vec<u8>)>),
+    // The radio answered the asking for the network of that number.
+    Held(u32),
 }
 
 // A fetched answer is told by its number and status alone: a join's body holds the server's ICE password.
 impl core::fmt::Debug for Answer {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Answer::Addresses(addresses) => f.debug_tuple("Addresses").field(addresses).finish(),
             Answer::Fetched(number, answer) => {
                 let status = answer.as_ref().map(|(head, _)| head.status);
                 f.debug_tuple("Fetched").field(number).field(&status).finish()
             }
+            Answer::Held(number) => f.debug_tuple("Held").field(number).finish(),
         }
     }
 }
@@ -127,6 +126,8 @@ pub struct State {
     figures: Figures,
     // A call stands, from the owner's order or an offer's arrival until its end is told.
     is_standing: bool,
+    // The thread ended: nothing handed to it is kept, so that nothing waits for it and holds the device awake.
+    is_ended: bool,
 }
 
 impl State {
@@ -148,12 +149,15 @@ impl State {
             shown: Handover::default(),
             figures: Figures::default(),
             is_standing: false,
+            is_ended: false,
         }
     }
 
     /// Queues what the owner asks of a call.
     pub fn order(&mut self, order: Order) {
-        self.wishes.orders.push(order);
+        if !self.is_ended {
+            self.wishes.orders.push(order);
+        }
     }
 
     /// Takes out of Signal's report what is the call layer's, leaving the log and the callees for the screens; true where there is news for the thread.
@@ -167,6 +171,10 @@ impl State {
         wishes.relays = report.relays.take().or(wishes.relays.take());
         wishes.tokens.append(&mut report.tokens);
         wishes.unsent.append(&mut report.unsent);
+        if self.is_ended {
+            self.wishes = Wishes::default();
+            return false;
+        }
         is_news
     }
 
@@ -285,7 +293,9 @@ impl State {
 
     /// Queues what was found for the thread.
     pub fn add_answer(&mut self, answer: Answer) {
-        self.wishes.answers.push(answer);
+        if !self.is_ended {
+            self.wishes.answers.push(answer);
+        }
     }
 
     /// Takes what the thread is to follow.
@@ -310,6 +320,7 @@ impl State {
 
     /// Notes that the thread ended: no call stands and no picture goes from then on, so that nothing is wanted of the camera, coded or kept for a thread that is gone.
     pub fn end_thread(&mut self) {
+        self.is_ended = true;
         self.wishes = Wishes::default();
         (self.video, self.wants_key) = (None, false);
         self.sent = Handover::default();
@@ -338,7 +349,7 @@ mod tests {
     use super::super::picture::samples::{arrival, number};
     use super::super::{Ending, Phase};
     use super::*;
-    use crate::net::rtp::extension::{Orientation, Turn};
+    use crate::net::rtp::extension::Orientation;
     use crate::signal::address::ServiceId;
     use crate::signal::address::tests::address;
     use crate::signal::call::Signal;
@@ -392,7 +403,7 @@ mod tests {
         );
         assert!(!state.take_news(&mut CallReport::default()), "relays told before stay told");
         state.order(Order::End);
-        state.add_answer(Answer::Addresses(Vec::new()));
+        state.add_answer(Answer::Held(1));
         let wishes = state.take_wishes();
         assert_eq!(
             (wishes.orders, wishes.signals, wishes.relays, wishes.unsent, wishes.answers),
@@ -401,7 +412,7 @@ mod tests {
                 alloc::vec![incoming],
                 Some(Vec::new()),
                 alloc::vec![busy],
-                alloc::vec![Answer::Addresses(Vec::new())]
+                alloc::vec![Answer::Held(1)]
             )
         );
         assert!(state.is_off() && state.take_wishes().is_empty(), "once");
@@ -450,6 +461,11 @@ mod tests {
             Told::Nobody,
             "a picture decoded after the call's end is news for nobody"
         );
+    }
+
+    #[test]
+    fn coding_handover() {
+        let (mut state, mut screen) = (State::new(RGB), Picture::default());
         let mut picture = CallPicture { at_ns: 5, ..CallPicture::default() };
         assert!(!state.wants_picture() && state.next_picture(&mut picture).is_none(), "no picture goes, none wanted");
         assert!(state.set_video(Some(300_000), true) && !state.set_video(Some(310_000), false), "its start is news");
@@ -480,6 +496,13 @@ mod tests {
         state.end_thread();
         assert!(state.is_off() && state.take_wishes().is_empty(), "an ended thread holds nothing and takes nothing");
         assert_eq!(state.take_report(&mut screen).view, Some(None), "and the screens are told no call stands");
+        let mut report = CallReport { relays: Some(Vec::new()), ..CallReport::default() };
+        state.order(Order::End);
+        state.add_answer(Answer::Held(2));
+        assert!(
+            !state.take_news(&mut report) && report.relays.is_none() && state.is_off(),
+            "what comes for it later is let go of, and holds the device awake no more"
+        );
     }
 
     // A key frame the pictures' thread coded, of nothing.
@@ -490,7 +513,7 @@ mod tests {
             size: (0, 0),
             frame_rate: 0,
             sampled: Duration::ZERO,
-            orientation: Orientation { turn: Turn::None, is_flipped: false, is_back: false },
+            orientation: Orientation { quarters: 0, is_flipped: false, is_back: false },
             rate: 300_000,
             quantizer: 64,
         }

@@ -8,8 +8,9 @@ use crate::signal::group;
 use crate::signal::message::{PreKeyMessage, SignalMessage};
 use crate::signal::service::Relay;
 use crate::signal::session::{Error, PreKeys, State};
-use crate::signal::{Crypto, sealed};
+use crate::signal::{Crypto, sealed, to_tagged_line};
 use alloc::boxed::Box;
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -116,6 +117,11 @@ impl core::fmt::Debug for DropReason {
             DropReason::Nothing => f.write_str("Nothing"),
         }
     }
+}
+
+/// The log's line on a delivery that was dropped.
+pub fn to_dropped_line(reason: &DropReason) -> String {
+    to_tagged_line(&format!("a delivery dropped: {reason:?}"))
 }
 
 // How long the service held a message, ms: the time it delivered it at less the time it took it at, nought where either is not told or the first is not the later (Signal-Desktop's `calculateMessageAge`).
@@ -316,6 +322,8 @@ impl Device {
         if self.blocklist.acis.contains(&sender.service) {
             return Err(DropReason::Blocked);
         }
+        // Where the service's time is not known, it is when the R1 took the content in.
+        let server = if server == 0 { now } else { server };
         let account = self.account.aci();
         let content =
             content::parse_content(plain, timestamp, sender.service == account).ok_or(DropReason::Malformed)?;

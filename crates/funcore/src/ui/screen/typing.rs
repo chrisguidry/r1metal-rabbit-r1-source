@@ -1,5 +1,7 @@
 use super::Screen;
+use crate::storage::safe::MAX_LENGTH;
 use crate::ui::Ui;
+use crate::ui::edit::secret_cells;
 use crate::ui::keys::Keyboard;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -11,10 +13,12 @@ pub(crate) enum KeyboardId {
     Pokedex,
     Signal,
     Web,
+    Spelling,
+    CallSearch,
 }
 
 impl KeyboardId {
-    pub(super) const ALL: [KeyboardId; 7] = [
+    pub(super) const ALL: [KeyboardId; 9] = [
         KeyboardId::Password,
         KeyboardId::Pin,
         KeyboardId::Passphrase,
@@ -22,6 +26,8 @@ impl KeyboardId {
         KeyboardId::Pokedex,
         KeyboardId::Signal,
         KeyboardId::Web,
+        KeyboardId::Spelling,
+        KeyboardId::CallSearch,
     ];
 }
 
@@ -35,6 +41,8 @@ impl Ui {
             KeyboardId::Pokedex => &self.pokedex.keys,
             KeyboardId::Signal => &self.signal.keys,
             KeyboardId::Web => &self.web.keys,
+            KeyboardId::Spelling => &self.spellings.keys,
+            KeyboardId::CallSearch => &self.calls.keys,
         }
     }
 
@@ -47,13 +55,33 @@ impl Ui {
             KeyboardId::Pokedex => &mut self.pokedex.keys,
             KeyboardId::Signal => &mut self.signal.keys,
             KeyboardId::Web => &mut self.web.keys,
+            KeyboardId::Spelling => &mut self.spellings.keys,
+            KeyboardId::CallSearch => &mut self.calls.keys,
+        }
+    }
+
+    // The cells of a keyboard's line: a secret's beside the eye, the passphrase's as many as it may have, so that it stands on one, a typed text's across its room, a spelling's and a call search's in the large writing across the room under the bar.
+    fn line_length(&self, id: KeyboardId) -> usize {
+        match id {
+            KeyboardId::Password | KeyboardId::Pin => secret_cells(&self.ruler, self.ruler.under_bar().x),
+            KeyboardId::Passphrase => MAX_LENGTH,
+            KeyboardId::Chat | KeyboardId::Pokedex | KeyboardId::Signal | KeyboardId::Web => {
+                self.ruler.text_cells().0.0
+            }
+            KeyboardId::Spelling | KeyboardId::CallSearch => self.ruler.text_cells().0.1,
+        }
+    }
+
+    pub(in crate::ui) fn set_line_lengths(&mut self) {
+        for id in KeyboardId::ALL {
+            let length = self.line_length(id);
+            self.keyboard_mut(id).set_line_length(length);
         }
     }
 
     pub(in crate::ui) fn keys_up(&self) -> Option<KeyboardId> {
         match self.entered_screen() {
-            Some(Screen::Keyboard) => Some(KeyboardId::Password),
-            Some(Screen::Pin) => Some(KeyboardId::Pin),
+            Some(screen) if let Some(id) = screen.keys() => Some(id),
             Some(Screen::Safe) => Some(KeyboardId::Passphrase),
             Some(Screen::Chat) if self.chat.is_muted => Some(KeyboardId::Chat),
             Some(Screen::Pokedex) if self.pokedex.is_typing => Some(KeyboardId::Pokedex),
@@ -84,6 +112,8 @@ impl Ui {
             KeyboardId::Pokedex => self.send_pokedex(now_ns),
             KeyboardId::Signal => self.send_conversation(),
             KeyboardId::Web => self.send_web(now_ns),
+            KeyboardId::Spelling => self.enter_spelling(now_ns),
+            KeyboardId::CallSearch => self.enter_call_search(),
         }
     }
 }

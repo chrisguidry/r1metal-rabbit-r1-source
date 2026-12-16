@@ -8,14 +8,29 @@ use core::net::IpAddr;
 const LABEL_BYTES: usize = 63;
 const NAME_BYTES: usize = 253;
 pub(super) const HEAD: usize = 12;
+pub(super) const FLAGS_AT: usize = 2;
+// Where a message's four counts stand, two bytes each, in the order of its sections.
+pub(super) const COUNTS_AT: usize = 4;
+const QUESTIONS: usize = 0;
+pub(super) const ANSWERS: usize = 1;
+pub(super) const AUTHORITIES: usize = 2;
+pub(super) const EXTRAS: usize = 3;
+// A question's kind and class behind its name.
+const QUESTION_TAIL: usize = 4;
+// A record's fields behind its name: its kind, its class, its time and the length of its data.
+pub(super) const RECORD_HEAD: usize = 10;
+const CLASS_AT: usize = 2;
+const TTL_AT: usize = 4;
+pub(super) const LENGTH_AT: usize = 8;
 const RECURSION_DESIRED: u16 = 0x0100;
 pub(super) const QR: u16 = 0x8000;
 const RCODE: u16 = 0x000F;
 const NXDOMAIN: u16 = 3;
 pub(super) const TYPE_A: u16 = 1;
+pub(super) const TYPE_PTR: u16 = 12;
 pub(super) const TYPE_AAAA: u16 = 28;
 pub(super) const TYPE_OPT: u16 = 41;
-const CLASS_IN: u16 = 1;
+pub(super) const CLASS_IN: u16 = 1;
 const ANSWER_BYTES: u16 = 1232;
 pub(super) const OPTION_PADDING: u16 = 12;
 pub(super) const OPTION_HEAD: usize = 4;
@@ -23,6 +38,8 @@ pub(super) const OPTION_HEAD: usize = 4;
 const OPTIONS_HEAD: usize = 11;
 const BLOCK: usize = 128;
 const POINTER: u8 = 0xC0;
+// The 14 bits of a pointer that give the offset it leads to (RFC 1035, 4.1.4).
+const POINTER_OFFSET: u16 = 0x3FFF;
 const TTL_TOP_BIT: u32 = 1 << 31;
 
 // Adds the option that fills a message up to whole blocks (RFC 7830, 8467) behind the options it ends with.
@@ -46,16 +63,12 @@ pub(super) fn add_options(message: &mut Vec<u8>) {
     message[start + OPTIONS_HEAD - 2..start + OPTIONS_HEAD].copy_from_slice(&length.to_be_bytes());
 }
 
-pub(super) fn question(id: u16, name: &str, kind: u16) -> Option<Vec<u8>> {
+// Adds a name label by label, the root's empty label at its end; none for what is no name.
+pub(super) fn add_name(message: &mut Vec<u8>, name: &str) -> Option<()> {
     let name = name.strip_suffix('.').unwrap_or(name);
     if name.is_empty() || name.len() > NAME_BYTES {
         return None;
     }
-    let mut message = Vec::with_capacity(BLOCK);
-    message.extend(id.to_be_bytes());
-    message.extend(RECURSION_DESIRED.to_be_bytes());
-    // One question, no answers, no authorities, and one record more: the options.
-    message.extend([0, 1, 0, 0, 0, 0, 0, 1]);
     for label in name.split('.') {
         if label.is_empty() || label.len() > LABEL_BYTES {
             return None;
@@ -64,6 +77,16 @@ pub(super) fn question(id: u16, name: &str, kind: u16) -> Option<Vec<u8>> {
         message.extend(label.bytes());
     }
     message.push(0);
+    Some(())
+}
+
+pub(super) fn question(id: u16, name: &str, kind: u16) -> Option<Vec<u8>> {
+    let mut message = Vec::with_capacity(BLOCK);
+    message.extend(id.to_be_bytes());
+    message.extend(RECURSION_DESIRED.to_be_bytes());
+    // One question, no answers, no authorities, and one record more: the options.
+    message.extend([0, 1, 0, 0, 0, 0, 0, 1]);
+    add_name(&mut message, name)?;
     message.extend(kind.to_be_bytes());
     message.extend(CLASS_IN.to_be_bytes());
     add_options(&mut message);
@@ -90,7 +113,7 @@ pub(super) struct Answer {
     pub(super) is_failed: bool,
 }
 
-pub(super) fn skip_name(message: &[u8], mut at: usize) -> Option<usize> {
+fn skip_name(message: &[u8], mut at: usize) -> Option<usize> {
     loop {
         let length = *message.get(at)?;
         if length & POINTER == POINTER {
@@ -103,24 +126,72 @@ pub(super) fn skip_name(message: &[u8], mut at: usize) -> Option<usize> {
     }
 }
 
+// True where the name at `at`, its pointers followed (RFC 1035, 4.1.4), is `name`, whatever its case; a pointer may only lead back, so that none leads round.
+pub(super) fn is_name(message: &[u8], mut at: usize, name: &str) -> bool {
+    let mut labels = name.strip_suffix('.').unwrap_or(name).split('.');
+    loop {
+        let Some(&length) = message.get(at) else {
+            return false;
+        };
+        if length & POINTER == POINTER {
+            let Some(target) = be16(message, at).map(|pointer| usize::from(pointer & POINTER_OFFSET)) else {
+                return false;
+            };
+            if target >= at {
+                return false;
+            }
+            at = target;
+            continue;
+        }
+        let Some(label) = message.get(at + 1..at + 1 + usize::from(length)) else {
+            return false;
+        };
+        match (length, labels.next()) {
+            (0, None) => return true,
+            (0, Some(_)) | (_, None) => return false,
+            (_, Some(expected)) if !label.eq_ignore_ascii_case(expected.as_bytes()) => return false,
+            _ => at += 1 + usize::from(length),
+        }
+    }
+}
+
+// The count of a message's section.
+pub(super) fn count(message: &[u8], section: usize) -> Option<usize> {
+    be16(message, COUNTS_AT + 2 * section).map(usize::from)
+}
+
+// Where a message's records begin, behind its questions.
+pub(super) fn skip_questions(message: &[u8]) -> Option<usize> {
+    (0..count(message, QUESTIONS)?).try_fold(HEAD, |at, _| Some(skip_name(message, at)? + QUESTION_TAIL))
+}
+
+// A record: where its fields stand behind its name, its kind, and where the next begins, which lies past the message's end where its data is cut short.
+pub(super) struct Record {
+    pub(super) fields: usize,
+    pub(super) kind: u16,
+    pub(super) end: usize,
+}
+
+// The record at `at`; none where its name or its fields are cut short.
+pub(super) fn record_at(message: &[u8], at: usize) -> Option<Record> {
+    let fields = skip_name(message, at)?;
+    let length = usize::from(be16(message, fields + LENGTH_AT)?);
+    Some(Record { fields, kind: be16(message, fields)?, end: fields + RECORD_HEAD + length })
+}
+
 pub(super) fn parse_answer(message: &[u8]) -> Option<Answer> {
-    let (id, flags) = (be16(message, 0)?, be16(message, 2)?);
+    let (id, flags) = (be16(message, 0)?, be16(message, FLAGS_AT)?);
     if flags & QR == 0 {
         return None;
     }
-    let (questions, records) = (be16(message, 4)?, be16(message, 6)?);
-    let mut at = HEAD;
-    for _ in 0..questions {
-        at = skip_name(message, at)? + 4;
-    }
+    let mut at = skip_questions(message)?;
     let (mut addresses, mut seconds) = (Vec::new(), u32::MAX);
-    for _ in 0..records {
-        at = skip_name(message, at)?;
-        let (kind, class, length) = (be16(message, at)?, be16(message, at + 2)?, usize::from(be16(message, at + 8)?));
-        let ttl = be32(message, at + 4)?;
+    for _ in 0..count(message, ANSWERS)? {
+        let Record { fields, kind, end } = record_at(message, at)?;
+        let (class, ttl) = (be16(message, fields + CLASS_AT)?, be32(message, fields + TTL_AT)?);
         let ttl = if ttl & TTL_TOP_BIT == 0 { ttl } else { 0 };
-        let data = message.get(at + 10..at + 10 + length)?;
-        at += 10 + length;
+        let data = message.get(fields + RECORD_HEAD..end)?;
+        at = end;
         let address = match (kind, class) {
             (TYPE_A, CLASS_IN) => <[u8; 4]>::try_from(data).ok().map(IpAddr::from),
             (TYPE_AAAA, CLASS_IN) => <[u8; 16]>::try_from(data).ok().map(IpAddr::from),

@@ -1,6 +1,7 @@
 mod companion;
 mod deck;
 mod dial;
+mod pads;
 mod rail;
 mod stage;
 mod terminal;
@@ -38,6 +39,8 @@ pub(super) enum HomeWords {
 pub(super) enum HomeSeat {
     Flight,
     Square,
+    // In the display's square, beside the time.
+    Display,
     Bar,
     Hero,
 }
@@ -46,7 +49,6 @@ pub(super) enum HomeSeat {
 pub(super) struct HomeStyle {
     pub(super) is_suggested: bool,
     pub(super) has_stages: bool,
-    pub(super) has_hero: bool,
     pub(super) words: HomeWords,
     pub(super) seat: HomeSeat,
 }
@@ -65,6 +67,7 @@ pub(super) struct Look {
     pub(super) corner: CornerStyle,
     pub(super) home: HomeStyle,
     pub(super) has_rail: bool,
+    pub(super) has_display: bool,
 }
 
 pub(super) trait Layout: Sync {
@@ -87,5 +90,6 @@ pub(super) fn layout_of(theme: Theme) -> &'static dyn Layout {
         Theme::Terminal => &terminal::TerminalLayout,
         Theme::Companion => &companion::CompanionLayout,
         Theme::Rail => &rail::RailLayout,
+        Theme::Pads => &pads::PadsLayout,
     }
 }

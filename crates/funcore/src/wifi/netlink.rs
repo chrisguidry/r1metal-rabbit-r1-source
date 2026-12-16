@@ -17,12 +17,12 @@ pub const DUMP: u16 = 0x300;
 pub const GET_FAMILY: u8 = 3;
 pub const CONTROL_VERSION: u8 = 1;
 const FAMILY_ID: u16 = 1;
-pub const FAMILY_NAME: u16 = 2;
+const FAMILY_NAME: u16 = 2;
 const FAMILY_GROUPS: u16 = 7;
 const GROUP_NAME: u16 = 1;
 const GROUP_ID: u16 = 2;
-/// The family of the wireless stack.
-pub const WIRELESS: &[u8] = b"nl80211\0";
+// The family of the wireless stack.
+const WIRELESS: &[u8] = b"nl80211\0";
 const SCAN_GROUP: &[u8] = b"scan";
 const LINK_GROUP: &[u8] = b"mlme";
 pub const CONNECT: u8 = 46;
@@ -83,8 +83,8 @@ const DEAUTH_LEAVING: u16 = 3;
 pub(super) const SUCCESS: u16 = 0;
 const FAILURE: u16 = 1;
 const IFINDEX: u16 = 3;
-/// The attribute that has `GET_WIPHY`'s list come in parts, without which it is cut short.
-pub const SPLIT_WIPHY_DUMP: u16 = 174;
+// The attribute that has `GET_WIPHY`'s list come in parts, without which it is cut short.
+const SPLIT_WIPHY_DUMP: u16 = 174;
 const WIPHY_BANDS: u16 = 22;
 const BAND_ATTR_FREQS: u16 = 1;
 const FREQUENCY_ATTR_FREQ: u16 = 1;
@@ -100,11 +100,21 @@ fn to_aligned(length: usize) -> usize {
     length.next_multiple_of(ALIGNMENT)
 }
 
-pub fn add_attribute(buffer: &mut Vec<u8>, kind: u16, payload: &[u8]) {
+pub(super) fn add_attribute(buffer: &mut Vec<u8>, kind: u16, payload: &[u8]) {
     buffer.extend(((ALIGNMENT + payload.len()) as u16).to_le_bytes());
     buffer.extend(kind.to_le_bytes());
     buffer.extend(payload);
     buffer.resize(to_aligned(buffer.len()), 0);
+}
+
+/// The attributes of the request that asks `CONTROL` for the wireless family (`GET_FAMILY`).
+pub fn family_attributes() -> Vec<u8> {
+    nest(FAMILY_NAME, WIRELESS)
+}
+
+/// The attributes of the dump of a radio's channels (`GET_WIPHY`), which asks for the list in parts.
+pub fn wiphy_attributes(interface: u32) -> Vec<u8> {
+    interface_attributes(interface, &[(SPLIT_WIPHY_DUMP, &[])])
 }
 
 /// The attributes of a request about an interface: the interface, then each kind with its payload.
@@ -150,7 +160,6 @@ pub(super) fn nest(kind: u16, inner: &[u8]) -> Vec<u8> {
     buffer
 }
 
-/// A netlink message.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Message<'a> {
     kind: u16,
@@ -377,7 +386,6 @@ pub struct Quality {
 }
 
 impl Quality {
-    /// The log line of the link.
     pub fn to_log_line(&self) -> String {
         format!(
             "wifi: the access point is heard at {} dBm, frames go out at {}.{} Mbit/s",
@@ -463,6 +471,12 @@ pub(super) mod tests {
             "an attribute says its own length and is filled up to four"
         );
         assert_eq!(attributes(&name).collect::<Vec<_>>(), [(FAMILY_NAME, WIRELESS), (9, &b"abcde"[..])]);
+        assert_eq!(family_attributes(), name[..12], "the family asked for by its name alone");
+        assert_eq!(
+            attributes(&wiphy_attributes(30)).collect::<Vec<_>>(),
+            [(IFINDEX, &30u32.to_le_bytes()[..]), (SPLIT_WIPHY_DUMP, &[][..])],
+            "a radio's channels are asked for in parts, without which the list is cut short"
+        );
         assert_eq!(
             (attributes(&name[..21]).count(), attributes(&name[..20]).count()),
             (2, 1),

@@ -1,9 +1,9 @@
 use super::outbox::Order;
 use super::{Device, File, Peer};
 use crate::signal::Crypto;
-use crate::signal::attachment::{Attachment, Download, Finish, Job, Upload, Uploaded, kept_as, sent_as};
+use crate::signal::attachment::{Attachment, Download, Finish, Job, Placement, Upload, kept_as, sent_as};
 use crate::signal::conversation::{OWN, Status};
-use crate::signal::service::basic_auth;
+use crate::signal::hosts::basic_auth;
 use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -33,12 +33,12 @@ impl Device {
         due
     }
 
-    // The photos the last `window` messages of a conversation draw, and their voice notes, that the R1 does not hold yet, to be fetched, the newest message's first.
+    // The photos the last `window` messages of a conversation draw, and their voice notes, that the R1 does not hold yet and that are no larger than Signal Desktop fetches, to be fetched, the newest message's first.
     pub(crate) fn downloads_due(&self, peer: &Peer, window: usize) -> Vec<Download> {
         let mut due = Vec::new();
         for entry in self.entries(peer).iter().rev().take(window) {
             for (index, held) in entry.attachments.iter().enumerate() {
-                let is_wanted = held.file.is_none() && (held.is_drawn() || held.is_voice);
+                let is_wanted = held.file.is_none() && (held.is_drawn() || held.is_voice) && held.is_fetchable();
                 let Some(address) = held.address().filter(|_| is_wanted) else { continue };
                 due.push(Download {
                     peer: *peer,
@@ -91,7 +91,7 @@ impl Device {
         &mut self,
         crypto: &impl Crypto,
         (peer, timestamp, index): (Peer, u64, usize),
-        uploaded: &Uploaded,
+        uploaded: &Placement,
         now: u64,
     ) -> Option<Order> {
         let entry = self.conversations.get_mut(&peer)?.entry_mut(timestamp, OWN)?;
@@ -137,28 +137,17 @@ impl Device {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::base::proto::{Message, Writer};
     use crate::signal::address::{Address, ServiceId};
     use crate::signal::attachment::samples::uploaded;
+    use crate::signal::attachment::support::pointed;
     use crate::signal::attachment::{ATTACHMENTS, Enclosure};
     use crate::signal::content::{self, Content, Text};
+    use crate::signal::placeholder::Placeholder;
     use crate::signal::tests::Standin;
     use alloc::{format, vec};
 
     const ALICE: ServiceId = ServiceId::Aci([4; 16]);
     const PEER: Peer = Peer::Contact(ALICE);
-
-    fn pointer(kind: &str, flags: u64) -> Attachment {
-        let bytes = Writer::new()
-            .text(2, kind)
-            .bytes(3, &[3; 64])
-            .varint(4, 15)
-            .varint(8, flags)
-            .bytes(6, &[6; 32])
-            .text(15, "k")
-            .finish();
-        Attachment::read(&Message::parse(&bytes).unwrap()).unwrap()
-    }
 
     #[test]
     fn photo_upload_then_message() {
@@ -204,7 +193,7 @@ mod tests {
         let Some(Content::Text(text)) = content::parse_content(&orders[0].content, 1_000, false) else {
             panic!("a message")
         };
-        assert_eq!(text.placeholders, [content::Placeholder::Video, content::Placeholder::VoiceNote]);
+        assert_eq!(text.placeholders, [Placeholder::Video, Placeholder::VoiceNote]);
         assert!(text.attachments[1].is_voice && !text.attachments[0].is_voice, "the note goes as a voice note");
         assert_eq!(
             device.held_files(),
@@ -232,7 +221,11 @@ mod tests {
         let from = Address { service: ALICE, device: 1 };
         let text = Text {
             timestamp: 9,
-            attachments: vec![pointer("image/jpeg", 0), pointer("video/mp4", 0), pointer("audio/aac", 1)],
+            attachments: vec![
+                pointed("image/jpeg", 0, 15, 6),
+                pointed("video/mp4", 0, 15, 6),
+                pointed("audio/aac", 1, 15, 6),
+            ],
             ..Text::default()
         };
         device.apply(&crypto, Content::Text(text), &from, 3_000);
@@ -268,6 +261,20 @@ mod tests {
             "deleted for everyone, its file is held no more"
         );
         assert!(!device.take_dropped(), "once");
+    }
+
+    #[test]
+    fn oversize_photo_not_fetched() {
+        let (mut device, crypto) = (Device::unkeyed(), Standin::default());
+        let sized = |size: u64| pointed("image/jpeg", 0, size, 6);
+        let text = Text { timestamp: 9, attachments: vec![sized(u64::from(u32::MAX)), sized(15)], ..Text::default() };
+        device.apply(&crypto, Content::Text(text), &Address { service: ALICE, device: 1 }, 3_000);
+        assert_eq!(
+            device.downloads_due(&PEER, 1).iter().map(|download| download.index).collect::<Vec<_>>(),
+            [1],
+            "a photo whose pointer tells more than Signal Desktop fetches is asked for by no fetch"
+        );
+        assert_eq!(device.entries(&PEER)[0].attachments.len(), 2, "its pointer is kept with its message all the same");
     }
 
     #[test]

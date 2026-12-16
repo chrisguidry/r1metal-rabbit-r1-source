@@ -82,7 +82,7 @@ mod tests {
         let start = session_start();
         assert!(
             start.starts_with(
-                "{\"type\":\"session.start\",\"event_id\":\"start\",\"session\":{\"model\":\"gpt-live-1\",\"instructions\":\"INTERPRET ONLY. NEVER DELEGATE, CHECK, ANSWER, SEARCH, OR USE TOOLS."
+                "{\"type\":\"session.start\",\"event_id\":\"start\",\"session\":{\"model\":\"gpt-live-1.1\",\"instructions\":\"INTERPRET ONLY. NEVER DELEGATE, CHECK, ANSWER, SEARCH, OR USE TOOLS."
             ),
             "the task opens with the line the service's own guide gives an interpreter: a session is held with nothing to delegate to"
         );
@@ -106,6 +106,10 @@ mod tests {
             TASK.contains("introduce themselves, each in their own language")
                 && TASK.contains("The language the first of them speaks is one of the two languages"),
             "and takes its two languages from how the two introduce themselves"
+        );
+        assert!(
+            TASK.contains("as a native speaker of it does") && TASK.contains("no trace of an accent"),
+            "each of the two as its own speakers say it"
         );
         let greet = greeting();
         assert!(greet.starts_with(

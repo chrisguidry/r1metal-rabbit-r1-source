@@ -7,8 +7,8 @@ use crate::domain::cause::Cause;
 use crate::domain::device::Part;
 use crate::domain::rundown;
 use crate::domain::scene::DEBUG;
-use crate::domain::settings::BRIGHTEST;
 use crate::gfx::frame_stats::{Pacing, Summary, to_millis};
+use crate::hw::backlight::BRIGHTEST;
 use crate::hw::power::Power;
 use crate::input::to_names_text;
 use crate::logs::Logging;
@@ -164,7 +164,7 @@ impl Ui {
             }
             Line::Logging => self.settings.logging = self.settings.logging.next(),
             Line::Pacing => {
-                self.set_pacing(!self.debug.pacing.is_on);
+                let _ = self.set_pacing(!self.debug.pacing.is_on);
                 return None;
             }
             Line::Bootloader => return Some(Action::Power(Power::Bootloader)),
@@ -204,18 +204,23 @@ impl Ui {
         self.set_fact(Part::Logs, Some(status.to_word()))
     }
 
-    /// Starts the frame pacing test, or stops it and keeps its measures.
-    pub fn set_pacing(&mut self, is_on: bool) {
+    /// Starts the frame pacing test on its screen, or stops it and keeps its measures; true if the screen changed.
+    #[must_use]
+    pub fn set_pacing(&mut self, is_on: bool) -> bool {
+        let was = (self.does_debug_show(), self.debug.pacing.is_on);
         if is_on && !self.does_debug_show() {
+            self.leave_screen();
             self.open_debug();
         }
         if is_on && !self.debug.pacing.is_on {
             self.debug.pacing = Pacing { is_on: true, ..Pacing::default() };
         }
         self.debug.pacing.is_on = is_on;
-        if self.does_debug_show() {
+        let does_show = self.does_debug_show();
+        if does_show {
             self.deal_lines(List::Debug, is_pacing_line);
         }
+        does_show && was != (true, is_on)
     }
 
     /// True while the frame pacing test runs.

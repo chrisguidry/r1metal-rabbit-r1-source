@@ -7,7 +7,7 @@ use super::news::topics;
 use super::paper::names::{directory, edition_folder, folder, rundown_file, rundown_name, summary_file, words_file};
 use super::paper::sheet;
 use super::shelf::Shelf;
-use super::tally::Tally;
+use super::tally::Shelves;
 use crate::openai::ledger::SummaryKind;
 use crate::storage::paths::Listed;
 use crate::storage::{Files, NEWS};
@@ -97,7 +97,6 @@ fn read_body(files: &mut impl Files, place: &str, name: &str) -> Option<String> 
     files.read(place, name).ok().flatten().map(|file| sheet::body_of(&file))
 }
 
-// The summary of an entry of that kind, by its stem.
 pub(super) fn read_summary(files: &mut impl Files, kind: SummaryKind, stem: &str) -> Option<String> {
     read_body(files, &folder(kind, stem), &summary_file(stem))
 }
@@ -184,9 +183,9 @@ pub fn count_shelves(
     lengths: &mut Lengths,
     seconds: impl FnMut(&str) -> Option<u64>,
     has_edition: bool,
-) -> Tally {
+) -> Shelves {
     let newest_note_s = notes.last().and_then(|stem| lengths.seconds_of(stem, seconds));
-    Tally { notes: notes.len(), newest_note_s, has_edition, ..Tally::default() }
+    Shelves { notes: notes.len(), newest_note_s, has_edition }
 }
 
 #[cfg(test)]
@@ -302,8 +301,8 @@ mod tests {
     fn home_tally() {
         let mut lengths = Lengths::default();
         let tally = count_shelves(&stems(&["a", "b"]), &mut lengths, |stem| (stem == "b").then_some(9), true);
-        assert_eq!(tally, Tally { notes: 2, newest_note_s: Some(9), has_edition: true, ..Tally::default() });
-        assert_eq!(count_shelves(&[], &mut lengths, |_| panic!("no note"), false), Tally::default());
+        assert_eq!(tally, Shelves { notes: 2, newest_note_s: Some(9), has_edition: true });
+        assert_eq!(count_shelves(&[], &mut lengths, |_| panic!("no note"), false), Shelves::default());
         assert_eq!(lengths.seconds_of("b", |_| None), Some(9));
     }
 }

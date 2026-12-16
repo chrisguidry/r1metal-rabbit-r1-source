@@ -24,6 +24,30 @@ enum Error {
     Shapeless,
 }
 
+// The lit pixels of a glyph's row in a cell that wide, the leftmost highest.
+#[inline(always)]
+pub(crate) fn row_bits(bits: &[u8], cell: i32) -> u64 {
+    let lit = bits
+        .iter()
+        .take(size_of::<u64>())
+        .enumerate()
+        .fold(0u64, |lit, (at, byte)| lit | u64::from(*byte) << (u64::BITS as usize - 8 * (at + 1)));
+    lit & !(u64::MAX >> cell)
+}
+
+// Each run of lit pixels of such a row, by its first and its length, from the left.
+#[inline(always)]
+pub(crate) fn runs(mut lit: u64) -> impl Iterator<Item = (u32, u32)> {
+    core::iter::from_fn(move || {
+        let first = lit.leading_zeros();
+        (lit != 0).then(|| {
+            let run = (!(lit << first)).leading_zeros();
+            lit &= u64::MAX.checked_shr(first + run).unwrap_or(0);
+            (first, run)
+        })
+    })
+}
+
 #[derive(Clone)]
 pub(crate) struct Font {
     pub(crate) width: u32,
@@ -98,6 +122,11 @@ impl Font {
 
     pub(crate) fn text_width(&self, text: &str) -> i32 {
         glyph::cells_of(text) as i32 * self.width as i32
+    }
+
+    // The cells a room of that many pixels holds.
+    pub(crate) fn cells(&self, room: i32) -> usize {
+        (room / (self.width as i32).max(1)).max(0) as usize
     }
 
     pub(crate) fn has(&self, character: char) -> bool {

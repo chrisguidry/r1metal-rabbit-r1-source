@@ -1,7 +1,7 @@
 pub(super) mod dial;
 pub(super) mod stage;
 
-use super::field::{Tickers, cells, draw_tickers, paint_with_tickers};
+use super::field::{Tickers, draw_tickers, paint_with_tickers};
 use super::grid::{Band, Cell, Grid};
 use super::item::{BUTTON_MARKS, Form, Item, Role, Table, caret_of, entry_marked_height, large_height};
 use super::kit::{Kit, draw_frame, find_glyph, trace};
@@ -25,6 +25,7 @@ pub(super) enum ListForm {
     Rows,
     Dial,
     Typed,
+    Caps,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -105,6 +106,10 @@ impl ListStyle {
                 let room = ruler.under_bar().h as f32;
                 Band::even(usize::MAX, 1, room, ruler.gap as f32, self.page_rows(ruler))
             }
+            ListForm::Caps => {
+                let (room, gap) = (ruler.caps_area().h as f32, ruler.caps_gap() as f32);
+                Band::even(usize::MAX, 1, room, gap, self.page_rows(ruler))
+            }
         }
     }
 
@@ -132,7 +137,10 @@ impl ListStyle {
             | Form::Hero(_)
             | Form::MenuTile
             | Form::PaletteCard(_)
-            | Form::Icon => (1, band),
+            | Form::Icon
+            | Form::Pad(_)
+            | Form::Cap
+            | Form::Band => (1, band),
         }
     }
 
@@ -149,7 +157,7 @@ impl ListStyle {
                 band.columns = band.columns.min(band.items).max(1);
                 let lines = items.iter().skip(first).take(band.items).flatten();
                 let longest = lines.map(|item| glyph::cells_of(&item.name)).max().unwrap_or(0);
-                let room = cells(width / band.columns as i32 - ruler.typed_left(), &ruler.body);
+                let room = ruler.body.cells(width / band.columns as i32 - ruler.typed_left());
                 if self.forms.action == Form::Button && longest + BUTTON_MARKS > room {
                     band.columns = 1;
                 }
@@ -220,6 +228,8 @@ const NO_PLAN: LinePlan = LinePlan { role: Role::Plain, heading: None };
 pub(super) enum Mark {
     Frame(i32),
     Reversed { caret: Option<bool> },
+    // The chosen line's second picture alone, with nothing filled around it.
+    Lit,
     Nothing,
 }
 
@@ -246,8 +256,13 @@ impl Lines {
         plans.clear();
         let caption_height = (ruler.small() + ruler.gap) as f32;
         for item in items {
+            // A line that is not there keeps its place in its band, as its plan does.
             let Some(item) = item else {
                 plans.push(NO_PLAN);
+                match bands.last_mut() {
+                    Some(band) => band.items += 1,
+                    None => bands.push(Band { items: 1, ..style.line_band(ruler) }),
+                }
                 continue;
             };
             let (columns, height) = style.shape(kit, item);
@@ -325,7 +340,9 @@ impl Lines {
         if !is_pin_selected {
             self.draw_mark(pen, kit, grid, style.mark);
         }
-        let pinned_cells = || grid.cells().skip(pinned.start).take(pinned.len()).filter(|cell| cell.has_item);
+        // A pinned place without a picture, one drawn elsewhere, covers nothing under it.
+        let is_pictured = |cell: &Cell| cell.has_item && self.store.get(cell.spot).is_some();
+        let pinned_cells = || grid.cells().skip(pinned.start).take(pinned.len()).filter(is_pictured);
         if let Some(foot) = pinned_cells().map(|cell| cell.area.bottom()).max() {
             pen.fill(Rect::new(0, 0, ruler.width, foot), roles.background);
             pinned_cells().for_each(|cell| self.draw_line(pen, kit, &cell));
@@ -341,14 +358,17 @@ impl Lines {
         };
         match mark {
             Mark::Frame(width) => draw_frame(pen, frame, width, kit.roles.glow),
-            Mark::Reversed { caret } => self.draw_reversed(pen, kit, grid, frame, caret),
+            Mark::Reversed { caret } => {
+                pen.fill(frame, kit.roles.text);
+                self.draw_reversed(pen, kit, grid, frame, caret);
+            }
+            Mark::Lit => self.draw_reversed(pen, kit, grid, frame, None),
             Mark::Nothing => {}
         }
     }
 
     fn draw_reversed(&self, pen: &mut Pen<'_, '_>, kit: &Kit<'_>, grid: &Grid, frame: Rect, caret: Option<bool>) {
         let roles = kit.roles;
-        pen.fill(frame, roles.text);
         for place in 0..grid.places() {
             let item = grid.item_of(place);
             let Some(area) = grid.area_of(item).filter(|area| area.clip(frame).is_some()) else {

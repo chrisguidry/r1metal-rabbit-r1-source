@@ -1,29 +1,21 @@
-use super::{MAX_LM, OVERLAP, SHORT};
-use crate::base::fft::{Complex, Plan, rotate};
+use super::{FRAME, MAX_LM, OVERLAP};
+use crate::base::fft::{Dct, Twiddles};
 use crate::base::math::sine_cosine;
 use alloc::vec;
 use alloc::vec::Vec;
 
-// The longest transform's samples: twice the bins of a 20 ms frame.
-const LONGEST: usize = 2 * (SHORT << MAX_LM);
-// The turn by an eighth of a bin that centres the bins, small enough to stand for its own sine with a cosine of one (mdct.c).
-const EIGHTH_BIN: f64 = 0.125;
+const HALF: usize = OVERLAP / 2;
 
-// The turn by an eighth of a bin of a block of `size` bins.
-fn eighth_turn(size: usize) -> Complex {
-    [1.0, (core::f64::consts::TAU * EIGHTH_BIN / (2 * size) as f64) as f32]
-}
+// The turns of the cosine transform of a block of each length, from the longest down.
+static TWIDDLES: (Twiddles<{ FRAME / 2 }>, Twiddles<{ FRAME / 4 }>, Twiddles<{ FRAME / 8 }>, Twiddles<{ FRAME / 16 }>) =
+    (Twiddles::new(), Twiddles::new(), Twiddles::new(), Twiddles::new());
 
-// The MDCT and its inverse (4.3.7): an N/4 point complex transform between rotations, and the low-overlap window (mdct.c).
+// The MDCT and its inverse (4.3.7): the samples of a block under its low-overlap window, folded into a cosine transform of as many values as the block has bins.
 pub(super) struct Mdct {
-    // The transform of each length, from the longest down.
-    plans: Vec<Plan>,
-    // cos(2 pi i / LONGEST) for i up to a quarter of it.
-    trig: Vec<f32>,
+    transforms: [Dct; MAX_LM + 1],
     window: Vec<f32>,
-    rotated: Vec<Complex>,
-    points: Vec<Complex>,
     folded: Vec<f32>,
+    bins: Vec<f32>,
     block: Vec<f32>,
 }
 
@@ -37,16 +29,19 @@ fn window() -> Vec<f32> {
         .collect()
 }
 
+// The cosine transform of a block of `size` bins, of those of every length.
+const fn transform_of(transforms: &mut [Dct; MAX_LM + 1], size: usize) -> &mut Dct {
+    &mut transforms[(FRAME / size).trailing_zeros() as usize]
+}
+
 impl Mdct {
     pub(super) fn new() -> Mdct {
         Mdct {
-            plans: (0..=MAX_LM).map(|shift| Plan::new((LONGEST / 4) >> shift)).collect(),
-            trig: (0..=LONGEST / 4).map(|at| sine_cosine(at as f64 / LONGEST as f64).1 as f32).collect(),
+            transforms: [Dct::new(&TWIDDLES.0), Dct::new(&TWIDDLES.1), Dct::new(&TWIDDLES.2), Dct::new(&TWIDDLES.3)],
             window: window(),
-            rotated: vec![[0.0; 2]; LONGEST / 4],
-            points: vec![[0.0; 2]; LONGEST / 4],
-            folded: vec![0.0; LONGEST / 2],
-            block: vec![0.0; LONGEST / 2 + OVERLAP],
+            folded: vec![0.0; FRAME],
+            bins: vec![0.0; FRAME],
+            block: vec![0.0; FRAME + OVERLAP],
         }
     }
 
@@ -76,71 +71,42 @@ impl Mdct {
         }
     }
 
-    // The `size` bins of one block from its samples and the overlap before them, written `stride` apart from `first` (clt_mdct_forward).
+    // The bins of one block from its samples and the overlap before them, written `stride` apart from `first`.
     fn forward_block(&mut self, input: &[f32], first: usize, stride: usize, spectrum: &mut [f32]) {
         let size = input.len() - OVERLAP;
-        let shift = (LONGEST / (2 * size)).trailing_zeros() as usize;
-        let (n2, n4) = (size, size / 2);
-        let eighth = eighth_turn(size);
-        let turn = |at: usize| [self.trig[at << shift], self.trig[(n4 - at) << shift]];
-        let (half, window) = (OVERLAP / 2, &self.window);
-        // The windowed edges of the block, each as many pairs as cover half the overlap.
-        let edge = OVERLAP.div_ceil(4);
-        for at in 0..n4 {
-            let (one, other) = (half + 2 * at, n2 - 1 + half - 2 * at);
-            let (re, im) = if at < edge {
-                let (rising, falling) = (window[half + 2 * at], window[half - 1 - 2 * at]);
-                (input[one + n2] * falling + input[other] * rising, input[one] * rising - input[other - n2] * falling)
-            } else if at < n4 - edge {
-                (input[other], input[one])
-            } else {
-                let step = 2 * (at - (n4 - edge));
-                let (rising, falling) = (window[step], window[OVERLAP - 1 - step]);
-                (-input[one - n2] * rising + input[other] * falling, input[one] * falling + input[other + n2] * rising)
-            };
-            let [re, im] = rotate(rotate([re, im], turn(at), -1.0), eighth, -1.0);
-            let scale = 1.0 / n4 as f32;
-            self.rotated[at] = [scale * re, scale * im];
+        let (folded, bins) = (&mut self.folded[..size], &mut self.bins[..size]);
+        for at in 0..HALF {
+            let (rising, falling) = (self.window[at], self.window[OVERLAP - 1 - at]);
+            folded[size - HALF + at] = rising * input[at] - falling * input[OVERLAP - 1 - at];
+            folded[HALF - 1 - at] = -falling * input[size + at] - rising * input[size + OVERLAP - 1 - at];
         }
-        self.plans[shift].forward(&self.rotated[..n4], &mut self.points[..n4]);
-        for at in 0..n4 {
-            let [re, im] = rotate(rotate(self.points[at], turn(at), -1.0), eighth, -1.0);
-            spectrum[first + 2 * stride * at] = -re;
-            spectrum[first + stride * (n2 - 1 - 2 * at)] = im;
+        for (value, &sample) in folded[HALF..size - HALF].iter_mut().rev().zip(&input[OVERLAP..size]) {
+            *value = -sample;
+        }
+        transform_of(&mut self.transforms, size).transform(folded, bins);
+        let scale = 2.0 / size as f32;
+        for (out, &bin) in spectrum[first..].iter_mut().step_by(stride).zip(&*bins) {
+            *out = scale * bin;
         }
     }
 
-    // The windowed samples of the `size` bins of one block, read `stride` apart from `first`, into the block buffer from `first * size`, its first overlap added (clt_mdct_backward).
+    // The windowed samples of the `size` bins of one block, read `stride` apart from `first`, into the block buffer from `first * size`, its first overlap added.
     fn backward(&mut self, spectrum: &[f32], first: usize, stride: usize, size: usize) {
-        let shift = (LONGEST / (2 * size)).trailing_zeros() as usize;
-        let (n2, n4) = (size, size / 2);
-        let eighth = eighth_turn(size);
-        let turn = |at: usize| [self.trig[at << shift], self.trig[(n4 - at) << shift]];
-        for at in 0..n4 {
-            let (one, other) = (spectrum[first + 2 * at * stride], spectrum[first + (n2 - 1 - 2 * at) * stride]);
-            self.rotated[at] = rotate(rotate([-other, -one], turn(at), 1.0), eighth, 1.0);
+        let (bins, folded) = (&mut self.bins[..size], &mut self.folded[..size]);
+        for (bin, &value) in bins.iter_mut().zip(spectrum[first..].iter().step_by(stride)) {
+            *bin = value;
         }
-        self.plans[shift].inverse(&self.rotated[..n4], &mut self.points[..n4]);
-        for at in 0..n4 {
-            self.points[at] = rotate(rotate(self.points[at], turn(at), 1.0), eighth, 1.0);
+        transform_of(&mut self.transforms, size).transform(bins, folded);
+        let out = &mut self.block[first * size..][..size + OVERLAP];
+        for at in 0..HALF {
+            let (rising, falling) = (self.window[at], self.window[OVERLAP - 1 - at]);
+            out[at] += rising * folded[size - HALF + at];
+            out[OVERLAP - 1 - at] -= falling * folded[size - HALF + at];
+            out[size + at] = -falling * folded[HALF - 1 - at];
+            out[size + OVERLAP - 1 - at] = -rising * folded[HALF - 1 - at];
         }
-        for at in 0..n4 {
-            self.folded[2 * at] = -self.points[at][0];
-            self.folded[2 * at + 1] = self.points[n4 - 1 - at][1];
-        }
-        let (half, window) = (OVERLAP / 2, &self.window);
-        let out = &mut self.block[first * size..first * size + size + OVERLAP];
-        for at in 0..n4 - half {
-            out[n4 + half - 1 - at] = self.folded[n4 - 1 - at];
-            out[n4 + half + at] = self.folded[n4 + at];
-        }
-        for at in 0..half {
-            let value = self.folded[half - 1 - at];
-            out[at] -= window[at] * value;
-            out[OVERLAP - 1 - at] += window[OVERLAP - 1 - at] * value;
-            let value = self.folded[n2 - half + at];
-            out[n2 + OVERLAP - 1 - at] = window[at] * value;
-            out[n2 + at] = window[OVERLAP - 1 - at] * value;
+        for (sample, &value) in out[OVERLAP..size].iter_mut().zip(folded[HALF..size - HALF].iter().rev()) {
+            *sample = -value;
         }
     }
 }
@@ -251,9 +217,9 @@ mod tests {
                 sound.extend(samples);
             }
             let worst = sound[size..].iter().zip(&signal[size..]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-            // Measured at most 0.0217 off samples of up to 1000; the bound lies 0.008 over.
+            // Measured at most 0.00043 off samples of up to 1000; the bound is twice that.
             assert!(
-                worst < 0.03,
+                worst < 0.000_86,
                 "{size} bins in {blocks} blocks: each frame's sound back from its bins and the overlap, {worst} off"
             );
         }

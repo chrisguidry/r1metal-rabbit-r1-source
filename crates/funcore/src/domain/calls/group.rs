@@ -1,5 +1,6 @@
 use super::direct::Way;
 use super::{Ending, Member, Phase};
+use crate::base::time::SECONDS_PER_DAY;
 use crate::codec::http::{self, NOT_FOUND, SERVER_ERRORS};
 use crate::domain::cause::Cause;
 use crate::net::fetch::MAX_HOPS;
@@ -8,12 +9,12 @@ use crate::net::stun::Transport;
 use crate::signal::Crypto;
 use crate::signal::address::{Peer, ServiceId};
 use crate::signal::call::frame;
-use crate::signal::call::sfu::{self, Heartbeat, Inbox, Joined, Relayed};
-use crate::signal::call::{ACCEPTED, DECLINED, GroupSignal, RINGING, SECRET_BYTES, Signal};
-use crate::signal::command::{Outbound, Target};
+use crate::signal::call::sfu::{self, DeviceToDevice, Heartbeat, Inbox, JoinAnswer};
+use crate::signal::call::{ACCEPTED, DECLINED, GroupSignal, RINGING, SECRET_BYTES, Signal, id_of_era};
+use crate::signal::command::{Course, Outbound, Target};
 use crate::signal::curve::Pair;
-use crate::signal::device::{Course, Membership, call_of_era};
-use crate::signal::service::Request;
+use crate::signal::device::Membership;
+use crate::signal::hosts::Request;
 use alloc::collections::{BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::vec;
@@ -33,7 +34,7 @@ const ROTATION_DELAY: Duration = Duration::from_secs(5);
 // The heartbeat and the video request go this often (`HEARTBEAT_INTERVAL`).
 const BEAT: Duration = Duration::from_secs(1);
 // The token and the members are asked anew this often (`MEMBERSHIP_PROOF_REQUEST_INTERVAL`).
-const TOKEN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+const TOKEN_AGE: Duration = Duration::from_secs(SECONDS_PER_DAY);
 // How long a ring that came rings (`call_manager.rs`, `INCOMING_GROUP_CALL_RING_TIME`, which is `TIME_OUT_PERIOD`).
 const RING_TIME: Duration = Duration::from_secs(60);
 // The creator rings a group of fewer members than this (Signal Desktop's `isConversationTooBigToRing` under `global.calling.maxGroupCallRingSize`).
@@ -110,6 +111,8 @@ pub(super) enum Effect {
     Media(Option<u64>),
     // Another device muted this one: the microphone is heard no more.
     Muted,
+    // Devices a peek no longer tells, by their demux ids: what carries the call lets go of their streams.
+    Gone(Vec<u32>),
     // The call log's word of the call, by the call's id, whether the owner began it and who began it.
     Log { call: u64, is_outgoing: bool, ringer: Option<ServiceId>, course: Course },
 }
@@ -131,6 +134,7 @@ impl core::fmt::Debug for Effect {
             Effect::Regather => f.write_str("Regather"),
             Effect::Media(rate) => f.debug_tuple("Media").field(rate).finish(),
             Effect::Muted => f.write_str("Muted"),
+            Effect::Gone(demux_ids) => f.debug_tuple("Gone").field(demux_ids).finish(),
             Effect::Log { is_outgoing, course, .. } => {
                 f.debug_struct("Log").field("outgoing", is_outgoing).field("course", course).finish_non_exhaustive()
             }
@@ -416,7 +420,7 @@ impl Call {
     }
 
     // What this device tells the others through the server, sealed as its frames are, while joined and the way carries it (`broadcast_data_through_sfu`).
-    fn relay(&mut self, crypto: &impl Crypto, relayed: Relayed) -> Option<Effect> {
+    fn relay(&mut self, crypto: &impl Crypto, relayed: DeviceToDevice) -> Option<Effect> {
         if self.stage != Stage::Joined || !self.is_carried() {
             return None;
         }
@@ -432,7 +436,7 @@ impl Call {
             is_sharing_screen: None,
             muted_by: self.muted_by,
         };
-        self.relay(crypto, Relayed::Heartbeat(heartbeat))
+        self.relay(crypto, DeviceToDevice::Heartbeat(heartbeat))
     }
 
     // The height asked of each device: the one shown at the height it shows at, the rest none.
@@ -526,7 +530,7 @@ impl Call {
             effects.push(Effect::Signal(Outbound { target: Target::Group(self.group), device: None, signal }));
         }
         if let Some(seat) = self.seat.filter(|_| self.is_seated()) {
-            effects.extend(self.relay(crypto, Relayed::Leaving));
+            effects.extend(self.relay(crypto, DeviceToDevice::Leaving));
             effects.extend(
                 self.to_users(&self.users, &GroupSignal::Leaving { group: self.group, demux_id: seat.demux_id }),
             );
@@ -632,7 +636,7 @@ impl Call {
     pub(super) fn take_joined(
         &mut self,
         crypto: &impl Crypto,
-        answer: Result<Joined, Option<u16>>,
+        answer: Result<JoinAnswer, Option<u16>>,
         now: Duration,
     ) -> Vec<Effect> {
         if self.ending.is_some() || self.stage != Stage::Joining {
@@ -653,7 +657,7 @@ impl Call {
         let (own, members) = (membership.own, membership.members.len());
         let creator =
             membership.members.iter().find(|member| member.opaque == joined.creator).map(|member| member.service);
-        let seat = Seat { demux_id: joined.demux_id, call: call_of_era(crypto, &joined.era) };
+        let seat = Seat { demux_id: joined.demux_id, call: id_of_era(crypto, &joined.era) };
         self.stage = if joined.is_active { Stage::Joined } else { Stage::Pending };
         (self.seat, self.connection, self.beat_at) = (Some(seat), Some(Connection::Connecting), Some(now));
         let (demux_id, ufrag, pwd) = (joined.demux_id, joined.ufrag, joined.pwd);
@@ -738,6 +742,10 @@ impl Call {
             self.stage = Stage::Joined;
         }
         let mut effects = Vec::new();
+        let gone: Vec<u32> = old.iter().map(|device| device.demux_id).filter(|id| !self.is_known(*id)).collect();
+        if !gone.is_empty() {
+            effects.push(Effect::Gone(gone));
+        }
         let added: BTreeSet<ServiceId> = self
             .devices
             .iter()
@@ -902,18 +910,18 @@ impl Call {
         let Some(device) = self.devices.iter_mut().find(|device| device.demux_id == demux_id) else {
             return self.peek_soon(now);
         };
-        let Some(relayed) = device.frames.open(crypto, sealed).and_then(|plain| Relayed::read(&plain)) else {
+        let Some(relayed) = device.frames.open(crypto, sealed).and_then(|plain| DeviceToDevice::read(&plain)) else {
             return Vec::new();
         };
         match relayed {
-            Relayed::Heartbeat(heartbeat) => {
+            DeviceToDevice::Heartbeat(heartbeat) => {
                 if timestamp > device.heard.unwrap_or(0) {
                     (device.heard, device.heartbeat) = (Some(timestamp), heartbeat);
                 }
                 Vec::new()
             }
-            Relayed::Leaving => self.take_leaving(None, demux_id, now),
-            Relayed::Mute(target) => self.take_mute(crypto, demux_id, target),
+            DeviceToDevice::Leaving => self.take_leaving(None, demux_id, now),
+            DeviceToDevice::Mute(target) => self.take_mute(crypto, demux_id, target),
         }
     }
 
@@ -1073,8 +1081,8 @@ mod tests {
         }
     }
 
-    fn joined(server: &Pair, creator: &str) -> Joined {
-        Joined {
+    fn joined(server: &Pair, creator: &str) -> JoinAnswer {
+        JoinAnswer {
             demux_id: HERE,
             udp: vec!["192.0.2.80:10000".parse().unwrap()],
             tcp: vec!["192.0.2.80:10000".parse().unwrap()],
@@ -1142,12 +1150,12 @@ mod tests {
         Effect::Signal(Outbound { target, device: None, signal })
     }
 
-    fn opened(frames: &mut frame::Inbound, crypto: &Standin, sealed: &[u8]) -> Option<Relayed> {
-        Relayed::read(&frames.open(crypto, sealed)?)
+    fn opened(frames: &mut frame::Inbound, crypto: &Standin, sealed: &[u8]) -> Option<DeviceToDevice> {
+        DeviceToDevice::read(&frames.open(crypto, sealed)?)
     }
 
     fn sealed_beat(crypto: &Standin, frames: &mut frame::Outbound, heartbeat: Heartbeat) -> Vec<u8> {
-        frames.seal(crypto, &Relayed::Heartbeat(heartbeat).write()).unwrap()
+        frames.seal(crypto, &DeviceToDevice::Heartbeat(heartbeat).write()).unwrap()
     }
 
     // A call the owner began, joined at `NOW` as the call's creator, the way to the server standing.
@@ -1277,7 +1285,7 @@ mod tests {
         let heartbeat = Heartbeat { is_audio_muted: Some(false), is_video_muted: Some(true), ..Heartbeat::default() };
         assert_eq!(
             opened(&mut far, &crypto, data(&effects, TO_DEVICES)[0]),
-            Some(Relayed::Heartbeat(heartbeat)),
+            Some(DeviceToDevice::Heartbeat(heartbeat)),
             "this side's heartbeat opens under the key sent: heard, no picture"
         );
         let sealed = call.seal(&crypto, b"opus").unwrap();
@@ -1295,7 +1303,7 @@ mod tests {
         let (mut call, _) = Call::outgoing(GROUP, true, ICE, NOW);
         let server = Pair::new(&crypto).unwrap();
         call.take_membership(&crypto, Some(membership()), NOW);
-        let pending = Joined { is_active: false, ..joined(&server, "a1") };
+        let pending = JoinAnswer { is_active: false, ..joined(&server, "a1") };
         let effects = call.take_joined(&crypto, Ok(pending), NOW);
         assert!(
             matches!(
@@ -1340,6 +1348,10 @@ mod tests {
             "a device that joined: the key one step on, to its user alone"
         );
         let effects = call.take_peek(&crypto, Ok(peek(&[(HERE, "0e"), (BEN_DEVICE, "b2")])), at(3));
+        assert!(
+            effects.contains(&Effect::Gone(vec![ANN_DEVICE])),
+            "Ann's device told no more: what carries the call lets go of its streams"
+        );
         let [(Target::Contact(BEN), 0, renewed)] = keys(&effects)[..] else { panic!("a new secret, not {effects:?}") };
         assert_eq!(step(&mut call), 2, "a user left: a new secret goes to those who stay at once, and waits");
         let effects = call.take_peek(&crypto, Ok(peek(&[(HERE, "0e"), (BEN_DEVICE, "b2"), (CAT_DEVICE, "c3")])), at(4));
@@ -1494,7 +1506,7 @@ mod tests {
         assert!(far.add(&crypto, 1, own), "the far side takes the key");
         assert_eq!(
             opened(&mut far, &crypto, data(&effects, TO_DEVICES)[0]),
-            Some(Relayed::Leaving),
+            Some(DeviceToDevice::Leaving),
             "through the server"
         );
         let leave = sfu::write_leave();
@@ -1548,14 +1560,14 @@ mod tests {
         assert!(far.add(&crypto, 1, own), "the far side takes the key");
         let told =
             |effects: &[Effect], far: &mut frame::Inbound| match opened(far, &crypto, data(effects, TO_DEVICES)[0]) {
-                Some(Relayed::Heartbeat(heartbeat)) => heartbeat,
+                Some(DeviceToDevice::Heartbeat(heartbeat)) => heartbeat,
                 other => panic!("a heartbeat, not {other:?}"),
             };
         let effects = call.video(&crypto, true);
         assert_eq!(told(&effects, &mut far).is_video_muted, Some(false), "a picture sent is told at once");
         let mut ann = frame::Outbound::new(&crypto, [0xA1; 32]).unwrap();
         call.take_signal(&crypto, ANN, &key(ANN_DEVICE, 0, [0xA1; 32]), NOW);
-        let mut ask = |target| ann.seal(&crypto, &Relayed::Mute(target).write()).unwrap();
+        let mut ask = |target| ann.seal(&crypto, &DeviceToDevice::Mute(target).write()).unwrap();
         let asked = ask(HERE);
         let effects = call.take_relayed(&crypto, (ANN_DEVICE, 2), &asked, NOW);
         assert_eq!(effects.last(), Some(&Effect::Muted), "Ann's ask mutes this device");

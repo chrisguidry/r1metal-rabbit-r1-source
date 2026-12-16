@@ -113,6 +113,14 @@ enum Task {
         /// Build the firmware with its extras, which the menus show only then: the Pokédex
         #[arg(long)]
         enable_extras: bool,
+        /// Build the firmware to record a profile as it runs, which `r1 profile pull` takes; without it, the build takes profiles/init.profdata where it is there
+        #[arg(long, value_enum)]
+        profile: Option<build::profile::Recording>,
+    },
+    /// Take the profile a running R1 recorded, built with `r1 build --profile instrument`
+    Profile {
+        #[command(subcommand)]
+        task: ProfileTask,
     },
     /// Report every item that reaches further than what uses it, and every item only tests use (Linux; macOS in the Linux VM)
     Visibility,
@@ -155,6 +163,14 @@ enum Task {
     Bootloader,
 }
 
+#[derive(Subcommand, PartialEq, Debug)]
+enum ProfileTask {
+    /// Copy what the R1 recorded and merge it into profiles/, which a build then takes
+    ///
+    /// Has the R1 run the bench's work and write its profile with the debug shell's `profile`, copies /profile, merges it with `llvm-profdata` of the build's release (in the VM on macOS) into profiles/init.profdata, with what that file holds, and has the R1 delete what was merged.
+    Pull,
+}
+
 // The logging a word names, as `--log` takes it.
 fn logging(word: &str) -> std::result::Result<Logging, String> {
     Logging::parse(word).ok_or_else(|| format!("{word}: off, on or debug"))
@@ -188,6 +204,14 @@ fn of(path: &Path, wrong: impl std::fmt::Display) -> Box<dyn std::error::Error> 
     format!("{}: {wrong}", path.display()).into()
 }
 
+// Makes a directory that holds nothing, in place of what is there.
+fn make_empty(directory: &Path) -> Result<()> {
+    if directory.exists() {
+        fs::remove_dir_all(directory).map_err(|e| of(directory, e))?;
+    }
+    fs::create_dir_all(directory).map_err(|e| of(directory, e))
+}
+
 fn read(path: &Path) -> Result<Vec<u8>> {
     fs::read(path).map_err(|e| of(path, e))
 }
@@ -215,12 +239,14 @@ fn run(task: Task, choice: &link::Choice) -> Result<()> {
         Task::Restore { file } => backup::restore(choice, &file),
         Task::Key { qr } => key::set(choice, qr),
         Task::Devices => link::devices(),
-        Task::Build { stock, out, overlay, enable_extras } => build::build(
+        Task::Build { stock, out, overlay, enable_extras, profile } => build::build(
             &given_or(stock, r1_image::STOCK),
             &given_or(out, DEFAULT_IMAGE),
             &given_or(overlay, DEFAULT_OVERLAY),
             enable_extras,
+            profile,
         ),
+        Task::Profile { task: ProfileTask::Pull } => build::profile::pull(&mut console()?),
         Task::Visibility => visibility::check_workspace(),
         Task::Sh { command } if command == [remote::BATCH_ARGUMENT] => remote::run_batch(&mut console()?),
         Task::Sh { command } => {
@@ -286,7 +312,13 @@ mod tests {
         let pull = Task::Pull { remote: "/dev/mmcblk0p6".into(), local: "nvdata.img".into() };
         let push = Task::Push { local: "loops".into(), remote: "/loops".into() };
         let record = Task::Record { out: "demo.mp4".into() };
+        let recording = |profile| Task::Build { stock: None, out: None, overlay: None, enable_extras: false, profile };
         let lines = [
+            ("r1 build", Some((None, recording(None)))),
+            ("r1 build --profile instrument", Some((None, recording(Some(build::profile::Recording::Instrument))))),
+            ("r1 build --profile layout", None),
+            ("r1 profile pull", Some((None, Task::Profile { task: ProfileTask::Pull }))),
+            ("r1 profile", None),
             ("r1 --device 5-4.2.2 pull /dev/mmcblk0p6 nvdata.img", Some((Some("5-4.2.2".into()), pull))),
             ("r1 --device 6789 push loops /loops", Some((Some("6789".into()), push))),
             ("r1 --device 5-4.2.3 record demo.mp4", Some((Some("5-4.2.3".into()), record))),

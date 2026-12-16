@@ -36,7 +36,6 @@ impl Network {
         !self.password.is_empty()
     }
 
-    // The network without its password.
     pub(crate) fn to_entry(&self) -> Entry {
         Entry { name: self.name.clone(), is_locked: self.is_locked() }
     }
@@ -214,7 +213,6 @@ impl Known {
         change.edit(&mut self.networks, Network::is_entry, Network::clone);
     }
 
-    // Keeps the networks `keep` takes, in their order.
     pub(super) fn retain(&mut self, keep: impl Fn(&Entry) -> bool) {
         self.networks.retain(|network| keep(&network.to_entry()));
     }

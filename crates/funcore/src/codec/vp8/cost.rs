@@ -1,8 +1,8 @@
-use crate::codec::boolean::{Path, path};
+use crate::codec::boolean::{Path, Paths};
 
 // Costs count 256ths of a bit, the precision of a probability (RFC 6386, 7.1).
-const COST_BITS: u32 = 8;
-pub(super) const ONE_BIT: u32 = 1 << COST_BITS;
+const FRACTION_BITS: u32 = 8;
+pub(super) const ONE_BIT: u32 = 1 << FRACTION_BITS;
 // The fraction bits of a logarithm worked out by repeated squaring, and the fixed point it squares in.
 const LOG_FRACTION_BITS: u32 = 16;
 const SQUARE_POINT: u32 = 30;
@@ -26,12 +26,12 @@ const fn log2(n: u32) -> u32 {
 }
 
 // The cost of an event of `n` chances in 256: -log2(n / 256) in 256ths of a bit, rounded.
-const COSTS: [u16; 257] = {
+const BY_CHANCES: [u16; 257] = {
     let mut costs = [0u16; 257];
-    let whole = (COST_BITS << LOG_FRACTION_BITS) + (1 << (LOG_FRACTION_BITS - COST_BITS - 1));
+    let whole = (FRACTION_BITS << LOG_FRACTION_BITS) + (1 << (LOG_FRACTION_BITS - FRACTION_BITS - 1));
     let mut n = 1;
     while n < costs.len() {
-        costs[n] = ((whole - log2(n as u32)) >> (LOG_FRACTION_BITS - COST_BITS)) as u16;
+        costs[n] = ((whole - log2(n as u32)) >> (LOG_FRACTION_BITS - FRACTION_BITS)) as u16;
         n += 1;
     }
     costs
@@ -39,38 +39,33 @@ const COSTS: [u16; 257] = {
 
 // The cost of a bool whose chance of being false is `probability` in 256.
 #[inline]
-pub(super) const fn bool_cost(probability: u8, bit: bool) -> u32 {
+pub(super) const fn of_bool(probability: u8, bit: bool) -> u32 {
     let chances = if bit { 256 - probability as usize } else { probability as usize };
-    COSTS[chances] as u32
+    BY_CHANCES[chances] as u32
 }
 
 // The cost of `zeros` false and `ones` true bools at `probability`.
-pub(super) fn counts_cost(probability: u8, [zeros, ones]: [u32; 2]) -> u32 {
-    zeros * bool_cost(probability, false) + ones * bool_cost(probability, true)
-}
-
-// The cost of a leaf of a tree laid out as RFC 6386, 8.1 lays trees out.
-pub(super) const fn tree_cost(tree: &[i8], probabilities: &[u8], value: u8) -> u32 {
-    path_cost(&path(tree, value), probabilities)
+pub(super) fn of_counts(probability: u8, [zeros, ones]: [u32; 2]) -> u32 {
+    zeros * of_bool(probability, false) + ones * of_bool(probability, true)
 }
 
 // The cost of the bools down a path of a tree.
-pub(super) const fn path_cost((steps, depth): &Path, probabilities: &[u8]) -> u32 {
+pub(super) const fn of_path((steps, depth): &Path, probabilities: &[u8]) -> u32 {
     let (mut sum, mut step) = (0, 0);
     while step < *depth {
         let (node, bit) = steps[step];
-        sum += bool_cost(probabilities[node / 2], bit);
+        sum += of_bool(probabilities[node / 2], bit);
         step += 1;
     }
     sum
 }
 
-// The costs of each leaf of a tree of `LEAVES` leaves numbered from nought.
-pub(super) const fn leaf_costs<const LEAVES: usize>(tree: &[i8], probabilities: &[u8]) -> [u32; LEAVES] {
+// The costs of each leaf of a tree by its paths, from its first leaf on.
+pub(super) const fn of_leaves<const LEAVES: usize>(paths: &Paths<LEAVES>, probabilities: &[u8]) -> [u32; LEAVES] {
     let mut costs = [0; LEAVES];
     let mut leaf = 0;
     while leaf < LEAVES {
-        costs[leaf] = tree_cost(tree, probabilities, leaf as u8);
+        costs[leaf] = of_path(&paths.all()[leaf], probabilities);
         leaf += 1;
     }
     costs
@@ -78,7 +73,7 @@ pub(super) const fn leaf_costs<const LEAVES: usize>(tree: &[i8], probabilities: 
 
 // What a cost is worth in differences of pixels at `lambda`, the worth of a bit in 256ths of such a difference.
 pub(super) const fn weigh(lambda: u32, cost: u32) -> u32 {
-    (lambda * cost) >> (2 * COST_BITS)
+    (lambda * cost) >> (2 * FRACTION_BITS)
 }
 
 #[cfg(test)]
@@ -87,17 +82,17 @@ mod tests {
 
     #[test]
     fn costs_of_chances() {
-        assert_eq!(COSTS[256], 0, "a certain event costs nothing");
-        assert_eq!(COSTS[128], 256, "an even one a bit");
-        assert_eq!(COSTS[64], 512, "one in four two bits");
-        assert_eq!(COSTS[1], 2048, "one in 256 eight bits");
-        assert_eq!(COSTS[192], 106, "three in four: 0.415 bits");
-        assert_eq!(bool_cost(255, true), 2048, "a true bool at the largest probability of false");
-        assert_eq!(bool_cost(1, true), 1, "and at the smallest: 0.0056 bits");
+        assert_eq!(BY_CHANCES[256], 0, "a certain event costs nothing");
+        assert_eq!(BY_CHANCES[128], 256, "an even one a bit");
+        assert_eq!(BY_CHANCES[64], 512, "one in four two bits");
+        assert_eq!(BY_CHANCES[1], 2048, "one in 256 eight bits");
+        assert_eq!(BY_CHANCES[192], 106, "three in four: 0.415 bits");
+        assert_eq!(of_bool(255, true), 2048, "a true bool at the largest probability of false");
+        assert_eq!(of_bool(1, true), 1, "and at the smallest: 0.0056 bits");
     }
 
     #[test]
     fn counts_cost_least_at_fit() {
-        assert!(counts_cost(192, [3, 1]) < counts_cost(128, [3, 1]), "the fitting probability costs less");
+        assert!(of_counts(192, [3, 1]) < of_counts(128, [3, 1]), "the fitting probability costs less");
     }
 }

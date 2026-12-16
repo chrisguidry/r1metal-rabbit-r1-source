@@ -26,6 +26,7 @@ use crate::ui::grid::Grid;
 use crate::ui::item::{Aside, ENTRY_LINES, Item};
 use crate::ui::robot::Reaction;
 use crate::ui::screen::Screen;
+use crate::ui::speech::write_count;
 use crate::ui::view::lines::List;
 use crate::ui::words::{TRANSCRIBING, cause_word};
 use alloc::format;
@@ -673,7 +674,7 @@ impl Ui {
         let recording = self.memos.recording.start_ns.filter(|_| self.does_recording_show());
         let (first, (plural, singular)) = (first_entry(self.memos.shelf), shelf_names(self.memos.shelf));
         let entries = self.memos.grid.items.map(|count| count.saturating_sub(first));
-        let selection = self.memos.grid.selection.checked_sub(first);
+        let place = entries.and_then(|count| self.entry_place(List::Memos, first, count));
         let is_status = match (self.memos.fault.map(cause_word), recording, self.edition_status()) {
             (Some(status), ..) | (None, None, Some(status)) => {
                 word.push_str(status);
@@ -685,17 +686,13 @@ impl Ui {
                 true
             }
             (None, None, None) => {
-                let _ = match (entries, selection) {
-                    (Some(0), _) => word.write_str(NO_ENTRY),
-                    (Some(1), None) => write!(word, "1 {singular}"),
-                    (Some(entries), None) => write!(word, "{entries} {plural}"),
-                    _ => Ok(()),
-                };
+                if let Some(entries) = entries.filter(|_| place.is_none()) {
+                    write_count(word, entries, (NO_ENTRY, singular, plural));
+                }
                 false
             }
         };
         let word: &'a str = word;
-        let place = entries.zip(selection).filter(|entry| entry.0 > 0).map(|(entries, at)| (at + 1, entries));
         let words = BarWords {
             status: is_status.then_some(word),
             subject: Some(word).filter(|word| !is_status && !word.is_empty()),

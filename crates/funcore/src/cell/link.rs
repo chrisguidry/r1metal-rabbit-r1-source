@@ -33,8 +33,9 @@ impl Routed {
     }
 }
 
-/// The netmask of the interface's IPv4 address, one of its own on a link of two, and the prefix of its IPv6 address, as MediaTek's NetAgent sets them (`IPV4_REFIX_LENGTH`, `IPV6_REFIX_LENGTH`).
+/// The netmask of the interface's IPv4 address, one of its own on a link of two, as MediaTek's NetAgent sets it (`IPV4_REFIX_LENGTH`).
 pub const IPV4_MASK: [u8; 4] = [255; 4];
+/// The prefix of the interface's IPv6 address, as NetAgent sets it (`IPV6_REFIX_LENGTH`).
 pub const IPV6_PREFIX: u32 = 64;
 // The modem numbers an interface `100 * n + index`, `index` that of its `ccmni` device (nixos-agm-m7, `docs/MODEM-RE.md` 9).
 const ID_FACTOR: u32 = 100;
@@ -78,7 +79,15 @@ mod tests {
             Outside { address: Ipv4Addr::new(192, 0, 0, 1), mtu: 1480 },
             "one of IPv6 alone: the address before the translation, and twenty bytes less"
         );
+    }
+
+    #[test]
+    fn own_stack_way() {
         assert_eq!((OWN_INTERFACE, OWN_ADDRESS), ("tun0", Ipv4Addr::new(192, 0, 0, 2)));
+    }
+
+    #[test]
+    fn unrouted_text() {
         assert_eq!(
             to_unrouted_text("No such device (os error 19)"),
             "the modem's connection could not be routed: No such device (os error 19)"

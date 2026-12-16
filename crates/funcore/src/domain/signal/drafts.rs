@@ -1,5 +1,6 @@
-//! A voice message written down into a draft, or kept as a voice note.
+//! A voice message written down into a draft, with the spellings the owner keeps, or kept as a voice note.
 
+use super::spellings::Spellings;
 use crate::base::text::has_words;
 use crate::domain::cause::Cause;
 use crate::domain::voice::{Job, Keep, Phase, Query, Voice};
@@ -38,18 +39,29 @@ impl core::fmt::Debug for Report {
     }
 }
 
-/// The draft and the voice note the main loop has not taken, and whether a message said is kept as a voice note in place of being written down.
+/// The draft and the voice note the main loop has not taken, whether a message said is kept as a voice note in place of being written down, and the spellings it is written down with.
 #[derive(Default)]
 pub struct Draft {
     draft: Option<String>,
     note: Option<Recording>,
     is_voice: bool,
+    spellings: Spellings,
 }
 
 impl Draft {
     /// Sets whether a message said is kept as a voice note.
     pub fn set_voice(&mut self, is_voice: bool) {
         self.is_voice = is_voice;
+    }
+
+    /// Sets the spellings the owner keeps.
+    pub fn set_spellings(&mut self, spellings: Spellings) {
+        self.spellings = spellings;
+    }
+
+    /// The words and names the speech model writes as they are written.
+    pub fn spellings(&self) -> &[String] {
+        self.spellings.all()
     }
 }
 
@@ -146,6 +158,14 @@ mod tests {
         assert!(state.should_connect_ahead(), "a message to be written down has its connection made ahead");
         state.take_recording(Some((vec![3], 2)));
         assert!(state.has_inputs() && state.take_report().note.is_none(), "written down as a new device has it");
+    }
+
+    #[test]
+    fn spellings_handed() {
+        let mut state = State::new(true);
+        assert!(state.job.spellings().is_empty(), "none on a new device");
+        state.job.set_spellings(Spellings::parse("man\nJörg\n"));
+        assert_eq!(state.job.spellings(), ["man", "Jörg"], "the words a message said is written down with");
     }
 
     #[test]

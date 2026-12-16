@@ -32,6 +32,7 @@ pub struct Race<A> {
     unrouted: Vec<A>,
     next_at: Duration,
     has_rerouted: bool,
+    has_begun: bool,
     attempts: usize,
     is_silent: bool,
 }
@@ -44,6 +45,7 @@ impl<A: Copy> Race<A> {
             unrouted: Vec::new(),
             next_at: Duration::ZERO,
             has_rerouted: false,
+            has_begun: false,
             attempts: 0,
             is_silent: false,
         }
@@ -73,6 +75,7 @@ impl<A: Copy> Race<A> {
     /// Notes an address begun at `now`: the next begins a moment later.
     pub fn note_begun(&mut self, now: Duration) {
         self.attempts += 1;
+        self.has_begun = true;
         self.next_at = now + NEXT_ATTEMPT;
     }
 
@@ -92,8 +95,9 @@ impl<A: Copy> Race<A> {
         self.unrouted.push(address);
     }
 
+    // An address that was tried got the network's own answer, which a route to another family changes nothing of.
     const fn should_await_routes(&self) -> bool {
-        !self.unrouted.is_empty() && !self.has_rerouted
+        !self.unrouted.is_empty() && !self.has_rerouted && !self.has_begun
     }
 
     /// Notes changed routes: the addresses no route led to begin once more.
@@ -161,6 +165,17 @@ mod tests {
         assert_eq!(race.next_step(MOMENT), Step::Begin(6));
         race.add_unrouted(6);
         assert_eq!(race.next_step(MOMENT), Step::Failed);
+        let mut refused = Race::new(&[6, 4]);
+        assert_eq!(refused.next_step(Duration::ZERO), Step::Begin(6));
+        refused.add_unrouted(6);
+        assert_eq!(refused.next_step(Duration::ZERO), Step::Begin(4));
+        refused.note_begun(Duration::ZERO);
+        refused.note_failed(MOMENT);
+        assert_eq!(
+            refused.next_step(MOMENT),
+            Step::Failed,
+            "an address the network refused ends the race: no route to the other is waited for"
+        );
     }
 
     #[test]

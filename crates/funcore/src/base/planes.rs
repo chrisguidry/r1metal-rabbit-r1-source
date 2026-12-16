@@ -342,6 +342,20 @@ mod tests {
         let mut colours = [0u8; 4];
         to_planes(&[0x00_FF00, 0x00_FF00, 0x00_FF00, 0x00_FF00, 0, 0, 0, 0], 4, &mut [0u8; 8], &mut colours);
         assert_eq!(colours, [86, 75, 86, 75], "half green and half black, the colour of the mean");
+    }
+
+    #[test]
+    fn planes_to_words() {
+        let (grey, red, blue, white) = (0x80_8080, 0xFF_0000, 0x00_00FF, 0xFF_FFFF);
+        #[rustfmt::skip]
+        let words = [
+            grey, grey, red, red,
+            grey, grey, red, red,
+            blue, blue, white, white,
+            blue, blue, 0, 0,
+        ];
+        let (mut luma, mut chroma) = ([0u8; 16], [0u8; 8]);
+        to_planes(&words, 4, &mut luma, &mut chroma);
         let mut back = [0u32; 16];
         to_words(&luma, &chroma, 4, crate::base::pixel::PixelFormat::XRGB8888, &mut back);
         let near =

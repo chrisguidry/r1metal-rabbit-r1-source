@@ -1,17 +1,29 @@
 //! What home tells the device holds.
 
-/// What the device holds.
+/// What the rolls hold, as the gallery counts it.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub struct Tally {
+pub struct Rolls {
     pub photos: usize,
     /// The photos taken today by the clock on screen.
     pub photos_today: usize,
     pub videos: usize,
+}
+
+/// What the shelves hold, as the notes' keeper counts it.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Shelves {
     pub notes: usize,
     /// How long the newest note lasts.
     pub newest_note_s: Option<u64>,
     /// Today's edition of the news is there.
     pub has_edition: bool,
+}
+
+/// What the device holds.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Tally {
+    pub rolls: Rolls,
+    pub shelves: Shelves,
 }
 
 /// Whether home shows, the day, and how often home has come to show.

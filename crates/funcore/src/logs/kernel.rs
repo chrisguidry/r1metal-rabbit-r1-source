@@ -4,8 +4,9 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-pub const SILENT_SWITCH: &str = "/sys/module/printk/parameters/silent";
-const DEBUG_SWITCH: &str = "/sys/module/printk/parameters/debug";
+/// The silence switch's name among printk's parameters.
+pub const SILENT: &str = "silent";
+const DEBUG: &str = "debug";
 const SILENT_PARAMETER: &str = "printk.silent=1";
 const DEBUG_PARAMETER: &str = "printk.debug=1";
 const SET: &str = "Y\n";
@@ -35,7 +36,7 @@ pub fn to_record(level: Level, line: &str) -> String {
     format!("{level}{TAG}: {line}\n")
 }
 
-/// A step of a change of how much is logged: a switch of the kernel's, or this process's own silence.
+/// A step of a change of how much is logged: a switch of the kernel's, by its name among printk's parameters, set to a text, or this process's own silence.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Step {
     Write(&'static str, &'static str),
@@ -44,11 +45,11 @@ pub enum Step {
 
 // Silence comes first and goes last, this process's around the kernel's, so that the drivers' debug sites turn once and no line goes to a kernel that stores none.
 pub(super) const fn to_steps(is_on: bool, is_debug: bool) -> [Step; 3] {
-    let debug = Step::Write(DEBUG_SWITCH, if is_debug { SET } else { UNSET });
+    let debug = Step::Write(DEBUG, if is_debug { SET } else { UNSET });
     if is_on {
-        [debug, Step::Write(SILENT_SWITCH, UNSET), Step::Silence(false)]
+        [debug, Step::Write(SILENT, UNSET), Step::Silence(false)]
     } else {
-        [Step::Silence(true), Step::Write(SILENT_SWITCH, SET), debug]
+        [Step::Silence(true), Step::Write(SILENT, SET), debug]
     }
 }
 
@@ -62,16 +63,12 @@ pub(super) const fn to_parameter(is_on: bool, is_debug: bool) -> Option<&'static
 
 /// The lines that wait for a reader, and whether this process logs.
 #[derive(Debug, Default)]
-pub struct KernelLog {
+pub struct Pending {
     pending: Vec<String>,
     is_silent: bool,
 }
 
-impl KernelLog {
-    pub const fn new() -> KernelLog {
-        KernelLog { pending: Vec::new(), is_silent: false }
-    }
-
+impl Pending {
     pub const fn is_silent(&self) -> bool {
         self.is_silent
     }
@@ -106,14 +103,17 @@ mod tests {
     fn silence_order() {
         let is_silence = |step: &Step| matches!(step, Step::Silence(_));
         assert!(is_silence(&to_steps(false, false)[0]) && is_silence(&to_steps(true, true)[2]));
-        assert_eq!(to_steps(true, true)[0], Step::Write(DEBUG_SWITCH, SET));
+        assert_eq!(to_steps(true, true)[0], Step::Write(DEBUG, SET));
+    }
+
+    #[test]
+    fn record_form() {
         assert_eq!(to_record(Level::Debug, "up"), "<7>r1metal: up\n");
     }
 
     #[test]
     fn parameters_of_switches() {
-        for (switch, parameter) in [(SILENT_SWITCH, SILENT_PARAMETER), (DEBUG_SWITCH, DEBUG_PARAMETER)] {
-            let name = switch.rsplit_once('/').map(|(_, name)| name).unwrap_or_default();
+        for (name, parameter) in [(SILENT, SILENT_PARAMETER), (DEBUG, DEBUG_PARAMETER)] {
             assert_eq!(parameter, format!("printk.{name}=1"), "the command line sets the switch its file sets");
         }
         assert_eq!(
@@ -130,7 +130,7 @@ mod tests {
 
     #[test]
     fn follows_kernel_switch() {
-        let mut log = KernelLog::default();
+        let mut log = Pending::default();
         assert!(!log.is_silent() && !log.has_pending(), "at first it logs, and nothing waits");
         log.follow(SET);
         assert!(log.is_silent(), "silent while the kernel stores no record");

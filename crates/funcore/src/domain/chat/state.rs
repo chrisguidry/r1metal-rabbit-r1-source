@@ -3,19 +3,22 @@
 use super::instructions;
 use super::instructions::Instructions;
 use super::memory::Memory;
-use super::message::to_heard_part;
+use super::message::{Said, to_heard_part};
 use super::thread::{self, RobotState, Thread};
 use super::tools::{Act, Asked};
 use super::transcript::Entry;
 use super::{InputKind, MAX_TEXT_CHARS};
 use crate::base::handoff::Loan;
+use crate::base::text::has_words;
 use crate::domain::aloud::Script;
 use crate::domain::camera::Shot;
 use crate::domain::memos::Memo;
+use crate::domain::pictures::{self, Given, Photo};
 use crate::domain::settings::{Settings, Tool};
 use crate::domain::shelf::Shelf;
 use crate::domain::signal::robot::Reply;
 use crate::domain::voice::{Job, Keep, Phase, Query, Voice};
+use crate::gfx::palette::Roles;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -58,6 +61,8 @@ impl core::fmt::Debug for Lapse {
 /// A request of the conversation's screens.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Chore {
+    // What home tells of the conversation is wanted: the robot's name, its mute and the day it opens on.
+    Home,
     // The days are wanted, and a conversation never held begins.
     Open,
     // The user left the screen: the voice stops and the photo that waits is let go of.
@@ -83,25 +88,27 @@ pub enum Milestone {
 /// The conversation's report to the main loop.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Report {
-    pub phase: Option<Phase>,
-    /// Whether the robot is muted and its name, where changed.
-    pub identity: Option<(bool, Option<String>)>,
+    pub phase: Phase,
+    // Whether the robot is muted and its name, where changed.
+    pub(crate) identity: Option<(bool, Option<String>)>,
     pub(crate) days: Vec<(String, Vec<Entry>)>,
-    /// True where no older day has entries.
-    pub has_reached_oldest: bool,
-    /// The growing entry, where changed.
-    pub current: Option<Option<Entry>>,
-    pub milestones: Vec<Milestone>,
+    // True where no older day has entries.
+    pub(crate) has_reached_oldest: bool,
+    // The growing entry, where changed.
+    pub(crate) current: Option<Option<Entry>>,
+    pub(crate) milestones: Vec<Milestone>,
     pub(crate) acts: Vec<Act>,
     pub(crate) readout: Option<Asked>,
     /// The reply to read by its number, as far as written, where changed.
     pub reply: Option<(u32, Script)>,
-    /// A new listing of the facts or the days, newest first.
-    pub listing: Option<(Shelf, Vec<Memo>)>,
-    /// The days forgotten since the last report.
-    pub forgotten: Vec<String>,
+    // A new listing of the facts or the days, newest first.
+    pub(crate) listing: Option<(Shelf, Vec<Memo>)>,
+    // The days forgotten since the last report.
+    pub(crate) forgotten: Vec<String>,
     // Whether a photo waits for the next message, where changed.
     pub(crate) has_photo: Option<bool>,
+    /// The pictures the files of pictures shown were decoded to, none where one could not be, for the width they stand at.
+    pub pictures: Given,
 }
 
 /// The conversation's stored values, as its threads hold them.
@@ -176,7 +183,8 @@ pub struct Turns {
     /// What the owner has set, from the main loop.
     pub settings: Settings,
     photo: Option<Shot>,
-    pub report: Report,
+    pictures: pictures::State,
+    report: Report,
     /// The stored values; out while a thread writes them.
     pub store: Loan<Store>,
     /// The model's last instructions; out for a whole turn.
@@ -217,11 +225,13 @@ impl Job for Turns {
     fn report(&mut self, phase: Phase) -> Report {
         let voice_phase = self.voice_phase.filter(|voice| voice.0 == self.round).map(|voice| voice.1);
         let phase = match (phase, voice_phase) {
-            (Phase::Idle | Phase::Thinking | Phase::Searching, Some(Phase::Speaking)) => Phase::Speaking,
+            (Phase::Idle | Phase::Thinking | Phase::Searching | Phase::Drawing, Some(Phase::Speaking)) => {
+                Phase::Speaking
+            }
             (Phase::Idle, Some(Phase::Failed(cause))) => Phase::Failed(cause),
             _ => phase,
         };
-        Report { phase: Some(phase), ..core::mem::take(&mut self.report) }
+        Report { phase, ..core::mem::take(&mut self.report) }
     }
 }
 
@@ -326,8 +336,23 @@ impl Turns {
         }
     }
 
-    /// The heard part of a reply the user cut short, which is dropped; none where they heard all of it.
-    pub fn take_heard_part(&mut self, round: u32) -> Option<String> {
+    /// Takes a message's words once they are known, none where they could not be written down: with words, the message with the heard part of the reply cut short for it; without, it goes nowhere, what it was handed waits for the next, and the photo to drop outside the lock is returned.
+    pub fn take_words(
+        &mut self,
+        kind: InputKind,
+        words: Option<String>,
+        cut_reply: Option<u32>,
+        photo: Option<Shot>,
+    ) -> Result<Said, Option<Shot>> {
+        let Some(words) = words.filter(|words| has_words(words)) else {
+            return Err(self.give_back(cut_reply, photo));
+        };
+        let heard = cut_reply.and_then(|round| self.take_heard_part(round));
+        Ok(Said { kind, words, heard, photo })
+    }
+
+    // The heard part of a reply the user cut short, which is dropped; none where they heard all of it.
+    fn take_heard_part(&mut self, round: u32) -> Option<String> {
         let at = self.speeches.iter().position(|speech| speech.round == round)?;
         let speech = self.speeches.swap_remove(at);
         to_heard_part(&speech.script.passages, speech.heard_count)
@@ -353,6 +378,34 @@ impl Turns {
         stale
     }
 
+    /// Shows the entry that grows as it is written, or that none does.
+    pub fn show_current(&mut self, entry: Option<Entry>) {
+        self.report.current = Some(entry);
+    }
+
+    /// Tells whether the robot is muted, and its name.
+    pub fn show_identity(&mut self, identity: (bool, Option<String>)) {
+        self.report.identity = Some(identity);
+    }
+
+    pub fn add_milestone(&mut self, milestone: Milestone) {
+        self.report.milestones.push(milestone);
+    }
+
+    /// Tells that no day older than those shown has entries.
+    pub fn note_oldest(&mut self) {
+        self.report.has_reached_oldest = true;
+    }
+
+    /// Puts a listing of the facts or the days into the report, returning the one it replaces to drop outside the lock.
+    pub fn show_listing(&mut self, shelf: Shelf, memos: Vec<Memo>) -> Option<(Shelf, Vec<Memo>)> {
+        self.report.listing.replace((shelf, memos))
+    }
+
+    pub fn note_forgotten(&mut self, day: String) {
+        self.report.forgotten.push(day);
+    }
+
     /// Adds acts for the device; true where any came.
     pub fn add_acts(&mut self, acts: Vec<Act>) -> bool {
         let has_any = !acts.is_empty();
@@ -372,8 +425,8 @@ impl Turns {
         self.photo.replace(shot)
     }
 
-    /// Takes back what a message that came to no words was handed, for the next: the reply cut short where none was cut since, which lets go of its speech, and the photo where none newer waits, which is returned to drop outside the lock.
-    pub fn give_back(&mut self, cut_reply: Option<u32>, photo: Option<Shot>) -> Option<Shot> {
+    // Takes back what a message that came to no words was handed, for the next: the reply cut short where none was cut since, which lets go of its speech, and the photo where none newer waits, which is returned to drop outside the lock.
+    fn give_back(&mut self, cut_reply: Option<u32>, photo: Option<Shot>) -> Option<Shot> {
         if let Some(round) = cut_reply {
             match self.cut_reply {
                 Some(_) => self.forget_speech(round),
@@ -402,6 +455,21 @@ impl Turns {
         let photo = self.drop_photo();
         photo.filter(|_| self.settings.tools.is_on(Tool::Camera))
     }
+
+    /// Takes the pictures the screen wants decoded, by their files, the width they stand at and the colours they are drawn over; true where the pictures' thread is to act.
+    pub fn want_pictures(&mut self, wanted: Option<(Vec<String>, usize)>, roles: Roles) -> bool {
+        self.pictures.want(wanted, roles)
+    }
+
+    /// The next picture to decode, the width it stands at and the colours it is drawn over; none while no order holds one.
+    pub fn take_picture(&mut self) -> Option<(String, usize, Roles)> {
+        self.pictures.take_next()
+    }
+
+    /// Adds pictures the files were decoded to for a width, none where one could not be; those of another width than the report holds replace them.
+    pub fn give_pictures(&mut self, drawn: Vec<Photo>, wide: usize) {
+        self.pictures.give(&mut self.report.pictures, drawn, wide);
+    }
 }
 
 type State = Voice<Turns>;
@@ -414,7 +482,7 @@ impl State {
         if is_wake {
             self.put(Input::Wake);
             self.phase = Phase::Waking;
-            self.job.report.milestones.push(Milestone::Wake);
+            self.job.add_milestone(Milestone::Wake);
         }
         is_wake
     }
@@ -445,6 +513,16 @@ impl State {
         self.phase != Phase::Waking && self.set_phase(Phase::Thinking)
     }
 
+    /// The robot's wake goes to the model; true where the phase changed.
+    pub fn begin_wake(&mut self) -> bool {
+        self.set_phase(Phase::Waking)
+    }
+
+    /// A turn's answer came: idle, over a message of the turn that failed too; true where the phase changed.
+    pub fn end_answer(&mut self) -> bool {
+        self.set_phase(Phase::Idle)
+    }
+
     /// The number of the reply to read; none while the device sleeps.
     pub fn voice(&self) -> Option<u32> {
         self.job.voice.filter(|_| self.is_wanted)
@@ -468,20 +546,31 @@ mod tests {
         state.take_report()
     }
 
+    // Records a message and has the turn thread pick it up: what it was handed with, the reply cut short and the photo.
+    fn handed(state: &mut State) -> (Option<u32>, Option<Shot>) {
+        state.take_recording(Some((alloc::vec![0], 1)));
+        let Pickup::Work(mut inputs, _) = state.pick_up(0) else { panic!("what was said goes") };
+        state.is_working = false;
+        match inputs.pop() {
+            Some(Input::Message { cut_reply, photo, .. }) => (cut_reply, photo),
+            _ => panic!("a message"),
+        }
+    }
+
     #[test]
     fn speaking_and_failed_phases() {
         let mut state = State::new(true);
         state.begin_recording(true, 0);
-        assert_eq!(report(&mut state).phase, Some(Phase::Listening));
+        assert_eq!(report(&mut state).phase, Phase::Listening);
         state.end_recording();
         state.job.begin_voice(TASK.into());
         assert!(state.job.take_voice_phase(1, Phase::Speaking) && !state.job.take_voice_phase(1, Phase::Speaking));
-        assert_eq!(report(&mut state).phase, Some(Phase::Speaking));
+        assert_eq!(report(&mut state).phase, Phase::Speaking);
         state.set_phase(Phase::Thinking);
-        assert_eq!(report(&mut state).phase, Some(Phase::Speaking));
+        assert_eq!(report(&mut state).phase, Phase::Speaking);
         state.set_phase(Phase::Idle);
         assert!(state.job.take_voice_phase(1, Phase::Failed(Cause::NoAnswer)));
-        assert_eq!(report(&mut state).phase, Some(Phase::Failed(Cause::NoAnswer)));
+        assert_eq!(report(&mut state).phase, Phase::Failed(Cause::NoAnswer));
         assert!(!state.job.take_voice_phase(0, Phase::Speaking));
     }
 
@@ -536,6 +625,10 @@ mod tests {
         assert!(
             matches!(&inputs[..], [Input::Message { query: Query::Text(text), .. }] if text.len() == MAX_TEXT_CHARS)
         );
+    }
+
+    #[test]
+    fn input_kinds() {
         assert_eq!(
             [to_kind(&Query::Text(String::new())), to_kind(&Query::Voice { sound: Vec::new(), seconds: 0 })],
             [InputKind::Text, InputKind::Voice]
@@ -553,6 +646,16 @@ mod tests {
         assert!(!state.set_thinking());
         state.phase = Phase::Failed(Cause::NoKey);
         assert!(!state.set_idle());
+    }
+
+    #[test]
+    fn answer_phases() {
+        let mut state = State::new(true);
+        assert!(state.begin_wake() && !state.begin_wake(), "news once");
+        assert_eq!(report(&mut state).phase, Phase::Waking);
+        state.phase = Phase::Failed(Cause::NotHeard);
+        assert!(state.end_answer(), "an answer that came ends a failure of a message before it");
+        assert_eq!(report(&mut state).phase, Phase::Idle);
     }
 
     #[test]
@@ -598,15 +701,6 @@ mod tests {
     fn wordless_message_gives_back() {
         let mut state = State::new(true);
         let shot = |byte| Shot { jpeg: alloc::vec![byte] };
-        let handed = |state: &mut State| {
-            state.take_recording(Some((alloc::vec![0], 1)));
-            let Pickup::Work(mut inputs, _) = state.pick_up(0) else { panic!("what was said goes") };
-            state.is_working = false;
-            match inputs.pop() {
-                Some(Input::Message { cut_reply, photo, .. }) => (cut_reply, photo),
-                _ => panic!("a message"),
-            }
-        };
         state.job.begin_voice(TASK.into());
         state.job.hush();
         state.job.show_photo(shot(1));
@@ -633,6 +727,35 @@ mod tests {
     }
 
     #[test]
+    fn known_words_settle_message() {
+        let mut state = State::new(true);
+        let shot = Shot { jpeg: alloc::vec![1] };
+        state.job.begin_voice(TASK.into());
+        state.job.add_passage("Ja.".into());
+        state.job.add_passage("Regen.".into());
+        state.job.hush();
+        state.job.set_heard(1, 1);
+        state.job.show_photo(shot.clone());
+        for words in [None, Some(String::from(" \n"))] {
+            let (cut_reply, photo) = handed(&mut state);
+            assert!(
+                matches!(state.job.take_words(InputKind::Voice, words, cut_reply, photo), Err(None)),
+                "a message not written down, or of blank words, goes nowhere and gives back what it was handed"
+            );
+        }
+        let (cut_reply, photo) = handed(&mut state);
+        let Ok(said) = state.job.take_words(InputKind::Voice, Some("Stopp.".into()), cut_reply, photo) else {
+            panic!("words make a message")
+        };
+        assert_eq!(
+            (said.kind, said.words.as_str(), said.heard.as_deref(), said.photo),
+            (InputKind::Voice, "Stopp.", Some("Ja."), Some(shot)),
+            "the message of words carries the heard part of the reply cut short for it and the photo that waited"
+        );
+        assert_eq!(state.job.speeches.len(), 0, "and the speech of that reply is let go of");
+    }
+
+    #[test]
     fn stale_while_lent() {
         let mut turns = Turns::default();
         let tools = crate::domain::settings::Tools::default();
@@ -652,13 +775,29 @@ mod tests {
         let mut turns = Turns::default();
         turns.ask_readout(Asked::Signal(Question::Read(None)));
         assert_eq!(turns.report.readout, Some(Asked::Signal(Question::Read(None))));
-        turns.readout_answer = Some(Reply { told: "Nothing yet.".into(), draft: None });
+        turns.readout_answer = Some(Reply { told: "Nothing yet.".into(), found: None });
         turns.ask_readout(Asked::Device(Readout::Bell));
         assert_eq!(
             (turns.report.readout, turns.readout_answer),
             (Some(Asked::Device(Readout::Bell)), None),
             "an answer to an earlier question is none to the next"
         );
+    }
+
+    #[test]
+    fn pictures_wanted_and_given() {
+        let mut state = State::new(true);
+        let wanted = Some((alloc::vec![String::from("chat/talk/a.jpg")], 464));
+        let roles = Roles::default();
+        assert!(state.job.want_pictures(wanted.clone(), roles) && !state.job.want_pictures(wanted, roles));
+        assert_eq!(state.job.take_picture().map(|(file, wide, _)| (file, wide)), Some(("chat/talk/a.jpg".into(), 464)));
+        state.job.give_pictures(alloc::vec![(String::from("chat/talk/a.jpg"), None)], 464);
+        assert_eq!(
+            report(&mut state).pictures,
+            Some((alloc::vec![(String::from("chat/talk/a.jpg"), None)], 464)),
+            "what the pictures' thread decoded reaches the screen with the report"
+        );
+        assert_eq!(report(&mut state).pictures, None, "once");
     }
 
     #[test]

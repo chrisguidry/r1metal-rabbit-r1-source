@@ -440,9 +440,14 @@ impl<'a> Jpeg<'a> {
         (self.width, self.height)
     }
 
-    // How the picture is stored, 1 to 8 as its EXIF tells; upright where it holds none.
-    pub(crate) const fn orientation(&self) -> u8 {
+    /// How the picture is stored, 1 to 8 as its EXIF tells; upright where it holds none.
+    pub const fn orientation(&self) -> u8 {
         self.orientation
+    }
+
+    /// Width and height in pixels as the picture stands once oriented.
+    pub fn upright_size(&self) -> (usize, usize) {
+        exif::shown_size(self.size(), self.orientation)
     }
 
     fn units(&self) -> (usize, usize) {
@@ -630,7 +635,7 @@ impl<'a> Jpeg<'a> {
         let mut samples = vec![CHROMA_MIDDLE as u8; 3 * plan.width];
         let (lights, colours) = samples.split_at_mut(plan.width);
         let (blues, reds) = colours.split_at_mut(plan.width);
-        let mut blends = vec![0u16; plan.plane_width[0]];
+        let mut blends = vec![0u16; plan.plane_width.into_iter().max().unwrap_or(0)];
         // A plane's two lines about a row mixed, then each pixel between the mixes about its column.
         let mut mix = |(plane, width): (&[u8], usize), row: Place, columns: &[Place], out: &mut [u8]| {
             let line = |at: u32| &plane[at as usize * width..][..width];
@@ -822,6 +827,33 @@ mod tests {
     }
 
     #[test]
+    fn chroma_wider_than_luma() {
+        let frame = COLOURS_420.windows(2).position(|pair| pair == [MARKER, BASELINE]).unwrap();
+        let mut tall = COLOURS_420.to_vec();
+        tall[frame + 11] = 0x12;
+        let jpeg = Jpeg::read(&tall).unwrap();
+        let plan = jpeg.plan(36, 26);
+        assert_eq!(
+            (plan.samples, plan.plane_width),
+            ([4, 8, 8], [36, 72, 72]),
+            "luma sampled once across and twice down: chroma as fine across as the file has it"
+        );
+        let mut planes = Default::default();
+        let starts = jpeg.part_starts(&plan).unwrap();
+        for (part, pieces) in plan.pieces(&mut planes) {
+            // The scan is that of another sampling: what its blocks decode to is not the picture's.
+            let _ = jpeg.decode(&plan, part, starts[part], pieces);
+        }
+        let columns = jpeg.columns(&plan);
+        let (mut whole, mut halves) = (vec![0u32; 36 * 26], vec![0u32; 36 * 26]);
+        jpeg.paint((&plan, &columns), [&planes[0], &planes[1], &planes[2]], FORMAT, 0..26, &mut whole);
+        let (upper, lower) = halves.split_at_mut(36 * 13);
+        jpeg.paint((&plan, &columns), [&planes[0], &planes[1], &planes[2]], FORMAT, 0..13, upper);
+        jpeg.paint((&plan, &columns), [&planes[0], &planes[1], &planes[2]], FORMAT, 13..26, lower);
+        assert_eq!(whole, halves, "painted from chroma planes wider than the luma one, whole and in two pieces");
+    }
+
+    #[test]
     fn restart_parts() {
         let plain = draw(COLOURS_420, WIDTH, HEIGHT, FORMAT).unwrap();
         assert_eq!(draw(RESTARTS_420, WIDTH, HEIGHT, FORMAT).unwrap(), plain, "a restart after every row of units");
@@ -956,6 +988,20 @@ mod tests {
             segment(APP1, &exif_body(6, true)),
         ]);
         assert_eq!(told(&several), Ok(3), "the first segment that holds EXIF");
+    }
+
+    #[test]
+    fn upright_sizes() {
+        let stored = |orientation: u16| {
+            let body = exif_body(orientation, true);
+            let length = (body.len() as u16 + 2).to_be_bytes();
+            [&COLOURS_420[..2], &[MARKER, APP1], &length, &body, &COLOURS_420[2..]].concat()
+        };
+        assert_eq!(
+            [1, 6, 3, 8].map(|orientation| Jpeg::read(&stored(orientation)).unwrap().upright_size()),
+            [(WIDTH, HEIGHT), (HEIGHT, WIDTH), (WIDTH, HEIGHT), (HEIGHT, WIDTH)],
+            "a picture turned a quarter stands with its sides swapped"
+        );
     }
 
     #[test]

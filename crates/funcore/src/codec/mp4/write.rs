@@ -3,9 +3,10 @@ use super::{
     SIZE_GOES_ON, STREAM_DESCRIPTOR, STREAM_FIELDS, Sound,
 };
 use crate::codec::h264;
-use crate::codec::h264::write::LENGTH_BYTES;
 use alloc::vec::Vec;
 
+// Bytes of the length before each unit of a sample (ISO/IEC 14496-15).
+const LENGTH_BYTES: usize = size_of::<u32>();
 const EPOCH_GAP: u64 = 2_082_844_800;
 const BRANDS: [&[u8; 4]; 4] = [b"isom", b"iso2", b"avc1", b"mp41"];
 const SOUND_BRANDS: [&[u8; 4]; 3] = [b"M4A ", b"mp42", b"isom"];
@@ -64,8 +65,11 @@ pub struct VideoTrack {
 /// What a recording holds.
 pub enum Content {
     Video(VideoTrack, Sound),
-    // The second is the creation time, in seconds since the start of 1970.
-    Sound(Sound, u64),
+    Sound {
+        sound: Sound,
+        /// Seconds since the start of 1970.
+        creation_time: u64,
+    },
 }
 
 impl Content {
@@ -73,14 +77,24 @@ impl Content {
     pub fn begin(self) -> (Writer, Vec<u8>) {
         match self {
             Content::Video(track, sound) => Writer::new(track.creation_time, Some(track), sound),
-            Content::Sound(sound, creation_time) => Writer::new(creation_time, None, sound),
+            Content::Sound { sound, creation_time } => Writer::new(creation_time, None, sound),
         }
     }
 
     /// True where a piece begins a file: a frame, or for sound alone a packet.
     pub const fn starts_file(&self, is_frame: bool) -> bool {
-        is_frame || matches!(self, Content::Sound(..))
+        is_frame || matches!(self, Content::Sound { .. })
     }
+}
+
+pub(crate) fn pack(stream: &[u8], sample: &mut Vec<u8>) -> usize {
+    let mut count = 0;
+    for unit in h264::write::units(stream).filter(|unit| !unit.is_empty()) {
+        sample.extend_from_slice(&(unit.len() as u32).to_be_bytes());
+        sample.extend_from_slice(unit);
+        count += 1;
+    }
+    count
 }
 
 #[derive(Default)]

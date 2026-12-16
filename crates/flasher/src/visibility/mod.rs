@@ -13,12 +13,13 @@ use std::path::Path;
 use std::process::Command;
 use syntax::module_path;
 
-// Where under the workspace the copy lies, and where the compiler keeps what it makes of it from one run to the next.
-const COPY: &str = "target/visibility/workspace";
-const BUILT: &str = "target/visibility/target";
+// Where under the workspace a check keeps its copy and what the compiler makes of it, gone once the check is done.
+const MADE: &str = "target/visibility";
+const COPY: &str = "workspace";
+const BUILT: &str = "target";
 // What of the workspace the copy holds: everything a check of its crates reads.
-const COPIED: [&str; 9] =
-    [".cargo", "crates", "docs", "scripts", "tools", "udev", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml"];
+const COPIED: [&str; 10] =
+    [".cargo", "crates", "docs", "lima", "scripts", "tools", "udev", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml"];
 // The builds checked, as `cargo check` takes them: every crate with its tests, then impshell without its debug shell and the image crate without `boot`, each of which compiles what the first leaves out.
 const BUILDS: [&[&str]; 3] = [
     &["--workspace", "--all-targets"],
@@ -237,7 +238,6 @@ fn crate_of(file: &str) -> Option<&str> {
     file.strip_prefix("crates/")?.split('/').next()
 }
 
-// The module a file of a crate's sources makes.
 fn module_at(file: &str) -> Option<Vec<String>> {
     Some(module_path(file.strip_prefix("crates/")?.split_once('/')?.1.strip_prefix("src/")?))
 }
@@ -280,7 +280,6 @@ impl Placed<'_> {
         (!text[offset..span.start].contains('\n')).then_some(id)
     }
 
-    // The crate a subject belongs to.
     fn crate_of(&self, subject: &Subject) -> Option<&str> {
         crate_of(&self.sources[subject.file].path)
     }
@@ -479,17 +478,9 @@ fn read(root: &Path) -> Result<(Vec<Source>, Vec<Subject>)> {
         // Every name code compiled on some platforms alone holds: an item of such a name may be used there, which no check here sees.
         let mut gated_names = HashSet::new();
         for (_, text, module, read) in &files {
-            let (code, whole) = (source::code_of(text), 0..text.len());
+            let whole = 0..text.len();
             let ranges = if gated_file(module) { std::slice::from_ref(&whole) } else { read.gated.as_slice() };
-            for range in ranges {
-                let words = String::from_utf8_lossy(&code[range.clone()]).into_owned();
-                gated_names.extend(
-                    words
-                        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                        .filter(|word| !word.is_empty())
-                        .map(String::from),
-                );
-            }
+            gated_names.extend(source::names_in(text, ranges));
         }
         for (path, text, module, read) in files {
             let file = sources.len();
@@ -593,8 +584,16 @@ pub fn check_workspace() -> Result<()> {
         return crate::build::lima::r1(&["visibility"]);
     }
     let root = workspace_root();
-    let (copy, built) = (root.join(COPY), root.join(BUILT));
-    let (sources, subjects) = read(&root)?;
+    let made = root.join(MADE);
+    let found = check_copy(&root, &made);
+    // The copy and what the compiler made of it go with the check, whatever it found.
+    found.and(fs::remove_dir_all(&made).map_err(Into::into))
+}
+
+// Checks a copy of the workspace under `made`, round by round, and tells what stays narrower than written or serves nothing but tests.
+fn check_copy(root: &Path, made: &Path) -> Result<()> {
+    let (copy, built) = (made.join(COPY), made.join(BUILT));
+    let (sources, subjects) = read(root)?;
     if copy.exists() {
         fs::remove_dir_all(&copy)?;
     }

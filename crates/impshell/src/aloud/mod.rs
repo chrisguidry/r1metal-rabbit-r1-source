@@ -3,7 +3,7 @@ use crate::openai::aloud::ReadingSession;
 use crate::openai::{self, Account};
 use crate::sound::{self, SoundStream};
 use crate::sync::Board;
-use crate::sys::{self, Wake, lock};
+use crate::sys::{self, PiMutex, Wake};
 use crate::wifi::radio::{Hold, NetworkDown};
 use r1_funcore::domain::aloud::reading::{
     self, CLOSED_UNPAID_LINE, GONE_UNPAID_LINE, Lane, MessageOutcome, Reading, SESSION_ENDED_LINE, SETTLE_TIMEOUT,
@@ -11,14 +11,12 @@ use r1_funcore::domain::aloud::reading::{
 };
 use r1_funcore::domain::aloud::state::{ReadingRequest, Report, State};
 use r1_funcore::domain::aloud::{ReadingSource, Script};
-use r1_funcore::domain::cause::Cause;
-use r1_funcore::domain::voice::Phase;
 use r1_funcore::openai::fault::{self, Fault};
 use std::io;
 use std::mem;
 use std::ops::ControlFlow;
 use std::os::fd::RawFd;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 struct Shared {
@@ -28,20 +26,12 @@ struct Shared {
 }
 
 impl Shared {
-    fn set_phase(&self, reading: (u32, ReadingSource), phase: Phase) {
-        if self.board.lock().set_phase(reading, phase) {
-            self.board.raise();
-        }
-    }
-
     fn is_wanted(&self, reading: (u32, ReadingSource)) -> bool {
         self.board.lock().is_wanted(reading)
     }
 
     fn set_owing(&self, is_owing: bool) {
-        if self.board.lock().set_owing(is_owing) {
-            self.board.raise();
-        }
+        self.board.tell(|state| state.set_owing(is_owing));
     }
 }
 
@@ -63,20 +53,28 @@ fn connect(shared: &Shared, is_repeat: bool, task: &str) -> Result<Connection, F
     let result = if is_repeat { shared.account.hold_quietly() } else { shared.account.hold() };
     let hold = result.inspect_err(|fault| log!("aloud: {fault}"))?;
     let session = ReadingSession::open(&shared.account, hold.down(), task)
-        .inspect_err(|fault| log!("aloud: no session after {} ms: {fault}", start.elapsed().as_millis()))?;
+        .inspect_err(|fault| log!("{}", reading::to_no_session_line(start.elapsed().as_millis(), fault)))?;
     log!("{}", reading::to_session_line(start.elapsed().as_millis()));
     Ok(Connection { session, hold, start })
 }
 
-fn speak(lane: &Arc<Mutex<Lane>>, speaker_end: &Arc<Wake>) -> io::Result<SoundStream> {
-    let (lane, speaker_end) = (Arc::clone(lane), Arc::clone(speaker_end));
-    sound::play(move |block, _| lock(&lane).fill_block(block), move || speaker_end.raise())
+// What a reading shares with its speaker's thread: the voice on its way, under a lock that lends its holder that thread's priority, as this thread has the lowest; and the flag the speaker raises as it goes off.
+fn share_lane() -> io::Result<(Arc<PiMutex<Lane>>, Arc<Wake>)> {
+    let lane = PiMutex::new(Lane::default()).inspect_err(|e| log!("aloud: no lock for the voice: {e}"))?;
+    let speaker_end = Wake::new().inspect_err(|e| log!("aloud: no flag for the speaker to raise: {e}"))?;
+    Ok((Arc::new(lane), Arc::new(speaker_end)))
 }
 
-fn take_message(reading: &mut Reading, message: Option<&str>, lane: Option<&Mutex<Lane>>) -> MessageOutcome {
+fn speak(lane: &Arc<PiMutex<Lane>>, speaker_end: &Arc<Wake>) -> io::Result<SoundStream> {
+    let (lane, speaker_end) = (Arc::clone(lane), Arc::clone(speaker_end));
+    sound::play_live("aloud", move |block, _| lane.lock().fill_block(block), move || speaker_end.raise())
+}
+
+fn take_message(reading: &mut Reading, message: Option<&str>, lane: Option<&PiMutex<Lane>>) -> MessageOutcome {
     let (outcome, line) = reading.take_message(message, sys::monotonic(), lane.is_some());
-    if let Some(lane) = lane {
-        lock(lane).add_voice(reading.voice());
+    // The lane is taken only for a message that brought voice: the speaker's thread waits on it.
+    if let Some(lane) = lane.filter(|_| !reading.voice().is_empty()) {
+        lane.lock().add_voice(reading.voice());
     }
     if let Some(line) = line {
         log!("{line}");
@@ -86,7 +84,7 @@ fn take_message(reading: &mut Reading, message: Option<&str>, lane: Option<&Mute
 
 fn settle(reading: &mut Reading, session: &mut ReadingSession, down: &NetworkDown, limit: Duration) {
     let mut wait = SettleWait::new(sys::monotonic(), limit);
-    while reading.is_in_flight() {
+    loop {
         loop {
             match session.read_message(|message| take_message(reading, message, None)) {
                 Ok(Some(MessageOutcome::Closed)) => return log!("{CLOSED_UNPAID_LINE}"),
@@ -96,7 +94,7 @@ fn settle(reading: &mut Reading, session: &mut ReadingSession, down: &NetworkDow
             }
         }
         match wait.next_step(reading, sys::monotonic()) {
-            Settle::Done => break,
+            Settle::Done => return,
             Settle::Stop(response) => {
                 if let Err(e) = session.stop(response) {
                     return log!("aloud: stopping the passage that was on its way: {e}");
@@ -135,7 +133,7 @@ struct ReadingRun<'a> {
     round: u32,
     source: ReadingSource,
     task: String,
-    lane: Arc<Mutex<Lane>>,
+    lane: Arc<PiMutex<Lane>>,
     speaker_end: Arc<Wake>,
     reading: Reading,
     connection: Option<Connection>,
@@ -148,7 +146,7 @@ impl ReadingRun<'_> {
     fn step(&mut self) -> ControlFlow<fault::Ending> {
         let hold_state = self.shared.board.lock().follow((self.round, self.source), &mut self.reading);
         self.post_heard();
-        let line = self.reading.begin_pass(hold_state, &mut lock(&self.lane));
+        let line = self.reading.begin_pass(hold_state, &mut self.lane.lock());
         if let Some(line) = line {
             log!("{line}");
         }
@@ -196,10 +194,8 @@ impl ReadingRun<'_> {
     }
 
     fn post_heard(&self) {
-        let count = self.reading.heard_count(lock(&self.lane).played_samples());
-        if self.shared.board.lock().set_heard((self.round, self.source), count) {
-            self.shared.board.raise();
-        }
+        let count = self.reading.heard_count(self.lane.lock().played_samples());
+        self.shared.board.tell(|state| state.set_heard((self.round, self.source), count));
     }
 
     fn connect(&mut self) -> Result<(), Fault> {
@@ -255,7 +251,7 @@ impl ReadingRun<'_> {
                 }
             };
             match &outcome {
-                MessageOutcome::Began => self.shared.set_phase((self.round, self.source), Phase::Speaking),
+                MessageOutcome::Began => self.shared.board.tell(|state| state.note_voice((self.round, self.source))),
                 MessageOutcome::Done => self.shared.set_owing(false),
                 MessageOutcome::Closed => log!("{SESSION_ENDED_LINE}"),
                 MessageOutcome::Refused(_) | MessageOutcome::Nothing => {}
@@ -270,7 +266,7 @@ impl ReadingRun<'_> {
     }
 
     fn finish(mut self, ending: fault::Ending) -> (fault::Ending, Option<u64>) {
-        lock(&self.lane).is_held = true;
+        self.lane.lock().is_held = true;
         drop(self.speaker.take());
         self.post_heard();
         if let Some(mut connection) = self.connection.take() {
@@ -281,7 +277,7 @@ impl ReadingRun<'_> {
         }
         // Whatever was owed is paid for or given up: the network may go now, the sleep's included.
         self.shared.set_owing(false);
-        let silence = lock(&self.lane).silence();
+        let silence = self.lane.lock().silence();
         let (line, micros) = self.reading.finish(self.round, self.start.elapsed(), silence, &self.sessions);
         log!("{line}");
         (ending, micros)
@@ -294,12 +290,9 @@ fn run_reading(shared: &Shared, (round, source): (u32, ReadingSource), script: S
         log!("aloud: {fault}");
         return (fault::Ending::Failed(fault), None);
     }
-    let (lane, speaker_end) = match Wake::new() {
-        Ok(speaker_end) => (Arc::default(), Arc::new(speaker_end)),
-        Err(e) => {
-            log!("aloud: no flag for the speaker to raise: {e}");
-            return (fault::Ending::Failed(e.into()), None);
-        }
+    let (lane, speaker_end) = match share_lane() {
+        Ok(shared) => shared,
+        Err(e) => return (fault::Ending::Failed(e.into()), None),
     };
     let Script { passages, is_growing, task } = script;
     let mut run = ReadingRun {
@@ -327,15 +320,13 @@ fn work(shared: &Shared) -> ! {
     loop {
         let ((round, source), script) = shared.board.wait(|state| state.next_reading());
         shared.stop.clear();
-        shared.board.lock().request.begin((round, source));
-        shared.set_phase((round, source), Phase::Connecting);
+        shared.board.tell(|state| state.begin((round, source)));
         log!("{}", source.to_begun_line(round, script.passages.len()));
         let (ending, micros) = run_reading(shared, (round, source), script);
         if let Some(micros) = micros {
             openai::aloud::book_reading(&shared.account, source.ledger_kind(), micros);
         }
-        let is_wanted = shared.is_wanted((round, source));
-        shared.set_phase((round, source), Phase::from_ending(Cause::from_ending(&ending), is_wanted));
+        shared.board.tell(|state| state.end((round, source), &ending));
     }
 }
 
@@ -384,7 +375,7 @@ impl Reader {
         self.shared.board.lock().is_owing
     }
 
-    /// Takes the report on the readings of a text and of the conversation.
+    /// Takes the report on the readings of a text, of the conversation's reply and of Signal's messages.
     pub fn latest(&self) -> Report {
         self.shared.board.take(|state| mem::take(&mut state.report))
     }
@@ -395,10 +386,13 @@ mod tests {
     use super::*;
     use crate::net::served::{Peer, peer};
     use crate::storage::Data;
+    use crate::sync::tests::wait_until;
     use crate::sys::Epoll;
     use crate::wifi::radio::tests::{up, without_networks};
     use r1_funcore::domain::aloud::Words;
+    use r1_funcore::domain::cause::Cause;
     use r1_funcore::domain::shelf::Shelf;
+    use r1_funcore::domain::voice::Phase;
     use r1_funcore::openai::aloud::TASK;
     use std::thread::{self, JoinHandle};
 
@@ -442,9 +436,7 @@ mod tests {
             "a text of the number a reply had is another reading, told under its number"
         );
         reader.want(None);
-        while !reader.is_off() {
-            thread::yield_now();
-        }
+        wait_until(|| reader.is_off());
         reader.want(text(true, Some(Words::Arrived(&[]))));
         thread::yield_now();
         assert_eq!(reader.latest(), Report::default(), "a reading that was held and has ended is not begun again");
@@ -456,14 +448,15 @@ mod tests {
 
     #[test]
     fn voice_lane_while_read() {
-        let (mut reading, lane) = (Reading::new(passages(), false, sys::monotonic()), Mutex::new(Lane::default()));
+        let (mut reading, lane) =
+            (Reading::new(passages(), false, sys::monotonic()), PiMutex::new(Lane::default()).unwrap());
         reading.mark_asked(sys::monotonic());
         let voice = Some(r#"{"type":"response.output_audio.delta","delta":"AAABAA=="}"#);
         assert_eq!(take_message(&mut reading, voice, Some(&lane)), MessageOutcome::Began);
         assert_eq!(take_message(&mut reading, voice, Some(&lane)), MessageOutcome::Nothing);
-        assert_eq!(lock(&lane).pending_samples(), 8, "four samples at the service's rate are eight at the card's");
+        assert_eq!(lane.lock().pending_samples(), 8, "four samples at the service's rate are eight at the card's");
         assert_eq!(take_message(&mut reading, voice, None), MessageOutcome::Nothing);
-        assert_eq!(lock(&lane).pending_samples(), 8, "a reading that is left plays none of it");
+        assert_eq!(lane.lock().pending_samples(), 8, "a reading that is left plays none of it");
     }
 
     #[test]

@@ -3,7 +3,7 @@ use crate::log;
 use crate::storage::files::{move_into_place, write_over_with};
 use flate2::read::GzDecoder;
 use r1_funcore::fs::tar::{self, Head};
-use r1_funcore::logs::scrub::{Entry, Holding, LogScrub, blank_signal, to_entry, to_holding};
+use r1_funcore::logs::scrub::{Entry, Filter, Holding, blank_signal, to_entry, to_holding};
 use r1_funcore::logs::to_unreadable_line;
 use r1_funcore::signal::THREADS;
 use r1_funcore::storage::paths;
@@ -39,7 +39,7 @@ pub(super) fn scrub(root: &Path) -> io::Result<()> {
 
 // A log on its way to `out`, which gets it without the traces of Signal.
 struct Scrubbed<W> {
-    scrub: LogScrub,
+    scrub: Filter,
     kept: Vec<u8>,
     written: u64,
     out: W,
@@ -67,7 +67,7 @@ impl<W: Write> Write for Scrubbed<W> {
 
 // A log copied to `out` without the traces of Signal, no more of it in memory than a block and a line; whether it lost anything, and the bytes written.
 fn copy_log(mut log: impl Read, out: impl Write) -> io::Result<(bool, u64)> {
-    let mut scrubbed = Scrubbed { scrub: LogScrub::default(), kept: Vec::new(), written: 0, out };
+    let mut scrubbed = Scrubbed { scrub: Filter::default(), kept: Vec::new(), written: 0, out };
     io::copy(&mut log, &mut scrubbed)?;
     scrubbed.scrub.finish(&THREADS, &mut scrubbed.kept);
     scrubbed.put_kept()?;
@@ -128,9 +128,7 @@ fn copy_tape(tape: &mut GzDecoder<File>, sizes: Option<&[u64]>, mut out: impl Wr
         };
         if let Some(sizes) = sizes {
             let size = *sizes.get(written.len()).ok_or(io::ErrorKind::InvalidData)?;
-            let header =
-                tar::header(&name, size, modified).ok_or_else(|| io::Error::other(tar::to_no_room_text(&name)))?;
-            out.write_all(&header)?;
+            out.write_all(&tar::header(&name, size, modified).map_err(io::Error::other)?)?;
         }
         let mut file = Read::take(&mut *tape, size);
         let (changed, bytes) = match to_holding(&name) {
@@ -141,8 +139,8 @@ fn copy_tape(tape: &mut GzDecoder<File>, sizes: Option<&[u64]>, mut out: impl Wr
         if file.limit() > 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        out.write_all(&[0u8; tar::BLOCK][..tar::padding(bytes)])?;
-        tape.read_exact(&mut block[..tar::padding(size)])?;
+        out.write_all(tar::padding(bytes))?;
+        tape.read_exact(&mut block[..tar::padding(size).len()])?;
         is_changed |= changed;
         written.push(bytes);
     }
@@ -188,8 +186,15 @@ mod tests {
     fn unpack(archive: &Path) -> Vec<(String, Vec<u8>, u64)> {
         let mut tape = Vec::new();
         GzDecoder::new(File::open(archive).unwrap()).read_to_end(&mut tape).unwrap();
-        let files = tar::parse_files(&tape).unwrap();
-        files.into_iter().map(|file| (file.name, tape[file.at].to_vec(), file.modified)).collect()
+        let (mut files, mut at) = (Vec::new(), 0);
+        while let Some(Head::File { name, size, modified }) =
+            tar::parse_head(tape[at..][..tar::BLOCK].try_into().unwrap())
+        {
+            let bytes = &tape[at + tar::BLOCK..][..size as usize];
+            files.push((name, bytes.to_vec(), modified));
+            at += tar::BLOCK + bytes.len() + tar::padding(size).len();
+        }
+        files
     }
 
     fn pack(root: &Path, name: &str, files: &[(&str, &[u8])], modified: u64) {
@@ -197,7 +202,7 @@ mod tests {
         for (path, content) in files {
             packer.write_all(&tar::header(path, content.len() as u64, modified).unwrap()).unwrap();
             packer.write_all(content).unwrap();
-            packer.write_all(&[0u8; tar::BLOCK][..tar::padding(content.len() as u64)]).unwrap();
+            packer.write_all(tar::padding(content.len() as u64)).unwrap();
         }
         packer.write_all(&tar::END).unwrap();
         packer.finish().unwrap();

@@ -1,8 +1,8 @@
-use super::Shared;
 use crate::crew::Crew;
+use crate::sync::Mailbox;
 use crate::{log, sys};
 use r1_funcore::domain::calls::Sender;
-use r1_funcore::domain::calls::state::Coding;
+use r1_funcore::domain::calls::state::{Coding, State};
 use r1_funcore::domain::camera::CallPicture;
 use r1_funcore::hw::{CODING_LOAD, GOVERNED, LARGE_CORES};
 use std::time::Instant;
@@ -16,7 +16,7 @@ fn ask_clock(load: u32) {
 }
 
 // The pictures' thread: codes each picture of the camera's the board hands it by the encoder's steps, each step's work on a crew of the large cores and its time noted, hands its frame to the calls' thread, and lets go of the encoder once no picture goes.
-pub(super) fn run(shared: &Shared) {
+pub(super) fn run(shared: &Mailbox<State>) {
     // The crew's threads keep the load the thread asks as they start, and run for a picture's parts alone.
     ask_clock(CODING_LOAD);
     let crew = Crew::on_cores(TAG, LARGE_CORES);
@@ -38,8 +38,7 @@ pub(super) fn run(shared: &Shared) {
                     });
                 }
                 if let Some(frame) = sender.finish() {
-                    shared.board.lock().add_frame(frame, begun.elapsed(), &steps);
-                    shared.nudge.raise();
+                    shared.hand(|state| state.add_frame(frame, begun.elapsed(), &steps));
                 }
                 ask_clock(GOVERNED);
             }
@@ -50,10 +49,8 @@ pub(super) fn run(shared: &Shared) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sync::Board;
-    use crate::sys::{Epoll, Wake};
+    use crate::sys::Epoll;
     use r1_funcore::base::pixel::PixelFormat;
-    use r1_funcore::domain::calls::state::State;
     use r1_funcore::domain::camera::CALL_SIZE;
     use std::sync::Arc;
     use std::thread;
@@ -61,10 +58,7 @@ mod tests {
 
     #[test]
     fn picture_coded_and_handed_on() {
-        let shared = Arc::new(Shared {
-            board: Board::new(State::new(PixelFormat::XRGB8888)).unwrap(),
-            nudge: Wake::new().unwrap(),
-        });
+        let shared = Arc::new(Mailbox::new(State::new(PixelFormat::XRGB8888)).unwrap());
         let worker = Arc::clone(&shared);
         thread::spawn(move || run(&worker));
         let pixels = CALL_SIZE.0 * CALL_SIZE.1;
@@ -75,7 +69,7 @@ mod tests {
         shared.board.lock().add_picture(&mut picture);
         shared.board.notify();
         let mut epoll = Epoll::new().unwrap();
-        epoll.add(shared.nudge.fd(), 7).unwrap();
+        epoll.add(shared.nudge_fd(), 7).unwrap();
         assert_eq!(
             epoll.wait(Some(Duration::from_secs(30))).unwrap(),
             [7],

@@ -1,5 +1,5 @@
 use super::WIDEST;
-use crate::base::math::{floor, sine_cosine, sqrt};
+use crate::base::math::{dot, floor, sine_cosine, sqrt};
 use crate::codec::opus::range::RangeCoder;
 
 // The most pulses a codebook holds: 8 more for each octave of the 40 pseudo-pulses of the pulse cache (MAX_PULSES).
@@ -253,8 +253,7 @@ fn turn(x: &mut [f32], stride: usize, cosine: f32, sine: f32) {
 
 // Scales a vector to `gain` (renormalise_vector).
 pub(super) fn renormalise(x: &mut [f32], gain: f32) {
-    let energy: f32 = EPSILON + x.iter().map(|value| value * value).sum::<f32>();
-    let scale = gain / sqrt(energy);
+    let scale = gain / sqrt(EPSILON + dot(x, x));
     x.iter_mut().for_each(|value| *value *= scale);
 }
 

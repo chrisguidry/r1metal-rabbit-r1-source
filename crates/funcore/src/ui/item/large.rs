@@ -2,12 +2,11 @@ use super::{CHEVRON, Item, LARGE_SCALE, Role, paint_gauge, split_value};
 use crate::base::math::round;
 use crate::gfx::measures::PHI2;
 use crate::gfx::{Lettering, Surface};
-use crate::ui::field::{cells, cut, paint_field, paint_scaled, sentence_count, sentence_lines};
+use crate::ui::field::{cut, paint_field, paint_scaled, sentence_count, sentence_lines};
 use crate::ui::kit::Kit;
+use crate::ui::words::{LONG, UNWRITTEN_SENTENCE};
 
 const LARGE_GAUGE: i32 = 20;
-const UNWRITTEN_SENTENCE: &str = "I have not written it down yet.";
-const LONG: &str = " long";
 
 fn large_gauge_side(kit: &Kit<'_>, width: i32) -> i32 {
     (width - 2 * kit.ruler.framed_inset() - (LARGE_GAUGE - 1) * kit.ruler.lines().0) / LARGE_GAUGE
@@ -30,7 +29,7 @@ pub(super) fn paint_primary_large(kit: &Kit<'_>, plate: &mut Surface<'_>, item: 
     let left = figure_end + 2 * gap;
     let text_room = width - left - inset;
     if text_room > 0 {
-        let (max_lines, room) = ((height / small.max(1)).max(1) as usize, cells(text_room, &ruler.body));
+        let (max_lines, room) = ((height / small.max(1)).max(1) as usize, ruler.body.cells(text_room));
         let count = sentence_count(text, room);
         let (mut line, mut y) = (0, inset + (height - count.min(max_lines) as i32 * small) / 2);
         sentence_lines(text, room, |start, row| {
@@ -102,7 +101,7 @@ pub(super) fn paint_entry_marked(kit: &Kit<'_>, plate: &mut Surface<'_>, item: &
     if item.text.is_empty() {
         paint_field(kit, plate, &ruler.body, (left, y), UNWRITTEN_SENTENCE, room, roles.text_dim);
     } else {
-        let text = cut(&item.text, cells(room, &ruler.body));
+        let text = cut(&item.text, ruler.body.cells(room));
         plate.text(plate.bounds(), &ruler.body, (left, y), text, roles.content, 1, Lettering::default());
     }
 }

@@ -29,6 +29,8 @@ pub enum Answer {
     Endpoint(u64, Result<Vec<IpAddr>, String>),
     // A network of IPv6 alone: the address the kernel holds in it and its NAT64's prefix, none where it tells none.
     Translation(u64, Result<Option<(Ipv6Addr, Prefix)>, String>),
+    // The radio answered the asking for the network of that number.
+    Held(u32),
 }
 
 /// What the main loop hands the forwarder since it last looked.
@@ -36,6 +38,8 @@ pub enum Answer {
 pub struct Wishes {
     pub(super) is_wanted: bool,
     pub(super) uses_tunnel: bool,
+    // The radio is asked to route every stay, so that one asked for from now on comes routed.
+    pub(super) is_route_asked: bool,
     pub(super) orders: Vec<Order>,
     pub(super) answers: Vec<Answer>,
 }
@@ -47,8 +51,8 @@ pub struct Report {
     pub standing: Option<Standing>,
     /// Whether a config of a tunnel is kept, where that changed.
     pub has_config: Option<bool>,
-    /// What keeping a config came to, with the reason it failed, and who handed it over.
-    pub store: Option<(Asker, Result<(), String>)>,
+    /// What keeping each config came to, with the reason it failed, and who handed it over, in order.
+    pub store: Vec<(Asker, Result<(), String>)>,
 }
 
 /// The state the router's threads and the main loop share.
@@ -56,6 +60,7 @@ pub struct Report {
 pub struct State {
     is_wanted: bool,
     uses_tunnel: bool,
+    is_route_asked: bool,
     orders: Vec<Order>,
     answers: Vec<Answer>,
     report: Report,
@@ -70,6 +75,11 @@ impl State {
         let is_news = (self.is_wanted, self.uses_tunnel) != (is_wanted, uses_tunnel);
         (self.is_wanted, self.uses_tunnel) = (is_wanted, uses_tunnel);
         is_news
+    }
+
+    /// Sets whether the radio is asked to route every stay, which the main loop asks it as the board tells a host is served; true where that is news for the forwarder.
+    pub const fn set_route_asked(&mut self, is_asked: bool) -> bool {
+        core::mem::replace(&mut self.is_route_asked, is_asked) != is_asked
     }
 
     /// Queues an order.
@@ -87,6 +97,7 @@ impl State {
         Wishes {
             is_wanted: self.is_wanted,
             uses_tunnel: self.uses_tunnel,
+            is_route_asked: self.is_route_asked,
             orders: core::mem::take(&mut self.orders),
             answers: core::mem::take(&mut self.answers),
         }
@@ -96,14 +107,14 @@ impl State {
     pub fn note(&mut self, machine: &mut Machine, now: Duration) -> bool {
         let (standing, has_config, store) = (machine.standing(now), machine.has_config(), machine.take_stored());
         let was_routing = core::mem::replace(&mut self.is_routing, machine.is_routing());
-        let mut is_news = was_routing != self.is_routing || store.is_some();
+        let mut is_news = was_routing != self.is_routing || !store.is_empty();
         if self.standing.replace(standing) != Some(standing) {
             (self.report.standing, is_news) = (Some(standing), true);
         }
         if self.has_config.replace(has_config) != Some(has_config) {
             (self.report.has_config, is_news) = (Some(has_config), true);
         }
-        self.report.store = store.or(self.report.store.take());
+        self.report.store.extend(store);
         is_news
     }
 
@@ -142,12 +153,14 @@ mod tests {
         let mut state = State::default();
         assert!(!state.want(false, false), "as a new device has it");
         assert!(state.want(true, false) && !state.want(true, false) && state.want(true, true));
+        assert!(!state.take_wishes().is_route_asked && !state.set_route_asked(false), "the radio not asked yet");
+        assert!(state.set_route_asked(true) && !state.set_route_asked(true), "asked: news for the forwarder once");
         state.order(Order::Keep(config(), Asker::Console));
         state.order(Order::Forget);
         state.add_answer(Answer::Endpoint(3, Err("no such name".into())));
         assert!(!state.is_off(), "an order waits");
         let wishes = state.take_wishes();
-        assert!(wishes.is_wanted && wishes.uses_tunnel);
+        assert!(wishes.is_wanted && wishes.uses_tunnel && wishes.is_route_asked);
         assert_eq!(wishes.orders, [Order::Keep(config(), Asker::Console), Order::Forget]);
         assert_eq!(wishes.answers, [Answer::Endpoint(3, Err("no such name".into()))]);
         let again = state.take_wishes();
@@ -160,7 +173,10 @@ mod tests {
         let (crypto, mut state) = (Toy::default(), State::default());
         let mut machine = Machine::new([2, 0, 0, 0, 0, 9], None);
         assert!(state.note(&mut machine, NOW), "how it stands at first is news");
-        assert_eq!(state.take_report(), Report { standing: Some(Standing::Off), has_config: Some(false), store: None });
+        assert_eq!(
+            state.take_report(),
+            Report { standing: Some(Standing::Off), has_config: Some(false), store: Vec::new() }
+        );
         assert!(!state.note(&mut machine, NOW) && state.take_report() == Report::default(), "told once");
         let wishes = Wishes { is_wanted: true, ..Wishes::default() };
         machine.take_wishes(&crypto, wishes, NOW);
@@ -172,5 +188,22 @@ mod tests {
         assert_eq!(state.take_report().standing, Some(Standing::Alone));
         state.end_thread();
         assert_eq!(state.take_report().standing, Some(Standing::Absent));
+    }
+
+    #[test]
+    fn outcomes_kept_until_taken() {
+        let (crypto, mut state) = (Toy::default(), State::default());
+        let mut machine = Machine::new([2, 0, 0, 0, 0, 9], None);
+        for asker in [Asker::Window, Asker::Console] {
+            let wishes = Wishes { orders: alloc::vec![Order::Keep(config(), asker)], ..Wishes::default() };
+            machine.take_wishes(&crypto, wishes, NOW);
+            machine.take_kept(&crypto, Err("no room".into()), NOW);
+            assert!(state.note(&mut machine, NOW));
+        }
+        assert_eq!(
+            state.take_report().store,
+            [(Asker::Window, Err("no room".into())), (Asker::Console, Err("no room".into()))],
+            "a second outcome noted before the report is taken goes beside the first"
+        );
     }
 }

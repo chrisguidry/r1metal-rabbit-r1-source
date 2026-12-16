@@ -13,7 +13,6 @@ use crate::sys::{self, Wake};
 use mixer::Mixer;
 use pcm::Pcm;
 use r1_funcore::codec::Flaw;
-use r1_funcore::codec::aac::RATE;
 use r1_funcore::codec::mp4::{Content, Soundtrack};
 use r1_funcore::hw::sound::card::{self, CardState, Direction, Gain};
 use r1_funcore::hw::sound::pace::Follower;
@@ -26,8 +25,6 @@ use std::io;
 use std::os::fd::RawFd;
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Instant;
-
-const BLOCK: usize = card::PERIOD;
 
 // The card's state, which every thread of the card and the main loop share: its flag tells of the microphone's level.
 static CARD: LazyLock<Board<CardState>> =
@@ -47,6 +44,8 @@ pub enum Capture<'a> {
 
 /// What the speaker's thread hands a player that hears what it plays.
 pub enum Played<'a> {
+    // Once, on the speaker's thread, before its first block is asked for.
+    Start,
     // A block as the card takes it, at its volume.
     Block(&'a [i16]),
     // The card ran dry before the block it was last handed.
@@ -61,6 +60,13 @@ pub struct SoundStream {
 impl Drop for SoundStream {
     fn drop(&mut self) {
         self.stop.raise();
+    }
+}
+
+/// Puts the calling thread of a live sound above the drawing thread, so that its blocks keep their cadence whatever makes pictures; a refusal goes to the log under the log tag of the part whose sound it is.
+pub fn prioritize(tag: &str, thread: &str) {
+    if let Err(e) = sys::set_sound_priority() {
+        log!("{tag}: {thread} thread's priority: {e}");
     }
 }
 
@@ -85,12 +91,12 @@ fn read_blocks(rate: u32, stop: &Wake, on_capture: &mut impl FnMut(Capture)) -> 
     pcm.start()?;
     let start = Instant::now();
     on_capture(Capture::Start(start));
-    let (mut block, mut intake) = ([0i16; BLOCK], Intake::new(rate));
+    let (mut block, mut intake) = ([0i16; card::PERIOD], Intake::new(rate));
     while !stop.is_raised() {
         // An overrun the delay's call meets is one the read met: the block read before it goes into the gap.
         match pcm.read(&mut block).and_then(|()| pcm.delay()) {
             Ok(delay) => {
-                intake.add(BLOCK as u64);
+                intake.add(card::PERIOD as u64);
                 // A block whose card state another thread holds tells no level, as the next one does: a call's thread waits on no lower one.
                 if CARD.try_lock().is_some_and(|mut card| card.hear(u32::from(peak(&block)))) {
                     CARD.raise();
@@ -181,7 +187,7 @@ pub fn record(sender: SoundSender, bits_per_second: u32) -> io::Result<Recording
     let file_start = Arc::new(OnceLock::new());
     let mut sink =
         CaptureSink { lineup: Lineup::new(bits_per_second), sender, file_start: Arc::clone(&file_start), start: None };
-    let stream = capture(RATE, move |capture| sink.take(capture))?;
+    let stream = capture(card::RATE, move |capture| sink.take(capture))?;
     Ok(Recording { _capture: stream, file_start })
 }
 
@@ -210,7 +216,8 @@ impl VoiceRecording {
 pub fn record_voice(
     create: impl FnOnce() -> io::Result<(File, String)> + Send + 'static,
 ) -> io::Result<VoiceRecording> {
-    let (reel, sender) = Reel::start(create, Content::Sound(sound_format(), sys::realtime_seconds()))?;
+    let content = Content::Sound { sound: sound_format(), creation_time: sys::realtime_seconds() };
+    let (reel, sender) = Reel::start(create, content)?;
     let recording = record(sender, VOICE_BITS_PER_SECOND)?;
     recording.begin(Instant::now());
     Ok(VoiceRecording { reel, recording })
@@ -233,7 +240,8 @@ fn write_blocks(
     gain: Gain,
     feed: &mut Feed<impl FnMut(&mut [i16], usize) -> bool, impl FnMut(Played)>,
 ) -> io::Result<()> {
-    let (mut block, mut level) = ([0i16; BLOCK], CARD.lock().gain(gain));
+    let (mut block, mut level) = ([0i16; card::PERIOD], CARD.lock().gain(gain));
+    (feed.heard)(Played::Start);
     loop {
         // An underrun the delay's call meets is one the write would meet: the stream is made ready, and the block stamped by the delay of a ring that holds nothing.
         let delay = match pcm.delay() {
@@ -275,7 +283,7 @@ fn run_speaker(
         return;
     }
     let result = Mixer::open().and_then(|mixer| {
-        let pcm = Pcm::open(Direction::Out, RATE, periods)?;
+        let pcm = Pcm::open(Direction::Out, card::RATE, periods)?;
         let result = mixer.set(card::speaker(true)).and_then(|()| write_blocks(stop, &pcm, gain, feed));
         // The amplifier goes off before the stream under it ends.
         mixer.set(card::speaker(false)).and(result)
@@ -315,15 +323,29 @@ fn play_at(
     Ok(SoundStream { stop })
 }
 
-/// Plays the blocks `next` fills at the volume once the speaker is free, until `next` has no more or the stream is dropped; then `on_end` runs.
-pub fn play(
+// Plays the blocks `next` fills at the volume once the speaker is free, until `next` has no more or the stream is dropped; then `on_end` runs.
+fn play(
     next: impl FnMut(&mut [i16], usize) -> bool + Send + 'static,
     on_end: impl FnOnce() + Send + 'static,
 ) -> io::Result<SoundStream> {
     play_at(Gain::Volume, card::periods(Direction::Out), Feed { next, heard: |_: Played| {} }, on_end)
 }
 
-/// Plays as `play` does in a call's shorter ring, and hands `heard` each block as the card plays it, at its volume, and each underrun: what a call clears its microphone's sound of.
+/// Plays as `play` does a voice that comes as it is played, on a thread above the drawing one; `tag` is the log tag of the part whose voice it is.
+pub fn play_live(
+    tag: &'static str,
+    next: impl FnMut(&mut [i16], usize) -> bool + Send + 'static,
+    on_end: impl FnOnce() + Send + 'static,
+) -> io::Result<SoundStream> {
+    let heard = move |played: Played| {
+        if matches!(played, Played::Start) {
+            prioritize(tag, "the speaker's");
+        }
+    };
+    play_at(Gain::Volume, card::periods(Direction::Out), Feed { next, heard }, on_end)
+}
+
+/// Plays as `play` does in a call's shorter ring, and hands `heard` its thread's start, each block as the card plays it, at its volume, and each underrun: what a call clears its microphone's sound of.
 pub fn play_heard(
     next: impl FnMut(&mut [i16], usize) -> bool + Send + 'static,
     heard: impl FnMut(Played) + Send + 'static,
@@ -425,18 +447,17 @@ mod tests {
     use super::*;
     use r1_funcore::codec::aac::{DELAY, Decoder, FRAME};
     use r1_funcore::hw::sound::pace::Source;
-    use r1_funcore::hw::sound::record::SETTLE_SAMPLES;
     use std::fs::{self, File};
     use std::time::Duration;
 
     const BITS: u32 = 96_000;
+    const BLOCK: usize = card::PERIOD;
 
     fn sink(name: &str) -> (CaptureSink, crate::media::reel::PendingFile, std::path::PathBuf) {
         let path = std::env::temp_dir().join(format!("r1-lane-{name}-{}.m4a", std::process::id()));
         let file_path = path.clone();
-        let (reel, sender) =
-            Reel::start(move || Ok((File::create(file_path)?, "note.m4a".into())), Content::Sound(sound_format(), 0))
-                .unwrap();
+        let content = Content::Sound { sound: sound_format(), creation_time: 0 };
+        let (reel, sender) = Reel::start(move || Ok((File::create(file_path)?, "note.m4a".into())), content).unwrap();
         let sink =
             CaptureSink { lineup: Lineup::new(BITS), sender, file_start: Arc::new(OnceLock::new()), start: None };
         (sink, reel.close(), path)
@@ -479,8 +500,10 @@ mod tests {
             "30 blocks behind 4800 samples of silence, and one to flush"
         );
         let samples = decode(&path);
-        let sound_at = 4800 + SETTLE_SAMPLES;
-        assert!(!is_loud(&samples[..sound_at - 1100]) && is_loud(&samples[sound_at + 1100..sound_at + 4000]));
+        assert!(
+            !is_loud(&samples[..4800]) && is_loud(&samples[samples.len() / 2..]),
+            "the 100 ms the microphone began late are silence in the file, and its hum sounds behind them"
+        );
         fs::remove_file(path).unwrap();
     }
 

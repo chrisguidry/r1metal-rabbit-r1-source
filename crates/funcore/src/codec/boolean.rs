@@ -100,6 +100,12 @@ impl<'a> BoolDecoder<'a> {
         (0..count).fold(0, |value, _| value << 1 | u32::from(self.flag()))
     }
 
+    // A number of a bool for each of `probabilities`, highest bit first: a token's extra bits (RFC 6386, 13.2; VP9 9.3).
+    #[inline]
+    pub(super) fn literal_by(&mut self, probabilities: &[u8]) -> i32 {
+        probabilities.iter().fold(0, |value, &probability| value << 1 | i32::from(self.read(probability)))
+    }
+
     // A magnitude of `count` bits followed by its sign.
     pub(super) fn signed(&mut self, count: u32) -> i32 {
         let magnitude = self.literal(count) as i32;
@@ -176,7 +182,7 @@ const fn entry(tree: &[i8], value: usize, is_node: bool) -> Option<usize> {
 pub(super) type Path = ([(usize, bool); MOST_DEPTH], usize);
 
 // The nodes and branches from the root of a tree laid out as RFC 6386, 8.1 lays trees out to the leaf `value`.
-pub(super) const fn path(tree: &[i8], value: u8) -> Path {
+const fn path(tree: &[i8], value: u8) -> Path {
     let mut steps = [(0, false); MOST_DEPTH];
     let mut depth = 0;
     let mut found = entry(tree, value as usize, false);
@@ -195,6 +201,42 @@ pub(super) const fn path(tree: &[i8], value: u8) -> Path {
         low += 1;
     }
     (steps, depth)
+}
+
+// The paths to the `LEAVES` leaves of a tree whose leaves are numbered one after another, made once.
+pub(super) struct Paths<const LEAVES: usize> {
+    first: u8,
+    paths: [Path; LEAVES],
+}
+
+impl<const LEAVES: usize> Paths<LEAVES> {
+    pub(super) const fn new(tree: &[i8]) -> Paths<LEAVES> {
+        let (mut first, mut index) = (u8::MAX, 0);
+        while index < tree.len() {
+            if tree[index] <= 0 && tree[index].unsigned_abs() < first {
+                first = tree[index].unsigned_abs();
+            }
+            index += 1;
+        }
+        let mut paths = [([(0, false); MOST_DEPTH], 0); LEAVES];
+        let mut leaf = 0;
+        while leaf < LEAVES {
+            paths[leaf] = path(tree, first + leaf as u8);
+            assert!(paths[leaf].1 > 0, "a tree with a leaf missing among those it numbers");
+            leaf += 1;
+        }
+        Paths { first, paths }
+    }
+
+    // The path to the leaf `value`.
+    pub(super) const fn to(&self, value: u8) -> &Path {
+        &self.paths[(value - self.first) as usize]
+    }
+
+    // Every leaf's path, from the first leaf on.
+    pub(super) const fn all(&self) -> &[Path; LEAVES] {
+        &self.paths
+    }
 }
 
 // The bool encoder of RFC 6386, 7.3: the low end of the interval is shifted out a byte at a time, a carry added back.
@@ -259,7 +301,7 @@ impl BoolEncoder {
     }
 
     // A magnitude of `count` bits followed by its sign.
-    pub(super) fn signed(&mut self, value: i32, count: u32) {
+    fn signed(&mut self, value: i32, count: u32) {
         self.literal(value.unsigned_abs(), count);
         self.flag(value < 0);
     }
@@ -272,9 +314,9 @@ impl BoolEncoder {
         }
     }
 
-    pub(super) fn tree(&mut self, tree: &[i8], probabilities: &[u8], value: u8) {
-        let (steps, depth) = path(tree, value);
-        for &(node, bit) in &steps[..depth] {
+    // Writes a tree's leaf down its path.
+    pub(super) fn tree(&mut self, (steps, depth): &Path, probabilities: &[u8]) {
+        for &(node, bit) in &steps[..*depth] {
             self.write(probabilities[node / 2], bit);
         }
     }
@@ -347,6 +389,54 @@ mod tests {
         let wrong = written.iter().position(|&(probability, bit)| decoder.read(probability) != bit);
         assert_eq!(wrong, None, "every bool read back, carries and all");
         assert!(!decoder.is_past_end(), "within the bytes written");
+    }
+
+    #[test]
+    fn signed_values() {
+        let mut encoder = BoolEncoder::new();
+        for (flag, magnitude, sign) in [(1, 0b0101, 1), (0, 0, 0), (1, 0b0011, 0)] {
+            encoder.literal(flag, 1);
+            if flag == 1 {
+                encoder.literal(magnitude, 4);
+                encoder.literal(sign, 1);
+            }
+        }
+        encoder.signed(-9, 6);
+        encoder.delta(-7, 4);
+        let bytes = encoder.finish();
+        let mut decoder = BoolDecoder::new(&bytes);
+        assert_eq!(decoder.delta(4), -5, "a flag, the magnitude 0101 and a set sign");
+        assert_eq!(decoder.delta(4), 0, "a clear flag and nothing after it");
+        assert_eq!(decoder.delta(4), 3, "the magnitude 0011 and a clear sign");
+        assert_eq!(decoder.signed(6), -9, "a magnitude and its sign, as written");
+        assert_eq!(decoder.delta(4), -7, "a delta as written");
+    }
+
+    #[test]
+    fn tree_paths() {
+        // Leaves 1 to 8 down a chain as RFC 6386, 8.1 lays a tree out, the last two seven nodes deep.
+        const TREE: [i8; 14] = [-1, 2, -2, 4, -3, 6, -4, 8, -5, 10, -6, 12, -7, -8];
+        const PATHS: Paths<8> = Paths::new(&TREE);
+        let probabilities = [200, 30, 128, 90, 250, 10, 77];
+        let &(steps, depth) = PATHS.to(8);
+        assert_eq!(depth, MOST_DEPTH, "the deepest leaf fills the path's room");
+        let expected = [(0, true), (2, true), (4, true), (6, true), (8, true), (10, true), (12, true)];
+        assert_eq!(steps[..depth], expected, "its nodes and branches from the root");
+        let &(steps, depth) = PATHS.to(1);
+        assert_eq!(steps[..depth], [(0, false)], "a first leaf that is not nought, at the root");
+        let mut encoder = BoolEncoder::new();
+        // Leaf 3: right at the root, right, then left.
+        encoder.write(probabilities[0], true);
+        encoder.write(probabilities[1], true);
+        encoder.write(probabilities[2], false);
+        let bytes = encoder.finish();
+        assert_eq!(BoolDecoder::new(&bytes).tree(&TREE, &probabilities), 3, "a leaf read down its bools");
+        for value in 1..=8 {
+            let mut encoder = BoolEncoder::new();
+            encoder.tree(PATHS.to(value), &probabilities);
+            let bytes = encoder.finish();
+            assert_eq!(BoolDecoder::new(&bytes).tree(&TREE, &probabilities), value, "leaf {value} down its path");
+        }
     }
 
     #[test]

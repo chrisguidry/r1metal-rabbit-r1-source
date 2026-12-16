@@ -1,9 +1,9 @@
-use super::tables::{SCALEFACTORS, split};
+use super::tables::{LONG_48, SCALEFACTORS, split};
 use super::transform::Transform;
 use super::{
-    BAND_COUNT_BITS, BANDS, BOOK_BITS, BOOKS, CODE_BOOKS, ELEMENT_BITS, END_ELEMENT, ESCAPE, ESCAPE_BITS, FRAME,
-    GAIN_BITS, LARGEST_PACKET, LARGEST_VALUE, RATE, RUN_BITS, RUN_ESCAPE, SCALE_REACH, SCALES, SEQUENCE_BITS,
-    SINGLE_CHANNEL, TAG_BITS, UNIT_SCALE, ZERO_BOOK, band, escape_ones, power,
+    BAND_COUNT_BITS, BOOK_BITS, BOOKS, CODE_BOOKS, ELEMENT_BITS, END_ELEMENT, ESCAPE, ESCAPE_BITS, FRAME, GAIN_BITS,
+    LARGEST_PACKET, LARGEST_VALUE, RATE, RUN_BITS, RUN_ESCAPE, SCALE_REACH, SCALES, SEQUENCE_BITS, SINGLE_CHANNEL,
+    TAG_BITS, UNIT_SCALE, ZERO_BOOK, escape_ones, power,
 };
 use crate::base::bits::BitWriter;
 use crate::base::math::dot;
@@ -19,9 +19,7 @@ const QUALITY: f32 = 24.0;
 const SHRINK: i32 = 3;
 const DEBT_PER_STEP: i64 = 2;
 const CREDIT: i64 = 8;
-const LEAP: u32 = 8;
-const FIXED_BITS: u32 = ELEMENT_BITS + TAG_BITS + GAIN_BITS + WINDOW_BITS + TOOL_FLAGS + ELEMENT_BITS;
-const WINDOW_BITS: u32 = 1 + SEQUENCE_BITS + 1 + BAND_COUNT_BITS + 1;
+const LEAP: usize = 8;
 const TOOL_FLAGS: u32 = 3;
 const SECTION_BITS: u32 = BOOK_BITS + RUN_BITS;
 const NEVER: u32 = u32::MAX / 2;
@@ -40,6 +38,11 @@ pub(crate) struct Encoder {
     books: [u8; CODED_BANDS],
     frame_bits: i64,
     debt: i64,
+}
+
+// The lines of a band of a long window at our 48 kHz.
+fn band(number: usize) -> core::ops::Range<usize> {
+    usize::from(LONG_48[number])..usize::from(LONG_48[number + 1])
 }
 
 fn book_bits(book: usize, lines: &[i32]) -> u32 {
@@ -70,6 +73,7 @@ fn costs(lines: &[i32]) -> Costs {
             }
         }
         _ if largest > CODE_BOOKS[book - 1].largest && book < BOOKS => NEVER,
+        // A coded band of no lines has its scalefactor's step all the same, the one bit of a step of none.
         _ => book_bits(book, lines) + u32::from(largest == 0),
     })
 }
@@ -88,7 +92,9 @@ fn global_gain(lines: &[i32], scales: &[u8], bands: usize) -> i32 {
         .map_or(0, |number| i32::from(scales[number]))
 }
 
-pub(super) fn pack(lines: &[i32], scales: &[u8], books: &[u8], bands: usize, packet: &mut Vec<u8>) {
+// Writes the packet of a block's first `bands` bands; the bits it takes, before its last byte is filled up.
+pub(super) fn pack(lines: &[i32], scales: &[u8], books: &[u8], bands: usize, packet: &mut Vec<u8>) -> usize {
+    packet.clear();
     let mut bits = BitWriter::with_bytes(core::mem::take(packet));
     let gain = global_gain(lines, scales, bands);
     bits.put(SINGLE_CHANNEL, ELEMENT_BITS);
@@ -136,7 +142,9 @@ pub(super) fn pack(lines: &[i32], scales: &[u8], books: &[u8], bands: usize, pac
         }
     }
     bits.put(END_ELEMENT, ELEMENT_BITS);
+    let count = bits.bit_count();
     *packet = bits.finish();
+    count
 }
 
 impl Encoder {
@@ -157,7 +165,6 @@ impl Encoder {
     }
 
     pub(crate) fn encode(&mut self, samples: &[i16], packet: &mut Vec<u8>) {
-        packet.clear();
         for (to, &sample) in self.current.iter_mut().zip(samples) {
             *to = f32::from(sample);
         }
@@ -175,16 +182,16 @@ impl Encoder {
             loudest = loudest.max(*level);
         }
         let mut coarseness = (self.debt.max(0) / (DEBT_PER_STEP * self.frame_bits.max(1))) as i32;
-        let (bands, bits) = loop {
-            let (bands, bits) = self.plan(loudest, coarseness);
-            let limit = (u8::BITS as usize * LARGEST_PACKET) as u32;
+        let bits = loop {
+            let bands = self.plan(loudest, coarseness);
+            let bits = pack(&self.lines, &self.scales, &self.books, bands, packet);
+            let limit = u8::BITS as usize * LARGEST_PACKET;
             if bits <= limit {
-                break (bands, bits);
+                break bits;
             }
             coarseness += 1 + (LEAP * (bits - limit) / bits) as i32;
         };
-        self.debt = (self.debt + i64::from(bits) - self.frame_bits).max(-CREDIT * self.frame_bits);
-        pack(&self.lines, &self.scales, &self.books, bands, packet);
+        self.debt = (self.debt + bits as i64 - self.frame_bits).max(-CREDIT * self.frame_bits);
     }
 
     fn quantize(&mut self, number: usize, scale: i32) -> u32 {
@@ -199,7 +206,8 @@ impl Encoder {
         largest
     }
 
-    fn plan(&mut self, loudest: f32, coarseness: i32) -> (usize, u32) {
+    // Quantizes the lines, `coarseness` steps coarser than their bands' levels ask, and picks the books that code them in the fewest bits; the bands up to the last that holds lines.
+    fn plan(&mut self, loudest: f32, coarseness: i32) -> usize {
         let mut bands = 0;
         for number in 0..CODED_BANDS {
             let level = self.levels[number].max(loudest - SCALE_REACH as f32);
@@ -215,19 +223,18 @@ impl Encoder {
                 bands = number + 1;
             }
         }
-        let mut band_costs = [[NEVER; BOOKS + 1]; CODED_BANDS];
         let mut sources = [[0u8; BOOKS + 1]; CODED_BANDS];
         let mut best: Costs = [NEVER; BOOKS + 1];
-        for number in 0..bands {
-            band_costs[number] = costs(&self.lines[band(number)]);
+        for (number, sources) in sources.iter_mut().enumerate().take(bands) {
+            let band_costs = costs(&self.lines[band(number)]);
             let (cheapest, least) =
                 (0..=BOOKS).map(|book| (book, best[book])).min_by_key(|&(_, bits)| bits).unwrap_or((0, 0));
             let new_section = if number == 0 { SECTION_BITS } else { least + SECTION_BITS };
             best = core::array::from_fn(|book| {
                 let (cost, source) =
                     if number > 0 && best[book] <= new_section { (best[book], book) } else { (new_section, cheapest) };
-                sources[number][book] = source as u8;
-                (cost + band_costs[number][book]).min(NEVER)
+                sources[book] = source as u8;
+                (cost + band_costs[book]).min(NEVER)
             });
         }
         let mut book = (0..=BOOKS).min_by_key(|&book| best[book]).unwrap_or(ZERO_BOOK);
@@ -235,28 +242,11 @@ impl Encoder {
             self.books[number] = book as u8;
             book = usize::from(sources[number][book]);
         }
-        let mut bits = FIXED_BITS;
-        let mut last = global_gain(&self.lines, &self.scales, bands);
-        for (number, costs) in band_costs.iter().enumerate().take(bands) {
-            let book = usize::from(self.books[number]);
-            bits += costs[book];
-            if number == 0 || self.books[number - 1] != self.books[number] {
-                let run =
-                    self.books[number..bands].iter().take_while(|&&other| usize::from(other) == book).count() as u32;
-                bits += BOOK_BITS + RUN_BITS * (run / RUN_ESCAPE + 1);
-            }
-            let lines = &self.lines[band(number)];
-            if book != ZERO_BOOK && lines.iter().any(|&line| line != 0) {
-                let scale = coded_scale(lines, self.scales[number], last);
-                bits += split(SCALEFACTORS[(scale - last + SCALE_REACH) as usize]).1;
-                last = scale;
-            }
-        }
-        (bands, bits)
+        bands
     }
 }
 
-const _: () = assert!(CODED_BANDS <= BANDS);
+const _: () = assert!(CODED_BANDS < LONG_48.len());
 
 #[cfg(test)]
 pub(super) mod samples {

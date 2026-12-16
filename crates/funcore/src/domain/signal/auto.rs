@@ -3,8 +3,8 @@
 use crate::base::text::has_words;
 use crate::base::time::{MILLIS_PER_SECOND, SECONDS_PER_HOUR};
 use crate::domain::settings::Settings;
-use crate::openai::models::{Task, Thinking};
-use crate::openai::summary;
+use crate::openai::background;
+use crate::openai::models::Thinking;
 use crate::signal::address::ServiceId;
 use crate::signal::conversation::Entry;
 use alloc::collections::VecDeque;
@@ -19,13 +19,12 @@ pub(super) const CONTEXT_MESSAGES: usize = 50;
 const HOUR_MS: u64 = SECONDS_PER_HOUR * MILLIS_PER_SECOND;
 const TASK: &str = include_str!("../../../assets/signal/auto.txt");
 
-/// Auto mode's limits, and the model that writes its replies.
+/// Auto mode's limits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Limits {
     replies: u32,
     gap_ms: u64,
     per_hour: usize,
-    thinking: Thinking,
 }
 
 impl From<&Settings> for Limits {
@@ -34,7 +33,6 @@ impl From<&Settings> for Limits {
             replies: settings.auto_replies.into(),
             gap_ms: u64::from(settings.auto_gap) * MILLIS_PER_SECOND,
             per_hour: settings.auto_hourly.into(),
-            thinking: settings.terms.thinking(Task::Auto),
         }
     }
 }
@@ -58,10 +56,10 @@ pub(super) fn recent(entries: &[Entry]) -> Vec<&Entry> {
     recent
 }
 
-// The request of a turn given `recent`, the conversation's messages as `recent` picks them.
-pub(super) fn to_request(thinking: Thinking, name: Option<&str>, recent: &[Entry]) -> String {
+// What a turn hands the model of `recent`, the conversation's messages as `recent` picks them.
+pub(super) fn to_input(name: Option<&str>, recent: &[Entry]) -> String {
     let contact = name.map_or_else(|| String::from("Contact"), |name| format!("Contact ({name})"));
-    let input = recent.iter().fold(String::new(), |mut text, entry| {
+    recent.iter().fold(String::new(), |mut text, entry| {
         let author = match (entry.is_owner, entry.is_robot) {
             (false, _) => contact.as_str(),
             (true, false) => "Owner",
@@ -69,8 +67,12 @@ pub(super) fn to_request(thinking: Thinking, name: Option<&str>, recent: &[Entry
         };
         let _ = writeln!(text, "{author}: {}", unmarked(entry));
         text
-    });
-    summary::body(thinking, TASK.trim(), &input, "")
+    })
+}
+
+/// The request of a turn by the model and effort of its use, its `input` as a turn hands it.
+pub fn to_request(thinking: Thinking, input: &str) -> String {
+    background::body(thinking, TASK.trim(), input, "")
 }
 
 pub(super) fn to_reply(text: &str) -> Option<String> {
@@ -89,10 +91,6 @@ pub(super) struct Auto {
 }
 
 impl Auto {
-    pub(super) const fn thinking(&self) -> Thinking {
-        self.limits.thinking
-    }
-
     pub(super) fn set_limits(&mut self, limits: Limits) -> bool {
         let is_new = self.limits != limits;
         self.limits = limits;
@@ -225,18 +223,10 @@ mod tests {
 
     #[test]
     fn limits_from_settings() {
-        use crate::openai::models::{Effort, Model};
         assert_eq!(
-            Limits::from(&Settings::parse(
-                "auto_replies 50\nauto_gap 120\nauto_hourly 10\nmodel auto gpt-6.1-terra medium\n"
-            )),
-            Limits {
-                replies: 50,
-                gap_ms: 120_000,
-                per_hour: 10,
-                thinking: Thinking::new(Model::Terra, Effort::Medium)
-            },
-            "auto mode's limits and model, as Signal's settings set them"
+            Limits::from(&Settings::parse("auto_replies 50\nauto_gap 120\nauto_hourly 10\n")),
+            Limits { replies: 50, gap_ms: 120_000, per_hour: 10 },
+            "auto mode's limits, as Signal's settings set them"
         );
         assert_eq!(
             Limits::from(&Settings::parse("auto_replies 7\nauto_gap 1\nauto_hourly many\n")),
@@ -248,7 +238,7 @@ mod tests {
     #[test]
     fn new_limits_apply() {
         let mut auto = Auto::default();
-        let limits = Limits { replies: 5, gap_ms: 60_000, per_hour: 2, ..Limits::default() };
+        let limits = Limits { replies: 5, gap_ms: 60_000, per_hour: 2 };
         assert!(auto.set_limits(limits) && !auto.set_limits(limits), "taken once");
         auto.set(Some(ANNA));
         for at in [0, 100_000] {
@@ -292,7 +282,7 @@ mod tests {
         entries.push(Entry { deleter: Some(Deleter::Author), ..entry(1, false, "gone") });
         let recent: Vec<Entry> = recent(&entries).into_iter().cloned().collect();
         assert_eq!(recent.len(), CONTEXT_MESSAGES, "one deleted for everyone is none of them");
-        let request = to_request(Limits::default().thinking, Some("Anna"), &recent);
+        let request = to_request(Thinking::STANDARD, &to_input(Some("Anna"), &recent));
         assert!(request.contains("\"model\":\"gpt-6.1-terra\"") && request.contains("\"effort\":\"high\""));
         assert!(!request.contains("m11\\n") && request.contains("Owner: m13\\n"), "the last {CONTEXT_MESSAGES} alone");
         assert!(request.contains("You, for the owner: On my way\\nContact (Anna): Lunch \\\"today\\\"?\\n"));

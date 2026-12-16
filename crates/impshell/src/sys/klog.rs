@@ -1,10 +1,11 @@
-use super::lock;
+use super::{PiGuard, PiMutex};
 use r1_funcore::logs::Logging;
-use r1_funcore::logs::kernel::{KernelLog, Level, SILENT_SWITCH, Step, to_record};
+use r1_funcore::logs::kernel::{Level, Pending, SILENT, Step, to_record};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::sync::{Mutex, OnceLock};
+use std::path::Path;
+use std::sync::OnceLock;
 
 const KMSG: &str = "/dev/kmsg";
 const RATE_LIMIT: &str = "/proc/sys/kernel/printk_devkmsg";
@@ -12,9 +13,16 @@ const UNLIMITED: &str = "on\n";
 /// CONSOLE_EXT_LOG_MAX, the largest record of /dev/kmsg.
 pub const MAX_RECORD: usize = 8192;
 const SYSLOG_ACTION_CLEAR: libc::c_int = 5;
+// printk's parameters, a file each, named as funcore names the switches.
+const PARAMETERS: &str = "/sys/module/printk/parameters";
 
 static SINK: OnceLock<File> = OnceLock::new();
-static STATE: Mutex<KernelLog> = Mutex::new(KernelLog::new());
+// The drawing thread takes it every pass and every thread at each line: a holder another thread took off its core runs at its waiter's priority.
+static STATE: OnceLock<PiMutex<Pending>> = OnceLock::new();
+
+fn state() -> PiGuard<'static, Pending> {
+    STATE.get_or_init(|| PiMutex::new(Pending::default()).expect("a lock that lends priority is always made")).lock()
+}
 
 pub fn init() {
     if let Ok(file) = OpenOptions::new().write(true).open(KMSG) {
@@ -29,7 +37,7 @@ pub fn remove_rate_limit() -> io::Result<()> {
 
 /// Silences this process alone, before the kernel's switch is reachable.
 pub fn mute() {
-    lock(&STATE).set_silent(true);
+    state().set_silent(true);
 }
 
 /// Sets the kernel's and this process's logging.
@@ -37,8 +45,9 @@ pub fn set(logging: Logging) -> io::Result<()> {
     let mut result = Ok(());
     for step in logging.to_steps() {
         match step {
-            Step::Write(switch, text) => result = result.and_then(|()| fs::write(switch, text)),
-            Step::Silence(is_silent) => lock(&STATE).set_silent(is_silent),
+            // A write refused keeps none after it back: the kernel's silence goes with this process's.
+            Step::Write(name, text) => result = result.and(fs::write(Path::new(PARAMETERS).join(name), text)),
+            Step::Silence(is_silent) => state().set_silent(is_silent),
         }
     }
     result
@@ -46,14 +55,14 @@ pub fn set(logging: Logging) -> io::Result<()> {
 
 /// Silences this process while the kernel's switch stores no record.
 pub fn follow_kernel() {
-    if let Ok(text) = fs::read_to_string(SILENT_SWITCH) {
-        lock(&STATE).follow(&text);
+    if let Ok(text) = fs::read_to_string(Path::new(PARAMETERS).join(SILENT)) {
+        state().follow(&text);
     }
 }
 
 /// True while nothing is logged.
 pub fn is_silent() -> bool {
-    lock(&STATE).is_silent()
+    state().is_silent()
 }
 
 fn emit(level: Level, line: &str) {
@@ -68,7 +77,7 @@ pub fn write(line: String) {
         return;
     }
     emit(Level::Info, &line);
-    lock(&STATE).add(line);
+    state().add(line);
 }
 
 /// Writes a debug record, which no console takes; nothing while silent.
@@ -79,11 +88,11 @@ pub fn write_debug(line: &str) {
 }
 
 pub fn drain() -> Vec<String> {
-    lock(&STATE).take()
+    state().take()
 }
 
 pub fn has_pending() -> bool {
-    lock(&STATE).has_pending()
+    state().has_pending()
 }
 
 /// Clears the kernel's records, so a crash dump pstore keeps carries none of them.

@@ -2,6 +2,7 @@ use super::Screen;
 use super::bell::NONE_SET;
 use super::calls::CALL_ICON;
 use super::levels::{SOUNDS, SPEAKER_ICON, SUN_ICON};
+use super::voice::PageId;
 use crate::base::time::offset;
 use crate::base::time::write_duration;
 use crate::domain::chat::tools::{Destination, Menu};
@@ -11,14 +12,14 @@ use crate::domain::scene;
 use crate::domain::settings::{Setting, Tool};
 use crate::domain::shelf::Shelf;
 use crate::domain::uses::Use;
-use crate::gfx::icon::Icon;
+use crate::gfx::icon::{Icon, ROBOT};
 use crate::openai::models::Task;
 use crate::ui::corner::{CELL_ICON, WIFI_ICON};
 use crate::ui::grid::Grid;
 use crate::ui::item::Item;
 use crate::ui::kit::{find_glyph, read_icon};
 use crate::ui::list::stage::Stage;
-use crate::ui::robot::{DRAWING, Sight};
+use crate::ui::robot::Sight;
 use crate::ui::view::lines::List;
 use crate::ui::view::rail::Rail;
 use crate::ui::words::{HOLD_TO_TALK, theme_name, write_palette_name};
@@ -144,7 +145,10 @@ const fn extra(node: Node) -> Node {
 
 pub(super) const COST_ICON: &str = icon!("paid");
 pub(super) const POWER_ICON: &str = icon!("bolt");
-const CHAT: Node = leaf(scene::CHAT, icon!("chat"), Use::Chat);
+pub(super) const CLOCK_ICON: &str = icon!("schedule");
+const CAMERA_ICON: &str = icon!("photo_camera");
+const MIC_ICON: &str = icon!("mic");
+const CHAT: Node = leaf(scene::CHAT, ROBOT, Use::Chat);
 const SIGNAL: Node = screen(scene::SIGNAL, SIGNAL_ICON, Destination::Signal);
 const CALLS: Node = Node { presence: Presence::Linked, ..screen(scene::CALLS, CALL_ICON, Destination::Calls) };
 const PHOTO: Node = screen(scene::PHOTO, icon!("camera"), Destination::PhotoCamera);
@@ -162,7 +166,7 @@ const BRIGHTNESS: Node = screen(scene::BRIGHTNESS, SUN_ICON, Destination::Bright
 const VOLUME: Node = screen(scene::VOLUME, SPEAKER_ICON, Destination::Volume);
 const THEMES: Node = screen(scene::THEMES, icon!("space_dashboard"), Destination::Themes);
 const COLORS: Node = screen(scene::COLORS, icon!("palette"), Destination::Colours);
-const CLOCK: Node = screen(scene::CLOCK, icon!("schedule"), Destination::Clock);
+const CLOCK: Node = screen(scene::CLOCK, CLOCK_ICON, Destination::Clock);
 const BELL_ICON: &str = icon!("notifications");
 const BELL: Node = screen(scene::BELL, BELL_ICON, Destination::Bell);
 const PASSPHRASE: Node = screen(scene::PASSPHRASE, icon!("lock"), Destination::Passphrase);
@@ -180,13 +184,15 @@ const WEB_SETTINGS: [Node; 2] = [
     setting(scene::MODEL, MODEL_ICON, Setting::Model(Task::Web)),
     setting(scene::REASONING, EFFORT_ICON, Setting::Effort(Task::Web)),
 ];
-const TOOLS: [Node; 6] = [
+const TOOLS: [Node; 8] = [
     setting(scene::WEB_SEARCH, icon!("travel_explore"), Setting::Tool(Tool::Web)),
     setting(scene::DEVICE, icon!("devices"), Setting::Tool(Tool::Device)),
     setting(scene::NOTES, NOTES_ICON, Setting::Tool(Tool::Notes)),
     setting(scene::NEWS, NEWS_ICON, Setting::Tool(Tool::News)),
-    setting(scene::CAMERA, icon!("photo_camera"), Setting::Tool(Tool::Camera)),
+    setting(scene::CAMERA, CAMERA_ICON, Setting::Tool(Tool::Camera)),
     setting(scene::SIGNAL, SIGNAL_ICON, Setting::Tool(Tool::Signal)),
+    setting(scene::HUE, icon!("lightbulb"), Setting::Tool(Tool::Hue)),
+    setting(scene::PICTURES, icon!("brush"), Setting::Tool(Tool::Pictures)),
 ];
 pub(super) const MEMORY_ICON: &str = icon!("person_book");
 pub(super) const DAYS_ICON: &str = icon!("calendar_month");
@@ -200,10 +206,11 @@ const ROBOT_SETTINGS: [Node; 8] = [
     screen(scene::DAYS, DAYS_ICON, Destination::Days),
     leaf(scene::FORGET, icon!("delete_history"), Use::Forget),
 ];
-const SIGNAL_SETTINGS: [Node; 10] = [
-    setting(scene::FETCH, icon!("schedule"), Setting::SignalWake),
+const SIGNAL_SETTINGS: [Node; 11] = [
+    setting(scene::FETCH, CLOCK_ICON, Setting::SignalWake),
     setting(scene::READ_ALOUD, icon!("record_voice_over"), Setting::SignalAloud),
-    setting(scene::SAID, icon!("mic"), Setting::SaidVoice),
+    setting(scene::SAID, MIC_ICON, Setting::SaidVoice),
+    screen(scene::SPELLINGS, icon!("spellcheck"), Destination::Spellings),
     setting(scene::TEXT_ONLY, icon!("text_fields"), Setting::TextOnly),
     setting(scene::AUTO_STOPS, icon!("stop_circle"), Setting::AutoReplies),
     setting(scene::AUTO_WAITS, icon!("hourglass_top"), Setting::AutoGap),
@@ -217,7 +224,7 @@ const NOTES_SETTINGS: [Node; 2] = [
     setting(scene::SUMMARIZE_REASONING, EFFORT_ICON, Setting::Effort(Task::Summary)),
 ];
 const NEWS_SETTINGS: [Node; 6] = [
-    setting(scene::EDITION, icon!("schedule"), Setting::Edition),
+    setting(scene::EDITION, CLOCK_ICON, Setting::Edition),
     screen(scene::RUNDOWNS, icon!("list_alt"), Destination::Rundowns),
     setting(scene::MODEL, MODEL_ICON, Setting::Model(Task::News)),
     setting(scene::REASONING, EFFORT_ICON, Setting::Effort(Task::News)),
@@ -240,7 +247,7 @@ const BELL_SETTINGS: [Node; 2] = [
 const DRIVE_ICON: &str = icon!("usb");
 const DRIVE_SETTINGS: [Node; 1] = [setting(scene::DRIVE, DRIVE_ICON, Setting::Drive)];
 const FEATURES: [Node; 7] = [
-    menu(Menu::Robot, DRAWING, &ROBOT_SETTINGS),
+    menu(Menu::Robot, ROBOT, &ROBOT_SETTINGS),
     menu(Menu::Signal, SIGNAL_ICON, &SIGNAL_SETTINGS),
     menu(Menu::Notes, NOTES_ICON, &NOTES_SETTINGS),
     menu(Menu::News, NEWS_ICON, &NEWS_SETTINGS),
@@ -248,7 +255,7 @@ const FEATURES: [Node; 7] = [
     menu(Menu::Bell, BELL_ICON, &BELL_SETTINGS),
     extra(menu(Menu::Pokedex, POKEDEX_ICON, &POKEDEX_SETTINGS)),
 ];
-const SETTINGS: [Node; 15] = [
+const SETTINGS: [Node; 14] = [
     menu(Menu::Features, icon!("widgets"), &FEATURES),
     WIFI,
     menu(Menu::MobileData, CELL_ICON, &MOBILE_DATA_SETTINGS),
@@ -263,9 +270,8 @@ const SETTINGS: [Node; 15] = [
     POWER,
     ABOUT,
     Node { presence: Presence::Unlocked, ..screen(scene::DEBUG, icon!("bug_report"), Destination::Debug) },
-    Node { presence: Presence::Never, ..leaf(scene::ROBOT, DRAWING, Use::Robot) },
 ];
-const CAMERA: Node = menu(Menu::Camera, icon!("photo_camera"), &[PHOTO, VIDEO, PICTURES, VIDEOS]);
+const CAMERA: Node = menu(Menu::Camera, CAMERA_ICON, &[PHOTO, VIDEO, PICTURES, VIDEOS]);
 const MIC: [Node; 2] = [AUDIO_NOTE, TRANSLATOR];
 
 pub(in crate::ui) const TREE: [Node; 10] = [
@@ -273,14 +279,20 @@ pub(in crate::ui) const TREE: [Node; 10] = [
     SIGNAL,
     CALLS,
     CAMERA,
-    menu(Menu::Microphone, icon!("mic"), &MIC),
+    menu(Menu::Microphone, MIC_ICON, &MIC),
     NEWS,
     WEB,
     BELL,
     POKEDEX,
     menu(Menu::Settings, icon!("settings"), &SETTINGS),
 ];
-pub(in crate::ui) const SUGGESTED: [Node; 4] = [PHOTO, PICTURES, NEWS, branch(scene::EVERYTHING, icon!("apps"), &TREE)];
+// The tree's lines after the robot's place, which every home begins with and no level lists again.
+const LINES: &[Node] = match TREE.split_first() {
+    Some((first, lines)) if matches!(first.content, Content::Action(Use::Chat)) => lines,
+    _ => panic!("the tree begins with the conversation"),
+};
+pub(in crate::ui) const SUGGESTED: [Node; 5] =
+    [CHAT, PHOTO, PICTURES, NEWS, branch(scene::EVERYTHING, icon!("apps"), LINES)];
 
 // The tools' own level, whose lines switch them.
 fn holds_tools(nodes: &[Node]) -> bool {
@@ -470,7 +482,7 @@ impl Ui {
                 None
             }
             (Content::Action(action), _) => {
-                if action == Use::Robot || action == Use::Chat {
+                if action == Use::Chat {
                     self.tree.level_mut().press(false, now_ns);
                 }
                 self.run_action(action, now_ns)
@@ -532,11 +544,11 @@ impl Ui {
             }
             let old = core::mem::replace(&mut self.tree.levels[at].visible, visible.clone());
             let to_new = |item: usize| old.get(item).and_then(|place| visible.iter().position(|shown| shown == place));
-            match &mut self.tree.levels[at].shape {
-                Shape::Stage(stage) => {
-                    stage.reindex(visible.iter().map(|place| icon_of(&self.glyphs, &nodes[*place])).collect(), &to_new);
-                }
-                Shape::Menu(grid) | Shape::Rail(grid) => {
+            let icons = self.tree.levels[at].stage().map(|_| self.stage_icons(nodes, &visible, at == 0));
+            match (&mut self.tree.levels[at].shape, icons) {
+                (Shape::Stage(stage), Some(icons)) => stage.reindex(icons, &to_new),
+                (Shape::Stage(_), None) => {}
+                (Shape::Menu(grid) | Shape::Rail(grid), _) => {
                     let selection = to_new(grid.selection).unwrap_or(grid.selection);
                     grid.set_items_at(visible.len(), selection);
                 }
@@ -654,7 +666,7 @@ impl Ui {
     }
 
     pub(in crate::ui) fn run_action(&mut self, action: Use, now_ns: u64) -> Option<Action> {
-        if !matches!(action, Use::Robot | Use::Forget) {
+        if action != Use::Forget {
             self.depart(FORWARD);
         }
         self.uses.push(action);
@@ -664,13 +676,6 @@ impl Ui {
     // Does what a leaf's use does, as a click on its line does but for the passage and the count of uses.
     pub(in crate::ui) fn perform(&mut self, action: Use, now_ns: u64) -> Option<Action> {
         match action {
-            Use::Robot => {
-                self.settings.has_robot = !self.settings.has_robot;
-                self.show_robot_place();
-                if self.does_robot_live() {
-                    self.robot.greet(now_ns);
-                }
-            }
             Use::Chat => self.open_chat(),
             Use::Forget => self.forget_thread(now_ns),
             Use::Open(destination) => return self.open_destination(destination),
@@ -688,6 +693,7 @@ impl Ui {
             Destination::Translations => self.open_memos(Shelf::Talks),
             Destination::News => self.open_memos(Shelf::News),
             Destination::Rundowns => self.open_rundowns(),
+            Destination::Spellings => self.open_spellings(),
             Destination::Web => self.open_web(),
             Destination::Signal => self.open_signal(),
             Destination::Calls => self.open_calls(),
@@ -816,6 +822,10 @@ impl Ui {
                 self.screen = parent;
                 self.lay_rundown_list();
             }
+            Some(Screen::Spellings) => {
+                self.screen = parent;
+                self.lay_spelling_list();
+            }
             Some(Screen::Calls) => {
                 self.screen = parent;
                 self.lay_calls();
@@ -864,12 +874,12 @@ impl Ui {
             Content::Note(word) => return text.push_str(word),
             Content::Action(action) => action,
         };
-        let tally = self.tally;
+        let (rolls, shelves) = (self.tally.rolls, self.tally.shelves);
         let Use::Open(destination) = action else {
             match action {
                 Use::Chat => text.push_str(HOLD_TO_TALK),
                 Use::Forget => text.push_str(FORGET_WORD),
-                Use::Robot | Use::Open(_) => {}
+                Use::Open(_) => {}
             }
             return;
         };
@@ -893,22 +903,23 @@ impl Ui {
             }
             Destination::About => drop(write!(text, "{FIRMWARE} {}", crate::VERSION)),
             Destination::Cost => text.push_str(self.cost.total.as_deref().unwrap_or_default()),
-            Destination::Pictures if tally.photos_today > 0 => {
-                let _ = write!(text, "{}, {} TODAY", tally.photos, tally.photos_today);
+            Destination::Pictures if rolls.photos_today > 0 => {
+                let _ = write!(text, "{}, {} TODAY", rolls.photos, rolls.photos_today);
             }
-            Destination::Pictures if tally.photos > 0 => drop(write!(text, "{}", tally.photos)),
-            Destination::Videos if tally.videos > 0 => drop(write!(text, "{}", tally.videos)),
-            Destination::Notes if tally.notes > 0 => {
-                let _ = write!(text, "{}", tally.notes);
-                if let Some(seconds) = tally.newest_note_s {
+            Destination::Pictures if rolls.photos > 0 => drop(write!(text, "{}", rolls.photos)),
+            Destination::Videos if rolls.videos > 0 => drop(write!(text, "{}", rolls.videos)),
+            Destination::Notes if shelves.notes > 0 => {
+                let _ = write!(text, "{}", shelves.notes);
+                if let Some(seconds) = shelves.newest_note_s {
                     text.push_str(", LAST ");
                     write_duration(text, seconds);
                 }
             }
-            Destination::News if tally.has_edition => text.push_str(TODAYS_READY),
+            Destination::News if shelves.has_edition => text.push_str(TODAYS_READY),
             Destination::Rundowns => self.write_rundowns_word(text),
-            Destination::Pokedex => text.push_str(self.pokedex_word()),
-            Destination::Web => text.push_str(self.web_word()),
+            Destination::Spellings => self.write_spellings_word(text),
+            Destination::Pokedex => text.push_str(self.paged_word(PageId::Pokedex)),
+            Destination::Web => text.push_str(self.paged_word(PageId::Web)),
             Destination::Signal => self.write_signal_word(text),
             Destination::Calls => self.write_calls_word(text),
             Destination::Memory => text.push_str(MEMORY_WORD),

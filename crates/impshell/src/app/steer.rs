@@ -150,6 +150,10 @@ impl App {
             self.parts.editor.set_topics(kept.clone());
             self.parts.keeper.keep_rundowns(kept);
         }
+        if let Some(kept) = self.ui.take_changed_spellings() {
+            self.parts.drafts.set_spellings(kept.clone());
+            self.parts.keeper.keep_spellings(kept);
+        }
         let uses = self.ui.take_uses();
         uses.iter().for_each(|entry| self.parts.keeper.add_use(entry.to_word(), sys::realtime_seconds()));
     }
@@ -194,6 +198,7 @@ impl App {
         if !bids.is_empty() {
             self.parts.chat.ask(bids);
         }
+        self.parts.chat.want_pictures(self.ui.chat_pictures_wanted(), Roles::at(self.ui.settings().palette()));
         self.parts.pokedex.want(self.ui.is_pokedex_wanted());
         let bids = self.ui.take_pokedex_bids();
         if !bids.is_empty() {
@@ -312,8 +317,8 @@ impl App {
     fn steer_radio(&mut self) {
         let pins = [self.ui.take_pin(), self.host.requests.pin.take()];
         let (attach, commands) = (self.host.requests.attach.take(), mem::take(&mut self.host.requests.at));
-        let pass = self.ui.radio();
-        let trial = self.ui.joining();
+        let pass = self.ui.scan_request();
+        let trial = self.ui.trial_request();
         let parts = &self.parts;
         let debts = app::Debts {
             editor: !parts.editor.is_off(),
@@ -335,6 +340,8 @@ impl App {
         parts.radio.want_link(link);
         parts.radio.want_cell(is_cell_only);
         parts.radio.want_route(debts.router);
+        // Told once the radio is asked, so that the stay the forwarder then asks for is joined routed.
+        parts.router.set_route_asked(debts.router);
         parts.modem.want(self.ui.settings().is_cellular);
         parts.modem.keep_pin(self.ui.settings().is_pin_kept);
         parts.modem.set_awake(self.ui.is_awake());

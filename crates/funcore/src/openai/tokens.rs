@@ -1,12 +1,17 @@
-// The language model's token counts and their price.
+// The token counts of the language model and the image model, and their price.
 
 use super::models::Model;
+use super::money::dollars;
 use crate::base::json::{number_at, text_at};
 use alloc::format;
 use alloc::string::String;
 
 const LONG_CONTEXT_TOKENS: u64 = 272_000;
 const RATE_UNIT: u64 = 1000;
+// Millionths of a dollar a token of the image model's.
+const TEXT_IN: u64 = 5;
+const IMAGE_IN: u64 = 8;
+const IMAGE_OUT: u64 = 30;
 
 // Millionths of a dollar a thousand tokens, from OpenAI's price pages.
 const fn rates(model: Model, is_long: bool) -> Rates {
@@ -17,8 +22,8 @@ const fn rates(model: Model, is_long: bool) -> Rates {
         (Model::Terra, true) => [2_000, 100, 2_500, 5_000, 7_500],
         (Model::Sol, false) => [2_000, 100, 2_500, 5_000, 10_000],
         (Model::Sol, true) => [4_000, 200, 5_000, 10_000, 15_000],
-        (Model::Astra, false) => [10_000, 1_000, 12_500, 25_000, 50_000],
-        (Model::Astra, true) => [20_000, 2_000, 25_000, 50_000, 75_000],
+        (Model::Astra, false) => [8_000, 400, 10_000, 20_000, 40_000],
+        (Model::Astra, true) => [16_000, 800, 20_000, 40_000, 60_000],
     };
     Rates { plain, cache_read, cache_write, cache_write_12h, output }
 }
@@ -88,9 +93,74 @@ impl Usage {
     }
 }
 
+/// The tokens the service counted for a picture: text and picture in, picture out.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Picture {
+    pub(super) text: u64,
+    pub(super) image: u64,
+    pub(super) out: u64,
+}
+
+impl core::ops::AddAssign for Picture {
+    fn add_assign(&mut self, other: Picture) {
+        self.text = self.text.saturating_add(other.text);
+        self.image = self.image.saturating_add(other.image);
+        self.out = self.out.saturating_add(other.out);
+    }
+}
+
+impl Picture {
+    pub(super) fn parse(document: &str) -> Picture {
+        let count = |path: &[&str]| number_at(document, path).unwrap_or(0);
+        Picture {
+            text: count(&["usage", "input_tokens_details", "text_tokens"]),
+            image: count(&["usage", "input_tokens_details", "image_tokens"]),
+            out: count(&["usage", "output_tokens"]),
+        }
+    }
+
+    pub(super) fn is_counted(&self) -> bool {
+        *self != Picture::default()
+    }
+
+    // A count no answer could hold costs the most there is.
+    pub(super) const fn micros(&self) -> u64 {
+        self.text
+            .saturating_mul(TEXT_IN)
+            .saturating_add(self.image.saturating_mul(IMAGE_IN))
+            .saturating_add(self.out.saturating_mul(IMAGE_OUT))
+    }
+
+    /// The log text of a picture's cost.
+    pub fn to_log_line(self) -> String {
+        let Picture { text, image, out } = self;
+        format!("{text} tokens of text and {image} of picture in, {out} out, {}", dollars(self.micros()))
+    }
+
+    /// The log text of the cost of an answer without a picture.
+    pub fn to_paid_text(self) -> String {
+        format!("{} paid", dollars(self.micros()))
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    // What a picture of the size and quality asked for counts.
+    pub(in crate::openai) const PICTURE: Picture = Picture { text: 426, image: 1024, out: 439 };
+
+    #[test]
+    fn picture_cost() {
+        assert_eq!(
+            (PICTURE.micros(), dollars(PICTURE.micros())),
+            (23_492, "$0.02".into()),
+            "a picture at this quality costs a little over two cents"
+        );
+        assert!(PICTURE.is_counted() && !Picture::default().is_counted());
+        assert_eq!(PICTURE.to_log_line(), "426 tokens of text and 1024 of picture in, 439 out, $0.02");
+        assert_eq!(PICTURE.to_paid_text(), "$0.02 paid");
+    }
 
     #[test]
     fn usage_and_cost() {
@@ -187,10 +257,15 @@ mod tests {
             ))
         };
         assert_eq!(
-            ["gpt-6-luna-2026-10-01", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-7"]
+            ["gpt-6-luna-2026-10-01", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-7"]
                 .map(|model| answered(model).micros()),
-            [10_500, 102_500, 205_000, 1_050_000, 10_500],
+            [10_500, 102_500, 205_000, 820_000, 10_500],
             "50,000 in, 50,000 read from the cache and 10,000 out, at the rates of the model that answered, and a model of no known name at the cheapest"
+        );
+        assert_eq!(
+            ["gpt-6.1-sol-2026-09-29", "gpt-6-astra"].map(|model| answered(model).micros()),
+            [205_000, 820_000],
+            "a former model at the rates of the one that took its place"
         );
         let long = Usage { input: 300_000, output: 1_000, model: Model::Sol, ..Usage::default() };
         assert_eq!(long.micros(), 1_215_000, "past 272,000 tokens in, the model's long rates");

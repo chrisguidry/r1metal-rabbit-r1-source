@@ -1,15 +1,13 @@
 //! Documents on PDF pages in the interface's look: an entry's summary, a rundown, the manual.
 
-use super::markdown;
 use super::pdf::Pdf;
 use super::rows::{self, Kind, Row};
 use super::sheet::Subject;
 use crate::base::math::round;
 use crate::base::time::Moment;
-use crate::gfx::Lettering;
 use crate::gfx::font::{spleen_12x24, spleen_16x32};
 use crate::gfx::glyph;
-use crate::gfx::icon::{Icon, Point};
+use crate::gfx::icon::{Icon, Point, ROBOT};
 use crate::gfx::measures;
 use crate::gfx::palette::Roles;
 use alloc::format;
@@ -18,7 +16,6 @@ use alloc::vec::Vec;
 const PAGE_POINTS: (f32, f32) = (595.276, 841.89);
 const POINTS_PER_PIXEL: f32 = 0.6;
 const MARGIN_GAPS: i32 = 8;
-const ROBOT: &str = include_str!("../../../assets/icons/robot.svg");
 
 fn lay_on_pages(rows: &[Row], (line, large): (i32, i32), top: i32, bottom: i32) -> Vec<Vec<(i32, &Row)>> {
     let height = |row: &Row| row.kind.height(line, large);
@@ -82,7 +79,7 @@ pub fn to_document(head: Head<'_>, text: &str, created: Option<(u64, i16)>, role
     let margin = MARGIN_GAPS * gap;
     let rule_height = measures::thin_line(band);
     let text_width = round(width) - 2 * margin;
-    let rows = rows::lay_out(&markdown::parse(text), (text_width / cell) as usize, (text_width / large_cell) as usize);
+    let rows = rows::lay_text(text, (text_width / cell) as usize, (text_width / large_cell) as usize);
     let (top, foot) = (margin + bar + gap, round(height) - margin - line);
     let pages = lay_on_pages(&rows, (line, large_line), top, foot - gap);
     let robot = place_robot(band, width, margin, gap);
@@ -108,8 +105,7 @@ pub fn to_document(head: Head<'_>, text: &str, created: Option<(u64, i16)>, role
                     let (face, step) = if is_text { (small, cell) } else { (large, large_cell) };
                     let mut left = margin + row.indent as i32 * step;
                     for span in &row.spans {
-                        let lettering = Lettering { is_strong: span.is_strong, is_stressed: span.is_stressed };
-                        let variant = pdf.variant_of(face, lettering);
+                        let variant = pdf.variant_of(face, span.style.lettering);
                         let colour = if row.is_marked(span) { roles.mark } else { roles.content };
                         pdf.add_text(variant, colour, at(left, y), &span.text);
                         left += glyph::cells_of(&span.text) as i32 * step;
@@ -139,7 +135,7 @@ mod tests {
     #[test]
     fn heading_stays_with_its_text() {
         let paragraph = "Words that fill one row.\n\n";
-        let rows_of = |text: &str| rows::lay_out(&markdown::parse(text), 24, 24);
+        let rows_of = |text: &str| rows::lay_text(text, 24, 24);
         let page = |rows: &[Row]| -> Vec<Vec<Kind>> {
             lay_on_pages(rows, (10, 20), 0, 100)
                 .iter()

@@ -446,10 +446,12 @@ impl Mask {
         (start, &self.cells[row * self.stride..][start..end])
     }
 
-    pub(super) fn strips(&mut self, into: &mut Vec<Strip>) -> Option<Rect> {
+    // Fills the mask and takes its strips into `into`, leaving its cells empty; the area they cover, none where they cover nothing.
+    pub(super) fn take_strips(&mut self, into: &mut Vec<Strip>) -> Option<Rect> {
         self.fill();
         let (mut left, mut right, mut rows) = (usize::MAX, 0, None::<(usize, usize)>);
-        let width = self.width;
+        // A run joins only a strip of this mask's: what `into` held before is another outline's.
+        let (width, own) = (self.width, into.len());
         for row in self.rows() {
             let span = core::mem::replace(&mut self.spans[row], self.stride..0);
             if span.is_empty() {
@@ -464,7 +466,7 @@ impl Mask {
                 }
                 (left, right) = (left.min(from), right.max(to));
                 rows = Some(rows.map_or((row, row), |(top, _)| (top, row)));
-                match into.last_mut() {
+                match into[own..].last_mut() {
                     Some(strip)
                         if usize::from(strip.row) == row
                             && usize::from(strip.right) == from

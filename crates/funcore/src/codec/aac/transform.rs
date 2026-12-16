@@ -1,5 +1,5 @@
 use super::FRAME;
-use crate::base::fft::{Complex, Plan, rotate};
+use crate::base::fft::{Dct, Twiddles};
 use crate::base::math::{bessel, sine_cosine, sqrt};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -39,67 +39,6 @@ impl Sequence {
             1 => Sequence::Start,
             2 => Sequence::Short,
             _ => Sequence::Stop,
-        }
-    }
-}
-
-const fn from_turns(turns: f64) -> Complex {
-    let (sine, cosine) = sine_cosine(turns);
-    [cosine as f32, sine as f32]
-}
-
-// The turns of a cosine transform over 2 * `POINTS` values: of each pair of values before its Fourier transform, and of each point after.
-struct Twiddles<const POINTS: usize> {
-    pre: [Complex; POINTS],
-    post: [Complex; POINTS],
-}
-
-impl<const POINTS: usize> Twiddles<POINTS> {
-    const fn new() -> Twiddles<POINTS> {
-        let frame = (2 * POINTS) as f64;
-        let mut twiddles = Twiddles { pre: [[0.0; 2]; POINTS], post: [[0.0; 2]; POINTS] };
-        let mut point = 0;
-        while point < POINTS {
-            twiddles.pre[point] = from_turns(point as f64 / (2.0 * frame));
-            twiddles.post[point] = from_turns((4 * point + 1) as f64 / (8.0 * frame));
-            point += 1;
-        }
-        twiddles
-    }
-}
-
-// The cosine transform of the fourth kind over `size` values, one Fourier transform of half as many points.
-struct Dct {
-    size: usize,
-    pre_twiddles: &'static [Complex],
-    post_twiddles: &'static [Complex],
-    plan: Plan,
-    folded: Vec<Complex>,
-    points: Vec<Complex>,
-}
-
-impl Dct {
-    fn new<const POINTS: usize>(twiddles: &'static Twiddles<POINTS>) -> Dct {
-        Dct {
-            size: 2 * POINTS,
-            pre_twiddles: &twiddles.pre,
-            post_twiddles: &twiddles.post,
-            plan: Plan::new(POINTS),
-            folded: vec![[0.0; 2]; POINTS],
-            points: vec![[0.0; 2]; POINTS],
-        }
-    }
-
-    fn transform(&mut self, from: &[f32], to: &mut [f32]) {
-        let size = self.size;
-        for (point, &by) in self.pre_twiddles.iter().enumerate() {
-            self.folded[point] = rotate([from[2 * point], from[size - 1 - 2 * point]], by, -1.0);
-        }
-        self.plan.forward(&self.folded, &mut self.points);
-        for (point, &by) in self.post_twiddles.iter().enumerate() {
-            let product = rotate(self.points[point], by, -1.0);
-            to[2 * point] = product[0];
-            to[size - 1 - 2 * point] = -product[1];
         }
     }
 }
@@ -313,34 +252,12 @@ mod tests {
         shapes
     }
 
-    // The turns of a cosine transform over `size` values, before and after its Fourier transform, as iterators make them.
-    fn iterated_twiddles(size: usize) -> [Vec<Complex>; 2] {
-        let (frame, points) = (size as f64, size / 2);
-        let from_turns = |turns: f64| {
-            let (sine, cosine) = iterated::sine_cosine(turns);
-            [cosine as f32, sine as f32]
-        };
-        [
-            (0..points).map(|point| from_turns(point as f64 / (2.0 * frame))).collect(),
-            (0..points).map(|point| from_turns((4 * point + 1) as f64 / (8.0 * frame))).collect(),
-        ]
-    }
-
     #[test]
     fn tables_bit_exact() {
         let bits = |values: &[f32]| values.iter().map(|value| value.to_bits()).collect::<Vec<u32>>();
         for (half, alpha, shapes) in both_windows() {
             for (shape, (made, iterated)) in shapes.iter().zip(iterated_windows(half, alpha)).enumerate() {
                 assert_eq!(bits(made), bits(&iterated), "shape {shape} of the window of {} samples", 2 * half);
-            }
-        }
-        let twiddles = [
-            (FRAME, [&LONG_TWIDDLES.pre[..], &LONG_TWIDDLES.post[..]]),
-            (SHORT, [&SHORT_TWIDDLES.pre[..], &SHORT_TWIDDLES.post[..]]),
-        ];
-        for (size, turns) in twiddles {
-            for (side, (made, iterated)) in turns.iter().zip(iterated_twiddles(size)).enumerate() {
-                assert_eq!(bits(made.as_flattened()), bits(iterated.as_flattened()), "turns {side} over {size} values");
             }
         }
     }

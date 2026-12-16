@@ -152,13 +152,13 @@ fn blocks(bytes: &[u8]) -> impl Iterator<Item = ReportBlock> + '_ {
 }
 
 impl<'a> SenderReport<'a> {
-    pub(crate) fn blocks(&self) -> impl Iterator<Item = ReportBlock> + 'a {
+    pub(super) fn blocks(&self) -> impl Iterator<Item = ReportBlock> + 'a {
         blocks(self.blocks)
     }
 }
 
 impl<'a> ReceiverReport<'a> {
-    pub(crate) fn blocks(&self) -> impl Iterator<Item = ReportBlock> + 'a {
+    pub(super) fn blocks(&self) -> impl Iterator<Item = ReportBlock> + 'a {
         blocks(self.blocks)
     }
 }

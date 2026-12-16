@@ -2,7 +2,7 @@ use super::{IOC_WRITE, check, ioc, ioctl, socket, write_settings};
 use std::ffi::{CStr, OsStr};
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
@@ -50,18 +50,24 @@ fn request(name: &CStr) -> libc::ifreq {
     request
 }
 
-/// The interface's index, raised first where asked.
-pub fn index(name: &CStr, should_raise: bool) -> io::Result<u32> {
+/// The interface's index.
+pub fn index(name: &CStr) -> io::Result<u32> {
     let socket = control()?;
     let mut request = request(name);
     unsafe {
-        if should_raise {
-            ioctl(socket.as_raw_fd(), libc::SIOCGIFFLAGS as u32, &mut request)?;
-            request.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short;
-            ioctl(socket.as_raw_fd(), libc::SIOCSIFFLAGS as u32, &mut request)?;
-        }
         ioctl(socket.as_raw_fd(), libc::SIOCGIFINDEX as u32, &mut request)?;
         Ok(request.ifr_ifru.ifru_ifindex as u32)
+    }
+}
+
+/// Raises the interface, from which on it carries.
+pub fn up(name: &CStr) -> io::Result<()> {
+    let socket = control()?;
+    let mut request = request(name);
+    unsafe {
+        ioctl(socket.as_raw_fd(), libc::SIOCGIFFLAGS as u32, &mut request)?;
+        request.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short;
+        ioctl(socket.as_raw_fd(), libc::SIOCSIFFLAGS as u32, &mut request)
     }
 }
 
@@ -156,7 +162,7 @@ pub fn open_packets(protocol: u16, kind: libc::c_int) -> io::Result<OwnedFd> {
 
 /// `open_packets` for one interface's packets alone, which the socket also sends over it.
 pub fn open_packets_on(name: &CStr, protocol: u16, kind: libc::c_int) -> io::Result<OwnedFd> {
-    let (index, socket) = (index(name, false)?, open_packets(protocol, kind)?);
+    let (index, socket) = (index(name)?, open_packets(protocol, kind)?);
     let mut address: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
     (address.sll_family, address.sll_protocol, address.sll_ifindex) =
         (libc::AF_PACKET as libc::c_ushort, protocol.to_be(), index as libc::c_int);
@@ -164,6 +170,24 @@ pub fn open_packets_on(name: &CStr, protocol: u16, kind: libc::c_int) -> io::Res
         libc::bind(socket.as_raw_fd(), (&raw const address).cast(), size_of::<libc::sockaddr_ll>() as libc::socklen_t)
     })?;
     Ok(socket)
+}
+
+/// A socket for the datagrams of a multicast group at `port` on the interface: it joins the group there, sends to it over that interface alone, hears none of its own, and never waits.
+pub fn open_group(name: &CStr, group: Ipv4Addr, port: u16) -> io::Result<UdpSocket> {
+    let index = index(name)? as libc::c_int;
+    let socket = socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_NONBLOCK, 0)?;
+    super::set_option(&socket, libc::SOL_SOCKET, libc::SO_REUSEADDR, &1 as &libc::c_int)?;
+    let (local, length) = super::socket_address(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)));
+    check(unsafe { libc::bind(socket.as_raw_fd(), (&raw const local).cast(), length) })?;
+    let on = |address: Ipv4Addr| libc::ip_mreqn {
+        imr_multiaddr: libc::in_addr { s_addr: u32::from_ne_bytes(address.octets()) },
+        imr_address: libc::in_addr { s_addr: 0 },
+        imr_ifindex: index,
+    };
+    super::set_option(&socket, libc::IPPROTO_IP, libc::IP_ADD_MEMBERSHIP, &on(group))?;
+    super::set_option(&socket, libc::IPPROTO_IP, libc::IP_MULTICAST_IF, &on(Ipv4Addr::UNSPECIFIED))?;
+    super::set_option(&socket, libc::IPPROTO_IP, libc::IP_MULTICAST_LOOP, &0 as &libc::c_int)?;
+    Ok(UdpSocket::from(socket))
 }
 
 /// A socket that is readable when the kernel tells news of those groups of its routing (`RTMGRP_*`); it never waits.
@@ -259,6 +283,10 @@ mod tests {
     fn request_names_interface() {
         let name = request(c"ccmni0").ifr_name;
         assert_eq!(name[..7].iter().map(|byte| byte.to_ne_bytes()[0]).collect::<Vec<_>>(), b"ccmni0\0");
+    }
+
+    #[test]
+    fn in6_request_layout() {
         assert_eq!(
             (
                 size_of::<In6Request>(),
@@ -276,8 +304,32 @@ mod tests {
         assert!(mtu(c"lo").unwrap() >= 1500 && is_running(c"lo").unwrap(), "the loopback carries, whole packets too");
         assert!(ipv4(c"r1-none").is_err() && mtu(c"r1-none").is_err(), "an interface that is not there");
         assert_eq!(TUNSETIFF, 0x4004_54CA, "`_IOW('T', 202, int)`");
+    }
+
+    #[test]
+    fn merging_request() {
         assert_eq!((size_of::<EthtoolValue>(), std::mem::offset_of!(EthtoolValue, data)), (8, 4), "ethtool_value");
         assert!(set_merging(c"r1-none", false).is_err(), "an interface that is not there merges nothing");
+    }
+
+    #[test]
+    fn group_needs_interface() {
+        let group = Ipv4Addr::new(224, 0, 0, 251);
+        assert_eq!(
+            open_group(c"r1-none", group, 0).map(drop).map_err(|e| e.raw_os_error()),
+            Err(Some(libc::ENODEV)),
+            "no group is joined on an interface that is not there"
+        );
+        let socket = open_group(c"lo", group, 0).expect("the group joined on the loopback");
+        assert_eq!(
+            socket.local_addr().unwrap().ip(),
+            Ipv4Addr::UNSPECIFIED,
+            "bound to every address, so that the group's datagrams come"
+        );
+    }
+
+    #[test]
+    fn route_events_drain() {
         let events = route_events(libc::RTMGRP_LINK).unwrap();
         drain(&events);
         assert_eq!(

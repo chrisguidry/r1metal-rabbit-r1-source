@@ -78,7 +78,7 @@ pub fn set_drawing_priority() -> io::Result<()> {
     })
 }
 
-/// Makes the calling thread real-time above the drawing one, for a call's sound, whose blocks take little time and are heard where they come late; threads it starts are ordinary.
+/// Makes the calling thread real-time above the drawing one, for a live sound, whose blocks take little time and are heard where they come late; threads it starts are ordinary.
 pub fn set_sound_priority() -> io::Result<()> {
     write_attr(SchedAttr {
         policy: FIFO,

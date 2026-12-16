@@ -40,7 +40,7 @@ impl Grid {
 
 /// The end of a pass over a roll.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum RollStep {
+pub enum Step {
     Wait,
     Show,
     Deal,
@@ -157,13 +157,13 @@ impl Roll {
     }
 
     /// The end of a pass for that request.
-    pub const fn next_step(&self, request: RollRequest) -> RollStep {
+    pub const fn next_step(&self, request: RollRequest) -> Step {
         if self.items.is_empty() {
-            RollStep::Wait
+            Step::Wait
         } else if request.open_item.is_some() {
-            RollStep::Show
+            Step::Show
         } else {
-            RollStep::Deal
+            Step::Deal
         }
     }
 
@@ -357,10 +357,10 @@ mod tests {
     fn pass_ends() {
         let grid = request(Kind::Photo, 0);
         let open = RollRequest { open_item: Some(0), ..grid };
-        assert_eq!(roll(Kind::Photo, 0).next_step(open), RollStep::Wait, "a roll that holds nothing");
+        assert_eq!(roll(Kind::Photo, 0).next_step(open), Step::Wait, "a roll that holds nothing");
         assert_eq!(
             (roll(Kind::Photo, 1).next_step(open), roll(Kind::Photo, 1).next_step(grid)),
-            (RollStep::Show, RollStep::Deal)
+            (Step::Show, Step::Deal)
         );
     }
 

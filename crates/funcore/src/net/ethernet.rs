@@ -1,12 +1,12 @@
 use crate::base::bytes::be16;
-use alloc::vec::Vec;
 
 // A station's hardware address.
 pub(crate) type Hardware = [u8; 6];
 
 // The address every station of a link takes.
 pub(crate) const BROADCAST: Hardware = [0xFF; 6];
-const HEAD: usize = 14;
+// The bytes of a frame's head: the receiver, the sender and the kind.
+pub(crate) const HEAD: usize = 14;
 const SOURCE_AT: usize = 6;
 const KIND_AT: usize = 12;
 // The numbers a link names IPv4 and IPv6 packets by.
@@ -40,19 +40,24 @@ pub(crate) fn parse(frame: &[u8]) -> Option<(Hardware, Kind, &[u8])> {
     Some((*frame[SOURCE_AT..].first_chunk()?, kind, &frame[HEAD..]))
 }
 
-// A frame from `source` to `target`.
-pub(crate) fn to_frame(target: Hardware, source: Hardware, kind: Kind, payload: &[u8]) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(HEAD + payload.len());
-    frame.extend(target);
-    frame.extend(source);
-    frame.extend(kind.number().to_be_bytes());
-    frame.extend_from_slice(payload);
-    frame
+// The head of a frame from `source` to `target`, which what the frame carries follows.
+pub(crate) fn to_head(target: Hardware, source: Hardware, kind: Kind) -> [u8; HEAD] {
+    let mut head = [0u8; HEAD];
+    head[..SOURCE_AT].copy_from_slice(&target);
+    head[SOURCE_AT..KIND_AT].copy_from_slice(&source);
+    head[KIND_AT..].copy_from_slice(&kind.number().to_be_bytes());
+    head
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use alloc::vec::Vec;
+
+    // A frame from `source` to `target`, whole.
+    pub(crate) fn to_frame(target: Hardware, source: Hardware, kind: Kind, payload: &[u8]) -> Vec<u8> {
+        [&to_head(target, source, kind)[..], payload].concat()
+    }
 
     #[test]
     fn frame_round_trip() {
