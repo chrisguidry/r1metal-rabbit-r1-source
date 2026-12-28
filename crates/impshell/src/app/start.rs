@@ -15,6 +15,7 @@ use crate::display::recorder::Recorder;
 use crate::gallery::Gallery;
 use crate::input::Inputs;
 use crate::magic::Magic;
+use crate::media::reel;
 use crate::memos::Memos;
 use crate::memos::scribe::Scribe;
 use crate::news::Editor;
@@ -92,8 +93,6 @@ impl App {
         let keeper = require(&mut epoll, Epoll::add, Source::Settings, Keeper::start(scope, flash), Keeper::fd);
         let logs = Logs::start(storage.within(&[logs::DIRECTORY]));
         let logs = require(&mut epoll, Epoll::add, Source::Logs, logs, Logs::fd);
-        let meter = Meter::start(storage.within(&[battery::DIRECTORY]), keeper.settler());
-        let meter = require(&mut epoll, Epoll::add, Source::Battery, meter, Meter::fd);
         let gate = require(&mut epoll, Epoll::add, Source::Suspend, Gate::new(), Gate::fd);
         let bell = require(&mut epoll, Epoll::add_wakeup, Source::Bell, Alarm::new(Reason::Bell), Alarm::fd);
 
@@ -131,6 +130,13 @@ impl App {
         let memos = require(&mut epoll, Epoll::add, Source::Memos, memos, Memos::fd);
         let translator = Translator::start(storage.within(&[TALKS]), account.clone());
         let translator = require(&mut epoll, Epoll::add, Source::Talk, translator, Translator::fd);
+        let (settler, talks) = (keeper.settler(), translator.clone());
+        let meter = Meter::start(storage.within(&[battery::DIRECTORY]), move |deadline| {
+            settler.settle(deadline);
+            reel::settle(deadline);
+            talks.settle(deadline);
+        });
+        let meter = require(&mut epoll, Epoll::add, Source::Battery, meter, Meter::fd);
         let editor = Editor::start(storage.within(&[NEWS, news::STATE_DIR]), account.clone());
         let editor = require(&mut epoll, Epoll::add, Source::Editor, editor, Editor::fd);
         let reader = require(&mut epoll, Epoll::add, Source::Aloud, Reader::start(account.clone()), Reader::fd);

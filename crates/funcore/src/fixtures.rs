@@ -292,6 +292,7 @@ fn file_paths_stable() {
     use crate::net::wireguard;
     use crate::storage::{CHAT, CHAT_DAYS, CHAT_PRIVATE, CHAT_TALK, INTERFACE, OPENAI, PICTURE_EXTENSION};
     use crate::wifi::{self, known, places, station};
+    let ring = |name| device::File::from_path(device::DIRECTORY, name).expect("a file of pre-keys").to_path().1;
     let files = [
         (cell::DIRECTORY, cell::sim::FILE, ".r1metal/cell/sim"),
         (cell::DIRECTORY, cell::attaches::FILE, ".r1metal/cell/attaches"),
@@ -322,6 +323,8 @@ fn file_paths_stable() {
         (logs::DIRECTORY, logs::CRASH_LIST, ".r1metal/logs/crashes"),
         (logs::DIRECTORY, logs::SCRUBBED, ".r1metal/logs/scrubbed"),
         (device::DIRECTORY, &device::File::Account.to_path().1, ".r1metal/signal/account"),
+        (device::DIRECTORY, &ring("keys-aci"), ".r1metal/signal/keys-aci"),
+        (device::DIRECTORY, &ring("keys-pni"), ".r1metal/signal/keys-pni"),
         (device::DIRECTORY, &device::File::Calls.to_path().1, ".r1metal/signal/calls"),
         (device::SESSIONS, "", ".r1metal/signal/sessions/"),
         (device::SENDER_KEYS, "", ".r1metal/signal/sender-keys/"),

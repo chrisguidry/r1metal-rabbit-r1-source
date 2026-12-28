@@ -1,10 +1,10 @@
 //! The robot's memory of the user and of itself, as two Markdown files.
 
-use crate::base::text::{to_matched, to_one_line};
+use crate::base::text::{has_words, to_matched, to_one_line};
 use crate::base::time::Moment;
 use crate::base::time::stamp::parse_iso_day;
 use crate::domain::paper::sheet::{HEAD_END, body};
-use crate::gfx::font::{spleen_12x24, spleen_16x32};
+use crate::gfx::font::{graticule_12x24, graticule_16x32};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -170,6 +170,11 @@ impl core::fmt::Debug for Memory {
     }
 }
 
+// True where a fact's line, its day with it, holds the text `needle` was matched from.
+fn holds(line: &str, needle: &str) -> bool {
+    !needle.is_empty() && to_matched(line).contains(needle)
+}
+
 fn find_label(lines: &[String], label: &str) -> Option<usize> {
     lines.iter().position(|line| label_value(line, label).is_some())
 }
@@ -188,7 +193,7 @@ fn value_of<'a>(lines: &'a [String], label: &str) -> Option<&'a str> {
 }
 
 fn is_writable(name: &str) -> bool {
-    let (large_font, small_font) = (spleen_16x32(), spleen_12x24());
+    let (large_font, small_font) = (graticule_16x32(), graticule_12x24());
     name.chars().all(|character| {
         let is_allowed = character.is_alphanumeric() || NAME_SIGNS.contains(&character);
         let capital = character.to_uppercase().next().unwrap_or(character);
@@ -249,7 +254,7 @@ impl Memory {
         let value = value_of(&self.you, area.label())?;
         let is_declined = value == DECLINED;
         let pick_count =
-            if is_declined { 0 } else { value.split(PICK_SEPARATOR).filter(|pick| !pick.trim().is_empty()).count() };
+            if is_declined { 0 } else { value.split(PICK_SEPARATOR).filter(|pick| has_words(pick)).count() };
         Some(ProfileEntry { is_declined, pick_count })
     }
 
@@ -302,30 +307,32 @@ impl Memory {
         value.split(TONE_SEPARATOR).map(str::trim).filter(|tone| !tone.is_empty()).collect()
     }
 
-    pub(super) fn save(&mut self, content: &str, is_core: bool, replaces: Option<&str>, day: &str) -> String {
+    // Keeps a fact in place of the one entry that holds `replaces`; the model's answer, and whether it refuses.
+    pub(super) fn save(&mut self, content: &str, is_core: bool, replaces: Option<&str>, day: &str) -> (String, bool) {
         let fact = to_one_line(content);
-        let needle = replaces.map(to_matched).filter(|needle| !needle.is_empty());
-        let is_match = |line: &String| needle.as_ref().is_some_and(|needle| to_matched(line).contains(needle));
-        let match_count = self.core.iter().filter(|line| is_match(line)).count()
-            + self.knowledge.iter().filter(|fact| is_match(&fact.1)).count();
+        let needle = replaces.map(to_matched).unwrap_or_default();
+        let match_count = self.core.iter().filter(|line| holds(line, &needle)).count()
+            + self.knowledge_lines().filter(|line| holds(line, &needle)).count();
         if match_count > 1 {
-            return format!(
+            let refusal = format!(
                 "Not kept: {match_count} entries hold the text it replaces; give text only the old entry holds."
             );
+            return (refusal, true);
         }
-        self.core.retain(|line| !is_match(line));
-        self.knowledge.retain(|fact| !is_match(&fact.1));
+        self.core.retain(|line| !holds(line, &needle));
+        self.knowledge.retain(|(day, line)| !holds(&join_day(day, line), &needle));
         if is_core {
             self.core.push(fact);
         } else {
             self.knowledge.push((day.into(), fact));
         }
         let answer = if is_core { "Kept among what always holds" } else { "Kept among what you learned" };
-        match (replaces.is_some(), match_count) {
+        let answer = match (replaces.is_some(), match_count) {
             (false, _) => format!("{answer}."),
             (true, 1) => format!("{answer}, replacing 1 entry."),
             (true, _) => format!("{answer}, replacing nothing: no entry holds that text."),
-        }
+        };
+        (answer, false)
     }
 
     /// Replaces core and knowledge by a recollection of `previous`, with lines added since it behind and lines gone since it left out.
@@ -352,7 +359,7 @@ impl Memory {
     // The facts that hold `text`, whatever its letters' case and blanks.
     pub(super) fn holding(&self, text: &str) -> Vec<String> {
         let needle = to_matched(text);
-        self.facts().into_iter().filter(|fact| !needle.is_empty() && to_matched(fact).contains(&needle)).collect()
+        self.facts().into_iter().filter(|fact| holds(fact, &needle)).collect()
     }
 
     /// Forgets the fact its file keeps as `line`; true where it held one.
@@ -435,16 +442,25 @@ mod tests {
         memory.save("Likes tea.", false, None, "2026-10-16");
         assert_eq!(
             memory.save("Lives in Graz.", true, Some("in vienna"), "2026-10-17"),
-            "Kept among what always holds, replacing 1 entry."
+            ("Kept among what always holds, replacing 1 entry.".into(), false)
         );
         assert_eq!(memory.core, ["Lives in Graz."]);
         assert_eq!(
             memory.save("Likes coffee.", false, Some("nothing like this"), "2026-10-17"),
-            "Kept among what you learned, replacing nothing: no entry holds that text."
+            ("Kept among what you learned, replacing nothing: no entry holds that text.".into(), false)
         );
         assert_eq!(
             memory.save("x", false, Some("likes"), "d"),
-            "Not kept: 2 entries hold the text it replaces; give text only the old entry holds."
+            ("Not kept: 2 entries hold the text it replaces; give text only the old entry holds.".into(), true)
+        );
+        assert_eq!(
+            memory.save("Likes green tea.", false, Some("2026-10-16: Likes tea."), "2026-10-18"),
+            ("Kept among what you learned, replacing 1 entry.".into(), false),
+            "an entry named with its day, as the model is shown it"
+        );
+        assert_eq!(
+            memory.knowledge,
+            [("2026-10-17".into(), "Likes coffee.".into()), ("2026-10-18".into(), "Likes green tea.".into())]
         );
     }
 

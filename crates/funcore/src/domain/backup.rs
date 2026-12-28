@@ -58,7 +58,7 @@ pub enum Step {
     Remove(String),
     // A file or directory takes a new place, the directories above it made first.
     Move { from: String, to: String },
-    // What the steps before changed at the partition's root is written to the medium.
+    // All the partition holds is written to the medium, the bytes of its files among it.
     Sync,
     // The free blocks are handed back to the medium.
     Trim,
@@ -69,13 +69,13 @@ pub fn stage_steps() -> [Step; 2] {
     [Step::Remove(RESTORE.into()), Step::Remove(staging())]
 }
 
-/// The steps that confirm the staged files: what is the device's own and what only a start puts there are taken out, and the files take their confirmed name.
+/// The steps that confirm the staged files: what is the device's own and what only a start puts there are taken out, and the files take their confirmed name once they are on the medium.
 pub fn commit_steps() -> Vec<Step> {
     let staging = staging();
     let mut steps: Vec<Step> =
         device_entries().iter().map(|entry| Step::Remove(format!("{staging}/{entry}"))).collect();
     steps.push(Step::Remove(format!("{staging}/{REPLACED}")));
-    steps.extend([Step::Move { from: staging, to: RESTORE.into() }, Step::Sync]);
+    steps.extend([Step::Sync, Step::Move { from: staging, to: RESTORE.into() }, Step::Sync]);
     steps
 }
 
@@ -259,10 +259,11 @@ mod tests {
                 removed(".restore.new/.r1metal/logs"),
                 removed(".restore.new/.r1metal/interface/flash"),
                 removed(".restore.new/replaced"),
+                Step::Sync,
                 moved(".restore.new", ".restore"),
                 Step::Sync,
             ],
-            "what a host staged of the device's own goes before the files are confirmed"
+            "what a host staged of the device's own goes, and the files are on the medium, before they are confirmed"
         );
     }
 

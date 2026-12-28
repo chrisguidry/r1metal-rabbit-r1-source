@@ -139,11 +139,12 @@ fn lay_table(has_names: bool, table: &[Vec<Vec<Span>>], width: usize, rows: &mut
     if widths.iter().sum::<usize>() + COLUMN_GAP * columns.saturating_sub(1) <= width {
         for (number, cells) in table.iter().enumerate() {
             let is_name = has_names && number == 0;
-            let (mut row, mut start) = (Row { kind: Kind::Text, indent: 0, spans: Vec::new() }, 0);
+            let (mut row, mut start) = (Row { kind: Kind::Text, indent: 0, spans: Vec::new() }, 0usize);
             for (cell, column) in cells.iter().zip(&widths) {
                 // An empty cell writes nothing, so that no row ends in blanks.
                 if !cell.is_empty() {
-                    let blanks = " ".repeat(start - cells_of(&row.spans));
+                    // A name's spans, all strong, may join to more cells than they were measured at apart.
+                    let blanks = " ".repeat(start.saturating_sub(cells_of(&row.spans)));
                     add_text(&mut row.spans, &blanks, Style::default());
                 }
                 for Span { text, style: Style { lettering, .. } } in cell {
@@ -307,6 +308,11 @@ mod tests {
                 (Kind::Text, "c".into())
             ],
             "rows that name no columns stand as their cells alone, a cell's further rows in from its first"
+        );
+        assert_eq!(
+            to_texts(&lay_text("| 1**\u{20E3}**1**\u{20E3}**1**\u{20E3}** | b |\n|---|---|", 20, 20)),
+            [(Kind::Text, "1\u{20E3}1\u{20E3}1\u{20E3}b".into())],
+            "a name whose digits and marks join to key caps as they are written strong outgrows its column"
         );
         let after = lay_text("Words.\n| a |\nMore.", 8, 8);
         assert_eq!(

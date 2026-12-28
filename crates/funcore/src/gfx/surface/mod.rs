@@ -27,6 +27,11 @@ fn toward_halves(under: u32, (low, high): (u32, u32), weight: u32) -> u32 {
     mix(under_low, low) | mix(under_high, high) << u8::BITS
 }
 
+// A shade of 255ths is weighed in 256ths, a whole shade as the whole.
+const fn to_weight(shade: u8) -> u32 {
+    shade as u32 + (shade as u32 >> 7)
+}
+
 /// A drawing target over borrowed pixels, usually a mapped framebuffer page.
 pub struct Surface<'a> {
     pixels: &'a mut [u32],
@@ -123,11 +128,8 @@ impl<'a> Surface<'a> {
         };
         let over = halves(self.format.pack(ink));
         for (pixels, shade) in visible_strips(strips, visible, self.stride) {
-            // A shade of 255ths is weighed in 256ths, a whole shade as the whole.
-            let shade = u32::from(shade);
-            let weight = shade + (shade >> 7);
             for pixel in &mut self.pixels[pixels] {
-                *pixel = toward_halves(*pixel, over, weight);
+                *pixel = toward_halves(*pixel, over, to_weight(shade));
             }
         }
     }

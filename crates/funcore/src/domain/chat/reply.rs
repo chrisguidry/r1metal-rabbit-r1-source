@@ -125,6 +125,11 @@ impl Reply {
         self.needs_answer |= call.is_none_or(ToolCall::needs_answer);
     }
 
+    /// Notes whether a call was refused, which the model tells the user in another round.
+    pub fn note_refusal(&mut self, is_refused: bool) {
+        self.needs_answer |= is_refused;
+    }
+
     /// Notes a stored item, which folded the thread where `is_folded`.
     pub fn note_item(&mut self, is_folded: bool) {
         self.is_folded |= is_folded;
@@ -198,7 +203,11 @@ mod tests {
         assert!(reply.is_first());
         assert!(!reply.next_round(&answer(), &[]) && !reply.is_first());
         reply.note_call(Some(&ToolCall::Memory(MemoryCall::Tone(Vec::new()))));
+        reply.note_refusal(false);
         assert!(!reply.next_round(&answer(), &[]), "a call the model waits for no answer of");
+        reply.note_refusal(true);
+        reply.note_call(Some(&ToolCall::Memory(MemoryCall::Name(Some("R2\u{1F916}".into())))));
+        assert!(reply.next_round(&answer(), &[]), "but where it is refused, which the user is to hear");
         reply.note_call(Some(&ToolCall::Search(String::new())));
         assert!(reply.next_round(&answer(), &[]));
         assert!(!reply.next_round(&answer(), &[]), "each round counts its own calls");

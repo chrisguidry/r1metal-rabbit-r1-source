@@ -1,18 +1,22 @@
 use super::files::Traces;
 use super::socket::{Anonymous, Service};
-use super::{POKE, Resources, SOCKET, Shared, files, groups, names};
+use super::{NUDGE, Resources, SOCKET, Shared, files, groups, names};
 use crate::crypto::Library;
 use crate::log;
 use crate::net::websocket;
 use crate::sys::{self, Epoll};
 use crate::wifi::radio::{Hold, NetworkDown};
 use r1_funcore::domain::signal::state::{State, UNLINKED_LINE};
+use r1_funcore::openai::fault::Fault;
 use r1_funcore::signal::command::Command;
 use r1_funcore::signal::connection::{Action, Connection, SILENT};
 use r1_funcore::signal::device::{Device, to_dropped_line};
 use r1_funcore::signal::{service, to_tagged_line};
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
+
+const HOLD_THREAD: &str = "signal hold";
 
 pub(super) fn open_socket(device: &Device, hold: &Hold) -> io::Result<Service> {
     Service::open(service::SOCKET_PATH, &service::socket_headers(Some(&device.account)), hold.down())
@@ -29,15 +33,29 @@ impl From<io::Error> for StayError {
     }
 }
 
+// Holds the network, and does what needs none until the radio has answered.
+fn join(shared: &Arc<Shared>, resources: &Resources, device: &mut Device) -> Result<Hold, Fault> {
+    shared.board.lock().begin_join();
+    let teller = Arc::clone(shared);
+    let asking = resources.online.ask(HOLD_THREAD, move || teller.hand(State::end_join))?;
+    loop {
+        let state = shared.finish_chores(resources, device);
+        if !state.is_joining() {
+            break;
+        }
+        drop(shared.board.sleep(state));
+    }
+    asking.take()
+}
+
 // True where the service no longer knows the device.
-pub(super) fn run_stay(shared: &Shared, resources: &Resources, traces: &Traces, device: &mut Device) -> bool {
+pub(super) fn run_stay(shared: &Arc<Shared>, resources: &Resources, traces: &Traces, device: &mut Device) -> bool {
     shared.publish(device);
-    shared.keep_sends(resources, device);
-    let hold = match resources.online.hold() {
+    let hold = match join(shared, resources, device) {
         Ok(hold) => hold,
         Err(fault) => {
             log!("signal: {fault}");
-            shared.fail_and_wait(|state| state.fail(&fault));
+            shared.fail_and_wait(resources, device, |state| state.fail(&fault));
             return false;
         }
     };
@@ -55,7 +73,7 @@ pub(super) fn run_stay(shared: &Shared, resources: &Resources, traces: &Traces, 
         Err(e) => {
             log!("signal: the socket: {e}");
             drop(hold);
-            shared.fail_and_wait(|state| state.fail(&e.into()));
+            shared.fail_and_wait(resources, device, |state| state.fail(&e.into()));
             return false;
         }
     };
@@ -71,11 +89,11 @@ pub(super) fn run_stay(shared: &Shared, resources: &Resources, traces: &Traces, 
         Ok(()) => {}
         Err(StayError::Socket(e)) => {
             log!("signal: the stay ended: {e}");
-            shared.fail_and_wait(|state| state.fail(&e.into()));
+            shared.fail_and_wait(resources, device, |state| state.fail(&e.into()));
         }
         Err(StayError::Storage(e)) => {
             log!("signal: the files are not written, and nothing goes to the service: {e}");
-            shared.fail_and_wait(State::fail_storage);
+            shared.fail_and_wait(resources, device, State::fail_storage);
         }
     }
     false
@@ -91,7 +109,7 @@ fn run_connection(
     let mut connection = Connection::new(device, &Library, (sys::realtime_ms(), sys::boottime_ms()));
     let mut epoll = Epoll::new()?;
     epoll.add(service.fd(), SOCKET)?;
-    epoll.add(shared.poke.fd(), POKE)?;
+    epoll.add(shared.nudge_fd(), NUDGE)?;
     let mut anonymous = Anonymous::default();
     let result =
         serve_connection(shared, resources, (device, &mut connection), (service, &mut anonymous), (&mut epoll, down));
@@ -109,7 +127,7 @@ fn serve_connection(
 ) -> Result<(), StayError> {
     loop {
         let mut actions = Vec::new();
-        let is_due = shared.board.lock().is_republish_due();
+        let is_due = shared.take(|state| state.is_republish_due());
         connection.begin_round(is_due);
         while let Some(frame) = service.next_frame(false)? {
             let (frame_actions, events, drop_reason) =
@@ -121,12 +139,14 @@ fn serve_connection(
             shared.take_events(events);
         }
         anonymous.read_answers(epoll, connection, device, &mut actions);
-        shared.poke.clear();
         let commands: Vec<Command> = shared.board.lock().take_commands();
         resources.keep_sounds(connection.take_commands(device, &Library, commands, sys::realtime_ms()));
         let done = shared.board.lock().take_done();
         connection.take_transfers(device, &Library, done, sys::realtime_ms());
-        shared.answer(Some(device));
+        let question = shared.board.lock().take_question();
+        if let Some(question) = question {
+            shared.answer(Some(device), &question);
+        }
         let is_asleep = shared.board.lock().is_asleep();
         let tick_actions = connection
             .tick(device, &Library, (sys::realtime_ms(), sys::boottime_ms()), is_asleep)
@@ -152,7 +172,7 @@ fn serve_connection(
                     connection.note_changed();
                 }
                 Action::Groups(fetch) => {
-                    let events = groups::fetch(device, *fetch, down);
+                    let events = groups::fetch(device, connection, *fetch, down);
                     shared.take_events(events);
                     resources.write(device);
                     connection.note_changed();
@@ -167,7 +187,13 @@ fn serve_connection(
         }
         let at = sys::boottime_ms();
         let status = connection.status(device, (sys::realtime_ms(), at));
-        let round = shared.board.lock().take_round(status, device, at);
+        let mut state = shared.board.lock();
+        let round = state.take_round(status, device, at);
+        // Under the lock, so that a stay that may end lets no sleep begin before its arrivals are told.
+        if round.has_arrivals {
+            shared.board.raise();
+        }
+        drop(state);
         if round.is_turn_due {
             shared.board.notify();
         }

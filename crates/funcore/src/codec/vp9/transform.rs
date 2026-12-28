@@ -359,19 +359,17 @@ pub(super) fn add(
     let log2 = u32::from(size) + LOG2_4X4;
     let side = 1usize << log2;
     let shift = if is_lossless { 0 } else { (log2 + 2).min(MOST_SHIFT) };
-    let add_value = |plane: &mut [u8], place: usize, value: i64| {
-        if let Some(pixel) = plane.get_mut(place) {
-            let rounded = if shift == 0 { value } else { (value + (1 << (shift - 1))) >> shift };
-            *pixel = (i64::from(*pixel) + rounded).clamp(0, 255) as u8;
-        }
+    let half = (1i64 << shift) >> 1;
+    // What the shift leaves fits 32 bits: a coefficient lies under 2^25, and a place sums at most the 1024 of a 32x32 block, whose shift is 6.
+    let add_value = |pixel: &mut u8, value: i64| {
+        *pixel = (i32::from(*pixel) + ((value + half) >> shift) as i32).clamp(0, 255) as u8;
     };
+    let lines = plane[at..].chunks_mut(stride).take(side).map(|line| &mut line[..side]);
     // A DCT whose only coefficient read is its DC adds one value throughout, as libvpx's idct_1 functions do.
     if !is_lossless && kind == DCT_DCT && last == 1 {
         let value = round(round(i64::from(block[0]) * COS[16]) * COS[16]);
-        for line in 0..side {
-            for column in 0..side {
-                add_value(plane, at + line * stride + column, value);
-            }
+        for line in lines {
+            line.iter_mut().for_each(|pixel| add_value(pixel, value));
         }
         return;
     }
@@ -394,14 +392,18 @@ pub(super) fn add(
         transform(rows, log2, out);
     }
     let mut column = [0i64; MOST_SIDE];
+    let column = &mut column[..side];
     for index in 0..side {
-        for (line, value) in column.iter_mut().take(side).enumerate() {
-            *value = middle[line * side + index];
+        for (value, row) in column.iter_mut().zip(middle.chunks_exact(side)) {
+            *value = row[index];
         }
-        transform(columns, log2, &mut column[..side]);
-        for (line, &value) in column.iter().take(side).enumerate() {
-            add_value(plane, at + line * stride + index, value);
+        transform(columns, log2, column);
+        for (&value, row) in column.iter().zip(middle.chunks_exact_mut(side)) {
+            row[index] = value;
         }
+    }
+    for (line, row) in lines.zip(middle.chunks_exact(side)) {
+        line.iter_mut().zip(row).for_each(|(pixel, &value)| add_value(pixel, value));
     }
 }
 

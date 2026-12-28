@@ -136,7 +136,7 @@ impl Places {
     ) -> Place {
         let other_band = match self.find(&network.to_entry()).filter(|_| !is_everywhere) {
             None => find_on_other_band(network, access, networks).map(|access| access.frequency),
-            Some(place) if place.frequency == access.frequency => place.other_band,
+            Some(place) if is_low_band(place.frequency) == is_low_band(access.frequency) => place.other_band,
             Some(place) => Some(place.frequency),
         };
         Place { network: network.to_entry(), frequency: access.frequency, other_band }
@@ -438,6 +438,12 @@ mod tests {
             places.locate(false, &network, &around[0], &around[..1]),
             place,
             "back at the kept place after a look on its channel alone, the other channel stays"
+        );
+        let moved = beacon("home", 1, 2462, -50);
+        assert_eq!(
+            places.locate(false, &network, &moved, core::slice::from_ref(&moved)),
+            Place { frequency: 2462, ..place.clone() },
+            "and where the access point moved to another channel of its band"
         );
         assert_eq!(
             places.locate(false, &network, &around[1], &around[1..]),

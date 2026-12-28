@@ -553,9 +553,9 @@ impl Ui {
         }
         let current = &lines[self.chat.live_start..];
         let same_count = previous.iter().zip(current).take_while(|entry| entry.0 == entry.1).count();
-        if same_count < previous.len().max(current.len()) {
-            let tops = previous.get(same_count).into_iter().chain(current.get(same_count)).map(|line| line.top);
-            tops.min().into_iter().for_each(|row| self.note_chat_stale(row));
+        let stale_tops = [&previous[..], current].map(|lines| talk.stale_top(lines, same_count));
+        if let Some(row) = stale_tops.into_iter().flatten().min() {
+            self.note_chat_stale(row);
         }
         self.chat.live = live;
         (self.chat.lines, self.chat.height) = (lines, top);

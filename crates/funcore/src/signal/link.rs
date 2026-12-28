@@ -321,7 +321,179 @@ pub fn prepare(crypto: &impl Crypto, provision: &Provision, now: u64) -> Option<
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::Standin;
     use super::*;
+    use crate::base::code::unbase64;
+    use crate::crypto::{Primitives, X25519};
+
+    fn pairs<const N: usize>(crypto: &Standin) -> [Pair; N] {
+        [(); N].map(|()| Pair::new(crypto).unwrap())
+    }
+
+    // What a phone seals to a code's key.
+    fn envelope(crypto: &Standin, public: &[u8; 32], version: u8, message: &Writer) -> Vec<u8> {
+        let ([phone], iv) = (pairs(crypto), [5; 16]);
+        let shared = crypto.agree(&phone.private, public).unwrap();
+        let keys: [u8; 64] = hkdf(crypto, Some(&[0; 32]), &shared, &[PROVISIONING]).unwrap();
+        let ciphertext = crypto.cbc_encrypt(keys[..32].try_into().unwrap(), &iv, &message.clone().finish()).unwrap();
+        let signed_bytes = [&[version][..], &iv, &ciphertext].concat();
+        let mac = crypto.hmac_sha256(&keys[32..], &[&signed_bytes]);
+        Writer::new().bytes(1, &encode_key(&phone.public)).bytes(2, &[&signed_bytes[..], &mac].concat()).finish()
+    }
+
+    fn request(verb: &str, path: &str, body: &[u8]) -> Frame {
+        Frame::Request { id: 7, verb: verb.into(), path: path.into(), body: body.into(), delivered: None }
+    }
+
+    #[test]
+    fn account_of_phone() {
+        let crypto = Standin::default();
+        let [code, aci, pni] = pairs(&crypto);
+        let read = |private: &[u8; 32], frame: &Frame| read_frame(&crypto, private, frame);
+        let message = Writer::new()
+            .bytes(2, &aci.private)
+            .text(3, "+15550000000")
+            .text(4, "code")
+            .bytes(6, &[6; 32])
+            .bool(7, true)
+            .bytes(12, &pni.private)
+            .bytes(13, &[13; 32])
+            .bytes(17, &[0x9D; 16])
+            .bytes(18, &[4; 16])
+            .bytes(19, b"salt");
+        let account = Account {
+            aci: [0x9D; 16],
+            pni: Some([4; 16]),
+            number: Some("+15550000000".into()),
+            device: 0,
+            password: String::new(),
+            aci_identity: aci,
+            pni_identity: Some(pni),
+            registration: 0,
+            pni_registration: 0,
+            profile_key: [6; 32],
+            master_key: [13; 32],
+            read_receipts: true,
+            credential_salt: Some(b"salt".to_vec()),
+            is_number_shared: false,
+            listing: Listing::default(),
+        };
+        let provisioned = |account: Account| {
+            let provision = Provision { account, code: "code".into() };
+            (ProvisioningMessage::Account(Box::new(provision)), Some(service::write_ok(7)))
+        };
+        let sealed = envelope(&crypto, &code.public, 1, &message);
+        let handed_over = request(PUT, service::PROVISIONING_MESSAGE, &sealed);
+        assert_eq!(read(&code.private, &handed_over), provisioned(account.clone()));
+        let texts = Writer::new()
+            .bytes(2, &aci.private)
+            .text(4, "code")
+            .bytes(6, &[6; 32])
+            .text(8, &uuid_to_text(&[0x9D; 16]))
+            .text(15, "pool");
+        let frame = request(PUT, service::PROVISIONING_MESSAGE, &envelope(&crypto, &code.public, 1, &texts));
+        let without_pni = Account {
+            pni: None,
+            number: None,
+            pni_identity: None,
+            master_key: derive_master_key(&crypto, "pool").unwrap(),
+            read_receipts: false,
+            credential_salt: None,
+            ..account
+        };
+        assert_eq!(
+            read(&code.private, &frame),
+            provisioned(without_pni),
+            "the id as text, the master key of the entropy pool"
+        );
+        let mut changed = sealed.clone();
+        *changed.last_mut().unwrap() ^= 1;
+        let later = envelope(&crypto, &code.public, 2, &message);
+        let nothing = (ProvisioningMessage::Nothing, None);
+        assert_eq!(read(&aci.private, &handed_over), nothing, "sealed to another code's key");
+        for frame in [
+            request(PUT, service::PROVISIONING_MESSAGE, &changed),
+            request(PUT, service::PROVISIONING_MESSAGE, &later),
+            request(PUT, service::LINK, &sealed),
+            request("GET", service::PROVISIONING_MESSAGE, &sealed),
+            Frame::Response { id: 7, status: OK, body: sealed },
+        ] {
+            assert_eq!(read(&code.private, &frame), nothing, "neither taken nor answered: {frame:?}");
+        }
+        let address = request(PUT, service::ADDRESS, &Writer::new().text(1, "address").finish());
+        assert_eq!(
+            read(&code.private, &address),
+            (ProvisioningMessage::Address("address".into()), Some(service::write_ok(7)))
+        );
+    }
+
+    #[test]
+    fn request_of_link() {
+        let crypto = Standin::default();
+        let [aci_identity, pni_identity] = pairs(&crypto);
+        let account =
+            Account { pni: Some([4; 16]), aci_identity, pni_identity: Some(pni_identity), ..Device::unkeyed().account };
+        let provision = Provision { account, code: "co\"de".into() };
+        let request = prepare(&crypto, &provision, 1_000).unwrap();
+        let frame = request_frame(&provision, &request);
+        let Some(Frame::Request { id: 0, verb, path, body, .. }) = Frame::read(&frame) else { panic!("a request") };
+        assert_eq!((verb.as_str(), path.as_str()), (PUT, service::LINK));
+        let authorization = basic_auth(&uuid_to_text(&provision.account.aci), &request.password);
+        let fields = Message::parse(&frame).unwrap().message(2).unwrap();
+        assert_eq!(fields.repeated(5).next(), Some(format!("authorization: {authorization}").as_bytes()));
+        let body = core::str::from_utf8(&body).unwrap();
+        assert_eq!(json::text_at(body, &["verificationCode"]), Some("co\\\"de"));
+        let number = |document: &str, name| json::number_at::<u32>(document, &["accountAttributes", name]);
+        assert_eq!(
+            ["registrationId", "pniRegistrationId"].map(|name| number(body, name)),
+            [Some(request.registration), Some(request.pni_registration)]
+        );
+        let [aci, pni] = [Identity::Aci, Identity::Pni].map(|identity| &request.rings[&identity]);
+        let keys = [
+            ("aciSignedPreKey", aci.signed_keys[0].to_json()),
+            ("aciPqLastResortPreKey", aci.last_resort[0].to_json()),
+            ("pniSignedPreKey", pni.signed_keys[0].to_json()),
+            ("pniPqLastResortPreKey", pni.last_resort[0].to_json()),
+        ];
+        for (name, key) in keys {
+            assert_eq!(json::value_at(body, &[name]), Some(key.as_str()), "{name}");
+        }
+        let sealed = unbase64(json::text_at(body, &["accountAttributes", "name"]).unwrap()).unwrap();
+        let sealed = Message::parse(&sealed).unwrap();
+        let [ephemeral, synthetic, ciphertext] = [1, 2, 3].map(|field| sealed.bytes(field).unwrap());
+        let master = crypto.agree(&aci_identity.private, &decode_key(ephemeral).unwrap()).unwrap();
+        let tag = |label: &[u8], data| crypto.hmac_sha256(&crypto.hmac_sha256(&master, &[label]), &[data]);
+        let name = crypto.ctr(&tag(b"cipher", synthetic), &[0; 16], ciphertext).unwrap();
+        assert_eq!((&name[..], &tag(b"auth", &name)[..16]), (DEVICE_NAME.as_bytes(), synthetic), "as a phone opens it");
+        let device = make_device(&provision, request, 3);
+        for ring in device.rings().values() {
+            let confirmed = (ring.signed_keys[0].confirmed, ring.last_resort[0].confirmed);
+            assert_eq!(confirmed, (Some(1_000), Some(1_000)), "the service holds the keys the request named");
+        }
+        let uploads = first_uploads(&device);
+        let uploads: Vec<(u64, String, [usize; 2])> = uploads
+            .iter()
+            .filter_map(|frame| Frame::read(frame))
+            .filter_map(|frame| match frame {
+                Frame::Request { id, path, body, .. } => {
+                    let body = String::from_utf8(body).unwrap();
+                    Some((id, path, ["preKeys", "pqPreKeys"].map(|name| json::items(&body, &[name]).count())))
+                }
+                Frame::Response { .. } => None,
+            })
+            .collect();
+        assert_eq!(uploads, [(0, service::keys_path("aci"), [100; 2]), (1, service::keys_path("pni"), [100; 2])]);
+        let account = Account { pni: None, pni_identity: None, ..provision.account };
+        let provision = Provision { account, ..provision };
+        let request = prepare(&crypto, &provision, 1_000).unwrap();
+        let pni_key = json::value_at(&request.body, &["pniSignedPreKey"]);
+        assert_eq!(
+            (request.rings.len(), number(&request.body, "pniRegistrationId"), pni_key),
+            (1, None, None),
+            "an account without a phone number's identity names none"
+        );
+        assert!(prepare(&Standin::refusing(), &provision, 1_000).is_none(), "no random bytes: no request");
+    }
 
     #[test]
     fn address_form_encoding() {

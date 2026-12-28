@@ -47,11 +47,6 @@ impl<T> Board<T> {
         result
     }
 
-    /// Sleeps until the board changes or `limit` passes.
-    pub fn wait_change(&self, limit: Duration) {
-        drop(self.sleep_within(self.lock(), limit));
-    }
-
     /// Sleeps until the board changes, and retakes the lock.
     pub fn sleep<'a>(&self, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
         wait(&self.changed, guard)

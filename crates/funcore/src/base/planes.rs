@@ -168,7 +168,7 @@ impl Shrink {
     }
 }
 
-/// The words in `format` of a square picture of `side` pixels from its JFIF planes, as `to_planes` made them.
+/// The words in `format` of a square 4:2:0 picture of `side` pixels from its JFIF planes, its two colours side by side.
 pub fn to_words(luma: &[u8], chroma: &[u8], side: usize, format: PixelFormat, words: &mut [u32]) {
     let colours = const { Colours::new(WEIGHTS_601, true) };
     for (line, row) in words.chunks_exact_mut(side).enumerate() {

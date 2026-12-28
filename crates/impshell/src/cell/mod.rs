@@ -85,7 +85,7 @@ struct Shared {
 
 impl Shared {
     fn is_usable(&self) -> bool {
-        self.mailbox.board.lock().is_usable(Duration::from_nanos(sys::boottime_ns()))
+        self.mailbox.board.lock().is_usable(sys::boottime())
     }
 }
 
@@ -112,7 +112,7 @@ fn read_sbp() -> [Result<Option<Vec<u8>>, String>; 2] {
     })
 }
 
-fn watch_monitor(monitor: &File) {
+fn watch_monitor(monitor: &File, shared: &Shared) {
     loop {
         let record = match ccci::read_message(monitor) {
             Ok(record) => record,
@@ -124,6 +124,7 @@ fn watch_monitor(monitor: &File) {
                     log!("cell: handing the modem the battery's voltage: {e}");
                 }
             }
+            Some(Answer::Event(event)) => shared.mailbox.hand(|state| state.tell(event)),
             Some(Answer::Log(line)) => log!("{line}"),
             None => {}
         }
@@ -155,6 +156,8 @@ fn serve_rpc(mut port: File) {
         let request = match read_request(&mut port, &mut slots, rpc::CHANNEL, rpc::CAPACITY) {
             Ok(Some(request)) => request,
             Ok(None) => continue,
+            // A suspend interrupts the read.
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return log!("cell: reading {}: {e}", ccci::RPC),
         };
         let (params, line) = rpc::answer(&request);
@@ -330,7 +333,7 @@ impl Worker<'_> {
 
     // The status node, held for the thread's life, ends the thread where a read of it fails: the modem's start and stop are heard nowhere else.
     fn take_ready(&mut self, machine: &mut Machine, token: u64) -> io::Result<()> {
-        let (now, utc) = (Duration::from_nanos(sys::boottime_ns()), sys::realtime_seconds());
+        let (now, utc) = (sys::boottime(), sys::realtime_seconds());
         let result = match token {
             NUDGE => {
                 let wishes = self.shared.mailbox.take(State::take_wishes);
@@ -406,7 +409,7 @@ impl Worker<'_> {
     // Runs the state machine's steps; a wait that fails ends the thread once the state machine's end has been carried out: the link lost, the modem stopped, its files written.
     fn run(&mut self, machine: &mut Machine) -> io::Result<()> {
         loop {
-            let clocks = (Duration::from_nanos(sys::boottime_ns()), sys::realtime_seconds());
+            let clocks = (sys::boottime(), sys::realtime_seconds());
             let step = machine.next(clocks.0, clocks.1);
             let Err(e) = self.act(machine, step, clocks) else {
                 continue;
@@ -423,25 +426,25 @@ impl Worker<'_> {
 }
 
 // The monitor of a modem the bootloader loaded, held for the app's life, and the thread that answers it; beside it the RPC node's.
-fn open_monitor() -> Option<Arc<File>> {
+fn open_monitor(shared: &Arc<Shared>) -> Option<Arc<File>> {
     let boot = fs::read_to_string(ccci::BOOT_FILE).inspect_err(|e| log!("cell: {}: {e}", ccci::BOOT_FILE)).ok()?;
     if !is_enabled(&boot) {
         return None;
     }
     let monitor = Arc::new(ccci::open_monitor().inspect_err(|e| log!("cell: the kernel's monitor: {e}")).ok()?);
-    let watched = Arc::clone(&monitor);
-    if let Err(e) = thread::Builder::new().name(MONITOR_THREAD.into()).spawn(move || watch_monitor(&watched)) {
+    let (watched, shared) = (Arc::clone(&monitor), Arc::clone(shared));
+    if let Err(e) = thread::Builder::new().name(MONITOR_THREAD.into()).spawn(move || watch_monitor(&watched, &shared)) {
         log!("cell: the monitor's thread: {e}");
     }
     open_rpc();
     Some(monitor)
 }
 
-fn work(shared: &Shared, data: &Data) -> io::Result<()> {
+fn work(shared: &Arc<Shared>, data: &Data) -> io::Result<()> {
     if !data.wait_decided() {
         return Err(io::Error::new(io::ErrorKind::NotFound, NOT_MOUNTED));
     }
-    let monitor = open_monitor();
+    let monitor = open_monitor(shared);
     let status = monitor.as_ref().map(|_| File::open(ccci::STATUS)).transpose()?;
     let sim = Sim::parse(&read_text(data, FILE));
     let attaches = Attaches::parse(&read_text(data, attaches::FILE));

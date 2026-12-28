@@ -13,6 +13,8 @@ pub(crate) const ON: &str = "on";
 pub(crate) const OFF: &str = "off";
 pub(crate) const AND: &str = "and";
 pub(crate) const OR: &str = "or";
+pub(crate) const SENTENCE_ENDS: [char; 4] = ['.', '!', '?', '\u{2026}'];
+const MIN_STOP_LETTERS: usize = 2;
 /// The most digits a number of 32 bits has.
 pub const DIGITS: usize = u32::MAX.ilog10() as usize + 1;
 
@@ -47,6 +49,14 @@ pub(crate) fn to_listing(words: impl IntoIterator<Item = impl Display>, conjunct
 
 pub(crate) fn words(text: &str) -> impl Iterator<Item = String> + '_ {
     text.split(|character: char| !character.is_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_lowercase)
+}
+
+// Whether a sentence ends at a place of a text: behind a sign that follows a word, as a date's, a decimal's and an abbreviation's do not, and before a blank.
+pub(crate) fn is_sentence_end(text: &str, at: usize) -> bool {
+    let (before, behind) = text.split_at(at);
+    let letters = |word: &str| word.chars().rev().take(MIN_STOP_LETTERS).filter(|last| last.is_alphabetic()).count();
+    behind.starts_with(char::is_whitespace)
+        && before.strip_suffix(SENTENCE_ENDS).is_some_and(|word| letters(word) == MIN_STOP_LETTERS)
 }
 
 // The plain letters a lowercase accented letter is written over.
@@ -173,6 +183,15 @@ mod tests {
     #[test]
     fn matched_text() {
         assert_eq!(to_matched("  Dentist\n at  TEN "), "dentist at ten", "one line, lowercase");
+    }
+
+    #[test]
+    fn sentence_end_places() {
+        let ends = |text: &str| -> Vec<usize> {
+            text.char_indices().map(|(at, _)| at).filter(|at| is_sentence_end(text, *at)).collect()
+        };
+        assert_eq!(ends("Ja. Und nun? Na\u{2026} Gut!\nSo."), [3, 12, 18, 23], "each sign, and none at the text's end");
+        assert_eq!(ends("Am 16. Mai, z. B. um 3.50 Euro (a.b) "), [0; 0], "dates, abbreviations, decimals");
     }
 
     #[test]

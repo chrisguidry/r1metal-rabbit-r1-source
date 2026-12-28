@@ -57,7 +57,7 @@ pub(super) enum Effect {
     Candidates(u32, Vec<Candidate>),
     // The way to a device is let go of.
     Close(u32),
-    // The ways are sought anew on every network.
+    // The stay's addresses are read again, and a way is sought from one that is new.
     Regather,
     // Sound and pictures flow from now on, over the way to that device.
     Media(u32),
@@ -153,7 +153,7 @@ impl Call {
         Call::new(id, peer, is_video, now)
     }
 
-    // A call an offer of the device `caller` brings at `now`; this side's picture is not sent until the owner has it sent.
+    // A call an offer of the device `caller` brings at `now`; this side's picture is not sent before the owner takes the call.
     pub(super) fn incoming(
         id: u64,
         (peer, caller): (ServiceId, u32),

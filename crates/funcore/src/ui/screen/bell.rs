@@ -104,6 +104,13 @@ impl Bells {
             request: RequestLine::new(),
         }
     }
+
+    // Ends the window's fall, where one is under way, and lets go of what rang with it.
+    fn finish_closing(&mut self) {
+        if core::mem::take(&mut self.window.is_closing) {
+            self.rung.clear();
+        }
+    }
 }
 
 fn write_list_speech(ui: &Ui, text: &mut String) {
@@ -161,6 +168,7 @@ impl Ui {
         if due.is_empty() {
             return None;
         }
+        self.bells.finish_closing();
         self.bells.rung.extend(due);
         (self.bells.start_s, self.bells.is_changed, self.is_dark) = (Some(utc), true, false);
         if self.bells.window.is_open {
@@ -198,8 +206,7 @@ impl Ui {
     }
 
     pub(in crate::ui) fn ring_gone(&mut self) {
-        self.bells.window.is_closing = false;
-        self.bells.rung.clear();
+        self.bells.finish_closing();
         self.note_bell_change();
         if let Some(list) = self.visible_list() {
             self.deal_lines(list, |_| true);
@@ -217,9 +224,7 @@ impl Ui {
 
     // Takes the window down as the key's takes the screen: what rang and was not let go shows once that has gone.
     pub(super) fn lower_ring(&mut self) {
-        if core::mem::take(&mut self.bells.window.is_closing) {
-            self.bells.rung.clear();
-        }
+        self.bells.finish_closing();
         self.bells.window.is_open = false;
     }
 

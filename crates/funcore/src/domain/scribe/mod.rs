@@ -19,6 +19,7 @@ use crate::storage::paths::Listed;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::error::Error;
 use state::Model;
 
 const PIECE_S: u64 = 1200;
@@ -65,6 +66,8 @@ pub trait Desk {
     fn summarize(&mut self, kind: SummaryKind, words: &str) -> Result<Text, Fault>;
     // The pages' local time and offset, and their colours.
     fn to_page_marks(&mut self) -> ((u64, i16), Roles);
+    // Logs why a stored summary has no pages.
+    fn note_unpaged(&mut self, reason: &dyn Error);
 }
 
 fn source_file(kind: SummaryKind, stem: &str) -> String {
@@ -190,7 +193,12 @@ pub fn write_entry<F: Files, D: Desk>(mut files: F, desk: &mut D, entry: &Entry)
         return Ok(false);
     }
     let (created, roles) = desk.to_page_marks();
-    Ok(files.put_into(&place, &pages_file(stem), &to_pages(subject, &summary.text, Some(created), &roles))?)
+    let pages = to_pages(subject, &summary.text, Some(created), &roles);
+    // The summary is kept, so the entry lacks nothing a later try would write.
+    Ok(files.put_into(&place, &pages_file(stem), &pages).unwrap_or_else(|e| {
+        desk.note_unpaged(&e);
+        true
+    }))
 }
 
 const fn summary_task(kind: SummaryKind) -> &'static str {
@@ -281,6 +289,10 @@ mod tests {
             self.effects.push("marks".into());
             ((0, 0), Roles::default())
         }
+
+        fn note_unpaged(&mut self, reason: &dyn Error) {
+            self.effects.push(format!("unpaged {reason}"));
+        }
     }
 
     const NOTE: Extent = Extent { packets: 10, rate: 48_000, bytes: 100, seconds: 7 };
@@ -322,6 +334,16 @@ mod tests {
                 "put n_summary.pdf"
             ]
         );
+    }
+
+    #[test]
+    fn writing_a_note_without_pages() {
+        let mut disk = Disk::with_files(&[("audio/notes/n", "n.m4a")]);
+        disk.unwritable = Some("n_summary.pdf".into());
+        let mut clerk = Clerk { extent: Some(NOTE), ..Clerk::default() };
+        assert_eq!(write_entry(&mut disk, &mut clerk, &note()), Ok(true), "its summary is kept");
+        assert_eq!(clerk.effects.last().map(String::as_str), Some("unpaged n_summary.pdf is not written"));
+        assert_eq!(disk.names(), ["n.m4a", "n_transcript.md", "n_summary.md"]);
     }
 
     #[test]

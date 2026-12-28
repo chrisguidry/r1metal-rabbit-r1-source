@@ -32,7 +32,7 @@ const TAG: &str = "router";
 const HOLD_TAG: &str = "router hold";
 
 fn clocks() -> (Duration, Duration) {
-    (Duration::from_nanos(sys::boottime_ns()), Duration::from_millis(sys::realtime_ms()))
+    (sys::boottime(), Duration::from_millis(sys::realtime_ms()))
 }
 
 // Writes a packet where it goes, its parts as one; one there is no room for now is dropped, as a link drops it.
@@ -286,11 +286,12 @@ impl Worker<'_> {
             }
             Step::Translate(false) => self.stop_translation(),
             Step::Resolve(host) => {
+                let asked = host.clone();
                 let started = self.spawn("router names", move |shared, hold| {
-                    let found = names::resolve_all(&[&host], hold.down()).swap_remove(0).map_err(|e| e.to_string());
-                    shared.hand(|state| state.add_answer(Answer::Endpoint(hold.down().stay(), found)));
+                    let found = names::resolve_all(&[&asked], hold.down()).swap_remove(0).map_err(|e| e.to_string());
+                    shared.hand(|state| state.add_answer(Answer::Endpoint(hold.down().stay(), asked, found)));
                 });
-                self.tell_unstarted(started.map(drop), |stay, reason| Answer::Endpoint(stay, Err(reason)));
+                self.tell_unstarted(started.map(drop), |stay, reason| Answer::Endpoint(stay, host, Err(reason)));
             }
             Step::Connect(addresses) => {
                 self.disconnect();
@@ -408,7 +409,8 @@ impl Router {
 
     /// Hands the thread an order: a config to keep, or the kept one to forget.
     pub fn ask(&self, order: Order) {
-        self.shared.hand(|state| state.order(order));
+        self.shared.board.tell(|state| state.order(order));
+        self.shared.nudge();
     }
 
     /// Takes the thread's report.
@@ -431,7 +433,7 @@ impl Router {
 mod tests {
     use super::*;
     use crate::wifi::radio::tests::without_networks;
-    use r1_funcore::domain::router::Standing;
+    use r1_funcore::domain::router::{Asker, Standing};
     use std::net::Ipv4Addr;
 
     #[test]
@@ -445,6 +447,12 @@ mod tests {
             assert_eq!(epoll.wait(Some(Duration::from_secs(10))).unwrap(), vec![7], "the thread tells how it stands");
             standing = router.latest().standing.or(standing);
         }
+        let key = "ERERERERERERERERERERERERERERERERERERERERERE=";
+        let text =
+            format!("private {key}\naddress 10.2.0.2\ndns 10.2.0.1\npeer {key}\nendpoint vpn.example.org:51820\n");
+        router.ask(Order::Keep(read_kept(&text).unwrap(), Asker::Console));
+        assert_eq!(epoll.wait(Some(Duration::from_secs(10))).unwrap(), vec![7], "a config handed over is answered");
+        assert!(matches!(router.latest().store[..], [(Asker::Console, Err(_))]));
         assert!(
             !router.is_routing() && router.is_off(),
             "here without the gadget's network function, or the leave to make an interface, no stay is ever routed"

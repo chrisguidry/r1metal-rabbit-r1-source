@@ -1,4 +1,3 @@
-use crate::storage::settings::Settler;
 use crate::storage::{Data, logs};
 use crate::sync::Board;
 use crate::sys;
@@ -47,7 +46,6 @@ fn write_switch(change: &Switch) {
 struct Shared {
     board: Board<State>,
     data: Data,
-    keeper: Settler,
 }
 
 impl Shared {
@@ -118,7 +116,7 @@ fn recall(meter: &mut battery::Meter, shared: &Shared, counter: i32) {
     }
 }
 
-fn run(mut meter: battery::Meter, shared: &Shared) -> ! {
+fn run(mut meter: battery::Meter, shared: &Shared, settle: impl Fn(Instant)) -> ! {
     meter.set_due(sys::monotonic_ns());
     loop {
         let status = battery::to_status(fs::read_to_string(STATUS).ok().as_deref());
@@ -137,7 +135,7 @@ fn run(mut meter: battery::Meter, shared: &Shared) -> ! {
                     log!("{}", shutdown.line);
                     shared.save(&shutdown.record);
                     let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
-                    shared.keeper.settle(deadline);
+                    settle(deadline);
                     logs::settle(deadline);
                     log!("power off refused: {}", sys::reboot(Power::PowerOff));
                 }
@@ -170,17 +168,17 @@ pub struct Meter {
 }
 
 impl Meter {
-    /// Starts sampling; the gauge resumes from `data`, the cutoff waits for `keeper`.
-    pub fn start(data: Data, keeper: Settler) -> io::Result<Meter> {
+    /// Starts sampling; the gauge resumes from `data`, and the cutoff has `settle` keep what other parts hold, until the time it is given.
+    pub fn start(data: Data, settle: impl Fn(Instant) + Send + 'static) -> io::Result<Meter> {
         log!("{}", battery::to_cutoff_line());
         // A host that took the device up before this began has said so already.
         let mut state = State::default();
         state.is_hosted = usb::is_configured();
         // The kernel's boot, which the coulomb counter starts anew with.
         let boot = sys::boot_id().inspect_err(|e| log!("battery: the kernel's boot: {e}")).ok();
-        let shared = Arc::new(Shared { board: Board::new(state)?, data, keeper });
+        let shared = Arc::new(Shared { board: Board::new(state)?, data });
         let worker = Arc::clone(&shared);
-        thread::Builder::new().name("battery".into()).spawn(move || run(battery::Meter::new(boot), &worker))?;
+        thread::Builder::new().name("battery".into()).spawn(move || run(battery::Meter::new(boot), &worker, settle))?;
         Ok(Meter { shared })
     }
 

@@ -1,5 +1,6 @@
 use crate::crew::Crew;
 use crate::crypto::Sum;
+use crate::log;
 use crate::storage::Data;
 use crate::sync::Board;
 use crate::sys::{self, PAGE};
@@ -9,7 +10,7 @@ use r1_funcore::base::handoff::Step;
 use r1_funcore::codec::vp8::Laps;
 use r1_funcore::domain::console::bench::{self, Bench, Conversion, Place, Scene, Timing};
 use r1_funcore::domain::console::command::Command;
-use r1_funcore::domain::console::shell::{self, EntryKind, NOT_A_VERB, NOT_BASE64, Paths, State, to_listing};
+use r1_funcore::domain::console::shell::{self, EntryKind, NOT_A_VERB, NOT_BASE64, Order, Paths, State, to_listing};
 use r1_funcore::domain::console::wire::Reply;
 use r1_funcore::hw::{CORES, LARGE_CORES};
 use r1_funcore::net::wireguard::config::Config;
@@ -304,9 +305,17 @@ fn unlock(board: &Board<State>, data: &Data, passphrase: &Passphrase) -> Reply {
     reply
 }
 
-fn shut(board: &Board<State>) -> Reply {
+fn unstage(data: &Data) {
+    if let Err(e) = data.unstage() {
+        log!("data: taking away what a restore staged: {e}");
+    }
+}
+
+fn shut(board: &Board<State>, data: &Data) -> Reply {
     let mut reply = Reply::default();
-    board.lock().gate.lock();
+    if board.lock().gate.lock() {
+        unstage(data);
+    }
     reply.ok();
     reply
 }
@@ -314,7 +323,7 @@ fn shut(board: &Board<State>) -> Reply {
 fn serve(board: &Board<State>, data: &Data, command: Command) -> Reply {
     match command {
         Command::Unlock(passphrase) => unlock(board, data, &passphrase),
-        Command::Lock => shut(board),
+        Command::Lock => shut(board, data),
         command => {
             let is_unlocked = board.lock().gate.is_open();
             let is_denied = command.path().is_some_and(|path| is_path_denied(Path::new(path), is_unlocked));
@@ -333,18 +342,24 @@ impl Shell {
         let board = Arc::new(Board::new(State::default())?);
         let worker = Arc::clone(&board);
         thread::Builder::new().name("shell".into()).spawn(move || {
-            while let Step::Serve(command) = worker.wait(|state| state.orders.next_step()) {
-                let reply = serve(&worker, &data, command);
-                worker.lock().report.push(reply);
-                worker.raise();
+            while let Step::Serve(order) = worker.wait(|state| state.orders.next_step()) {
+                match order {
+                    Order::Verb(command) => {
+                        let reply = serve(&worker, &data, command);
+                        worker.lock().report.push(reply);
+                        worker.raise();
+                    }
+                    Order::Unstage => unstage(&data),
+                }
             }
         })?;
         Ok(Shell { board })
     }
 
-    // A host that left takes the passphrase it gave with it.
-    pub(super) fn lock(&self) {
-        self.board.lock().gate.lock();
+    // A host that left takes the passphrase it gave and the files it staged with it.
+    pub(super) fn end_host(&self) {
+        self.board.lock().end_host();
+        self.board.notify();
     }
 
     pub(super) fn fd(&self) -> RawFd {
@@ -357,7 +372,7 @@ impl Shell {
     }
 
     pub(super) fn hand(&self, command: Command) {
-        self.board.lock().orders.add(command);
+        self.board.lock().orders.add(Order::Verb(command));
         self.board.notify();
     }
 
@@ -536,6 +551,32 @@ mod tests {
         );
         assert_eq!(text(serve(&board, &data, Command::Lock)), "ok\r\n");
         assert!(text(serve(&board, &data, Command::Commit)).contains(LOCKED), "shut again at the host's word");
+    }
+
+    #[test]
+    fn unconfirmed_files_go_as_gate_shuts() {
+        let directory = TempDirectory(std::env::temp_dir().join(format!("r1-shell-staged-{}", std::process::id())));
+        let (staged, confirmed) = (directory.0.join(".restore.new"), directory.0.join(".restore/camera"));
+        let shell = Shell::start(Data::with_root(&directory.0)).unwrap();
+        let mut epoll = Epoll::new().unwrap();
+        epoll.add(shell.fd(), 1).unwrap();
+        fs::create_dir_all(&confirmed).unwrap();
+        for (label, by_verb) in [("the host's word", true), ("the host gone", false)] {
+            fs::create_dir_all(staged.join("camera")).unwrap();
+            fs::write(staged.join("camera/a.jpg"), b"staged").unwrap();
+            {
+                let mut state = shell.board.lock();
+                state.gate.begin().and_then(|()| state.gate.end(Ok(()))).unwrap();
+            }
+            if !by_verb {
+                shell.end_host();
+            }
+            shell.hand(Command::Lock);
+            assert_eq!(epoll.wait(Some(Duration::from_secs(10))).unwrap(), vec![1], "{label}");
+            let replies: Vec<Vec<u8>> = shell.latest().iter().map(|reply| reply.bytes().to_vec()).collect();
+            assert_eq!(replies, [b"ok\r\n".to_vec()], "{label}: the verb alone is answered");
+            assert!(!staged.exists() && confirmed.exists(), "{label}: what nothing confirmed goes, and nothing else");
+        }
     }
 
     #[test]

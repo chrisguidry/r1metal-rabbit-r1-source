@@ -3,10 +3,12 @@
 use super::models::VOICE;
 use super::models::reader::{EFFORT, RATE};
 use super::output::COMPLETED;
+use super::refusal::parse_refusal;
 use crate::base::json::escape;
 use crate::base::json::number_at;
 use crate::base::json::text_at;
 use crate::base::json::unescape;
+use crate::base::json::value_at;
 use alloc::format;
 use alloc::string::String;
 
@@ -18,6 +20,7 @@ const TEXT_CACHED: u64 = 6;
 const TEXT_OUT: u64 = 240;
 const SOUND_OUT: u64 = 2000;
 const RATE_UNIT: u64 = 100;
+const FAILED: &str = "failed";
 pub const SESSION_UPDATED: &str = "session.updated";
 
 /// The `session.update` message: the task without reasoning modules, no turn detection, and bare samples in the one voice.
@@ -74,7 +77,8 @@ impl Usage {
     }
 }
 
-pub(crate) fn parse_done(message: &str) -> (u64, String) {
+// What a passage's response cost in millionths of a dollar, the log's words on it, and how it ended where it failed.
+pub(crate) fn parse_done(message: &str) -> (u64, String, Option<String>) {
     let count = |path: &[&str]| number_at::<u64>(message, &[&["response", "usage"][..], path].concat()).unwrap_or(0);
     // The service counts the cached tokens within the text tokens.
     let cached = count(&["input_token_details", "cached_tokens_details", "text_tokens"]);
@@ -85,10 +89,13 @@ pub(crate) fn parse_done(message: &str) -> (u64, String) {
         sound_out: count(&["output_token_details", "audio_tokens"]),
     };
     let status = text_at(message, &["response", "status"]).unwrap_or_default();
-    let reason = text_at(message, &["response", "status_details", "reason"]).map(unescape);
+    let refusal = value_at(message, &["response", "status_details"]).and_then(parse_refusal);
+    let reason = refusal
+        .map(|refusal| refusal.to_log_line(None))
+        .or_else(|| text_at(message, &["response", "status_details", "reason"]).map(unescape));
     let end =
         (status != COMPLETED).then(|| reason.map_or_else(|| status.into(), |reason| format!("{status}, {reason}")));
-    (usage.micros(), usage.to_log_line(end.as_deref()))
+    (usage.micros(), usage.to_log_line(end.as_deref()), end.filter(|_| status == FAILED))
 }
 
 #[cfg(test)]
@@ -105,7 +112,8 @@ mod tests {
             (
                 14_638,
                 "1270 tokens of text in, 1152 of them seen before, 41 out, 720 tokens of sound, 14638 millionths of a dollar"
-                    .into()
+                    .into(),
+                None
             ),
             "a cent and a half for 36 s of voice, nearly all of it for the sound"
         );
@@ -114,7 +122,8 @@ mod tests {
             (
                 6_388,
                 "1270 tokens of text in, 1152 of them seen before, 20 out, 310 tokens of sound, 6388 millionths of a dollar, ended cancelled, client_cancelled"
-                    .into()
+                    .into(),
+                None
             ),
             "a passage the service was asked to stop is paid for as far as it went"
         );
@@ -125,7 +134,17 @@ mod tests {
         );
         assert_eq!(
             parse_done(r#"{"type":"response.done","response":{"status":"failed"}}"#),
-            (0, "0 tokens of text in, 0 of them seen before, 0 out, 0 tokens of sound, 0 millionths of a dollar, ended failed".into())
+            (
+                0,
+                "0 tokens of text in, 0 of them seen before, 0 out, 0 tokens of sound, 0 millionths of a dollar, ended failed".into(),
+                Some("failed".into())
+            )
+        );
+        let failed = r#"{"type":"response.done","response":{"status":"failed","status_details":{"type":"failed","error":{"type":"server_error","code":"server_error","message":"The \"model\" failed."}}}}"#;
+        assert_eq!(
+            parse_done(failed).2.as_deref(),
+            Some("failed, server_error: The \"model\" failed."),
+            "a response that failed tells the service's reason"
         );
         assert_eq!(
             Usage { sound_out: 15, ..Usage::default() }.to_log_line(Some("cancelled")),

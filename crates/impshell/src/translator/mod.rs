@@ -3,7 +3,7 @@ use crate::openai::live::Interpreter;
 use crate::openai::{self, Account};
 use crate::sound::{self, Capture, SoundStream};
 use crate::storage::{Data, InDirectory, stem_now};
-use crate::sync::Board;
+use crate::sync::Mailbox;
 use crate::sys::{self, PiMutex, Wake};
 use crate::wifi::radio::Hold;
 use r1_funcore::domain::dialogue::Turn;
@@ -26,8 +26,7 @@ use std::time::Instant;
 const TAG: &str = "translator";
 
 struct Shared {
-    board: Board<State>,
-    stop: Wake,
+    mailbox: Mailbox<State>,
     data: Data,
     account: Account,
 }
@@ -98,7 +97,7 @@ impl SessionRun<'_> {
         let mut fds = [
             sys::readable(self.interpreter.fd()),
             sys::readable(self.capture_flag.fd()),
-            sys::readable(self.shared.stop.fd()),
+            sys::readable(self.shared.mailbox.nudge_fd()),
             sys::readable(self.hold.down().fd()),
         ];
         // One wait for all of it, bounded only once the session's close is asked: until then the microphone's blocks wake it often enough for what goes by the time.
@@ -114,15 +113,14 @@ impl SessionRun<'_> {
                 return ControlFlow::Break(Ending::Failed(e.into()));
             }
         }
-        let [_, has_sound, should_stop, is_down] = fds.map(|fd| fd.revents != 0);
+        let [_, has_sound, is_nudged, is_down] = fds.map(|fd| fd.revents != 0);
         if is_down {
             log!("{GONE_LINE}");
             return ControlFlow::Break(session::to_network_gone());
         }
-        if should_stop {
-            // The flag is taken down whenever it is up: left up while a session closes, it would end every wait at once.
-            self.shared.stop.clear();
-            let is_wanted = self.shared.board.lock().is_wanted(self.round);
+        if is_nudged {
+            // The nudge is taken whenever it is there: left up while a session closes, it would end every wait at once.
+            let is_wanted = self.shared.mailbox.take(|state| state.is_wanted(self.round));
             // The service is asked to end the session, and answers with what is paid for.
             if self.session.should_close(is_wanted, sys::monotonic())
                 && let Err(e) = self.interpreter.end()
@@ -151,7 +149,7 @@ impl SessionRun<'_> {
             self.session.count_piece();
         }
         if let Some(phase) = self.session.take_phase_change() {
-            self.shared.board.tell(|state| state.set_session(self.round, phase));
+            self.shared.mailbox.board.tell(|state| state.set_session(self.round, phase));
         }
         ControlFlow::Continue(())
     }
@@ -173,12 +171,12 @@ impl SessionRun<'_> {
                 Action::Nothing => {}
                 Action::PlayVoice => self.session.queue_voice(&mut self.lanes.lock().down),
                 Action::AddSource(words, start_ms) => {
-                    self.shared.board.lock().add_source(&words, start_ms);
-                    self.shared.board.raise();
+                    self.shared.mailbox.board.lock().add_source(&words, start_ms);
+                    self.shared.mailbox.board.raise();
                 }
                 Action::AddTranslation(words, reply_ms) => {
-                    self.shared.board.lock().add_translation(&words, reply_ms);
-                    self.shared.board.raise();
+                    self.shared.mailbox.board.lock().add_translation(&words, reply_ms);
+                    self.shared.mailbox.board.raise();
                 }
                 // The session is held with nothing behind it: work the model hands over goes back to it, so that it does not wait for an answer that never comes.
                 Action::HandBack(work) => {
@@ -212,12 +210,12 @@ fn run_session(shared: &Shared, round: u32) -> (Ending, Option<u64>) {
         log!("translator: {line}");
         (Ending::Failed(fault), None)
     };
-    let hold = match shared.account.hold() {
+    let hold = match shared.account.check_paying().and_then(|()| shared.account.hold()) {
         Ok(hold) => hold,
         Err(fault) => return to_failure(fault.to_string(), fault),
     };
     // The network may take long to come up: a screen left meanwhile has no session opened, which is paid by its seconds.
-    if !shared.board.lock().is_wanted(round) {
+    if !shared.mailbox.board.lock().is_wanted(round) {
         return (Ending::Done, None);
     }
     let mut interpreter = match Interpreter::open(&shared.account, hold.down()) {
@@ -245,7 +243,7 @@ fn run_session(shared: &Shared, round: u32) -> (Ending, Option<u64>) {
     };
     interpreter.set_timeout(CLOSING_TIMEOUT);
     let result = interpreter.greet().inspect_err(|e| log!("translator: asking the model to introduce itself: {e}"));
-    shared.board.tell(|state| state.stand(round));
+    shared.mailbox.board.tell(|state| state.stand(round));
     log!("{}", session::to_stood_line(round, connect_time.as_millis()));
     let session = Session::new(connect_time);
     let mut run =
@@ -265,15 +263,15 @@ fn write_talk(shared: &Shared, seconds: u64, turns: &[Turn]) -> io::Result<Strin
 }
 
 fn work(shared: &Shared) -> ! {
+    let board = &shared.mailbox.board;
     loop {
-        let round = shared.board.wait(State::next_session);
-        shared.stop.clear();
-        shared.board.tell(|state| state.begin(round));
+        let round = board.wait(State::next_session);
+        board.tell(|state| state.begin(round));
         let (ending, paid_seconds) = run_session(shared, round);
         let (seconds, micros) =
             paid_seconds.map_or((0, 0), |seconds| (seconds, openai::live::book_session(&shared.account, seconds)));
         let (turns, has_speech) = {
-            let state = shared.board.lock();
+            let state = board.lock();
             (state.dialogue().turns.clone(), state.dialogue().has_speech())
         };
         log!("{}", session::to_session_line(round, seconds, micros, turns.len()));
@@ -281,18 +279,20 @@ fn work(shared: &Shared) -> ! {
             match write_talk(shared, seconds, &turns) {
                 Ok(stem) => {
                     log!("{}", session::to_kept_line(&stem));
-                    shared.board.lock().note_kept(stem);
-                    shared.board.raise();
+                    board.lock().note_kept(stem);
+                    board.raise();
                 }
                 Err(e) => log!("translator: the conversation is not kept: {e}"),
             }
         }
         // A session the screen let go of, a sleep's stop included, is no failure, whether its stop or the network's end came first.
-        shared.board.tell(|state| state.end(round, &ending));
+        board.tell(|state| state.end(round, &ending));
+        board.notify();
     }
 }
 
 /// The main loop's handle of the translator's thread.
+#[derive(Clone)]
 pub struct Translator {
     shared: Arc<Shared>,
 }
@@ -300,7 +300,7 @@ pub struct Translator {
 impl Translator {
     /// Starts the thread, idle until a session is wanted, with conversations on `data` and the model service through `account`.
     pub fn start(data: Data, account: Account) -> io::Result<Translator> {
-        let shared = Arc::new(Shared { board: Board::new(State::default())?, stop: Wake::new()?, data, account });
+        let shared = Arc::new(Shared { mailbox: Mailbox::new(State::default())?, data, account });
         let worker = Arc::clone(&shared);
         sys::spawn_background("translator", move || work(&worker))?;
         Ok(Translator { shared })
@@ -308,25 +308,32 @@ impl Translator {
 
     /// Readable when a session or its conversation moves on.
     pub fn fd(&self) -> RawFd {
-        self.shared.board.fd()
+        self.shared.mailbox.board.fd()
     }
 
     /// Sets the number of the session wanted, none for no session; one that is held ends when another or none is wanted.
     pub fn want(&self, round: Option<u32>) {
-        if self.shared.board.lock().set_wanted(round) {
-            self.shared.stop.raise();
-            self.shared.board.notify();
+        self.shared.mailbox.tell(|state| state.set_wanted(round));
+    }
+
+    /// Ends the session for a coming way down, and waits until its seconds are booked and its words kept, or until `deadline`.
+    pub fn settle(&self, deadline: Instant) {
+        self.shared.mailbox.hand(State::close);
+        let limit = deadline.saturating_duration_since(Instant::now());
+        let board = &self.shared.mailbox.board;
+        if !board.wait_while_within(board.lock(), limit, |state| state.is_standing()) {
+            log!("translator: the session is not over before the way down");
         }
     }
 
     /// True while no session runs on the thread or waits to begin.
     pub fn is_off(&self) -> bool {
-        self.shared.board.lock().is_off()
+        self.shared.mailbox.board.lock().is_off()
     }
 
     /// Takes the report for the screen.
     pub fn latest(&self) -> Report {
-        self.shared.board.take(State::take_report)
+        self.shared.mailbox.board.take(State::take_report)
     }
 }
 

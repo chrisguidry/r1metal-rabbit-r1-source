@@ -327,7 +327,7 @@ impl Ui {
     #[must_use]
     pub fn note_pixels_failed(&mut self, cause: Cause, now_ns: u64) -> bool {
         self.react(Reaction::Slump, now_ns);
-        self.set_note(cause_word(cause).into(), false, now_ns)
+        self.do_photos_show() && self.set_note(cause_word(cause).into(), false, now_ns)
     }
 
     pub(super) fn turn_camera(&mut self, detents: i32) {

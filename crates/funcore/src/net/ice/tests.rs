@@ -1067,6 +1067,55 @@ fn consent_loss_failure() {
     assert_eq!(world.devices[1].delivered.len(), before, "no media without consent");
 }
 
+const LOST: [State; 3] = [State::Connected, State::Disconnected, State::Failed];
+
+#[test]
+fn failure_beside_stun_refreshes() {
+    let mut world = World::new(
+        63,
+        vec![
+            Device::new(Role::Controlling, 35, &["198.51.100.10"], false),
+            Device::new(Role::Controlled, 36, &["203.0.113.20"], false),
+        ],
+    );
+    for server in [RELAY, "192.0.2.16:3478", "192.0.2.17:3478"] {
+        world.devices[0].agent.add_stun(server.parse().unwrap());
+    }
+    pair_of(&mut world);
+    assert!(connected(&world));
+    world.loss = 1000;
+    world.run(second(150));
+    assert_eq!(
+        world.devices[0].states_of(1),
+        LOST,
+        "the servers asked anew every 15 s bring no pair and hold nothing up"
+    );
+}
+
+#[test]
+fn failure_without_addresses() {
+    let mut world = World::new(
+        65,
+        vec![
+            Device::new(Role::Controlling, 37, &["198.51.100.10"], false),
+            Device::new(Role::Controlled, 38, &["203.0.113.20"], false),
+        ],
+    );
+    pair_of(&mut world);
+    assert!(connected(&world));
+    let start = world.now;
+    let Device { agent, crypto, .. } = &mut world.devices[0];
+    agent.drop_local(crypto, "198.51.100.10".parse().unwrap(), start);
+    world.run(start + second(29));
+    for (device, side) in [(0, 1), (1, 0)] {
+        assert_eq!(world.devices[device].states_of(side), LOST[..2], "an address may still come");
+    }
+    world.run(start + second(32));
+    for (device, side) in [(0, 1), (1, 0)] {
+        assert_eq!(world.devices[device].states_of(side), LOST, "none came, and no pair is left to either");
+    }
+}
+
 #[test]
 fn role_conflicts() {
     for role in [Role::Controlling, Role::Controlled] {

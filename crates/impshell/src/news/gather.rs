@@ -26,7 +26,7 @@ fn fetch(
     let stream = web::connect(target, addresses, Purpose::Http, start, down)?;
     match web::fetch(stream, target, &fetch::HEADERS, start, |head| check_head(head, target))? {
         Fetched::Redirect(target) => Ok(Outcome::Redirect(target)),
-        Fetched::Document(document) => to_outcome(&document, feed, target, reader).map_err(io::Error::other),
+        Fetched::Document(document, _) => to_outcome(&document, feed, target, reader).map_err(io::Error::other),
     }
 }
 

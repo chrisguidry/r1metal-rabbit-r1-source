@@ -40,7 +40,7 @@ fn enter(
         .map_err(|reason| LinkError::Failed(reason.into()))?;
     log!("{}", to_joining_line(network, access, credential.as_ref(), credential_start.elapsed().as_millis()));
     let preempt = Preempt { mailbox: shared, intake };
-    let now = Duration::from_nanos(sys::boottime_ns());
+    let now = sys::boottime();
     let cached_lease = leases.find_current(&access.address, now);
     sys::iface::write_ipv6(iface::NAME, "wifi", purpose.to_ipv6_writes());
     sys::iface::write_arp(iface::NAME, "wifi", &arp::JOIN_WRITES);
@@ -123,6 +123,9 @@ pub(super) fn join(
         .map_err(|error| error.to_stay_end(Some(network)))?;
     let proved = limits.reach.map_or(Ok(()), |limit| prove_reach(shared, intake, &mut association, limit));
     if let Err(error) = proved {
+        if matches!(error, LinkError::Unreached(_)) {
+            leases.forget(&access.address);
+        }
         super::leave(*association, false);
         return Err(error.to_stay_end(Some(network)));
     }

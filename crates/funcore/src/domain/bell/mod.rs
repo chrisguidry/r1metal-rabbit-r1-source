@@ -3,7 +3,7 @@
 pub mod state;
 
 use super::settings::Settings;
-use crate::base::json::{number_at, text_at, unescape, value_at};
+use crate::base::json::{number_at, value_at, words_at};
 use crate::base::lines::{last_value, values};
 use crate::base::text::{to_matched, to_one_line};
 use crate::base::time::offset::{to_local, to_utc};
@@ -160,9 +160,7 @@ pub enum Change {
 
 // A ring by a time of day, on a day or the next it comes, or by a length, never by both.
 fn parse_ring(arguments: &str) -> Option<Change> {
-    let field = |name: &str| text_at(arguments, &[name]).map(unescape);
-    let nonblank = |name: &str| field(name).filter(|text| !text.trim().is_empty());
-    let (on, at) = (nonblank("on"), nonblank("at"));
+    let (on, at) = (words_at(arguments, &["on"]), words_at(arguments, &["at"]));
     let seconds: Option<u64> = number_at(arguments, &["in_seconds"]);
     let due = match (at, seconds) {
         (Some(at), None) => {
@@ -175,17 +173,14 @@ fn parse_ring(arguments: &str) -> Option<Change> {
         (None, Some(seconds)) if on.is_none() && seconds > 0 => Due::Span(seconds),
         _ => return None,
     };
-    Some(Change::Set { due, text: field("text").unwrap_or_default() })
+    Some(Change::Set { due, text: words_at(arguments, &["text"]).unwrap_or_default() })
 }
 
 // The change a call of one of the bell's functions asks; none for another function or arguments that are not its own.
 pub(super) fn parse_call(name: &str, arguments: &str) -> Option<Change> {
     match name {
         SET_NAME => parse_ring(arguments),
-        CANCEL_NAME => {
-            let which = text_at(arguments, &["which"]).map(unescape)?;
-            (!which.trim().is_empty()).then(|| Change::Cancel(which.trim().into()))
-        }
+        CANCEL_NAME => words_at(arguments, &["which"]).map(|which| Change::Cancel(which.trim().into())),
         _ => None,
     }
 }

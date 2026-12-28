@@ -190,6 +190,8 @@ pub(super) fn parse_answer(message: &[u8]) -> Option<Answer> {
         let Record { fields, kind, end } = record_at(message, at)?;
         let (class, ttl) = (be16(message, fields + CLASS_AT)?, be32(message, fields + TTL_AT)?);
         let ttl = if ttl & TTL_TOP_BIT == 0 { ttl } else { 0 };
+        // An alias on the way to the addresses holds no longer than its own time (RFC 1035, 3.2.1).
+        seconds = seconds.min(ttl);
         let data = message.get(fields + RECORD_HEAD..end)?;
         at = end;
         let address = match (kind, class) {
@@ -197,10 +199,7 @@ pub(super) fn parse_answer(message: &[u8]) -> Option<Answer> {
             (TYPE_AAAA, CLASS_IN) => <[u8; 16]>::try_from(data).ok().map(IpAddr::from),
             _ => None,
         };
-        if let Some(address) = address {
-            addresses.push(address);
-            seconds = seconds.min(ttl);
-        }
+        addresses.extend(address);
     }
     let rcode = flags & RCODE;
     Some(Answer {
@@ -309,7 +308,13 @@ mod tests {
                 seconds: 60,
                 is_failed: false
             },
-            "the record that names another name is passed over, and the shortest time counts"
+            "the record that names another name gives no address, and the shortest time counts"
+        );
+        let by_alias = reply(0x8180, &[(5, 20, other_name), (1, 120, &[93, 184, 216, 34])]);
+        assert_eq!(
+            parse_answer(&by_alias).map(|answer| (answer.addresses.len(), answer.seconds)),
+            Some((1, 20)),
+            "that of the record that names another name too"
         );
         let v6 = [0x26, 0x06, 0x47, 0, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11];
         assert_eq!(

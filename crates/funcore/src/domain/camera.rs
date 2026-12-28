@@ -572,7 +572,7 @@ pub struct Report {
     pub orders: Vec<Order>,
     /// A photo for the robot.
     pub shot: Option<Shot>,
-    /// The name of the photo whose burst was just taken.
+    /// The name of the photo whose burst was just taken, where no later click waits.
     pub taken: Option<String>,
     /// How far the darkroom has got since the last report.
     pub development: Option<Development>,
@@ -589,7 +589,7 @@ pub struct State<B> {
     pub request: Request<Viewfinder>,
     /// The battery keeps the camera from powering up, as the main loop last told.
     pub is_reserved: bool,
-    // The next photo is the robot's alone.
+    // A photo that is the robot's alone is asked for.
     is_look_due: bool,
     has_failed: bool,
     is_recording: bool,
@@ -656,15 +656,9 @@ impl<B> State<B> {
         core::mem::replace(&mut self.is_paused, is_paused) != is_paused
     }
 
-    /// A click whose photo is the robot's alone.
+    /// Asks for a photo that is the robot's alone.
     pub const fn look(&mut self) {
         self.is_look_due = true;
-        self.request.click();
-    }
-
-    // True once for the photo a look asked for.
-    const fn take_look(&mut self) -> bool {
-        core::mem::replace(&mut self.is_look_due, false)
     }
 
     /// Swaps in a picture drawn for a viewfinder; `picture` holds the old one to draw over.
@@ -701,7 +695,10 @@ impl<B> State<B> {
     /// Swaps the newest picture drawn for `viewfinder` into `picture`, and takes the report.
     pub fn take_report(&mut self, viewfinder: Option<Viewfinder>, picture: &mut Vec<u32>) -> Report {
         let picture = self.view.take(picture, |info| Some(info.viewfinder) == viewfinder);
-        Report { picture, is_recording: self.is_recording, ..core::mem::take(&mut self.report) }
+        let mut report = core::mem::take(&mut self.report);
+        // The review that shows is the last click's: while that one waits, a name is an earlier photo's.
+        report.taken = report.taken.filter(|_| self.request.clicks == 0);
+        Report { picture, is_recording: self.is_recording, ..report }
     }
 
     /// What the thread does with the viewfinder wanted; after a run that failed or was refused nothing until none is wanted.
@@ -753,13 +750,18 @@ impl<B> State<B> {
         is_settled(frames) && self.request.take_clicks() > 0
     }
 
+    // True once for the photo a look asked for.
+    fn take_look(&mut self, frames: u64) -> bool {
+        is_settled(frames) && core::mem::take(&mut self.is_look_due)
+    }
+
     fn is_wanted(&self, viewfinder: Viewfinder) -> bool {
         self.request.target == Some(viewfinder)
     }
 
-    // No click waits, and the photo just taken shows in the stream's place, which the screen asks for with the click that took it, or the robot's burst is not developed yet: the cell carries no stream on top of that development.
+    // No click and no look waits, and the photo just taken shows in the stream's place, which the screen asks for with the click that took it, or the robot's burst is not developed yet: the cell carries no stream on top of that development.
     fn is_resting(&self) -> bool {
-        self.request.clicks == 0 && (self.is_paused || self.darkroom.holds_look())
+        self.request.clicks == 0 && !self.is_look_due && (self.is_paused || self.darkroom.holds_look())
     }
 
     /// The next step of the photo stream of `viewfinder`, which draws in `format`, `frames` in.
@@ -767,10 +769,13 @@ impl<B> State<B> {
         if !self.is_wanted(viewfinder) {
             return View::Leave;
         }
-        if self.take_click(frames) {
+        let is_clicked = self.take_click(frames);
+        if is_clicked {
+            self.report.taken = None;
+        }
+        if is_clicked || self.take_look(frames) {
             let turn = capture_turn(viewfinder.facing, self.pose.quarters());
-            let review = (!self.take_look()).then(|| Sight::new(viewfinder.size.0, viewfinder.facing, format));
-            return View::Shoot(turn, review);
+            return View::Shoot(turn, is_clicked.then(|| Sight::new(viewfinder.size.0, viewfinder.facing, format)));
         }
         if self.is_resting() {
             return View::Pause;
@@ -1011,13 +1016,23 @@ mod tests {
         let mut state = State::<u32>::default();
         state.request.set(Some(REAR));
         state.look();
+        assert_eq!(state.next_view(REAR, FORMAT, 0), View::Show, "a look waits for a stream that has settled");
         assert_eq!(
             state.next_view(REAR, FORMAT, SETTLED),
             shot(&state, false),
-            "a look is a click whose photo is the robot's, with no review"
+            "a look's photo is the robot's, with no review"
         );
         state.request.click();
         assert_eq!(state.next_view(REAR, FORMAT, SETTLED), shot(&state, true), "once");
+        state.request.click();
+        state.look();
+        state.set_paused(true);
+        assert_eq!(
+            [(); 3].map(|()| (state.after_rest(REAR), state.next_view(REAR, FORMAT, SETTLED))),
+            [(Some(View::Show), shot(&state, true)), (Some(View::Show), shot(&state, false)), (None, View::Pause)],
+            "of a click and a look that wait together each has its photo, the roll's first"
+        );
+        state.set_paused(false);
         state.look();
         state.set_wanted(None);
         state.set_wanted(Some(REAR));
@@ -1027,6 +1042,23 @@ mod tests {
             shot(&state, true),
             "a viewfinder opened anew takes no look left over"
         );
+    }
+
+    #[test]
+    fn name_of_last_click_told() {
+        let mut state = State::<u32>::default();
+        state.request.set(Some(REAR));
+        let taken = |state: &mut State<u32>| state.take_report(None, &mut Vec::new()).taken;
+        state.request.click();
+        assert_eq!(state.next_view(REAR, FORMAT, SETTLED), shot(&state, true));
+        state.report.taken = Some("first".into());
+        state.request.click();
+        assert_eq!(taken(&mut state), None, "the review that shows is the click's that waits");
+        state.report.taken = Some("first".into());
+        assert_eq!(state.next_view(REAR, FORMAT, SETTLED), shot(&state, true));
+        assert_eq!(taken(&mut state), None, "and still is as its burst begins");
+        state.report.taken = Some("second".into());
+        assert_eq!(taken(&mut state).as_deref(), Some("second"), "which is told its own photo's name");
     }
 
     #[test]
@@ -1389,7 +1421,11 @@ mod tests {
         );
         state.look();
         assert_eq!(state.after_rest(REAR), Some(View::Show), "a photo for the robot ends the rest");
-        assert_eq!(state.next_view(REAR, FORMAT, SETTLED), shot(&state, false), "its click kept for the stream");
+        assert_eq!(
+            state.next_view(REAR, FORMAT, SETTLED),
+            shot(&state, false),
+            "and is taken from the stream it wakes"
+        );
         state.set_paused(false);
         assert_eq!(
             (state.next_view(REAR, FORMAT, SETTLED), state.after_rest(REAR)),

@@ -199,8 +199,9 @@ fn filter_run<const N: usize>(
     let narrow = edge::narrow(&sides, &zip(&is_smooth, &is_flat, |smooth, flat| smooth & !flat), &is_high);
     let mut near = sides;
     near[SIDES / 2 - narrow.len() / 2..SIDES / 2 + narrow.len() / 2].copy_from_slice(&narrow);
+    let is_any_flat = is_flat.iter().any(|&lane| lane != 0);
     // The samples past p3 and q3 are read for every lane of the run once any lane is flat at TX_16X16 or more, and only the lanes that are wide take the 15-tap filter's (8.8.5).
-    if size >= TX_16X16 && is_flat.iter().any(|&lane| lane != 0) {
+    if size >= TX_16X16 && is_any_flat {
         let far_start = at - WIDE / 2 * across;
         let whole: [Lanes<N>; WIDE] = edge::gather(samples, far_start, steps);
         // p7 to p4 against p0, and q4 to q7 against q0.
@@ -218,9 +219,11 @@ fn filter_run<const N: usize>(
         }
         edge::scatter(samples, far_start, steps, (&out, 1..WIDE - 1));
     } else {
-        let eight = flattened::<N, SIDES, LOG2_8>(&sides);
-        for (value, eight) in near.iter_mut().zip(&eight) {
-            *value = pick(value, eight, &is_flat);
+        if is_any_flat {
+            let eight = flattened::<N, SIDES, LOG2_8>(&sides);
+            for (value, eight) in near.iter_mut().zip(&eight) {
+                *value = pick(value, eight, &is_flat);
+            }
         }
         edge::scatter(samples, near_start, steps, (&near, 1..SIDES - 1));
     }
@@ -239,9 +242,12 @@ fn flattened<const N: usize, const S: usize, const LOG2: u32>(sides: &[Lanes<N>;
     let (middle, taps) = ((S / 2) as i32, (1i32 << (LOG2 - 1)) - 1);
     let value = |offset: i32| &sides[(middle + offset.clamp(-(taps + 1), taps)) as usize];
     let mut out = *sides;
+    let mut window = (-2 * taps..0).fold([0; N], |sum, offset| zip(&sum, value(offset), |sum, next| sum + next));
     for offset in -taps..taps {
-        let total = (-taps..=taps).fold(*value(offset), |total, tap| zip(&total, value(offset + tap), |a, b| a + b));
-        out[(middle + offset) as usize] = each(&total, |total| (total + (1 << (LOG2 - 1))) >> LOG2);
+        window = zip(&window, value(offset + taps), |sum, next| sum + next);
+        out[(middle + offset) as usize] =
+            zip(&window, value(offset), |sum, own| (sum + own + (1 << (LOG2 - 1))) >> LOG2);
+        window = zip(&window, value(offset - taps), |sum, last| sum - last);
     }
     out
 }

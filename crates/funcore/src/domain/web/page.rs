@@ -1,16 +1,20 @@
 //! A page of the browser's: its request, and its words read out of the HTML that answers it.
 
+use crate::base::charset;
 use crate::base::markup::{Piece, Pieces, attribute, has_attribute};
 use crate::base::text::to_one_line;
 use crate::codec::http::{Head, Target};
-use crate::net::fetch::{self, ResponseKind};
+use crate::net::fetch::{self, CONTENT_TYPE, ResponseKind, to_charset};
+use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 const ACCEPT: &str = "text/html, application/xhtml+xml;q=0.9, */*;q=0.5";
-const CONTENT_TYPE: &str = "content-type";
+const META: &str = "meta";
+// The bytes a page's own word on its encoding stands in (WHATWG's HTML, 4.2.5.4).
+const CHARSET_BYTES: usize = 1024;
 // The kinds of document the device reads a page out of.
 const READ_KINDS: [&str; 2] = ["text/html", "application/xhtml+xml"];
 /// The headers of a page's request.
@@ -82,7 +86,7 @@ const HEADINGS: [(&str, &str); 6] =
 const BULLET: &str = "- ";
 // The signs Markdown reads as its own, written behind a stroke so that the page's words stay words.
 const SIGNS: [char; 5] = ['\\', '*', '_', '`', '['];
-const LINE_SIGNS: [char; 3] = ['#', '-', '+'];
+const LINE_SIGNS: [char; 4] = ['#', '-', '+', '|'];
 // A link's number stands between these behind its words, strong, its bracket written as a bracket.
 pub(super) const MARK_START: &str = " **\\[";
 const MARK_END: &str = "]**";
@@ -143,11 +147,25 @@ pub fn check_head(head: &Head, target: &Target) -> Result<ResponseKind, String> 
     let kind = fetch::check_head(head, target).map_err(|error| error.to_string())?;
     let named = head.header(CONTENT_TYPE).map(|kind| kind.split(';').next().unwrap_or_default().trim());
     match named {
-        Some(named) if kind == ResponseKind::Document && !is_named(named, &READ_KINDS) => {
+        Some(named) if matches!(kind, ResponseKind::Document(_)) && !is_named(named, &READ_KINDS) => {
             Err(format!("a document of the kind {named}"))
         }
         _ => Ok(kind),
     }
+}
+
+// A page's text in the encoding its answer's head named, else in the one its own beginning names.
+pub(super) fn decode<'a>(document: &'a [u8], charset: Option<&str>) -> Cow<'a, str> {
+    let beginning = String::from_utf8_lossy(&document[..document.len().min(CHARSET_BYTES)]);
+    let named = || {
+        Pieces::new(&beginning).find_map(|piece| match piece {
+            Piece::Open { name, attributes, .. } if is_named(name, &[META]) => attribute(attributes, "charset")
+                .map(Cow::into_owned)
+                .or_else(|| to_charset(&attribute(attributes, "content")?).map(String::from)),
+            _ => None,
+        })
+    };
+    charset::decode(document, charset.map(String::from).or_else(named).as_deref())
 }
 
 // An element the reading stands in, by its name, with how many of that name are open inside it.
@@ -539,7 +557,7 @@ mod tests {
         <main><h1>Budget passes &amp; markets rise</h1>
         <p>The vote came <a href="/politics/vote?id=7">late on Friday</a>, by 5 * 3 votes.</p>
         <ul><li><a href="https://other.example/a_b">A first reaction</a></li><li>No link here</li></ul>
-        <h2>What follows</h2><p># not a heading<br>- not an item</p>
+        <h2>What follows</h2><p># not a heading<br>- not an item<br>| not a row</p>
         <p><a href="/politics/vote?id=7">The same vote</a> and <a href="#top">the top</a>, <a href="mailto:a@b.c">mail</a>
         <a href="/empty"><img src="x.png"></a></p><form><input value="q"><button>Search</button></form>
         </main><footer>Imprint <a href="/imprint">here</a></footer></body></html>"##;
@@ -553,7 +571,7 @@ mod tests {
         let page = read_document(DOCUMENT, &target()).expect("a page of words");
         assert_eq!(
             page.text,
-            "# Budget passes & markets rise\n\nThe vote came late on Friday **\\[1]**, by 5 \\* 3 votes.\n\n- A first reaction **\\[2]**\n\n- No link here\n\n## What follows\n\n\\# not a heading\n\n\\- not an item\n\nThe same vote **\\[1]** and the top, mail",
+            "# Budget passes & markets rise\n\nThe vote came late on Friday **\\[1]**, by 5 \\* 3 votes.\n\n- A first reaction **\\[2]**\n\n- No link here\n\n## What follows\n\n\\# not a heading\n\n\\- not an item\n\n\\| not a row\n\nThe same vote **\\[1]** and the top, mail",
             "the words of its main alone, a line a block, a link's number behind its words, the page's own signs left as words"
         );
         assert_eq!(
@@ -567,7 +585,7 @@ mod tests {
         );
         assert_eq!(
             page.to_spoken(),
-            "# Budget passes & markets rise\n\nThe vote came late on Friday, by 5 \\* 3 votes.\n\n- A first reaction\n\n- No link here\n\n## What follows\n\n\\# not a heading\n\n\\- not an item\n\nThe same vote and the top, mail",
+            "# Budget passes & markets rise\n\nThe vote came late on Friday, by 5 \\* 3 votes.\n\n- A first reaction\n\n- No link here\n\n## What follows\n\n\\# not a heading\n\n\\- not an item\n\n\\| not a row\n\nThe same vote and the top, mail",
             "what is read aloud says no numbers"
         );
     }
@@ -669,13 +687,31 @@ mod tests {
                 check_head(&head("302 Found\r\nLocation: /b\r\nContent-Type: text/plain"), &target())
             ],
             [
-                Ok(ResponseKind::Document),
-                Ok(ResponseKind::Document),
+                Ok(ResponseKind::Document(Some("utf-8".into()))),
+                Ok(ResponseKind::Document(None)),
                 Err("a document of the kind application/pdf".into()),
                 Err("status 403".into()),
                 Ok(ResponseKind::Redirect(Target::parse("https://news.example/b").unwrap()))
             ],
             "a page by its kind or without one named, no other document, and an asker sent on whatever kind the sending is"
         );
+    }
+
+    #[test]
+    fn page_encodings() {
+        let latin = |meta: &str| [meta.as_bytes(), b"<p>K\xE4se \x80"].concat();
+        for meta in [
+            "<!-- <meta charset=utf-8> --><meta charset=\"ISO-8859-1\">",
+            "<META http-equiv=Content-Type CONTENT='text/html; charset=windows-1252'>",
+        ] {
+            assert!(decode(&latin(meta), None).ends_with("K\u{E4}se \u{20AC}"), "{meta}");
+        }
+        assert!(
+            decode(&latin("<meta charset=utf-8>"), Some("latin1")).ends_with("K\u{E4}se \u{20AC}"),
+            "the head first"
+        );
+        let late = latin(&format!("{}<meta charset=latin1>", " ".repeat(CHARSET_BYTES)));
+        assert!(decode(&late, None).ends_with("K\u{FFFD}se \u{FFFD}"), "named too late, it is UTF-8 as any other");
+        assert_eq!(decode("K\u{E4}se".as_bytes(), None), "K\u{E4}se");
     }
 }

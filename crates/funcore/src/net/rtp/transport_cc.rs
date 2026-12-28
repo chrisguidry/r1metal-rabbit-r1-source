@@ -1,6 +1,6 @@
 use super::packet::set_transport_sequence;
 use super::rtcp::{RTPFB, begin, finish};
-use super::{HALF, extend};
+use super::{HALF, extend, extend_from};
 use crate::base::bits::{BitReader, BitWriter};
 use crate::base::bytes::{be16, be32};
 use alloc::collections::VecDeque;
@@ -241,7 +241,7 @@ fn write_chunks(statuses: &[u8], writer: &mut BitWriter) {
 
 impl Recorder {
     pub(super) fn note(&mut self, sequence: u16, at: Duration) {
-        let extended = self.highest.map_or(u64::from(sequence), |highest| extend(sequence, highest));
+        let extended = extend_from(sequence, self.highest);
         self.highest = Some(self.highest.map_or(extended, |highest| highest.max(extended)));
         if let Err(place) = self.arrivals.binary_search_by_key(&extended, |(sequence, _)| *sequence) {
             self.arrivals.insert(place, (extended, at));
@@ -474,6 +474,16 @@ mod tests {
             (second.base, second.count, second.feedback_count, second.reference),
             (6, 1, 2, 312),
             "11 s on is too far for a delta: a message of its own"
+        );
+        let mut recorder = Recorder::default();
+        recorder.note(0, Duration::from_micros(1_000));
+        recorder.note(65535, Duration::from_micros(1_250));
+        let mut out = Vec::new();
+        assert!(recorder.write(&mut out, 1, 2));
+        assert_eq!(
+            feedback(&out).statuses().collect::<Vec<_>>(),
+            [(65535, Some(1_250)), (0, Some(1_000))],
+            "the packet before the first to come, late across the wrap"
         );
     }
 

@@ -169,7 +169,8 @@ pub(super) fn mix(streams: &mut [Stream], now: Duration, delay: usize, out: &mut
         let mut block = core::mem::take(&mut stream.block);
         block.resize(out.len(), 0);
         stream.pull(now, delay, &mut block);
-        stream.leveller.level(&mut block);
+        let share = (!stream.reader.take_made_up()).then_some(1.0);
+        stream.leveller.level(&mut block, share);
         stream.block = block;
     }
     for (index, sample) in out.iter_mut().enumerate() {

@@ -1,3 +1,4 @@
+use super::charset::western_char;
 use alloc::borrow::Cow;
 use alloc::string::String;
 
@@ -55,7 +56,12 @@ fn character_by_number(digits: &str) -> Option<char> {
         Some(hex) => u32::from_str_radix(hex, 16).ok()?,
         None => digits.parse().ok()?,
     };
-    Some(char::from_u32(number).unwrap_or(char::REPLACEMENT_CHARACTER))
+    // HTML reads the controls 0x80 to 0x9F as Windows' characters, and nought as no character.
+    Some(match u8::try_from(number) {
+        Ok(0) => char::REPLACEMENT_CHARACTER,
+        Ok(byte) => western_char(byte),
+        Err(_) => char::from_u32(number).unwrap_or(char::REPLACEMENT_CHARACTER),
+    })
 }
 
 fn character_by_name(name: &str) -> Option<char> {
@@ -102,15 +108,18 @@ pub(crate) fn begins_tag(behind: &str) -> bool {
     behind.starts_with(|next: char| next.is_ascii_alphabetic() || matches!(next, '/' | '!' | '?'))
 }
 
-// The length of a tag's inside, from behind its `<` to its `>`, which a quoted value may hold; none for one nothing closes.
+// The length of a tag's inside, from behind its `<` to its `>`, which a value in quotes, begun behind its `=`, may hold; none for one nothing closes.
 fn tag_length(tag: &str) -> Option<usize> {
-    let mut open_quote = None;
+    let (mut open_quote, mut last) = (None, None);
     for (at, character) in tag.char_indices() {
         match (open_quote, character) {
             (None, '>') => return Some(at),
-            (None, '"' | '\'') => open_quote = Some(character),
+            (None, '"' | '\'') if last == Some('=') => open_quote = Some(character),
             (Some(quote), _) if quote == character => open_quote = None,
             _ => {}
+        }
+        if !character.is_whitespace() {
+            last = Some(character);
         }
     }
     None
@@ -181,7 +190,11 @@ fn piece_of_tag(tag: &str) -> Option<Piece<'_>> {
     if let Some(name) = tag.strip_prefix('/') {
         return Some(Piece::Close(name.trim()));
     }
-    let body = tag.strip_suffix('/');
+    // A `/` that ends a value without quotes is the value's.
+    let body = tag.strip_suffix('/').filter(|body| {
+        let last = body.rsplit(char::is_whitespace).next().unwrap_or_default();
+        !last.contains('=') || last.ends_with(['"', '\''])
+    });
     let (name, attributes) = body.unwrap_or(tag).split_once(char::is_whitespace).unwrap_or((body.unwrap_or(tag), ""));
     Some(Piece::Open { name, attributes, is_empty: body.is_some() })
 }
@@ -236,12 +249,12 @@ fn pairs(attributes: &str) -> impl Iterator<Item = (&str, Option<&str>)> {
 }
 
 pub(crate) fn attribute<'a>(attributes: &'a str, name: &str) -> Option<Cow<'a, str>> {
-    pairs(attributes).find_map(|(key, value)| value.filter(|_| key == name)).map(unescape)
+    pairs(attributes).find_map(|(key, value)| value.filter(|_| key.eq_ignore_ascii_case(name))).map(unescape)
 }
 
 // True where a tag has an attribute of that name, with a value or without one.
 pub(crate) fn has_attribute(attributes: &str, name: &str) -> bool {
-    pairs(attributes).any(|(key, _)| key == name)
+    pairs(attributes).any(|(key, _)| key.eq_ignore_ascii_case(name))
 }
 
 #[cfg(test)]
@@ -281,5 +294,24 @@ mod tests {
         assert_eq!(unescape("a &amp; b &nope; c &#65; &#x42; &"), "a & b &nope; c A B &");
         assert_eq!(unescape("x&eacute;&"), "x\u{E9}&");
         assert_eq!(unescape("&"), "&");
+        assert_eq!(
+            unescape("it&#146;s &#x80;5&#0;"),
+            "it\u{2019}s \u{20AC}5\u{FFFD}",
+            "numbers of Windows' characters"
+        );
+    }
+
+    #[test]
+    fn sloppy_tags() {
+        let mut pieces = Pieces::new("<p class=a' id=b>one</p><a HREF=/posts/>two</a><br/><img src='x'/><td nowrap/>");
+        assert!(matches!(pieces.next(), Some(Piece::Open { name: "p", is_empty: false, .. })));
+        assert!(matches!(pieces.next(), Some(Piece::Text(text)) if text == "one"), "a stray quote opens no value");
+        assert!(matches!(pieces.next(), Some(Piece::Close("p"))));
+        let Some(Piece::Open { name: "a", attributes, is_empty: false }) = pieces.next() else {
+            panic!("a value's last stroke ends no element")
+        };
+        assert_eq!(attribute(attributes, "href"), Some("/posts/".into()), "whatever the case of its name");
+        let empty = pieces.filter(|piece| matches!(piece, Piece::Open { is_empty: true, .. })).count();
+        assert_eq!(empty, 3, "a stroke behind a name, a quote or an attribute without a value");
     }
 }

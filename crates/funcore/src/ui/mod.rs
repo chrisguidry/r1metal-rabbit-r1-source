@@ -499,6 +499,11 @@ impl Ui {
     }
 
     fn set_note(&mut self, text: String, is_lasting: bool, now_ns: u64) -> bool {
+        // The failure of the viewfinder that shows stays over what is told in passing.
+        let has_failure = matches!(self.screen, Some(Screen::Finder(_))) && matches!(self.note, Some((_, None)));
+        if has_failure && !is_lasting {
+            return false;
+        }
         self.note = Some((text, (!is_lasting).then_some(now_ns + NOTE_NS)));
         self.slide = Edge::still(1.0);
         self.do_notes_show()
@@ -533,10 +538,8 @@ impl Ui {
             .chain(self.rail_list())
             .any(does_move);
         let does_screen_move = match self.screen {
-            None => {
-                is_listed || self.tree.levels.iter().any(|level| level.stage().is_some_and(|stage| !stage.is_resting()))
-            }
-            Some(Screen::Debug) => is_listed || self.is_pacing(),
+            None => self.tree.levels.iter().any(|level| level.stage().is_some_and(|stage| !stage.is_resting())),
+            Some(Screen::Debug) => self.is_pacing(),
             Some(Screen::Grid(_) | Screen::Roll(_)) => {
                 let (grid, store) = (&self.rolls.grid, &self.rolls.store);
                 !grid.is_resting() || !store.is_resting() || self.is_playing() || !self.rolls.carousel.is_resting()
@@ -556,10 +559,11 @@ impl Ui {
                 !self.themes.cards_grid.is_resting() || !self.themes.cards.is_resting() || self.themes.cards_due != 0
             }
             Some(Screen::Finder(_)) => !self.is_review_resting(),
-            Some(_) => is_listed,
+            Some(_) => false,
         };
         let does_unfold = self.does_room_unfold() || !self.bar_word.unfold.is_resting();
         does_robot_move
+            || is_listed
             || does_screen_move
             || does_unfold
             || !self.motions.is_resting()

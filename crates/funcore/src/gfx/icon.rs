@@ -104,6 +104,25 @@ fn pieces(length: f32) -> usize {
     (length / PIECE) as usize + 1
 }
 
+// The points of a quadratic curve after its first: as many pieces as leave it by no more than `flat`, `fewest` at the least.
+pub(super) fn quadratic(
+    from: (f32, f32),
+    control: (f32, f32),
+    to: (f32, f32),
+    (fewest, flat): (usize, f32),
+) -> impl Iterator<Item = (f32, f32)> {
+    let (bend_x, bend_y) = (from.0 - 2.0 * control.0 + to.0, from.1 - 2.0 * control.1 + to.1);
+    let count = fewest.max(sqrt(sqrt(bend_x * bend_x + bend_y * bend_y) / (4.0 * flat)) as usize + 1);
+    (1..=count).map(move |index| {
+        let t = index as f32 / count as f32;
+        let u = 1.0 - t;
+        (
+            u * u * from.0 + 2.0 * u * t * control.0 + t * t * to.0,
+            u * u * from.1 + 2.0 * u * t * control.1 + t * t * to.1,
+        )
+    })
+}
+
 #[derive(Clone, Copy)]
 struct Control {
     at: Point,
@@ -141,16 +160,9 @@ impl Tracer {
 
     fn quadratic(&mut self, control: Point, to: Point) -> Result<(), Error> {
         let from = self.at;
-        let (bend_x, bend_y) = (from.x - 2.0 * control.x + to.x, from.y - 2.0 * control.y + to.y);
-        let flat = sqrt(sqrt(bend_x * bend_x + bend_y * bend_y) / (4.0 * FLAT)) as usize + 1;
-        let count = pieces(span(from, control) + span(control, to)).max(flat);
-        for index in 1..=count {
-            let t = index as f32 / count as f32;
-            let u = 1.0 - t;
-            self.push(Point {
-                x: u * u * from.x + 2.0 * u * t * control.x + t * t * to.x,
-                y: u * u * from.y + 2.0 * u * t * control.y + t * t * to.y,
-            })?;
+        let fewest = pieces(span(from, control) + span(control, to));
+        for (x, y) in quadratic((from.x, from.y), (control.x, control.y), (to.x, to.y), (fewest, FLAT)) {
+            self.push(Point { x, y })?;
         }
         self.at = to;
         Ok(())

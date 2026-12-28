@@ -141,6 +141,10 @@ impl Rows for Record {
     }
 
     fn wait(&self, row: usize, place: usize) {
+        // Most places are ready as they are asked for, and cost no clock read.
+        if self.progress.is_ready(row, place) {
+            return;
+        }
         let begun = Instant::now();
         loop {
             match self.progress.next_wait(row, place, begun.elapsed()) {

@@ -177,9 +177,10 @@ impl<'a> Playback<'a> {
     }
 
     fn end(&mut self) -> io::Result<()> {
-        let outcome = self.decoder.end()?;
-        self.stats.add_decoded(outcome.is_flawed(), outcome.lock_micros);
-        self.feed.add_pictures(outcome.outputs);
+        if let Some(outcome) = self.decoder.end()? {
+            self.stats.add_decoded(outcome.is_flawed(), outcome.lock_micros);
+            self.feed.add_pictures(outcome.outputs);
+        }
         Ok(())
     }
 

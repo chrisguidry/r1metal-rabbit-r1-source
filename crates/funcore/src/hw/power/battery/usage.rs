@@ -110,9 +110,9 @@ impl Usage {
         (time > 0).then(|| (added, added * TENTH_MAH_IN_MA_MS / time as i64))
     }
 
-    pub(crate) fn time_to_empty(&self, out: Option<i64>, usable: Option<i64>) -> Option<u64> {
+    pub(crate) fn time_to_empty(&self, out: i64, usable: i64) -> Option<u64> {
         self.stretch.filter(|stretch| !stretch.is_plugged)?;
-        let remaining = (usable? - out?).max(0) as f64;
+        let remaining = (usable - out).max(0) as f64;
         Some((remaining / self.draw.rate()? + 0.5) as u64)
     }
 
@@ -291,27 +291,22 @@ mod tests {
     fn time_left() {
         let mut usage = Usage::default();
         usage.update(&sample(0, 0, Charger::Idle), false, Some(100), Some(0));
-        assert_eq!(usage.time_to_empty(Some(0), Some(4000)), None, "nothing drawn, nothing to tell by");
+        assert_eq!(usage.time_to_empty(0, 4000), None, "nothing drawn, nothing to tell by");
         let (at, charge) = hour_off(&mut usage, 0, 0, 1, 0);
         assert!(
-            is_near(usage.time_to_empty(Some(3600), Some(4000)), HOUR_MS as f64 / 9.0),
+            is_near(usage.time_to_empty(3600, 4000), HOUR_MS as f64 / 9.0),
             "360 mAh an hour awake: the 40 left in a ninth of an hour"
         );
-        assert_eq!(usage.time_to_empty(Some(4100), Some(4000)), Some(0), "a cell drawn past empty has nothing left");
-        assert_eq!(
-            (usage.time_to_empty(None, Some(4000)), usage.time_to_empty(Some(0), None)),
-            (None, None),
-            "no count or no measured cell, no time"
-        );
+        assert_eq!(usage.time_to_empty(4100, 4000), Some(0), "a cell drawn past empty has nothing left");
         let mut sleepy = Usage::default();
         sleepy.update(&sample(0, 0, Charger::Idle), false, Some(100), Some(0));
         hour_off(&mut sleepy, 0, 0, 1, 999);
         assert!(
-            is_near(sleepy.time_to_empty(Some(0), Some(3600)), HOUR_MS as f64),
+            is_near(sleepy.time_to_empty(0, 3600), HOUR_MS as f64),
             "asleep all but a millisecond a second, the counter counting through every suspend: 360 mAh drawn in the hour, and 360 mAh more last another"
         );
         usage.update(&Sample { charge, ..sample(at + SECOND_MS, 0, Charger::Charging) }, true, Some(10), Some(3600));
-        assert_eq!(usage.time_to_empty(Some(3600), Some(4000)), None, "on a cable nothing runs out");
+        assert_eq!(usage.time_to_empty(3600, 4000), None, "on a cable nothing runs out");
     }
 
     #[test]
@@ -324,14 +319,14 @@ mod tests {
         usage.update(&Sample { charge, ..sample(at + 86_400_000, 0, Charger::Idle) }, true, Some(100), Some(0));
         usage.update(&Sample { charge, ..sample(at + 86_401_000, 0, Charger::Idle) }, false, Some(100), Some(0));
         assert!(
-            is_near(usage.time_to_empty(Some(0), Some(3600)), HOUR_MS as f64),
+            is_near(usage.time_to_empty(0, 3600), HOUR_MS as f64),
             "the hour at 360 mA before the cable tells the rate"
         );
         let (_, _) = hour_off(&mut usage, at + 86_401_000, charge, 3, 0);
         let old = pow2_f64(-(HOUR_MS as f64) / DRAW_MS * LOG2_E);
         let rate = (3600.0 * old + 10_800.0) / (HOUR_MS as f64 * old + HOUR_MS as f64);
         assert!(
-            is_near(usage.time_to_empty(Some(0), Some(14_400)), 14_400.0 / rate),
+            is_near(usage.time_to_empty(0, 14_400), 14_400.0 / rate),
             "an hour at three times the draw weighs more than the hour before it, grown an hour old"
         );
     }

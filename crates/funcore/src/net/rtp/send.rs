@@ -5,7 +5,7 @@ use core::time::Duration;
 // RFC 3711, 3.3.1: a far side takes the first packet it hears for the first cycle's, so a stream begun below 2^15 is 2^15 packets from its first wrap.
 const FIRST_SEQUENCES: u16 = HALF - 1;
 
-// What a stream sent keeps: the next sequence number, the counts a sender report tells, and the last packet's RTP timestamp with the time it stands for.
+// What a stream sent keeps: the next sequence number, the counts a sender report tells, and the newest RTP timestamp with the time it stands for.
 pub(super) struct Sender {
     pub(super) ssrc: u32,
     rate: u32,
@@ -28,14 +28,18 @@ impl Sender {
         sequence
     }
 
-    // Counts a packet sent of its payload's bytes, its padding left out, and its timestamp with the time the timestamp stands for; the counts wrap as RFC 3550, 6.4.1 has them.
-    pub(super) fn note_sent(&mut self, payload: usize, timestamp: u32, sampled: Duration) {
-        self.packets = self.packets.wrapping_add(1);
-        self.octets = self.octets.wrapping_add(payload as u32);
+    // Notes the newest timestamp with the time it stands for.
+    pub(super) fn note_timestamp(&mut self, timestamp: u32, sampled: Duration) {
         self.last = Some((timestamp, sampled));
     }
 
-    // The sender information of a report sent now: the NTP time of the caller's clock and the RTP time the last packet's timestamp tells for it (RFC 3550, 6.4.1); none before a packet went.
+    // Counts a packet sent of its payload's bytes, its padding left out; the counts wrap as RFC 3550, 6.4.1 has them.
+    pub(super) fn note_sent(&mut self, payload: usize) {
+        self.packets = self.packets.wrapping_add(1);
+        self.octets = self.octets.wrapping_add(payload as u32);
+    }
+
+    // The sender information of a report sent now: the NTP time of the caller's clock and the RTP time the newest timestamp tells for it (RFC 3550, 6.4.1); none before the first.
     pub(super) fn info(&self, now: Duration) -> Option<SenderInfo> {
         let (timestamp, sampled) = self.last?;
         Some(SenderInfo {
@@ -55,18 +59,21 @@ mod tests {
     fn counts_and_times() {
         let mut sender = Sender::new(1002, 48_000, 0xFFFE);
         assert_eq!((sender.next_sequence(), sender.next_sequence()), (0x7FFE, 0x7FFF), "begun below 2^15");
-        assert_eq!(sender.info(Duration::from_secs(1)), None, "no report before a packet");
-        sender.note_sent(80, 0xFFFF_FC40, Duration::from_millis(1000));
-        sender.note_sent(120, 0xFFFF_FFF0, Duration::from_millis(1020));
+        assert_eq!(sender.info(Duration::from_secs(1)), None, "no report before a timestamp");
+        for (payload, timestamp, sampled) in [(80, 0xFFFF_FC40, 1000), (120, 0xFFFF_FFF0, 1020)] {
+            sender.note_timestamp(timestamp, Duration::from_millis(sampled));
+            sender.note_sent(payload);
+        }
         assert_eq!(
             sender.info(Duration::from_millis(1500)),
             Some(SenderInfo { ntp: 1 << 32 | 1 << 31, timestamp: 0x59F0, packets: 2, octets: 200 }),
-            "1.5 s in NTP; 480 ms after the last packet's 0xFFFFFFF0 is 23 040 units on, wrapped"
+            "1.5 s in NTP; 480 ms after the newest timestamp's 0xFFFFFFF0 is 23 040 units on, wrapped"
         );
         let mut wrapping = Sender::new(1, 90_000, 0x7FFF);
         wrapping.packets = u32::MAX;
         wrapping.octets = u32::MAX - 9;
-        wrapping.note_sent(20, 0, Duration::ZERO);
+        wrapping.note_timestamp(0, Duration::ZERO);
+        wrapping.note_sent(20);
         let info = wrapping.info(Duration::ZERO).unwrap();
         assert_eq!((info.packets, info.octets), (0, 10), "the counts wrap");
         let mut last = Sender::new(1, 90_000, 0x7FFF);

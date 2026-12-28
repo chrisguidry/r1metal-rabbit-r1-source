@@ -39,7 +39,6 @@ use std::os::fd::RawFd;
 use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
-use swivel::{Rotation, Swivel};
 
 const DEVINFO: &str = "/proc/device-tree/chosen/atag,devinfo";
 
@@ -160,8 +159,8 @@ fn read_trim() -> Trim {
     })
 }
 
-fn park(swivel: &mut Swivel) {
-    if let Err(e) = swivel.begin(PARKED).and_then(Rotation::finish) {
+fn park() {
+    if let Err(e) = swivel::turn(PARKED) {
         log!("camera: parking: {e}");
     }
 }
@@ -174,7 +173,7 @@ struct Screen {
 
 fn run_session(
     shared: &Shared,
-    (crew, swivel): (&Crew, &mut Swivel),
+    crew: &Crew,
     viewfinder: Viewfinder,
     trim: Trim,
     screen: Screen,
@@ -185,8 +184,8 @@ fn run_session(
     let mut slots = None;
     let mut rig = Rig::open(trim, crew, screen.refresh_ns)?;
     let outcome = match viewfinder.kind {
-        Kind::Photo => rig.run_photos(shared, swivel, (viewfinder, screen.format), auto, &mut slots),
-        Kind::Video => rig.run_videos(shared, swivel, (viewfinder, screen.format), auto, &mut slots),
+        Kind::Photo => rig.run_photos(shared, (viewfinder, screen.format), auto, &mut slots),
+        Kind::Video => rig.run_videos(shared, (viewfinder, screen.format), auto, &mut slots),
     };
     let errors = rig.errors();
     rig.power_down();
@@ -203,13 +202,13 @@ fn work(shared: &Shared, screen: Screen) -> ! {
     }
     // The crew is started here, once: its threads take over this thread's place in line and its least load, and none is started while a viewfinder shows.
     let crew = Crew::on_cores("camera", &CORES);
-    let (trim, mut swivel) = (read_trim(), Swivel::default());
+    let trim = read_trim();
     let mut auto = Auto::live();
     loop {
         let outcome = match shared.board.wait(State::serve) {
             Start::Run(viewfinder) => {
                 auto.restart(viewfinder.pace());
-                run_session(shared, (&crew, &mut swivel), viewfinder, trim, screen, &mut auto)
+                run_session(shared, &crew, viewfinder, trim, screen, &mut auto)
             }
             Start::Refuse(outcome) => Err(Stop { error: io::Error::other(RESERVE_TEXT), outcome: Some(outcome) }),
         };
@@ -219,9 +218,10 @@ fn work(shared: &Shared, screen: Screen) -> ! {
             shared.set_outcome(stop.outcome.unwrap_or(Outcome::Failed));
         }
         if shared.board.lock().should_park(is_failed) {
-            park(&mut swivel);
+            park();
         }
         let spares = shared.board.lock().end_run(is_failed);
+        shared.board.notify();
         shared.board.raise();
         drop(spares);
     }
@@ -254,6 +254,16 @@ impl Camera {
     pub fn want(&self, viewfinder: Option<Viewfinder>) {
         if self.shared.board.lock().set_wanted(viewfinder) {
             self.shared.board.notify();
+        }
+    }
+
+    /// Ends the viewfinder for a coming way down, and waits until every photo taken is saved, or until `deadline`.
+    pub fn settle(&self, deadline: Instant) {
+        self.want(None);
+        let limit = deadline.saturating_duration_since(Instant::now());
+        let board = &self.shared.board;
+        if !board.wait_while_within(board.lock(), limit, |state| !state.is_off()) {
+            log!("camera: a photo is not saved before the way down");
         }
     }
 
@@ -329,6 +339,7 @@ mod tests {
     use super::*;
     use r1_funcore::hw::camera::swivel::Facing;
     use r1_funcore::hw::camera::swivel::viewfinder_turn;
+    use std::time::Duration;
 
     const REAR: Viewfinder =
         Viewfinder { kind: Kind::Photo, facing: Facing::Rear, is_scanning: false, is_calling: false, size: (480, 480) };
@@ -370,6 +381,25 @@ mod tests {
         camera.want(Some(FRONT));
         assert_eq!(thread.join().unwrap(), Start::Run(FRONT));
         assert!(!camera.is_off(), "busy from the moment the thread takes the wish");
+    }
+
+    #[test]
+    fn way_down_waits_for_run() {
+        let camera = camera();
+        camera.want(Some(REAR));
+        assert_eq!(camera.shared.board.wait(State::serve), Start::Run(REAR));
+        camera.settle(Instant::now());
+        assert!(!camera.is_off(), "a wait whose time is over ends with the run still on");
+        let shared = Arc::clone(&camera.shared);
+        let run = thread::spawn(move || {
+            drop(shared.board.lock().end_run(false));
+            shared.board.notify();
+            shared.board.wait(State::serve)
+        });
+        camera.settle(Instant::now() + Duration::from_secs(10));
+        assert!(camera.is_off());
+        camera.want(Some(FRONT));
+        run.join().unwrap();
     }
 
     // A thread asleep on the board until `find` gives a value, as far as a test can tell that it sleeps.

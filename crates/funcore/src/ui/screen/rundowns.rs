@@ -195,8 +195,11 @@ impl Ui {
         for change in changes {
             match change {
                 Change::Delete(name) => {
-                    self.rundowns.deleting.push_back(name);
-                    is_asked = true;
+                    // One kept no more, or asked twice, has no page for the click.
+                    if self.rundowns.kept.get(&name).is_some() && !self.rundowns.deleting.contains(&name) {
+                        self.rundowns.deleting.push_back(name);
+                        is_asked = true;
+                    }
                 }
                 Change::Put(topic) => {
                     let name = topic.name.clone();
@@ -427,6 +430,7 @@ impl Ui {
             }
             Some(PageLine::Feed(feed)) if !is_asked && was_armed => {
                 if !self.rundowns.kept.remove_feed(&name, feed) {
+                    self.deal_lines(List::Rundown, |_| true);
                     return self.rundowns.page.swing(1.0);
                 }
                 self.rundowns.is_changed = true;

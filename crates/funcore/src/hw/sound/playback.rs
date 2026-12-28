@@ -79,11 +79,11 @@ pub struct Playback<P> {
 }
 
 impl<P: Packets> Playback<P> {
-    /// The playback of low complexity AAC of one channel or two at a rate of the standard's; none of any other file, or of one whose index tells another rate or number of channels than its configuration does.
+    /// The playback of low complexity AAC of one channel or two at a rate of the standard's; none of any other file, or of one whose index tells another rate than its configuration does. The channels are the configuration's, as Apple's encoder tells two in the index of a file of one.
     pub fn new(packets: P) -> Option<Playback<P>> {
         let track = packets.index();
         let config = Config::read(&track.sound.configuration).ok()?;
-        if track.sound.rate != config.rate() || usize::from(track.sound.channels) != config.channels() {
+        if track.sound.rate != config.rate() {
             return None;
         }
         let (lead, left) = (track.sound.lead as usize, track_samples(track));
@@ -346,7 +346,8 @@ mod tests {
             change(&mut stub.track);
             Playback::new(stub).is_none()
         };
-        assert!(other(|track| track.sound.channels = 2) && other(|track| track.sound.rate = 44_100));
+        assert!(!other(|track| track.sound.channels = 2), "the channels are the configuration's");
+        assert!(other(|track| track.sound.rate = 44_100));
         assert!(
             other(|track| track.sound.configuration = vec![0x12, 0x10]),
             "the index and the configuration say different things"
@@ -565,8 +566,9 @@ mod tests {
         assert!(
             with(vec![0x11, 0x90], 48_000, 2) && with(vec![0x13, 0x08], 24_000, 1) && with(vec![0x10, 0x10], 96_000, 2)
         );
-        assert!(!with(vec![0x12, 0x10], 44_100, 1), "two channels told, one in the index");
-        assert!(!with(vec![0x11, 0x98], 48_000, 3), "three channels");
+        assert!(with(vec![0x12, 0x10], 44_100, 1), "two channels told, one in the index");
+        assert!(with(vec![0x11, 0x88], 48_000, 2), "one channel told, two in the index, as Apple's encoder writes it");
+        assert!(!with(vec![0x11, 0x98], 48_000, 2), "three channels");
         assert!(!with(vec![0x12, 0x10, 0x56, 0xE5, 0x80], 44_100, 2), "spectral band replication");
         assert!(with(vec![0x12, 0x10, 0x56, 0xE5, 0x00], 44_100, 2), "which is told absent");
     }

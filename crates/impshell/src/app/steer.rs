@@ -2,6 +2,7 @@ use super::{App, Source, turn, watch};
 use crate::camera::Camera;
 use crate::gallery::Gallery;
 use crate::input::tilt::Tilt;
+use crate::media::reel;
 use crate::power::sleep;
 use crate::storage::logs;
 use crate::sys;
@@ -195,30 +196,16 @@ impl App {
         self.parts.chat.want(self.ui.is_awake());
         let mut bids = self.ui.take_chat_bids();
         bids.extend(self.host.requests.chat.drain(..).map(Bid::Text));
-        if !bids.is_empty() {
-            self.parts.chat.ask(bids);
-        }
+        self.parts.chat.ask(bids);
         self.parts.chat.want_pictures(self.ui.chat_pictures_wanted(), Roles::at(self.ui.settings().palette()));
         self.parts.pokedex.want(self.ui.is_pokedex_wanted());
-        let bids = self.ui.take_pokedex_bids();
-        if !bids.is_empty() {
-            self.parts.pokedex.ask(bids);
-        }
+        self.parts.pokedex.ask(self.ui.take_pokedex_bids());
         self.parts.web.want(self.ui.is_web_wanted());
-        let bids = self.ui.take_web_bids();
-        if !bids.is_empty() {
-            self.parts.web.ask(bids);
-        }
+        self.parts.web.ask(self.ui.take_web_bids());
         self.parts.setter.want(self.ui.is_bell_wanted());
-        let bids = self.ui.take_bell_bids();
-        if !bids.is_empty() {
-            self.parts.setter.ask(bids);
-        }
+        self.parts.setter.ask(self.ui.take_bell_bids());
         self.parts.curator.want(self.ui.are_rundowns_wanted());
-        let bids = self.ui.take_rundown_bids();
-        if !bids.is_empty() {
-            self.parts.curator.ask(bids);
-        }
+        self.parts.curator.ask(self.ui.take_rundown_bids());
         let settings = self.ui.settings();
         let (period, limits) = (settings.signal_wake, (Limits::from(&settings), !settings.is_text_only));
         self.parts.signal.want(self.ui.signal_view(), self.ui.is_awake(), period, limits);
@@ -384,9 +371,15 @@ impl App {
             let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
             self.parts.meter.save(deadline);
             self.parts.keeper.settle(deadline);
+            reel::settle(deadline);
+            self.parts.translator.settle(deadline);
             if let Err(e) = self.parts.radio.shut(deadline) {
                 log!("radio: leaving before the restart: {e}");
             }
+            // The photos and the modem's stop may take all the time that is left, and share it.
+            logs::settle(deadline);
+            self.parts.modem.want(false);
+            self.parts.camera.iter().for_each(|camera| camera.settle(deadline));
             if let Err(e) = self.parts.modem.shut(deadline) {
                 log!("cell: stopping the modem before the restart: {e}");
             }

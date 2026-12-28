@@ -129,6 +129,11 @@ impl Leases {
             self.0.insert(access, (lease, now));
         }
     }
+
+    /// Lets go of the access point's lease, no resolver having answered under it: the next join asks for one anew.
+    pub fn forget(&mut self, access: &[u8; 6]) {
+        self.0.remove(access);
+    }
 }
 
 fn udp_sum(addresses: &[u8], datagram: &[u8]) -> u16 {
@@ -554,6 +559,13 @@ mod tests {
             leases.find_current(&access, 1959 * second).map(|lease| lease.renew_seconds),
             Some(60),
             "the new one counts"
+        );
+        leases.keep(other, lease, 1900 * second);
+        leases.forget(&access);
+        assert_eq!(
+            [leases.find_current(&access, 1901 * second), leases.find_current(&other, 1901 * second)],
+            [None, Some(lease)],
+            "one let go of is asked for anew, and only that one"
         );
     }
 

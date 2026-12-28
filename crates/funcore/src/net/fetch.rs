@@ -11,6 +11,7 @@ use core::time::Duration;
 pub const MAX_BYTES: usize = 4 << 20;
 /// The redirects followed; none of the 47 feeds sends more than one.
 pub const MAX_HOPS: usize = 3;
+pub(crate) const CONTENT_TYPE: &str = "content-type";
 // How long a document is given at one address: three times the silence that ends a wait on a connection.
 const TIMEOUT: Duration = race::TIMEOUT.saturating_mul(3);
 
@@ -44,14 +45,23 @@ impl core::error::Error for Fault {}
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ResponseKind {
     Redirect(Target),
-    Document,
+    // A document, in the encoding the head names.
+    Document(Option<String>),
 }
 
 /// What a fetch at one address gave.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Fetched {
     Redirect(Target),
-    Document(Vec<u8>),
+    // The document's bytes, and the encoding the head named for them.
+    Document(Vec<u8>, Option<String>),
+}
+
+// The encoding a content type names among its parameters.
+pub(crate) fn to_charset(content_type: &str) -> Option<&str> {
+    let mut parameters = content_type.split(';').skip(1).filter_map(|parameter| parameter.split_once('='));
+    let (_, charset) = parameters.find(|(name, _)| name.trim().eq_ignore_ascii_case("charset"))?;
+    Some(charset.trim().trim_matches(['"', '\'']))
 }
 
 // The headers of a request for a document of the kinds `accept` names, not packed, over a connection closed behind it.
@@ -73,7 +83,7 @@ pub fn check_head(head: &Head, target: &Target) -> Result<ResponseKind, Fault> {
         return target.resolve(location).map(ResponseKind::Redirect).ok_or(Fault::BadRedirect);
     }
     check_plain(head)?;
-    Ok(ResponseKind::Document)
+    Ok(ResponseKind::Document(head.header(CONTENT_TYPE).and_then(to_charset).map(String::from)))
 }
 
 fn check_size(bytes: usize) -> Result<(), Fault> {
@@ -140,7 +150,17 @@ mod tests {
         );
         assert_eq!(
             [check_head(&head("200 OK"), &target), check_head(&head("200 OK\r\nContent-Encoding: Identity"), &target)],
-            [Ok(ResponseKind::Document), Ok(ResponseKind::Document)]
+            [Ok(ResponseKind::Document(None)), Ok(ResponseKind::Document(None))]
+        );
+        assert_eq!(
+            ["text/html; charset=ISO-8859-1", "text/html;Charset = \"utf-8\" ; x=y", "text/html; x=charset", "a/b"]
+                .map(to_charset),
+            [Some("ISO-8859-1"), Some("utf-8"), None, None]
+        );
+        assert_eq!(
+            check_head(&head("200 OK\r\nContent-Type: text/xml; charset=latin1"), &target),
+            Ok(ResponseKind::Document(Some("latin1".into()))),
+            "the encoding goes with the document"
         );
         assert_eq!(
             [

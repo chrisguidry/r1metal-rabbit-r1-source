@@ -26,8 +26,8 @@ impl Default for Leveller {
 }
 
 impl Leveller {
-    // True where the block holds voice.
-    pub(super) fn level(&mut self, samples: &mut [i16]) -> bool {
+    // True where the block holds voice. `share` is how much of its sound's size the block was left with, whose whole tells the background; none where it is faded or made up and tells nothing of it.
+    pub(super) fn level(&mut self, samples: &mut [i16], share: Option<f32>) -> bool {
         if samples.is_empty() {
             return false;
         }
@@ -37,8 +37,12 @@ impl Leveller {
         if level < SILENCE {
             return false;
         }
-        let background = self.background.map_or(level, |last| (last * (1.0 + BACKGROUND_RISE * seconds)).min(level));
-        self.background = Some(background);
+        if let Some(share) = share {
+            let whole = level / share;
+            let risen = self.background.map_or(whole, |last| last * (1.0 + BACKGROUND_RISE * seconds));
+            self.background = Some(risen.min(whole));
+        }
+        let background = self.background.unwrap_or(level);
         let mut target = self.gain;
         let is_voice = level > MIN_VOICE && level > background * VOICE_RATIO;
         if is_voice {
@@ -65,18 +69,23 @@ impl Leveller {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::base::math::next_random;
     use alloc::vec::Vec;
 
     const BLOCK: usize = 1024;
 
-    fn noise(level: f32, seed: &mut u32) -> Vec<i16> {
-        (0..BLOCK).map(|_| (((next_random(seed) >> 16) as f32 / 32768.0 - 1.0) * level * sqrt(3.0)) as i16).collect()
+    // White noise of that root mean square.
+    pub(in crate::hw::sound) fn steady_noise(count: usize, level: f32, seed: &mut u32) -> Vec<i16> {
+        (0..count).map(|_| (((next_random(seed) >> 16) as f32 / 32768.0 - 1.0) * level * sqrt(3.0)) as i16).collect()
     }
 
-    fn level_of(samples: &[i16]) -> f32 {
+    fn noise(level: f32, seed: &mut u32) -> Vec<i16> {
+        steady_noise(BLOCK, level, seed)
+    }
+
+    pub(in crate::hw::sound) fn rms(samples: &[i16]) -> f32 {
         sqrt(samples.iter().map(|&sample| f32::from(sample) * f32::from(sample)).sum::<f32>() / samples.len() as f32)
     }
 
@@ -84,10 +93,10 @@ mod tests {
         let (mut seed, mut last) = (9, 0.0);
         for is_voiced in blocks {
             let mut block = noise(if is_voiced { voice } else { background }, &mut seed);
-            leveller.level(&mut block);
+            leveller.level(&mut block, Some(1.0));
             assert!(block.iter().all(|&sample| f32::from(sample).abs() <= CEILING + 1.0), "nothing past the ceiling");
             if is_voiced {
-                last = level_of(&block);
+                last = rms(&block);
             }
         }
         last
@@ -122,7 +131,7 @@ mod tests {
         let last = speak(&mut leveller, 9000.0, 20.0, (0..100).map(|block| block % 10 >= 3));
         assert!(leveller.gain <= 1.0 && (last / 9000.0 - 1.0).abs() < 0.1, "gain {} and {last}", leveller.gain);
         let mut square = [32_767i16; BLOCK];
-        Leveller::default().level(&mut square);
+        Leveller::default().level(&mut square, Some(1.0));
         assert!(square.iter().all(|&sample| sample == 29_205));
     }
 
@@ -138,10 +147,21 @@ mod tests {
     #[test]
     fn voice_verdict() {
         let (mut leveller, mut seed) = (Leveller::default(), 5);
-        let heard = (0..47).filter(|_| leveller.level(&mut noise(6.0, &mut seed))).count();
+        let heard = (0..47).filter(|_| leveller.level(&mut noise(6.0, &mut seed), Some(1.0))).count();
         assert_eq!(heard, 0, "a steady background holds no voice");
-        assert!(leveller.level(&mut noise(400.0, &mut seed)), "a voice over it does");
-        assert!(!leveller.level(&mut [0; BLOCK]), "and silence none");
+        assert!(leveller.level(&mut noise(400.0, &mut seed), Some(1.0)), "a voice over it does");
+        assert!(!leveller.level(&mut [0; BLOCK], Some(1.0)), "and silence none");
+    }
+
+    #[test]
+    fn background_of_cut_blocks() {
+        for (share, name) in [(None, "faded or made up"), (Some(0.1), "cut to a tenth")] {
+            let (mut leveller, mut seed) = (Leveller::default(), 5);
+            let mut hear = |level: f32, share| leveller.level(&mut noise(level, &mut seed), share);
+            assert!(!hear(10.0, share) && !hear(100.0, Some(1.0)), "{name}: a first block sets no background too low");
+            assert!(!hear(10.0, share) && !hear(100.0, Some(1.0)), "{name}: nor does one behind whole ones");
+            assert!(hear(1000.0, share), "{name}: a voice in one is told by the background of the others");
+        }
     }
 
     #[test]
@@ -153,10 +173,10 @@ mod tests {
         assert_eq!(leveller.gain, voice_gain, "five seconds without a word");
         let mut seed = 3;
         let mut shout = noise(6000.0, &mut seed);
-        leveller.level(&mut shout);
+        leveller.level(&mut shout, Some(1.0));
         assert!(leveller.gain <= 1.0 && shout.iter().all(|&sample| f32::from(sample).abs() <= CEILING + 1.0));
         let shout_gain = leveller.gain;
-        leveller.level(&mut [0; BLOCK]);
+        leveller.level(&mut [0; BLOCK], Some(1.0));
         speak(&mut leveller, 0.0, 40.0, (0..47).map(|_| false));
         assert_eq!(leveller.gain, shout_gain, "samples that are nothing tell nothing of the background");
     }

@@ -4,7 +4,7 @@ use super::filter::{self, Kind, Strength};
 use super::frame::{self, CHROMA_BLOCK, MACROBLOCK, SUBBLOCKS, side};
 use super::header::{self, COPY_NONE, Header, MOST_PARTITIONS, Probabilities, Quantizers, State, Tag};
 use super::inter::Filter;
-use super::intra::{ABOVE_EDGE, ABOVE_RIGHT};
+use super::intra::ABOVE_RIGHT;
 use super::modes::{
     GOLDEN_FRAME, Grid, HANDED_BYTES, INTRA_FRAME, LAST_FRAME, Macroblock, Mv, MvCosts, MvCounts, Neighbours, count_mv,
     mv_costs, subblock_mode,
@@ -19,6 +19,7 @@ use super::tokens::{self, CONTEXTS, Counts, Levels, Residue, Sink, Writer};
 use crate::base::crew::{Handoff, Part, Row, Rows, Wave, Work};
 use crate::codec::Flaw;
 use crate::codec::boolean::{BoolEncoder, EVEN, probability_of};
+use crate::codec::intra::ABOVE_EDGE;
 use crate::codec::picture::{Frame, Geometry, Picture, check_size, extend_plane};
 use alloc::boxed::Box;
 use alloc::format;
@@ -854,6 +855,8 @@ mod tests {
     const MEASURED_PSNR: f64 = 36.058;
     const PSNR_MARGIN: f64 = 0.1;
     const MEASURED_BYTES: usize = 7887;
+    // The bytes of the scene of `pan_across_bands` measured; its bound 5 % off.
+    const MEASURED_PAN_BYTES: usize = 7317;
 
     // The planes of frame `index` of a scene made by a formula: a gradient, a textured disc that moves across it, and noise from a fixed seed, which a camera's picture has.
     fn scene((width, height): (usize, usize), index: usize, noise: u32) -> [Vec<u8>; 3] {
@@ -1075,6 +1078,30 @@ mod tests {
         let mean = sum / 10.0;
         assert!(mean > MEASURED_PSNR - PSNR_MARGIN, "the mean luma PSNR {mean} against {MEASURED_PSNR} measured");
         assert!(bytes < MEASURED_BYTES * 105 / 100, "{bytes} bytes against {MEASURED_BYTES} measured");
+    }
+
+    // A smooth texture that comes to move up by more than a macroblock a frame, past what a band's own edge would let the vectors of its last row name.
+    #[test]
+    fn pan_across_bands() {
+        const CELL: usize = 16;
+        let (width, height) = (128, 480);
+        let corner =
+            |x: usize, y: usize| xorshift32(((x * 73_856_093) ^ (y * 19_349_663)) as u32 | 1) as usize >> 8 & 127;
+        let texture = |x: usize, y: usize| {
+            let ((column, right), (row, down)) = ((x / CELL, x % CELL), (y / CELL, y % CELL));
+            let line = |row: usize| corner(column, row) * (CELL - right) + corner(column + 1, row) * right;
+            (64 + (line(row) * (CELL - down) + line(row + 1) * down) / (CELL * CELL)) as u8
+        };
+        let mut encoder = Encoder::default();
+        let (mut offset, mut bytes) = (0, 0);
+        for index in 0..20 {
+            offset += (4 * index).min(40);
+            let luma = (0..width * height).map(|at| texture(at % width, at / width + offset)).collect();
+            let planes = [luma, vec![128; width * height / 4], vec![128; width * height / 4]];
+            let request = Request { is_key: false, quantizer: 40 };
+            bytes += encoder.encode(&picture(&planes, (width, height)), request).unwrap().frame.len();
+        }
+        assert!(bytes < MEASURED_PAN_BYTES * 105 / 100, "{bytes} bytes against {MEASURED_PAN_BYTES} measured");
     }
 
     #[test]

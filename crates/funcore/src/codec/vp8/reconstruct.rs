@@ -2,12 +2,13 @@ use super::frame::{
     CHROMA_ACROSS, CHROMA_BLOCK, CHROMA_SUBBLOCKS, MACROBLOCK, SUBBLOCK, SUBBLOCKS, SUBBLOCKS_ACROSS, side, subblock_at,
 };
 use super::inter::{self, Filter};
-use super::intra::{self, ABOVE_EDGE, ABOVE_RIGHT, Edges, LEFT_EDGE};
+use super::intra::{self, ABOVE_RIGHT};
 use super::modes::Macroblock;
 use super::tables::{B_PRED, SPLITMV};
 use super::tokens::{COEFFICIENTS, Residue, U_FIRST, V_FIRST, Y2_BLOCK};
 use super::transform;
 use crate::base::crew::Handoff;
+use crate::codec::intra::{ABOVE_EDGE, Edges, LEFT_EDGE};
 use crate::codec::picture::{Frame, Geometry};
 use alloc::vec::Vec;
 

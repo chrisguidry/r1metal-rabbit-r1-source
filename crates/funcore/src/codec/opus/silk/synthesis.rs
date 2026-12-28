@@ -38,7 +38,7 @@ pub(super) fn whiten(out: &mut [i16], input: &[i16], lpc: &[i16]) {
     out[..order].fill(0);
 }
 
-// The LTP filter's prediction of the sample at `at` from the five samples about a lag before it, in Q13 (silk_decode_core, silk_PLC_conceal).
+// The LTP filter's prediction of the sample at `at` from the five samples about a lag before it: in Q13 of a state in Q15 (silk_decode_core), in Q12 of one in Q14 (silk_PLC_conceal).
 pub(super) fn predict(ltp: &[i32], at: usize, lag: usize, taps: &[i16; LTP_TAPS]) -> i32 {
     let centre = at - lag + LTP_HALF;
     let mut prediction = LTP_BIAS;

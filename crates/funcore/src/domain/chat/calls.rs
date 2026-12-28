@@ -17,6 +17,7 @@ use alloc::vec::Vec;
 
 // The answer of the function that ends the first conversation.
 const ONBOARDING_ANSWER: &str = "The first conversation is over. From now on, talk as you always will.";
+const NOTED: &str = "Noted.";
 const THREAD: &str = "thread";
 const FORGET_OPENED: &str =
     "It opens on its screen once your reply is over, and only the user's click there forgets it: say so.";
@@ -129,29 +130,32 @@ fn to_change_answer(settings: &Settings, setting: Setting, value: Value) -> &'st
     if settings.is_eased(setting, &settings.with_value(setting, value)) { DONE } else { STAGED }
 }
 
-/// Applies a call to the memory and returns the model's answer.
-pub fn apply_to_memory(call: &MemoryCall, memory: &mut Memory, today: &Moment) -> String {
+/// Applies a call to the memory; the model's answer, which during the first conversation tells what is still open, and whether it refuses the call.
+pub fn apply_to_memory(call: &MemoryCall, memory: &mut Memory, today: &Moment, is_meeting: bool) -> (String, bool) {
     match call {
         MemoryCall::Save { content, is_core, replaces } => {
             memory.save(content, *is_core, replaces.as_deref(), &today.to_iso_date())
         }
         MemoryCall::Profile { area, entries, is_declined } => {
             memory.set_profile(*area, entries, *is_declined);
-            Progress::from_memory(memory).to_answer()
+            let answer = if is_meeting { Progress::from_memory(memory).to_answer() } else { NOTED.into() };
+            (answer, false)
         }
         MemoryCall::Name(name) => {
             let author = memory.user_name().map(str::to_string);
             let day = today.to_date_words(true, true);
             let result = memory.set_robot_name(name.as_deref(), author.as_deref(), &day);
-            match (result, memory.robot_name()) {
+            let is_refused = result.is_err();
+            let answer = match (result, memory.robot_name()) {
                 (Ok(()), Some(name)) => format!("Taken: your name is {name}."),
                 (Ok(()), None) => String::from("Taken: you have no name."),
                 (Err(reason), _) => format!("Not taken: the name {reason}. Ask for another, or offer one that fits."),
-            }
+            };
+            (answer, is_refused)
         }
         MemoryCall::Tone(tones) => {
             memory.set_tones(tones);
-            String::from("Taken.")
+            (String::from("Taken."), false)
         }
     }
 }
@@ -336,22 +340,32 @@ mod tests {
     fn memory_answers() {
         let today = Moment::from_seconds(NOW);
         let mut memory = Memory::default();
+        let mut apply = |call: &MemoryCall, is_meeting| apply_to_memory(call, &mut memory, &today, is_meeting);
         let profile = MemoryCall::Profile { area: Area::Name, entries: vec!["Anna".into()], is_declined: false };
-        assert!(apply_to_memory(&profile, &mut memory, &today).starts_with("Noted. Known: Name."));
+        assert!(apply(&profile, true).0.starts_with("Noted. Known: Name."));
+        assert_eq!(
+            apply(&profile, false),
+            ("Noted.".into(), false),
+            "with the first conversation over, nothing is still open"
+        );
         let name = MemoryCall::Name(Some("Pixel".into()));
-        assert_eq!(apply_to_memory(&name, &mut memory, &today), "Taken: your name is Pixel.");
-        assert_eq!(memory.robot_name(), Some("Pixel"));
-        assert!(memory.to_core_text().contains("**Name:** Pixel, given by Anna, on Friday 16 October 2026"));
-        assert_eq!(apply_to_memory(&MemoryCall::Name(None), &mut memory, &today), "Taken: you have no name.");
+        assert_eq!(apply(&name, true), ("Taken: your name is Pixel.".into(), false));
         let long_name = MemoryCall::Name(Some("A name far longer than the bar".into()));
         assert_eq!(
-            apply_to_memory(&long_name, &mut memory, &today),
-            "Not taken: the name longer than the 21 characters the screen has room for. Ask for another, or offer one that fits."
+            apply(&long_name, true),
+            (
+                "Not taken: the name longer than the 21 characters the screen has room for. Ask for another, or offer one that fits."
+                    .into(),
+                true
+            )
         );
         let save = MemoryCall::Save { content: "Tea.".into(), is_core: true, replaces: None };
-        assert_eq!(apply_to_memory(&save, &mut memory, &today), "Kept among what always holds.");
-        assert_eq!(apply_to_memory(&MemoryCall::Tone(vec!["calm".into()]), &mut memory, &today), "Taken.");
-        assert_eq!(memory.tones(), ["calm"]);
+        assert_eq!(apply(&save, true), ("Kept among what always holds.".into(), false));
+        assert_eq!(apply(&MemoryCall::Tone(vec!["calm".into()]), true), ("Taken.".into(), false));
+        assert_eq!((memory.robot_name(), memory.tones()), (Some("Pixel"), vec!["calm"]), "a refused name changes none");
+        assert!(memory.to_core_text().contains("**Name:** Pixel, given by Anna, on Friday 16 October 2026"));
+        let unnamed = apply_to_memory(&MemoryCall::Name(None), &mut memory, &today, true);
+        assert_eq!(unnamed, ("Taken: you have no name.".into(), false));
     }
 
     #[test]

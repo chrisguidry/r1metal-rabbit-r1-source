@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::time::Duration;
 
-// A stay refused is asked for anew no sooner than a host that waits for its lease asks again (RFC 2131, 4.1).
+// A stay refused, and a translation not found, is asked for anew no sooner than a host that waits for its lease asks again (RFC 2131, 4.1).
 const ASK_AGAIN: Duration = FIRST_WAIT;
 // The peer's address that was not found, or not reached, is looked for anew as a handshake nobody answered is tried anew.
 const FIND_AGAIN: Duration = REKEY_TIMEOUT;
@@ -78,12 +78,22 @@ enum Tunnel {
     Failed(Duration),
 }
 
+// How a stay's way for packets of IPv4 stands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Way {
+    Shut,
+    // The translation of a network of IPv6 alone is being found.
+    Finding,
+    // It was not found at that time.
+    Unfound(Duration),
+    Open,
+}
+
 #[derive(Clone, Copy)]
 struct Stay {
     number: u64,
     routed: Option<Routed>,
-    is_open: bool,
-    is_translating: bool,
+    way: Way,
 }
 
 /// The forwarder: what it is asked for, the host's link, the stay it forwards for, the flows and the tunnel.
@@ -101,7 +111,6 @@ pub struct Machine {
     refused: Option<Duration>,
     stay: Option<Stay>,
     nat: Nat,
-    server: Option<Server>,
     translator: Option<Translator>,
     is_relaying: bool,
     tunnel: Tunnel,
@@ -129,7 +138,6 @@ impl Machine {
             refused: None,
             stay: None,
             nat: Nat::new(HOST, GATEWAY, OWN_ADDRESS),
-            server: None,
             translator: None,
             is_relaying: false,
             tunnel: Tunnel::Off,
@@ -146,7 +154,7 @@ impl Machine {
     }
 
     fn is_open(&self) -> bool {
-        self.stay.is_some_and(|stay| stay.is_open)
+        self.stay.is_some_and(|stay| stay.way == Way::Open)
     }
 
     // True while a host is served: its link has every stay made over the modem and routed.
@@ -215,7 +223,7 @@ impl Machine {
         let (Some(config), Some(routed)) = (&self.config, self.stay.and_then(|stay| stay.routed)) else {
             return;
         };
-        let made = config.mtu_within(routed.mtu).and_then(|mtu| Some((mtu, config.to_keys(crypto)?)));
+        let made = config.mtu_within(routed.to_outside().mtu).and_then(|mtu| Some((mtu, config.to_keys(crypto)?)));
         let Some((mtu, keys)) = made else {
             self.tunnel = Tunnel::Unfit;
             return self.log(UNFIT_LINE);
@@ -225,23 +233,23 @@ impl Machine {
         self.find_endpoint();
     }
 
-    // The largest packet the host is told: that of the modem's way, or the tunnel's where a config is kept, whichever is less.
-    fn set_server(&mut self, routed: Routed) {
-        let way = routed.to_outside().mtu;
-        let tunnel = self.config.as_ref().and_then(|config| config.mtu_within(routed.mtu));
+    // What the host is lent once its packets have a way; the largest packet it is told is that of the modem's way, or the tunnel's where a config is kept, whichever is less.
+    fn server(&self) -> Option<Server> {
+        let way = self.stay.filter(|stay| stay.way == Way::Open)?.routed?.to_outside().mtu;
+        let tunnel = self.config.as_ref().and_then(|config| config.mtu_within(way));
         let mtu = tunnel.map_or(way, |tunnel| tunnel.min(way)).min(usize::from(u16::MAX)) as u16;
-        self.server = Some(Server { address: GATEWAY.octets(), lent: HOST.octets(), mask: MASK.octets(), mtu });
+        Some(Server { address: GATEWAY.octets(), lent: HOST.octets(), mask: MASK.octets(), mtu })
     }
 
     // Makes the way of the stay held where it has none: the modem's interface opened for IPv4, or in a network of IPv6 alone the translation found first.
     fn make_way(&mut self) {
-        let Some(stay) = self.stay.as_mut().filter(|stay| !stay.is_open) else {
+        let Some(stay) = self.stay.as_mut().filter(|stay| stay.way != Way::Open) else {
             return;
         };
         match stay.routed {
             Some(Routed { address: Some(_), .. }) => self.steps.push_back(Step::OpenLte(ethernet::IPV4)),
             Some(Routed { address: None, .. }) => {
-                stay.is_translating = true;
+                stay.way = Way::Finding;
                 self.steps.push_back(Step::Translate(true));
             }
             None => self.log(UNROUTED_LINE),
@@ -250,8 +258,8 @@ impl Machine {
 
     // Stops the finding of a translation, whose thread holds the stay with a share of the hold.
     fn stop_translation(&mut self) {
-        if let Some(stay) = self.stay.as_mut().filter(|stay| stay.is_translating) {
-            stay.is_translating = false;
+        if let Some(stay) = self.stay.as_mut().filter(|stay| stay.way == Way::Finding) {
+            stay.way = Way::Shut;
             self.steps.push_back(Step::Translate(false));
         }
     }
@@ -262,10 +270,10 @@ impl Machine {
             self.steps.push_back(Step::Close);
         }
         self.nat.set_lte(None);
-        (self.server, self.translator, self.is_relaying) = (None, None, false);
+        (self.translator, self.is_relaying) = (None, false);
     }
 
-    // Brings what is held, relayed and tunnelled to what is wanted, and tells the log where the router's standing changed.
+    // Brings what is held, translated, relayed and tunnelled to what is wanted, and tells the log where the router's standing changed.
     fn settle(&mut self, crypto: &impl Crypto, now: Duration) {
         let may_ask = self.refused.is_none_or(|at| now.saturating_sub(at) >= ASK_AGAIN);
         if self.is_routing() {
@@ -279,7 +287,14 @@ impl Machine {
             self.steps.push_back(Step::Release);
             self.stop_translation();
         }
-        let serves = self.is_routing() && self.hold.is_held() && self.is_open();
+        let holds = self.is_routing() && self.hold.is_held();
+        if let Some(Stay { way: Way::Unfound(at), .. }) = self.stay
+            && holds
+            && now.saturating_sub(at) >= ASK_AGAIN
+        {
+            self.make_way();
+        }
+        let serves = holds && self.is_open();
         let relays = serves && !self.uses_tunnel;
         if core::mem::replace(&mut self.is_relaying, relays) != relays {
             self.steps.push_back(Step::Relay(relays));
@@ -317,8 +332,8 @@ impl Machine {
         }
         for answer in wishes.answers {
             match answer {
-                Answer::Endpoint(stay, found) => self.take_endpoint(stay, found, now),
-                Answer::Translation(stay, found) => self.take_translation(crypto, stay, found),
+                Answer::Endpoint(stay, host, found) => self.take_endpoint(stay, &host, found, now),
+                Answer::Translation(stay, found) => self.take_translation(crypto, stay, found, now),
                 Answer::Held(number) => {
                     if self.hold.is_asking(number) {
                         self.steps.push_back(Step::TakeHold(number));
@@ -333,11 +348,13 @@ impl Machine {
         self.stay.is_some_and(|stay| stay.number == number)
     }
 
-    fn take_endpoint(&mut self, stay: u64, found: Result<Vec<IpAddr>, String>, now: Duration) {
-        if !self.is_of_stay(stay) || self.tunnel != Tunnel::Finding {
+    fn take_endpoint(&mut self, stay: u64, host: &str, found: Result<Vec<IpAddr>, String>, now: Duration) {
+        let is_finding = self.is_of_stay(stay) && self.tunnel == Tunnel::Finding;
+        // The name of a config kept before is no longer the peer's.
+        let asked = self.config.as_ref().filter(|config| is_finding && config.endpoint.host == host);
+        let Some(port) = asked.map(|config| config.endpoint.port) else {
             return;
-        }
-        let port = self.config.as_ref().map_or(0, |config| config.endpoint.port);
+        };
         match found.and_then(|addresses| if addresses.is_empty() { Err(NO_ADDRESS.into()) } else { Ok(addresses) }) {
             Ok(addresses) => {
                 self.tunnel = Tunnel::Connecting;
@@ -351,11 +368,17 @@ impl Machine {
         }
     }
 
-    fn take_translation(&mut self, crypto: &impl Crypto, stay: u64, found: Result<Option<(Ipv6Addr, Prefix)>, String>) {
-        let Some(asked) = self.stay.as_mut().filter(|asked| asked.number == stay && asked.is_translating) else {
+    fn take_translation(
+        &mut self,
+        crypto: &impl Crypto,
+        stay: u64,
+        found: Result<Option<(Ipv6Addr, Prefix)>, String>,
+        now: Duration,
+    ) {
+        let Some(asked) = self.stay.as_mut().filter(|asked| asked.number == stay && asked.way == Way::Finding) else {
             return;
         };
-        asked.is_translating = false;
+        asked.way = if found.is_ok() { Way::Shut } else { Way::Unfound(now) };
         let mut number = [0u8; NUMBER_BYTES];
         match found {
             Ok(Some((kernel, prefix))) if crypto.random(&mut number) => {
@@ -423,7 +446,7 @@ impl Machine {
                     self.make_way();
                 } else {
                     self.close();
-                    self.stay = Some(Stay { number, routed, is_open: false, is_translating: false });
+                    self.stay = Some(Stay { number, routed, way: Way::Shut });
                     self.steps.push_back(Step::Watch);
                 }
             }
@@ -453,9 +476,8 @@ impl Machine {
     pub fn take_opened(&mut self, crypto: &impl Crypto, is_open: bool, now: Duration) {
         let opened = self.stay.as_mut().filter(|_| is_open).and_then(|stay| stay.routed.map(|routed| (stay, routed)));
         if let Some((stay, routed)) = opened {
-            stay.is_open = true;
+            stay.way = Way::Open;
             self.nat.set_lte(Some(routed.to_outside()));
-            self.set_server(routed);
             self.log(to_routed_line(routed.to_outside().mtu));
         }
         self.settle(crypto, now);
@@ -560,8 +582,7 @@ impl Machine {
             }
             Kind::Ipv4 => {
                 self.host = Some(sender);
-                // A host is lent its address once its packets have a way.
-                match self.server.as_ref().and_then(|server| server.answer(payload)) {
+                match self.server().and_then(|server| server.answer(payload)) {
                     Some(reply) => self.hand_host(BROADCAST, kind, reply),
                     None => {
                         let emits = self.nat.take_host(self.path(), payload, now);
@@ -670,6 +691,11 @@ mod tests {
         to_frame(HARDWARE, HOST_HARDWARE, Kind::Ipv4, packet)
     }
 
+    // What a host without an address sends again and again.
+    fn lease_question() -> Vec<u8> {
+        frame(&udp(Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST, (68, 67), b"lease"))
+    }
+
     // The one frame for the host among steps, as its link carries it: the head, then the packet.
     fn host_frame(steps: &[Step]) -> Vec<u8> {
         let [Step::ToHost { head, packet }] = steps else { panic!("not one frame: {steps:?}") };
@@ -707,6 +733,17 @@ mod tests {
         machine.take_link(crypto, true, second(1));
         assert_eq!(drain(&mut machine, crypto, second(1)), [Step::Hold(1)]);
         machine.take_hold(crypto, 1, Ok((7, Some(Routed { address: Some(LTE), mtu: 1500 }))), second(1));
+        machine
+    }
+
+    // A machine wanted, with a config kept, its host's link up and its stay over a connection of IPv6 alone, whose translation is being found.
+    fn translating(crypto: &Toy, uses_tunnel: bool, mtu: usize) -> Machine {
+        let mut machine = Machine::new(HARDWARE, Some(config()));
+        machine.take_wishes(crypto, wishes(true, uses_tunnel), second(1));
+        machine.take_link(crypto, true, second(1));
+        drain(&mut machine, crypto, second(1));
+        machine.take_hold(crypto, 1, Ok((7, Some(Routed { address: None, mtu }))), second(1));
+        assert_eq!(drain(&mut machine, crypto, second(1)), [Step::Watch, Step::Translate(true)]);
         machine
     }
 
@@ -857,10 +894,34 @@ mod tests {
         let crypto = Toy::default();
         let mut machine = routing(&crypto, true, Some(named_config()));
         drain(&mut machine, &crypto, second(1));
-        let none = Answer::Endpoint(7, Ok(Vec::new()));
+        let none = Answer::Endpoint(7, "vpn.example.org".into(), Ok(Vec::new()));
         machine.take_wishes(&crypto, Wishes { answers: vec![none], ..wishes(true, true) }, second(2));
         assert_eq!(drain(&mut machine, &crypto, second(2)), [], "a name that has no address opens no socket");
         assert_eq!(machine.standing(second(2)), Standing::Shut);
+    }
+
+    #[test]
+    fn endpoint_of_config_before() {
+        let crypto = Toy::default();
+        let mut machine = routing(&crypto, true, Some(named_config()));
+        drain(&mut machine, &crypto, second(1));
+        let other = super::super::read_config(&TEXT.replace("vpn.example.org", "vpn.example.net")).unwrap();
+        let orders = vec![Order::Keep(other, Asker::Console)];
+        machine.take_wishes(&crypto, Wishes { orders, ..wishes(true, true) }, second(2));
+        drain(&mut machine, &crypto, second(2));
+        machine.take_kept(&crypto, Ok(()), second(2));
+        assert_eq!(drain(&mut machine, &crypto, second(2)), [Step::Resolve("vpn.example.net".into())]);
+        let found = |host: &str, last| Answer::Endpoint(7, host.into(), Ok(vec![IpAddr::from([203, 0, 113, last])]));
+        let answers = vec![found("vpn.example.org", 5)];
+        machine.take_wishes(&crypto, Wishes { answers, ..wishes(true, true) }, second(3));
+        assert_eq!(drain(&mut machine, &crypto, second(3)), [], "the address of the peer before is not the new one's");
+        let answers = vec![found("vpn.example.net", 6)];
+        machine.take_wishes(&crypto, Wishes { answers, ..wishes(true, true) }, second(4));
+        assert_eq!(
+            drain(&mut machine, &crypto, second(4)),
+            [Step::Connect(vec!["203.0.113.6:51820".parse().unwrap()])],
+            "whose own is waited for"
+        );
     }
 
     #[test]
@@ -872,10 +933,9 @@ mod tests {
         assert_eq!(drain(&mut machine, &crypto, second(1)), [Step::Hold(1)]);
         machine.take_hold(&crypto, 1, Err("the modem is not ready".into()), second(2));
         assert_eq!(drain(&mut machine, &crypto, second(2)), []);
-        let asking = frame(&udp(Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST, (68, 67), b"lease"));
-        machine.take_frame(&crypto, &asking, second(5), UTC);
+        machine.take_frame(&crypto, &lease_question(), second(5), UTC);
         assert_eq!(drain(&mut machine, &crypto, second(5)), [], "none before the host itself would ask again");
-        machine.take_frame(&crypto, &asking, second(6), UTC);
+        machine.take_frame(&crypto, &lease_question(), second(6), UTC);
         assert_eq!(drain(&mut machine, &crypto, second(6)), [Step::Hold(2)], "four seconds on, its next frame asks");
         machine.take_hold(&crypto, 2, Err("the modem is not ready".into()), second(6));
         machine.take_link(&crypto, false, second(7));
@@ -973,7 +1033,8 @@ mod tests {
             [Step::Watch, Step::OpenLte(0x0800), Step::Resolve("vpn.example.org".into())]
         );
         assert_eq!(steps_of_host_frames(&mut named, &crypto, second(2)), [], "the peer's address not found yet");
-        let unfound = Answer::Endpoint(7, Err("no such name".into()));
+        let answer = |found| Answer::Endpoint(7, "vpn.example.org".into(), found);
+        let unfound = answer(Err("no such name".into()));
         named.take_wishes(&crypto, Wishes { answers: vec![unfound], ..wishes(true, true) }, second(3));
         assert_eq!(named.standing(second(3)), Standing::Shut);
         assert_eq!(steps_of_host_frames(&mut named, &crypto, second(4)), [], "nor found at all");
@@ -982,7 +1043,7 @@ mod tests {
             [Step::Resolve("vpn.example.org".into())],
             "five seconds on, the host's packets have it looked up anew, and are dropped still"
         );
-        let found = Answer::Endpoint(7, Ok(vec![IpAddr::from([203, 0, 113, 5]), "2001:db8::5".parse().unwrap()]));
+        let found = answer(Ok(vec![IpAddr::from([203, 0, 113, 5]), "2001:db8::5".parse().unwrap()]));
         named.take_wishes(&crypto, Wishes { answers: vec![found], ..wishes(true, true) }, second(9));
         assert_eq!(
             drain(&mut named, &crypto, second(9)),
@@ -1035,7 +1096,10 @@ mod tests {
     fn config_kept_and_forgotten() {
         let crypto = Toy::default();
         let mut machine = routing(&crypto, true, None);
+        let told_mtu = |machine: &Machine| machine.server().map(|server| server.mtu);
+        assert_eq!(told_mtu(&machine), None, "nothing is lent before the way is open");
         drain(&mut machine, &crypto, second(1));
+        assert_eq!(told_mtu(&machine), Some(1500));
         let order = Order::Keep(config(), Asker::Console);
         machine.take_wishes(&crypto, Wishes { orders: vec![order], ..wishes(true, true) }, second(2));
         assert_eq!(drain(&mut machine, &crypto, second(2)), [Step::Keep(config())]);
@@ -1051,6 +1115,7 @@ mod tests {
         machine.take_kept(&crypto, Ok(()), second(3));
         assert_eq!((machine.take_stored(), machine.take_stored()), (vec![(Asker::Window, Ok(()))], Vec::new()));
         assert!(machine.has_config());
+        assert_eq!(told_mtu(&machine), Some(1300), "a config kept during the stay narrows what the host is told");
         assert_eq!(
             drain(&mut machine, &crypto, second(3)),
             [Step::Connect(vec!["203.0.113.5:51820".parse().unwrap()])],
@@ -1063,6 +1128,7 @@ mod tests {
         machine.take_forgotten(&crypto, true, second(4));
         assert_eq!(drain(&mut machine, &crypto, second(4)), [Step::Disconnect]);
         assert_eq!((machine.has_config(), machine.standing(second(4))), (false, Standing::Unset));
+        assert_eq!(told_mtu(&machine), Some(1500), "and one forgotten widens it again");
     }
 
     #[test]
@@ -1114,6 +1180,15 @@ mod tests {
         back[40..44].copy_from_slice(&[0x01, 0xBB, 0x13, 0x88]);
         machine.take_lte(&back, second(3));
         assert!(matches!(&drain(&mut machine, &crypto, second(3))[..], [Step::ToHost { .. }]), "and back as IPv4");
+        let mut large = udp(HOST, FAR, (5000, 443), &[7; 1472]);
+        // A checksum of any value: a datagram in pieces that carries none is not translated.
+        large[IP_HEAD + 6] = 1;
+        machine.take_frame(&crypto, &frame(&large), second(3), UTC);
+        let sizes: Vec<usize> = drain(&mut machine, &crypto, second(3))
+            .iter()
+            .map(|step| if let Step::ToLte(piece) = step { piece.len() } else { 0 })
+            .collect();
+        assert_eq!(sizes, [1496, 80], "a datagram cut to the way: each piece within the connection's 1500 as IPv6");
         let mut silent = Machine::new(HARDWARE, None);
         silent.take_wishes(&crypto, wishes(true, false), second(1));
         silent.take_link(&crypto, true, second(1));
@@ -1122,6 +1197,56 @@ mod tests {
         let none = Answer::Translation(7, Ok(None));
         silent.take_wishes(&crypto, Wishes { answers: vec![none], ..wishes(true, false) }, second(2));
         assert_eq!(drain(&mut silent, &crypto, second(2)), [], "a network that tells no NAT64 gives the host no way");
+        silent.take_frame(&crypto, &lease_question(), second(60), UTC);
+        assert_eq!(drain(&mut silent, &crypto, second(60)), [], "and its word counts for the rest of the stay");
+    }
+
+    #[test]
+    fn unfound_translation_retry() {
+        let crypto = Toy::default();
+        let answered = |found| Wishes { answers: vec![Answer::Translation(7, found)], ..wishes(true, false) };
+        let unanswered = || answered(Err("no resolver answered".into()));
+        let mut machine = translating(&crypto, false, 1500);
+        machine.take_wishes(&crypto, unanswered(), second(2));
+        assert_eq!(drain(&mut machine, &crypto, second(2)), [], "no way without a translation");
+        machine.take_frame(&crypto, &lease_question(), second(5), UTC);
+        assert_eq!(drain(&mut machine, &crypto, second(5)), [], "nor another finding before the host would ask again");
+        machine.take_frame(&crypto, &lease_question(), second(6), UTC);
+        assert_eq!(drain(&mut machine, &crypto, second(6)), [Step::Translate(true)], "four seconds on, its frame asks");
+        machine.take_frame(&crypto, &lease_question(), second(20), UTC);
+        assert_eq!(drain(&mut machine, &crypto, second(20)), [], "one finding at a time");
+        let found = Some(("2001:db8:1:2::1".parse().unwrap(), prefix("64:ff9b::", 96)));
+        machine.take_wishes(&crypto, answered(Ok(found)), second(21));
+        assert_eq!(drain(&mut machine, &crypto, second(21)), [Step::OpenLte(0x86DD), Step::Relay(true)]);
+        let mut left = translating(&crypto, false, 1500);
+        left.take_wishes(&crypto, unanswered(), second(2));
+        left.take_link(&crypto, false, second(3));
+        assert_eq!(drain(&mut left, &crypto, second(9)), [Step::Release], "none is looked for without a hold");
+    }
+
+    #[test]
+    fn tunnel_within_translated_way() {
+        let crypto = Toy::default();
+        let mut machine = translating(&crypto, true, 1360);
+        let found = Answer::Translation(7, Ok(Some(("2001:db8:1:2::1".parse().unwrap(), prefix("64:ff9b::", 96)))));
+        machine.take_wishes(&crypto, Wishes { answers: vec![found], ..wishes(true, true) }, second(2));
+        drain(&mut machine, &crypto, second(2));
+        assert_eq!(
+            machine.server().map(|server| server.mtu),
+            Some(1360 - 28 - 80),
+            "a packet of the host's, sealed, leaves the way uncut"
+        );
+        let mut longer = udp(HOST, FAR, (5000, 443), &[7; 1253 - IP_HEAD - 8]);
+        // Not to be cut into pieces.
+        longer[6] = 0x40;
+        machine.take_frame(&crypto, &frame(&longer), second(3), UTC);
+        let told = host_frame(&drain(&mut machine, &crypto, second(3)));
+        assert_eq!(
+            told[14 + IP_HEAD..][..2],
+            [3, 4],
+            "one byte more, and not to be cut: the host is told that the tunnel does not carry it"
+        );
+        assert_eq!(told[14 + IP_HEAD..][6..8], 1252u16.to_be_bytes());
     }
 
     #[test]

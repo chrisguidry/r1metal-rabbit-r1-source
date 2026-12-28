@@ -4,6 +4,7 @@
 pub(crate) mod alloc_count;
 pub(crate) mod bits;
 pub mod bytes;
+pub(crate) mod charset;
 pub(crate) mod checksum;
 pub mod code;
 pub mod crew;

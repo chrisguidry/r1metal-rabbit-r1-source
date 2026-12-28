@@ -220,7 +220,17 @@ fn tcp_flow_ages_and_mss() {
     one(nat.take_tunnel(answer.clone(), second(20_000)), Sink::Host);
     one(nat.take_host(tunnel_path(), &segment(rewrite::FIN | rewrite::ACK), second(20_001)), Sink::Tunnel);
     assert_eq!(nat.take_tunnel(answer.clone(), second(20_001 + 239)).len(), 1);
-    assert_eq!(nat.take_tunnel(answer, second(20_001 + 239 + 240)), [], "closing, four minutes again");
+    assert_eq!(nat.take_tunnel(answer.clone(), second(20_001 + 239 + 240)), [], "closing, four minutes again");
+    one(nat.take_host(tunnel_path(), &syn, second(30_000)), Sink::Tunnel);
+    one(nat.take_host(tunnel_path(), &segment(rewrite::RST), second(30_001)), Sink::Tunnel);
+    let anew = one(nat.take_host(tunnel_path(), &syn, second(30_002)), Sink::Tunnel);
+    one(nat.take_tunnel(answer, second(30_002)), Sink::Host);
+    assert_eq!((ends(&anew).0, nat.flow_count()), ((TUNNEL, 40000), 1), "in the ended one's place, its port kept");
+    assert_eq!(
+        nat.take_host(tunnel_path(), &segment(rewrite::ACK), second(30_002 + 2 * hour)).len(),
+        1,
+        "a connection on the ports of one that ended is kept two hours as any"
+    );
 }
 
 #[test]

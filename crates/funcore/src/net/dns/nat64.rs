@@ -76,8 +76,10 @@ impl core::fmt::Display for Prefix {
 /// What an asker for a stay's prefix does next.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Step {
-    // The prefix as far as this asker goes: the resolver's word, none where it told none, or none where the search the asker waited for got no answer.
+    // The resolver's word: the prefix, or none where the network has no NAT64.
     Known(Option<Prefix>),
+    // The search this asker made or waited for got no answer.
+    Unanswered,
     // Asks these resolvers; `Search::end_asking` takes the outcome.
     Ask(Vec<IpAddr>),
     // Waits for the search under way; `Search::add_waiter` takes what wakes the waiter.
@@ -104,7 +106,7 @@ impl<W> Search<W> {
         }
         let count = *noted.get_or_insert(self.turns.end_count());
         if self.turns.failure_since(count).is_some() {
-            return Step::Known(None);
+            return Step::Unanswered;
         }
         if self.turns.take() { Step::Ask(self.resolvers.clone()) } else { Step::Await }
     }
@@ -271,7 +273,8 @@ pub(crate) mod tests {
         assert_eq!(search.next_step(&mut second), Step::Await, "the next waits for it");
         search.add_waiter('w');
         assert_eq!(search.end_asking(None), ['w'], "no answer came, and whoever waited is woken");
-        assert_eq!(search.next_step(&mut second), Step::Known(None), "to pass IPv4 over this time");
+        assert_eq!(search.next_step(&mut second), Step::Unanswered, "to be told so, and no word of a prefix");
+        assert_eq!(search.next_step(&mut first), Step::Unanswered, "as the asker is");
         assert_eq!(search.next_step(&mut None), Step::Ask(resolvers), "the next asker searches again");
         assert!(search.end_asking(Some(None)).is_empty());
         assert_eq!(search.next_step(&mut None), Step::Known(None), "the resolver's word that there is none counts");

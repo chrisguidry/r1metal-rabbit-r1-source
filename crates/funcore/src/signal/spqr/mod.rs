@@ -199,4 +199,33 @@ mod tests {
         let old_file = [bob.write(), Writer::new().bytes(3, &[7; 32]).finish()].concat();
         assert_eq!(Ratchet::read(&old_file).as_ref(), Some(&bob), "a file written while it was kept");
     }
+
+    #[test]
+    fn message_versions() {
+        let (crypto, limits) = (Standin::default(), Limits { jump: 25_000, out_of_order: 2_000 });
+        let new = |direction| Ratchet::new(&crypto, [7; 32], direction, limits).unwrap();
+        let (alice, bob) = (new(Direction::AliceToBob), new(Direction::BobToAlice));
+        let (alice, message, key) = alice.send(&crypto).unwrap();
+        let (_, second, _) = alice.send(&crypto).unwrap();
+        let of_version = |version: u8, message: &[u8]| [&[version][..], &message[1..]].concat();
+        let (held, opened) = bob.receive(&crypto, &of_version(VERSION + 1, &message)).unwrap();
+        assert_eq!(
+            (opened, &held.braid, held.is_negotiating),
+            (Some(key), &bob.braid, true),
+            "a later version's gives its key, and what else it carries is not read"
+        );
+        let (settled, _) = bob.receive(&crypto, &message).unwrap();
+        assert_eq!(
+            settled.receive(&crypto, &of_version(VERSION + 1, &second)),
+            None,
+            "a later one's once this one is settled"
+        );
+        for earlier in [of_version(VERSION - 1, &message), Vec::new()] {
+            assert_eq!(
+                bob.receive(&crypto, &earlier),
+                None,
+                "an earlier version's, or a message without the ratchet's"
+            );
+        }
+    }
 }

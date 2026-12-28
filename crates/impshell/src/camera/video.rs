@@ -1,6 +1,5 @@
 use super::frames::Frames;
 use super::rig::Stream;
-use super::swivel::Swivel;
 use super::{Rig, Shared, Stop, convert};
 use crate::crew::Crew;
 use crate::media::reel::{PendingFile, Reel, Summary};
@@ -201,12 +200,11 @@ impl Rig<'_> {
     pub(super) fn run_videos(
         &mut self,
         shared: &Shared,
-        swivel: &mut Swivel,
         (viewfinder, format): (Viewfinder, PixelFormat),
         auto: &mut Auto,
         slots: &mut Option<Frames>,
     ) -> Result<Stats, Stop> {
-        let (slots, finder) = self.bring_up(swivel, (viewfinder, format), auto, slots)?;
+        let (slots, finder) = self.bring_up((viewfinder, format), auto, slots)?;
         self.start_sensor(slots.frame())?;
         let (mut stats, mut recordings) = (Stats::default(), Recordings::default());
         let outcome = self.start_stream(slots, &finder, auto).map_err(Stop::from).and_then(|mut stream| {

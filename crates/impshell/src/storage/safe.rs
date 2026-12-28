@@ -290,9 +290,12 @@ pub(super) fn is_alike(root: &Path, directory: &Path) -> io::Result<Option<bool>
     Ok(own.zip(other).map(|(own, other)| fscrypt::is_same_key(&other, &own)))
 }
 
+// A directory under the safe's key: made, or one that is there, empty or under the key already.
 pub(super) fn make_enclosed(root: &Path, directory: &Path) -> io::Result<()> {
-    fs::create_dir(directory)?;
-    encrypt_alike(root, directory)
+    match fs::create_dir(directory) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
+        _ => encrypt_alike(root, directory),
+    }
 }
 
 // Has every public root under the safe's key, once the safe is open: a missing one is made under it, and what a plain one holds, as an earlier firmware or a restore left it, is moved file by file into one made under it, which then takes its name. A root that does not go whole is told in the log, stays as far as it went, and is gone on with at the next start.
@@ -320,10 +323,12 @@ fn enclose_root(root: &Path, name: &str, begin: &mut dyn FnMut()) -> io::Result<
     if is_plain == Some(false) {
         return Ok(None);
     }
-    // One made under the key stands there already where a start was cut short.
-    if !new.try_exists()? {
-        make_enclosed(root, &new)?;
-    }
+    // A plain one that holds files still takes the rest and the root's place, so that they come together: the next start has them under the key.
+    let plain = match make_enclosed(root, &new) {
+        Ok(()) => None,
+        Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => Some(e),
+        Err(e) => return Err(e),
+    };
     let mut count = None;
     if is_plain == Some(true) {
         begin();
@@ -332,7 +337,7 @@ fn enclose_root(root: &Path, name: &str, begin: &mut dyn FnMut()) -> io::Result<
     }
     fs::rename(&new, &path)?;
     File::open(root)?.sync_all()?;
-    Ok(count)
+    plain.map_or(Ok(count), Err)
 }
 
 // Moves what a directory holds into another, which may hold a part of it already: each file is copied, synced with its directory, read back from the medium and compared, and only then removed where it came from.

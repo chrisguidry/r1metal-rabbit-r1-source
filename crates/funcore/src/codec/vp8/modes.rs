@@ -235,11 +235,6 @@ impl Grid {
         (neighbours.left, neighbours.above)
     }
 
-    // What an inter mode of the macroblock at `row`, `column` from `reference` is coded against.
-    pub(super) fn context(&self, header: &Header, (row, column): (usize, usize), reference: u8) -> Context {
-        self.neighbours(self.index(row, column)).context(header, ((row, column), (self.rows, self.columns)), reference)
-    }
-
     // Writes the prediction record of the macroblock at `row`, `column` into the first partition, as `read` reads it.
     pub(super) fn write(
         &self,
@@ -818,7 +813,8 @@ mod tests {
                     continue;
                 }
                 this.reference = [LAST_FRAME, GOLDEN_FRAME, ALTREF_FRAME][next(3)];
-                let context = grid.context(header, (row, column), this.reference);
+                let position = ((row, column), (rows, columns));
+                let context = grid.neighbours_of((row, column)).context(header, position, this.reference);
                 this.y_mode = [NEARESTMV, NEARMV, ZEROMV, NEWMV, SPLITMV][next(5)];
                 let random = Mv { x: small(next(1023)), y: small(next(1023)) };
                 this.mvs = [context.mv(this.y_mode).unwrap_or(random); SUBBLOCKS];

@@ -133,10 +133,11 @@ impl Gate {
         }
     }
 
-    /// Shuts the gate, as the host asks or as it leaves; a check under way opens nothing.
-    pub const fn lock(&mut self) {
-        self.is_open = false;
+    /// Shuts the gate, as the host asks or as it leaves; a check under way opens nothing. True where it stood open, by which a restore may be staged that nothing confirmed.
+    #[must_use]
+    pub const fn lock(&mut self) -> bool {
         self.is_checking = false;
+        core::mem::replace(&mut self.is_open, false)
     }
 
     pub const fn is_open(&self) -> bool {
@@ -144,15 +145,31 @@ impl Gate {
     }
 }
 
-/// The state of the shell's thread and the main loop: the verbs to run, their replies in order, and the gate.
+/// What the shell's thread is handed.
+#[derive(Debug)]
+pub enum Order {
+    /// A verb, which the thread answers.
+    Verb(Command),
+    /// The files staged through the gate go, as the host that left confirms them no more; nobody is answered.
+    Unstage,
+}
+
+/// The state of the shell's thread and the main loop: the orders, the verbs' replies in their order, and the gate.
 #[derive(Default)]
 pub struct State {
-    pub orders: Orders<Command>,
+    pub orders: Orders<Order>,
     pub report: Vec<Reply>,
     pub gate: Gate,
 }
 
 impl State {
+    /// Shuts the gate at once as the host leaves, and has what may be staged through it go once the verb in progress has ended.
+    pub fn end_host(&mut self) {
+        if self.gate.lock() {
+            self.orders.add(Order::Unstage);
+        }
+    }
+
     // True for a verb the gate keeps from running while it is shut.
     const fn is_kept(&self, command: &Command) -> bool {
         command.needs_gate() && !self.gate.is_open()
@@ -267,6 +284,7 @@ pub fn parse_listing_line(line: &str) -> (&str, EntryKind) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::base::handoff::Step;
     use alloc::vec;
 
     #[derive(Default)]
@@ -371,10 +389,9 @@ mod tests {
         assert_eq!((gate.begin(), gate.end(Err(Refusal::Failed))), (Ok(()), Err(UNCHECKED)));
         assert_eq!((gate.begin(), gate.end(Ok(()))), (Ok(()), Ok(())));
         assert!(gate.is_open());
-        gate.lock();
-        assert!(!gate.is_open(), "the host shuts it again");
+        assert!(gate.lock() && !gate.is_open(), "the host shuts it again");
         assert_eq!(gate.begin(), Ok(()));
-        gate.lock();
+        assert!(!gate.lock(), "nothing was staged behind a gate that stood shut");
         assert_eq!(gate.end(Ok(())), Err(LOCKED), "a host that left while its passphrase was checked opens nothing");
         assert!(!gate.is_open());
         for _ in 0..ATTEMPTS {
@@ -400,6 +417,20 @@ mod tests {
         assert_eq!((state.gate.begin(), state.gate.end(Ok(()))), (Ok(()), Ok(())));
         assert!(!state.is_kept(&stage) && !state.is_kept(&Command::Commit), "run once the gate is open");
         assert!(!state.is_kept(&tunnel));
+    }
+
+    #[test]
+    fn staged_files_go_with_host() {
+        let mut state = State::default();
+        state.end_host();
+        assert!(state.orders.next_step().is_none(), "a host that opened no gate staged nothing");
+        assert_eq!((state.gate.begin(), state.gate.end(Ok(()))), (Ok(()), Ok(())));
+        state.orders.add(Order::Verb(Command::Stage));
+        state.end_host();
+        assert!(!state.gate.is_open(), "the gate shuts at once");
+        assert!(matches!(state.orders.next_step(), Some(Step::Serve(Order::Verb(Command::Stage)))));
+        assert!(matches!(state.orders.next_step(), Some(Step::Serve(Order::Unstage))), "behind the verb handed on");
+        assert!(state.orders.next_step().is_none());
     }
 
     #[test]

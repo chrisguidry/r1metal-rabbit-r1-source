@@ -215,6 +215,11 @@ impl Data {
         restore::stage(self.export_root()?)
     }
 
+    /// Takes away the staged files that nothing confirmed, as a start does; a narrowed handle is refused.
+    pub fn unstage(&self) -> io::Result<()> {
+        restore::settle(self.export_root()?)
+    }
+
     /// Confirms the staged files, which the next start puts in the partition's place; a narrowed handle is refused.
     pub fn commit(&self) -> io::Result<()> {
         restore::commit(self.export_root()?)

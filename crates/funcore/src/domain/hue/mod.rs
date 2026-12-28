@@ -4,7 +4,7 @@ mod lights;
 
 pub use lights::Change;
 
-use crate::base::json::{items, number_at, text_at, unescape};
+use crate::base::json::{items, number_at, text_at, unescape, words_at};
 use crate::base::lines::value;
 use crate::codec::http::{FORBIDDEN, GET, OK, PORT, POST, PUT, Target, UNAUTHORIZED};
 use crate::net::dns::multicast;
@@ -59,26 +59,22 @@ pub enum Call {
     Set(Change),
 }
 
-fn text_field(arguments: &str, name: &str) -> Option<String> {
-    text_at(arguments, &[name]).map(unescape).filter(|text| !text.trim().is_empty())
-}
-
 // The call of one of the tool's functions, where its arguments are its own.
 pub(super) fn parse_call(name: &str, arguments: &str) -> Option<Call> {
     Some(match name {
-        "pair_hue" => Call::Pair(match text_field(arguments, "address") {
+        "pair_hue" => Call::Pair(match words_at(arguments, &["address"]) {
             Some(address) => Some(address.trim().parse().ok()?),
             None => None,
         }),
         "unpair_hue" => Call::Unpair,
         "read_lights" => Call::Read,
         "set_lights" => Call::Set(Change {
-            target: text_field(arguments, "target")?.trim().into(),
+            target: words_at(arguments, &["target"])?.trim().into(),
             is_on: number_at(arguments, &["on"]),
             brightness: number_at(arguments, &["brightness"]),
-            colour: text_field(arguments, "color"),
+            colour: words_at(arguments, &["color"]),
             kelvin: number_at(arguments, &["kelvin"]),
-            scene: text_field(arguments, "scene").map(|scene| scene.trim().into()),
+            scene: words_at(arguments, &["scene"]).map(|scene| scene.trim().into()),
         }),
         _ => return None,
     })

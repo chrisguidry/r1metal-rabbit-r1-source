@@ -706,18 +706,11 @@ mod neon {
     #[target_feature(enable = "neon")]
     pub(super) fn unpack(packed: &[u8], codes: &mut [u16]) {
         let pairs = vcombine_u8(load(&CODE_PAIRS), load(&CODE_PAIRS[LANES..]));
-        let shift =
-            |half: &[i16]| vcreate_s16(half.iter().rev().fold(0, |word, &bits| word << 16 | u64::from(bits as u16)));
-        let shifts = vcombine_s16(shift(&CODE_SHIFTS[..WORD_LANES]), shift(&CODE_SHIFTS[WORD_LANES..]));
-        let mask = vdupq_n_u16(CODE_MASK);
-        // Eight codes, taken out of their vector a 64-bit half at a time.
+        let (shifts, mask) = (load_lanes(&CODE_SHIFTS), vdupq_n_u16(CODE_MASK));
         let eight = |bytes: &[u8]| {
             let lanes = vqtbl1q_u8(vcombine_u8(load(bytes), load(&bytes[LANES..])), pairs);
             let codes = vandq_u16(vshlq_u16(vreinterpretq_u16_u8(lanes), shifts), mask);
-            let halves = vreinterpretq_u64_u16(codes);
-            let halves = [vgetq_lane_u64::<0>(halves), vgetq_lane_u64::<1>(halves)];
-            let code = |at: usize| (halves[at / WORD_LANES] >> (u16::BITS as usize * (at % WORD_LANES))) as u16;
-            core::array::from_fn::<u16, LANES, _>(code)
+            lanes_of(vreinterpretq_s16_u16(codes)).map(|code| code as u16)
         };
         let mut done = 0;
         for (out, bytes) in

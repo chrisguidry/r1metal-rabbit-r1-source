@@ -7,7 +7,7 @@ use crate::gfx::store::Store;
 use crate::ui::Ui;
 use crate::ui::gauge::{BlockRow, Gauge};
 use crate::ui::grid::{self, Band, Grid};
-use crate::ui::item::{Form, Item, Role, Table, band_blocks};
+use crate::ui::item::{Aside, Form, Item, Role, Table, band_blocks};
 use crate::ui::kit::Kit;
 use crate::ui::layout::HomeSeat;
 use crate::ui::list::dial::{figure_band, line_band};
@@ -295,15 +295,14 @@ impl Ui {
 
     fn line_form(&self, list: List, index: usize, item: &Item) -> Form {
         let style = self.look().list;
+        let is_tile = item.role == Role::Plain && item.icon.is_some() && item.aside == Aside::Nothing;
         match list {
             _ if self.is_padded(list) => Form::Pad(index + usize::from(!self.is_robot_place(list, HOME))),
             _ if self.is_hero(list, index) => Form::Hero(self.ruler.home_side()),
             List::Menu(level) if self.rail_wheel(level).is_some() => Form::Icon,
             List::Menu(_) if style.page == Page::Board => Form::MenuTile,
             _ if self.has_cards(list) => Form::PaletteCard(index),
-            _ if style.page == Page::Board && item.role == Role::Plain && item.icon.is_some() && list != List::Key => {
-                Form::ActionTile
-            }
+            _ if style.page == Page::Board && is_tile && list != List::Key => Form::ActionTile,
             _ => style.form_for(item),
         }
     }
@@ -519,8 +518,9 @@ impl Ui {
     pub(in crate::ui) fn lay_lines(&mut self, list: List, count: usize) {
         let grid = self.grid_of_mut(list);
         if grid.items != Some(count) {
+            let selection = grid.selection;
             grid.redeal();
-            grid.set_items(count);
+            grid.set_items_at(count, selection);
         }
         self.deal_lines(list, |_| true);
     }

@@ -1,6 +1,5 @@
 use super::call::Sender;
 use super::frames::Frames;
-use super::swivel::Swivel;
 use super::{Rig, Shared, Stats, Stop, scan};
 use crate::log;
 use crate::storage::{InDirectory, stem_now};
@@ -29,12 +28,11 @@ impl Rig<'_> {
     pub(super) fn run_photos(
         &mut self,
         shared: &Shared,
-        swivel: &mut Swivel,
         (viewfinder, format): (Viewfinder, PixelFormat),
         auto: &mut Auto,
         slots: &mut Option<Frames>,
     ) -> Result<Stats, Stop> {
-        let (slots, finder) = self.bring_up(swivel, (viewfinder, format), auto, slots)?;
+        let (slots, finder) = self.bring_up((viewfinder, format), auto, slots)?;
         let frame = slots.frame();
         let mut stats = Stats::default();
         loop {

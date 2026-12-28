@@ -265,21 +265,22 @@ impl Nat {
         };
         let inner = Inner { inside, protocol, port: parsed.source.1, seen: parsed.target };
         let routed = self.route(inside, path, protocol, parsed.target);
-        if let Some(outer) = self.inward.get(&inner).copied() {
-            // A flow goes on only by the way its packets take now: one of a path since left ends here.
-            let is_on_path = routed == Some((outer.way, outer.remote));
-            if let Some(flow) = self.flows.get_mut(&outer).filter(|flow| is_on_path && flow.is_alive(now)) {
-                flow.note(true, flags, now);
-                return Some(outer);
-            }
-            self.remove(&outer);
-        }
         // A connection begins with the one segment that asks for it, and an echo with its question.
         let begins = match protocol {
             Protocol::Tcp => flags & (SYN | ACK | FIN | RST) == SYN,
             Protocol::Udp => true,
             Protocol::Echo => parsed.target.1 == 0,
         };
+        if let Some(outer) = self.inward.get(&inner).copied() {
+            // A flow goes on only by the way its packets take now, one of a path since left ends here; and a connection asked for on the ports of one that ends is another.
+            let is_on_path = routed == Some((outer.way, outer.remote));
+            let goes_on = |flow: &&mut Flow| is_on_path && flow.is_alive(now) && !(begins && flow.state & ENDING != 0);
+            if let Some(flow) = self.flows.get_mut(&outer).filter(goes_on) {
+                flow.note(true, flags, now);
+                return Some(outer);
+            }
+            self.remove(&outer);
+        }
         let (way, remote) = routed.filter(|_| begins)?;
         self.outside(way)?;
         let port = self.choose_port(way, protocol, inner.port, remote, now)?;

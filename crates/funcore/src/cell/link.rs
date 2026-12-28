@@ -24,11 +24,11 @@ pub struct Routed {
 }
 
 impl Routed {
-    /// The outer end of the way IPv4 packets leave by: the connection's own address, or on a connection of IPv6 alone the one they carry into their translation, which costs them the difference of the two heads.
+    /// The outer end of the way IPv4 packets leave by: the connection's own address, or on a connection of IPv6 alone the one they carry into their translation, which costs them the most a packet grows by.
     pub fn to_outside(self) -> Outside {
         match self.address {
             Some(address) => Outside { address, mtu: self.mtu },
-            None => Outside { address: siit::ADDRESS, mtu: self.mtu.saturating_sub(siit::GROWTH) },
+            None => Outside { address: siit::ADDRESS, mtu: self.mtu.saturating_sub(siit::PIECE_GROWTH) },
         }
     }
 }
@@ -76,8 +76,8 @@ mod tests {
         );
         assert_eq!(
             Routed { address: None, mtu: 1500 }.to_outside(),
-            Outside { address: Ipv4Addr::new(192, 0, 0, 1), mtu: 1480 },
-            "one of IPv6 alone: the address before the translation, and twenty bytes less"
+            Outside { address: Ipv4Addr::new(192, 0, 0, 1), mtu: 1472 },
+            "one of IPv6 alone: the address before the translation, and what a piece grows by less"
         );
     }
 

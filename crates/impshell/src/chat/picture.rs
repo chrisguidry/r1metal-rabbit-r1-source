@@ -75,7 +75,7 @@ mod tests {
         let down = up();
         let Fetched::Redirect(next) = fetch(&target, &down).unwrap() else { panic!("sent on") };
         assert_eq!(next.path, "/there.png");
-        assert_eq!(fetch(&next, &down).unwrap(), Fetched::Document(b"x".to_vec()), "a file of any kind is read");
+        assert_eq!(fetch(&next, &down).unwrap(), Fetched::Document(b"x".to_vec(), None), "a file of any kind is read");
         assert_eq!(fetch(&next, &down).map_err(|e| e.to_string()), Err("status 404".into()));
         let heads: Vec<String> = receiver.recv().unwrap().into_iter().map(|(_, head, _)| head).collect();
         assert!(

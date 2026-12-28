@@ -269,6 +269,7 @@ pub(super) fn run(shared: &Shared) {
             }
             Work::Release => {
                 buffers = None;
+                shared.board.notify();
                 shared.board.raise();
             }
         }

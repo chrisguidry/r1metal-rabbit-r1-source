@@ -118,7 +118,7 @@ pub(super) const E_PROB_MODEL: [[[u8; 42]; 2]; 4] = [
     ],
 ];
 
-// Each band's mean energy, log2 of its amplitude, in steps of 1/64 (eMeans).
+// Each band's mean energy, log2 of its amplitude, in steps of 1/16 (eMeans).
 #[rustfmt::skip]
 pub(super) const E_MEANS: [f32; BANDS] = [
     6.4375, 6.25, 5.75, 5.3125, 5.0625, 4.8125, 4.5, 4.375, 4.875, 4.6875, 4.5625,

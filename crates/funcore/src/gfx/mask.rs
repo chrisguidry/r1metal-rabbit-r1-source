@@ -446,6 +446,19 @@ impl Mask {
         (start, &self.cells[row * self.stride..][start..end])
     }
 
+    // Fills the mask and tells the share of each pixel its outlines cover, 0 to 255, row by row.
+    pub(super) fn shades(&mut self) -> Vec<u8> {
+        self.fill();
+        let width = self.width;
+        let mut shades = vec![0; width * self.height];
+        for row in self.rows() {
+            let (first, changes) = self.changes(row);
+            let line = &mut shades[row * width..][..width];
+            each_run(first, changes, |from, to, shade| line[from..to].fill(shade));
+        }
+        shades
+    }
+
     // Fills the mask and takes its strips into `into`, leaving its cells empty; the area they cover, none where they cover nothing.
     pub(super) fn take_strips(&mut self, into: &mut Vec<Strip>) -> Option<Rect> {
         self.fill();
@@ -527,6 +540,12 @@ mod tests {
         assert_eq!(top, [0.0, 0.0, 0.25, 0.5, 0.25, 0.0, 0.0, 0.0]);
         assert_eq!(middle, [0.0, 0.0, 0.5, 1.0, 0.5, 0.0, 0.0, 0.0]);
         assert!(close(total(&mask), 4.0));
+        let shades = mask.shades();
+        assert_eq!(
+            (&shades[8..16], &shades[16..24], shades.len()),
+            (&[0, 0, 64, 128, 64, 0, 0, 0][..], &[0, 0, 128, 255, 128, 0, 0, 0][..], 64),
+            "and as shades, a row after the other: the share of 255, rounded"
+        );
     }
 
     #[test]

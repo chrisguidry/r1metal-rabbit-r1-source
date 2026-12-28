@@ -3,8 +3,7 @@
 use super::memory::{Area, NAME_MAX_CHARS};
 use super::picture;
 use super::state::Lapse;
-use crate::base::json::{escape, items, number_at, text_at, unescape, value_at};
-use crate::base::text::has_words;
+use crate::base::json::{escape, items, number_at, text_at, unescape, value_at, words_at};
 use crate::base::time::offset;
 use crate::base::time::stamp::is_compact_day;
 use crate::domain::bell::{self, Change};
@@ -477,10 +476,6 @@ fn text_field(arguments: &str, name: &str) -> Option<String> {
     text_at(arguments, &[name]).map(unescape)
 }
 
-fn nonblank_field(arguments: &str, name: &str) -> Option<String> {
-    text_field(arguments, name).filter(|text| !text.trim().is_empty())
-}
-
 fn bool_field(arguments: &str, name: &str) -> bool {
     number_at(arguments, &[name]).unwrap_or(false)
 }
@@ -505,9 +500,9 @@ pub fn parse_tool_call(name: &str, arguments: &str, tools: Tools) -> Option<Tool
     value_at(arguments, &[]).filter(|value| value.starts_with('{'))?;
     let call = match name {
         "save_memory" => ToolCall::Memory(MemoryCall::Save {
-            content: nonblank_field(arguments, "content")?,
+            content: words_at(arguments, &["content"])?,
             is_core: bool_field(arguments, "core"),
-            replaces: nonblank_field(arguments, "replaces"),
+            replaces: words_at(arguments, &["replaces"]),
         }),
         "search_memory" => ToolCall::Search(text_field(arguments, "query").unwrap_or_default()),
         "profile" => ToolCall::Memory(MemoryCall::Profile {
@@ -520,7 +515,7 @@ pub fn parse_tool_call(name: &str, arguments: &str, tools: Tools) -> Option<Tool
         }
         "set_tone" => ToolCall::Memory(MemoryCall::Tone(list_field(arguments, "tones"))),
         "end_onboarding" => ToolCall::EndOnboarding,
-        "forget" => ToolCall::Forget(nonblank_field(arguments, "which")?.trim().into()),
+        "forget" => ToolCall::Forget(words_at(arguments, &["which"])?.trim().into()),
         "read_device" => ToolCall::Read {
             target: parse_read_target(text_at(arguments, &["what"])?)?,
             day: text_field(arguments, "day").map(|day| day.trim().into()).filter(|day: &String| is_compact_day(day)),
@@ -529,20 +524,20 @@ pub fn parse_tool_call(name: &str, arguments: &str, tools: Tools) -> Option<Tool
             ToolCall::Device(parse_act(text_at(arguments, &["action"])?, text_field(arguments, "value").as_deref())?)
         }
         "change_setting" => parse_change(arguments)?,
-        "change_rundowns" => ToolCall::Device(Act::Rundowns(Words(nonblank_field(arguments, "request")?))),
+        "change_rundowns" => ToolCall::Device(Act::Rundowns(Words(words_at(arguments, &["request"])?))),
         "change_spellings" => {
             let change =
                 spellings::Change { add: list_field(arguments, "add"), remove: list_field(arguments, "remove") };
             ToolCall::Spellings(Some(change).filter(|change| !change.add.is_empty() || !change.remove.is_empty())?)
         }
         "read_signal" => {
-            ToolCall::ReadSignal(nonblank_field(arguments, "conversation").map(|name| String::from(name.trim())))
+            ToolCall::ReadSignal(words_at(arguments, &["conversation"]).map(|name| String::from(name.trim())))
         }
         "draft_signal" => ToolCall::DraftSignal {
-            conversation: nonblank_field(arguments, "conversation")?.trim().into(),
-            text: text_field(arguments, "text").filter(|text| has_words(text))?,
+            conversation: words_at(arguments, &["conversation"])?.trim().into(),
+            text: words_at(arguments, &["text"])?,
         },
-        "call_signal" => ToolCall::CallSignal(nonblank_field(arguments, "conversation")?.trim().into()),
+        "call_signal" => ToolCall::CallSignal(words_at(arguments, &["conversation"])?.trim().into()),
         "show_picture" => ToolCall::Picture(picture::parse_call(arguments)?),
         _ => match hue::parse_call(name, arguments) {
             Some(call) => ToolCall::Hue(call),

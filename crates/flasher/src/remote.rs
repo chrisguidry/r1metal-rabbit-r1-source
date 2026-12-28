@@ -2,7 +2,7 @@
 
 use crate::link::console::{Console, Refusal};
 use crate::link::{Choice, Guise, Transport, guise, plugged_in};
-use crate::{Result, link, of, part, read};
+use crate::{Result, link, of, part, put_in_place, read};
 use nusb::DeviceInfo;
 use r1_funcore::base::code;
 use r1_funcore::base::file_names;
@@ -143,8 +143,7 @@ fn pull_file(console: &mut Console<impl Transport>, device_path: &str, local: &P
     let came = fs::File::create(&partial).map_err(|e| of(&partial, e)).and_then(|mut file| {
         pulled(console, device_path, show, |part| file.write_all(part).map_err(|e| of(&partial, e)))
     });
-    let bytes = came.inspect_err(|_| drop(fs::remove_file(&partial)))?;
-    fs::rename(&partial, local).map_err(|e| of(local, e))?;
+    let bytes = put_in_place(local, came)?;
     eprintln!("{}: {bytes} bytes", local.display());
     Ok(())
 }
@@ -348,6 +347,8 @@ mod tests {
         assert!(read("camera/empty").is_empty() && !root.join("camera/latest").exists(), "a link is left out");
         pull(&mut r1, "/data/camera/full", &root.join("one")).unwrap();
         assert!(read("one") == full && !part(&root.join("one")).exists(), "a file, which is no directory to list");
+        assert!(pull(&mut r1, "/data/camera/full", &root.join("camera")).is_err(), "a directory stands in its place");
+        assert!(root.join("camera/full").exists() && !part(&root.join("camera")).exists(), "which stays, alone");
         let mut kept = Device::keeping(&[("/data/safe", b"sealed")]);
         kept.refused.insert("/data/safe".into());
         let unread = pull(&mut console(kept, None), "/data/safe", &root.join("safe")).unwrap_err();

@@ -66,7 +66,6 @@ use r1_funcore::wifi::scan::{Network, Security};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::BufWriter;
-use std::time::Duration;
 
 const WIDTH: usize = 480;
 const HEIGHT: usize = 640;
@@ -292,7 +291,7 @@ const KEY_ROWS: usize = 4;
 // A call's ending and a note show for a second: what is rendered of them stands half of that.
 const ENDING_FRAMES: u64 = NANOS_PER_SECOND / 2 / FRAME_NS;
 
-const SCREENS: [Shot; 110] = [
+const SCREENS: [Shot; 109] = [
     shot("home", &[]),
     shot("home alarm", &[]).with(Stock::Alarm(Some(Way::Wifi))),
     shot("home alarm offline", &[]).with(Stock::Alarm(None)),
@@ -361,7 +360,6 @@ const SCREENS: [Shot; 110] = [
     shot("signal", &[Open("SIGNAL")]),
     shot("conversation", &[Open("SIGNAL"), Lines(1)]),
     shot("conversation listening", &[Open("SIGNAL"), Lines(1)]).then(&[Act::Listen(Job::Conversation)]),
-    shot("signal settings", &[Open("SIGNAL"), Lines(0)]),
     call("calls", &[Open("CALLS")], &[]),
     call("calls new", &[Open("CALLS"), Before(1)], &[]),
     call("calls search keys", &TO_CALL_SEARCH, &[Act::Type("i")]),
@@ -1234,6 +1232,7 @@ fn fake_signal(open_peer: Option<Peer>) -> SignalReport {
             .enumerate()
             .map(|(at, (is_owner, body, after, reactions))| Message {
                 timestamp: base + after * 1000,
+                version: base + after * 1000,
                 at: base + after * 1000,
                 is_owner: *is_owner,
                 body: (*body).into(),
@@ -1317,7 +1316,6 @@ fn fake_call(standing: CallShot) -> CallView {
         is_outgoing: true,
         is_video: false,
         phase: CallPhase::Talking,
-        since: Some(Duration::ZERO),
         is_muted: false,
         is_video_on: false,
         has_far_video: false,
@@ -1334,7 +1332,7 @@ fn fake_call(standing: CallShot) -> CallView {
         })
         .collect();
     let in_group = |view: CallView| CallView { peer: CLIMBING, name: Some(CLIMBING_NAME.into()), members, ..view };
-    let at = |phase| CallView { phase, since: None, ..talking.clone() };
+    let at = |phase| CallView { phase, ..talking.clone() };
     match standing {
         CallShot::Calling => at(CallPhase::Calling),
         CallShot::Ringing => at(CallPhase::Ringing),
@@ -1345,7 +1343,7 @@ fn fake_call(standing: CallShot) -> CallView {
         CallShot::Ended => at(CallPhase::Ended(Ending::FarHungUp)),
         CallShot::Failed => at(CallPhase::Ended(Ending::Failed(Cause::NoNetwork))),
         CallShot::Group => in_group(talking),
-        CallShot::VideoCalling => CallView { phase: CallPhase::Calling, since: None, has_far_video: false, ..video },
+        CallShot::VideoCalling => CallView { phase: CallPhase::Calling, has_far_video: false, ..video },
         CallShot::Video(_) | CallShot::CameraFailed => video,
         CallShot::GroupVideo(_) => in_group(video),
         CallShot::Incoming => CallView {

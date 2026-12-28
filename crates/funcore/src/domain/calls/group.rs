@@ -105,7 +105,7 @@ pub(super) enum Effect {
     Server { address: SocketAddr, transport: Transport, name: Option<String> },
     // The payload of a data packet, for the server itself or for the other devices through it (RingRTC's `unreliable_send_data_inner`).
     Data { is_to_server: bool, payload: Vec<u8> },
-    // The ways are sought anew on every network.
+    // The stay's addresses are read again, and a way is sought from one that is new.
     Regather,
     // Sound and pictures flow from now on, sent at most at that many bits a second; none while no other device is in the call.
     Media(Option<u64>),
@@ -221,6 +221,8 @@ pub(super) struct Call {
     users: BTreeSet<ServiceId>,
     // Keys of devices no peek told yet, oldest first, each with its sender.
     held: VecDeque<(ServiceId, u32, u8, Secret)>,
+    // The other devices the last peek told whose keys stay held, as the members name no user of theirs.
+    unnamed: BTreeSet<u32>,
     peeks: Peeks,
     // When the devices are asked again after a leave.
     peeks_at: Vec<Duration>,
@@ -265,6 +267,7 @@ impl Call {
             devices: Vec::new(),
             users: BTreeSet::new(),
             held: VecDeque::new(),
+            unnamed: BTreeSet::new(),
             peeks: Peeks::Never,
             peeks_at: Vec::new(),
             asked: None,
@@ -588,12 +591,6 @@ impl Call {
         self.heartbeat(crypto).into_iter().collect()
     }
 
-    // This side's picture sent, or no more; the others are told at once (`set_outgoing_video_muted`).
-    pub(super) fn video(&mut self, crypto: &impl Crypto, is_on: bool) -> Vec<Effect> {
-        self.is_video_on = is_on;
-        self.heartbeat(crypto).into_iter().collect()
-    }
-
     // The token and the members Signal's thread had: the join goes with the first; one that changes the members has the devices asked again. None fails a call that holds none.
     pub(super) fn take_membership(
         &mut self,
@@ -770,7 +767,15 @@ impl Call {
             }
         }
         for (user, demux_id, ratchet, secret) in core::mem::take(&mut self.held) {
-            effects.extend(self.take_key(crypto, (user, demux_id), (ratchet, secret), now));
+            self.take_key(crypto, (user, demux_id), (ratchet, secret));
+        }
+        // A device in the call whose key is still held is of a user the members do not name yet: they are asked anew once for each.
+        let is_unnamed = |id: &u32| *id != seat.demux_id && self.held.iter().any(|held| held.1 == *id);
+        let unnamed: BTreeSet<u32> = told.iter().map(|device| device.demux_id).filter(is_unnamed).collect();
+        let is_new = !unnamed.is_subset(&self.unnamed);
+        self.unnamed = unnamed;
+        if is_new {
+            effects.extend(self.ask(now));
         }
         if is_in {
             effects.extend(self.flow());
@@ -795,26 +800,18 @@ impl Call {
         self.send_key(&users, 0, secret)
     }
 
-    // A member's key for its device: taken where the last peek gives that device to it, held for a device not yet seen, which has the members asked anew once (`add_media_receive_key_or_store_for_later`).
-    fn take_key(
-        &mut self,
-        crypto: &impl Crypto,
-        (user, demux_id): (ServiceId, u32),
-        (ratchet, secret): (u8, Secret),
-        now: Duration,
-    ) -> Vec<Effect> {
+    // A member's key for its device: taken where the last peek gives that device to it, held for a device not yet seen (`add_media_receive_key_or_store_for_later`).
+    fn take_key(&mut self, crypto: &impl Crypto, (user, demux_id): (ServiceId, u32), (ratchet, secret): (u8, Secret)) {
         if let Some(device) = self.devices.iter_mut().find(|device| device.demux_id == demux_id) {
             if device.user == user {
                 device.frames.add(crypto, ratchet, secret);
             }
-            return Vec::new();
+            return;
         }
-        let is_first = self.held.is_empty();
         if self.held.len() >= HELD_KEYS {
             self.held.pop_front();
         }
         self.held.push_back((user, demux_id, ratchet, secret));
-        if is_first { self.ask(now) } else { Vec::new() }
     }
 
     // A device's leave, through the server or over Signal from the user the device is of: the devices are asked at once and again a little later (`handle_leaving_received`).
@@ -831,7 +828,7 @@ impl Call {
         self.peek_soon(now)
     }
 
-    // A group signal a member sent, as Signal's gate passed it (`on_signaling_message_received`, `handle_received_call_message`): the ringer's cancel or another device's answer ends the ring here; a media key is taken or held, a leave taken, and either of a device not known has the devices asked.
+    // A group signal a member sent, as Signal's gate passed it (`on_signaling_message_received`, `handle_received_call_message`): the ringer's cancel or another device's answer ends the ring here; a media key is taken or held, the first held having the members asked anew, a leave taken, and either of a device not known has the devices asked.
     pub(super) fn take_signal(
         &mut self,
         crypto: &impl Crypto,
@@ -859,10 +856,12 @@ impl Call {
             GroupSignal::Ring { .. } => Vec::new(),
             _ if self.stage == Stage::Ringing => Vec::new(),
             GroupSignal::MediaKey { demux_id, ratchet, secret, .. } => {
-                let mut effects = match u8::try_from(ratchet) {
-                    Ok(ratchet) => self.take_key(crypto, (sender, demux_id), (ratchet, secret), now),
-                    Err(_) => Vec::new(),
-                };
+                let had_none = self.held.is_empty();
+                if let Ok(ratchet) = u8::try_from(ratchet) {
+                    self.take_key(crypto, (sender, demux_id), (ratchet, secret));
+                }
+                let is_first = had_none && !self.held.is_empty();
+                let mut effects = if is_first { self.ask(now) } else { Vec::new() };
                 if !self.is_known(demux_id) {
                     effects.extend(self.peek_soon(now));
                 }
@@ -937,7 +936,7 @@ impl Call {
         effects
     }
 
-    // A change of the way to the server (`handle_ice_connection_state_changed`): one that never stood or is lost ends the call; one that broke is sought anew.
+    // A change of the way to the server (`handle_ice_connection_state_changed`): one that never stood or is lost ends the call; one that broke has the stay's addresses read again.
     pub(super) fn note_way(&mut self, crypto: &impl Crypto, way: Way, now: Duration) -> Vec<Effect> {
         let Some(connection) = self.connection.filter(|_| self.ending.is_none()) else { return Vec::new() };
         match (connection, way) {
@@ -1400,11 +1399,33 @@ mod tests {
             call.take_signal(&crypto, ANN, &key(ANN_DEVICE, 256, [0xA3; 32]), NOW).is_empty() && call.held.len() == 2,
             "a step past a byte is no key"
         );
-        call.take_peek(&crypto, Ok(peek(&[(HERE, "0e"), (ANN_DEVICE, "a1")])), NOW);
+        let effects = call.take_peek(&crypto, Ok(peek(&[(HERE, "0e")])), NOW);
+        assert!(
+            !effects.contains(&Effect::Membership) && call.held.len() == 2,
+            "a peek that does not list the device keeps its keys and asks for no members"
+        );
+        let (dan, dan_device) = (ServiceId::Aci([0xD4; 16]), 0x5000);
+        let effects = call.take_signal(&crypto, dan, &key(dan_device, 0, [0xD4; 32]), NOW);
+        assert!(!effects.contains(&Effect::Membership), "nor does another device's key while keys are held");
+        let effects = call.take_peek(&crypto, Ok(peek(&[(HERE, "0e"), (dan_device, "d4")])), NOW);
+        assert!(effects.contains(&Effect::Membership), "in the call, its user is one the members do not name yet");
+        call.take_signal(&crypto, ANN, &key(HERE, 0, [0xA4; 32]), NOW);
+        let effects = call.take_peek(&crypto, Ok(peek(&[(HERE, "0e"), (dan_device, "d4")])), NOW);
+        assert!(
+            !effects.contains(&Effect::Membership) && call.held.len() == 4,
+            "the next peek asks no more for it, nor for a key under this device's own id"
+        );
+        let mut grown = membership();
+        grown.members.push(GroupMember { service: dan, opaque: "d4".into(), name: Some("Dan".into()) });
+        call.take_membership(&crypto, Some(grown), NOW);
+        call.take_peek(&crypto, Ok(peek(&[(HERE, "0e"), (ANN_DEVICE, "a1"), (dan_device, "d4")])), NOW);
         let mut ann = frame::Outbound::new(&crypto, [0xA1; 32]).unwrap();
         let muted = Heartbeat { is_audio_muted: Some(true), ..Heartbeat::default() };
         call.take_relayed(&crypto, (ANN_DEVICE, 1), &sealed_beat(&crypto, &mut ann, muted), NOW);
-        assert!(call.held.is_empty() && call.members()[0].is_muted, "taken once the peek gives the device to its user");
+        assert!(
+            call.held.iter().all(|held| held.1 == HERE) && call.members()[0].is_muted,
+            "each taken once a peek gives its device to its user"
+        );
         for demux_id in 0..2 * HELD_KEYS as u32 {
             call.take_signal(&crypto, CAT, &key(0x10_0000 + (demux_id << 4), 0, [0xC3; 32]), NOW);
         }
@@ -1563,8 +1584,6 @@ mod tests {
                 Some(DeviceToDevice::Heartbeat(heartbeat)) => heartbeat,
                 other => panic!("a heartbeat, not {other:?}"),
             };
-        let effects = call.video(&crypto, true);
-        assert_eq!(told(&effects, &mut far).is_video_muted, Some(false), "a picture sent is told at once");
         let mut ann = frame::Outbound::new(&crypto, [0xA1; 32]).unwrap();
         call.take_signal(&crypto, ANN, &key(ANN_DEVICE, 0, [0xA1; 32]), NOW);
         let mut ask = |target| ann.seal(&crypto, &DeviceToDevice::Mute(target).write()).unwrap();
@@ -1602,7 +1621,7 @@ mod tests {
         assert_eq!(
             (call.note_way(&crypto, Way::Down, NOW), call.phase()),
             (vec![Effect::Regather], Phase::Reconnecting),
-            "sought anew"
+            "the stay's addresses read again"
         );
         assert!(call.note_way(&crypto, Way::Up, NOW).is_empty() && call.phase() == Phase::Talking, "and found");
         assert_eq!(
@@ -1673,10 +1692,10 @@ mod tests {
         changed_members.members.pop();
         assert_eq!(peeks(&call.take_membership(&crypto, Some(changed_members), at(27_000))), 1, "the members changed");
         assert!(
-            !call.tick(&crypto, at(26_199) + TOKEN_AGE).contains(&Effect::Membership),
-            "the token not asked anew sooner than a day after it was last asked"
+            !call.tick(&crypto, at(24_999) + TOKEN_AGE).contains(&Effect::Membership),
+            "the token not asked anew sooner than a day after the key of a device not known had it asked, which no peek since did"
         );
-        let day = call.tick(&crypto, at(26_200) + TOKEN_AGE);
+        let day = call.tick(&crypto, at(25_000) + TOKEN_AGE);
         assert!(day.contains(&Effect::Membership), "the token asked anew a day after it was last asked");
     }
 

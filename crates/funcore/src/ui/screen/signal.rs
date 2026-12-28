@@ -118,7 +118,9 @@ pub(crate) struct Signal {
     pub(super) voice: Voice,
     reading_phase: Phase,
     round: Round,
+    // The new messages the round reads aloud, and those that came since, which the next one reads.
     arrivals: Vec<String>,
+    waiting: Vec<String>,
     pub(super) bids: Vec<Bid>,
     draft: Option<String>,
     // The photo, the video or the voice note that waits under the draft for a click, with a voice note's seconds, and an item of a roll or a note that waits so for the conversation it goes to.
@@ -165,6 +167,7 @@ impl Signal {
             reading_phase: Phase::Idle,
             round: Round::default(),
             arrivals: Vec::new(),
+            waiting: Vec::new(),
             bids: Vec::new(),
             draft: None,
             carried: None,
@@ -286,7 +289,18 @@ impl Ui {
         if self.is_arrival_heard() {
             return false;
         }
+        self.signal.waiting.clear();
         core::mem::take(&mut self.signal.round.is_on) && self.set_arrival_phase(Phase::Idle)
+    }
+
+    // Has the messages that wait read aloud, once no reading is on; true if the screen changed.
+    fn read_waiting(&mut self) -> bool {
+        if self.signal.round.is_on || self.signal.waiting.is_empty() {
+            return false;
+        }
+        self.signal.round.begin();
+        self.signal.arrivals = core::mem::take(&mut self.signal.waiting);
+        self.set_arrival_phase(Phase::Connecting)
     }
 
     /// Takes the phase of a reading of arrivals; true if the screen changed.
@@ -296,7 +310,7 @@ impl Ui {
         if signal.round.current() != Some(round) || !signal.round.note_phase(round, signal.reading_phase, phase) {
             return false;
         }
-        self.set_arrival_phase(phase)
+        self.set_arrival_phase(phase) | self.read_waiting()
     }
 
     fn set_arrival_phase(&mut self, phase: Phase) -> bool {
@@ -324,14 +338,9 @@ impl Ui {
             self.notice(true);
         }
         let read_peer = self.signal_aloud().map(Peer::Contact);
-        let texts: Vec<String> =
-            arrivals.into_iter().filter(|message| Some(message.0) == read_peer).map(|message| message.1).collect();
-        let has_arrivals = !texts.is_empty();
-        if has_arrivals {
-            self.signal.round.begin();
-            self.signal.arrivals = texts;
-        }
-        let has_new_phase = has_arrivals && self.set_arrival_phase(Phase::Connecting);
+        let texts = arrivals.into_iter().filter(|message| Some(message.0) == read_peer).map(|message| message.1);
+        self.signal.waiting.extend(texts);
+        let has_new_phase = self.read_waiting();
         let signal = &self.signal;
         let mut has_changed = (link_status, &link_step, is_connected, failure, unread, auto)
             != (signal.link_status, &signal.link_step, signal.is_connected, signal.failure, signal.unread, signal.auto);

@@ -1,9 +1,8 @@
+use crate::base::text::{has_words, is_sentence_end};
 use crate::domain::paper::markdown::{self, Block};
 use alloc::string::String;
 use alloc::vec::Vec;
 
-const SENTENCE_ENDS: [char; 4] = ['.', '!', '?', '\u{2026}'];
-const MIN_STOP_LETTERS: usize = 2;
 const SCHEMES: [&str; 2] = ["https://", "http://"];
 
 fn is_address(word: &str) -> bool {
@@ -61,7 +60,6 @@ fn to_plain(text: &str) -> String {
 
 fn passage_end(text: &str, is_first: bool) -> Option<usize> {
     let mut depth = 0i32;
-    let mut letters = 0usize;
     for (at, character) in text.char_indices() {
         let end = at + character.len_utf8();
         match character {
@@ -70,11 +68,9 @@ fn passage_end(text: &str, is_first: bool) -> Option<usize> {
             ']' | ')' => depth -= 1,
             _ => {}
         }
-        let is_stop = SENTENCE_ENDS.contains(&character) && text[end..].starts_with(char::is_whitespace);
-        if is_first && depth <= 0 && is_stop && letters >= MIN_STOP_LETTERS {
+        if is_first && depth <= 0 && is_sentence_end(text, end) {
             return Some(end);
         }
-        letters = if character.is_alphabetic() { letters + 1 } else { 0 };
     }
     None
 }
@@ -91,7 +87,7 @@ impl Passages {
         loop {
             let rest = reply.get(self.offset..)?;
             let end = passage_end(rest, self.count == 0);
-            let cut = end.or((is_end && !rest.trim().is_empty()).then_some(rest.len()))?;
+            let cut = end.or((is_end && has_words(rest)).then_some(rest.len()))?;
             self.offset += cut;
             let passage = to_plain(&rest[..cut]);
             if !passage.is_empty() {
@@ -142,9 +138,11 @@ mod tests {
     fn lists_said_tables_not() {
         assert_eq!(
             all("Du brauchst:\n- **Mehl**\n2. Eier\n"),
-            vec![String::from("Du brauchst:"), String::from("Mehl"), String::from("Eier")],
-            "a list is said item by item, without its marks"
+            vec![String::from("Du brauchst:"), String::from("Mehl"), String::from("2. Eier")],
+            "a list is said item by item, with its numbers and without its bullets"
         );
+        assert_eq!(all("3. Oktober 2026."), ["3. Oktober 2026."], "a date that begins a line keeps its day");
+        assert_eq!(all("1986. A great year."), ["1986. A great year."]);
         assert_eq!(
             all("Das Pixel ist billiger.\n\n| Modell | Preis |\n|---|---|\n| Pixel | 699 |\n\nMehr nicht."),
             vec![String::from("Das Pixel ist billiger."), String::from("Mehr nicht.")],

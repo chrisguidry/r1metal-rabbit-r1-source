@@ -128,10 +128,15 @@ pub(super) fn set_transport_sequence(packet: &mut [u8], sequence: u16) -> bool {
     true
 }
 
+// Writes a header's sequence number.
+pub(super) fn set_sequence(head: &mut [u8], sequence: u16) {
+    head[SEQUENCE_AT..SEQUENCE_AT + SEQUENCE_BYTES].copy_from_slice(&sequence.to_be_bytes());
+}
+
 // Rewrites a header's payload type, keeping its marker, its sequence number and its SSRC.
 pub(super) fn rewrite(head: &mut [u8], payload_type: u8, sequence: u16, ssrc: u32) {
     head[TYPE_AT] = head[TYPE_AT] & MARKER | payload_type & PAYLOAD_TYPE;
-    head[SEQUENCE_AT..SEQUENCE_AT + SEQUENCE_BYTES].copy_from_slice(&sequence.to_be_bytes());
+    set_sequence(head, sequence);
     head[SSRC_AT..SSRC_AT + SSRC_BYTES].copy_from_slice(&ssrc.to_be_bytes());
 }
 

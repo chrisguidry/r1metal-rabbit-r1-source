@@ -1,6 +1,6 @@
 use super::socket::Service;
 use super::stay::open_socket;
-use super::{POKE, Resources, SOCKET, Shared, files};
+use super::{NUDGE, Resources, SOCKET, Shared, files};
 use crate::crypto::Library;
 use crate::log;
 use crate::sys::{self, Epoll};
@@ -59,7 +59,7 @@ fn provision(shared: &Shared, hold: &Hold, codes: &mut link::Codes) -> io::Resul
     let mut service = Service::open(service::PROVISIONING_PATH, &service::socket_headers(None), hold.down())?;
     let mut epoll = Epoll::new()?;
     epoll.add(service.fd(), SOCKET)?;
-    epoll.add(shared.poke.fd(), POKE)?;
+    epoll.add(shared.nudge_fd(), NUDGE)?;
     codes.begin(sys::boottime_ms());
     loop {
         while let Some(frame) = service.next_frame(false)? {
@@ -78,8 +78,7 @@ fn provision(shared: &Shared, hold: &Hold, codes: &mut link::Codes) -> io::Resul
                 ProvisioningMessage::Nothing => {}
             }
         }
-        shared.poke.clear();
-        let wait = shared.board.lock().to_code_wait(codes, sys::boottime_ms());
+        let wait = shared.take(|state| state.to_code_wait(codes, sys::boottime_ms()));
         if wait.is_none() {
             service.close();
             return Ok(None);

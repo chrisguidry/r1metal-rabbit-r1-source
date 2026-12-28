@@ -2,7 +2,7 @@ use crate::log;
 use crate::openai::aloud::ReadingSession;
 use crate::openai::{self, Account};
 use crate::sound::{self, SoundStream};
-use crate::sync::Board;
+use crate::sync::Mailbox;
 use crate::sys::{self, PiMutex, Wake};
 use crate::wifi::radio::{Hold, NetworkDown};
 use r1_funcore::domain::aloud::reading::{
@@ -20,18 +20,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 struct Shared {
-    board: Board<State>,
-    stop: Wake,
+    mailbox: Mailbox<State>,
     account: Account,
 }
 
 impl Shared {
     fn is_wanted(&self, reading: (u32, ReadingSource)) -> bool {
-        self.board.lock().is_wanted(reading)
+        self.mailbox.board.lock().is_wanted(reading)
     }
 
     fn set_owing(&self, is_owing: bool) {
-        self.board.tell(|state| state.set_owing(is_owing));
+        self.mailbox.board.tell(|state| state.set_owing(is_owing));
     }
 }
 
@@ -144,7 +143,7 @@ struct ReadingRun<'a> {
 
 impl ReadingRun<'_> {
     fn step(&mut self) -> ControlFlow<fault::Ending> {
-        let hold_state = self.shared.board.lock().follow((self.round, self.source), &mut self.reading);
+        let hold_state = self.shared.mailbox.take(|state| state.follow((self.round, self.source), &mut self.reading));
         self.post_heard();
         let line = self.reading.begin_pass(hold_state, &mut self.lane.lock());
         if let Some(line) = line {
@@ -195,7 +194,7 @@ impl ReadingRun<'_> {
 
     fn post_heard(&self) {
         let count = self.reading.heard_count(self.lane.lock().played_samples());
-        self.shared.board.tell(|state| state.set_heard((self.round, self.source), count));
+        self.shared.mailbox.board.tell(|state| state.set_heard((self.round, self.source), count));
     }
 
     fn connect(&mut self) -> Result<(), Fault> {
@@ -209,7 +208,7 @@ impl ReadingRun<'_> {
 
     fn wait(&mut self, limit: Option<Duration>) -> ControlFlow<fault::Ending> {
         let mut fds = [
-            sys::readable(self.shared.stop.fd()),
+            sys::readable(self.shared.mailbox.nudge_fd()),
             sys::readable(self.speaker_end.fd()),
             sys::readable(self.connection.as_ref().map_or(-1, |connection| connection.session.fd())),
             sys::readable(self.connection.as_ref().map_or(-1, |connection| connection.hold.down().fd())),
@@ -220,10 +219,8 @@ impl ReadingRun<'_> {
             log!("aloud: waiting: {e}");
             return ControlFlow::Break(fault::Ending::Failed(e.into()));
         }
-        let [is_stopped, is_speaker_end, _, is_down] = fds.map(|fd| fd.revents != 0);
-        if is_stopped {
-            self.shared.stop.clear();
-        }
+        // What was handed over is taken as the next pass begins.
+        let [_, is_speaker_end, _, is_down] = fds.map(|fd| fd.revents != 0);
         if is_speaker_end {
             // The speaker has gone off: held, or with the last of the voice played.
             self.speaker_end.clear();
@@ -251,7 +248,9 @@ impl ReadingRun<'_> {
                 }
             };
             match &outcome {
-                MessageOutcome::Began => self.shared.board.tell(|state| state.note_voice((self.round, self.source))),
+                MessageOutcome::Began => {
+                    self.shared.mailbox.board.tell(|state| state.note_voice((self.round, self.source)));
+                }
                 MessageOutcome::Done => self.shared.set_owing(false),
                 MessageOutcome::Closed => log!("{SESSION_ENDED_LINE}"),
                 MessageOutcome::Refused(_) | MessageOutcome::Nothing => {}
@@ -285,8 +284,8 @@ impl ReadingRun<'_> {
 }
 
 fn run_reading(shared: &Shared, (round, source): (u32, ReadingSource), script: Script) -> (fault::Ending, Option<u64>) {
-    // A reading without a key fails at once, before anything of it is begun.
-    if let Err(fault) = shared.account.check_key() {
+    // A reading that may not be paid for fails at once, before anything of it is begun.
+    if let Err(fault) = shared.account.check_paying() {
         log!("aloud: {fault}");
         return (fault::Ending::Failed(fault), None);
     }
@@ -317,16 +316,16 @@ fn run_reading(shared: &Shared, (round, source): (u32, ReadingSource), script: S
 }
 
 fn work(shared: &Shared) -> ! {
+    let board = &shared.mailbox.board;
     loop {
-        let ((round, source), script) = shared.board.wait(|state| state.next_reading());
-        shared.stop.clear();
-        shared.board.tell(|state| state.begin((round, source)));
+        let ((round, source), script) = board.wait(State::next_reading);
+        board.tell(|state| state.begin((round, source)));
         log!("{}", source.to_begun_line(round, script.passages.len()));
         let (ending, micros) = run_reading(shared, (round, source), script);
         if let Some(micros) = micros {
             openai::aloud::book_reading(&shared.account, source.ledger_kind(), micros);
         }
-        shared.board.tell(|state| state.end((round, source), &ending));
+        board.tell(|state| state.end((round, source), &ending));
     }
 }
 
@@ -338,7 +337,7 @@ pub struct Reader {
 impl Reader {
     /// Starts the thread, idle until a reading is wanted; `account` has the key, the ledger and the network.
     pub fn start(account: Account) -> io::Result<Reader> {
-        let shared = Arc::new(Shared { board: Board::new(State::default())?, stop: Wake::new()?, account });
+        let shared = Arc::new(Shared { mailbox: Mailbox::new(State::default())?, account });
         let worker = Arc::clone(&shared);
         sys::spawn_background("aloud", move || work(&worker))?;
         Ok(Reader { shared })
@@ -346,38 +345,32 @@ impl Reader {
 
     /// Readable when a reading has got on.
     pub fn fd(&self) -> RawFd {
-        self.shared.board.fd()
+        self.shared.mailbox.board.fd()
     }
 
     /// Sets which reading is wanted, held or not, or that none is; a running one ends when another or none is wanted.
     pub fn want(&self, request: Option<ReadingRequest>) {
-        if self.shared.board.lock().set_wanted(request) {
-            self.shared.stop.raise();
-            self.shared.board.notify();
-        }
+        self.shared.mailbox.tell(|state| state.set_wanted(request));
     }
 
     /// Hands over the reply of `round` as far as it is written.
     pub fn set_reply(&self, round: u32, script: Script) {
-        if self.shared.board.lock().set_reply(round, script) {
-            self.shared.stop.raise();
-            self.shared.board.notify();
-        }
+        self.shared.mailbox.tell(|state| state.set_reply(round, script));
     }
 
     /// True while no reading runs on the thread or waits to begin.
     pub fn is_off(&self) -> bool {
-        self.shared.board.lock().is_off()
+        self.shared.mailbox.board.lock().is_off()
     }
 
     /// True while a passage is on its way whose cost the service has not told: the network stays until it has, `SETTLE_TIMEOUT` at the most once the reading is let go of.
     pub fn is_owing(&self) -> bool {
-        self.shared.board.lock().is_owing
+        self.shared.mailbox.board.lock().is_owing
     }
 
     /// Takes the report on the readings of a text, of the conversation's reply and of Signal's messages.
     pub fn latest(&self) -> Report {
-        self.shared.board.take(|state| mem::take(&mut state.report))
+        self.shared.mailbox.board.take(|state| mem::take(&mut state.report))
     }
 }
 
@@ -460,16 +453,16 @@ mod tests {
     }
 
     #[test]
-    fn growing_reply_raises_stop() {
+    fn growing_reply_wakes_reading() {
         let radio = without_networks();
-        let (board, stop) = (Board::new(State::default()).unwrap(), Wake::new().unwrap());
+        let mailbox = Mailbox::new(State::default()).unwrap();
         let account = Account::new(Data::unusable(), radio.online());
-        let reader = Reader { shared: Arc::new(Shared { board, stop, account }) };
-        let mut epoll = Epoll::with_fd(reader.shared.stop.fd());
+        let reader = Reader { shared: Arc::new(Shared { mailbox, account }) };
+        let mut epoll = Epoll::with_fd(reader.shared.mailbox.nudge_fd());
         reader.set_reply(4, Script::for_reply("Say it.".into()));
         assert!(epoll.wait(Some(Duration::ZERO)).unwrap().is_empty(), "nothing reads it");
         reader.want(Some(ReadingRequest { round: 4, source: ReadingSource::Reply, is_held: false, words: None }));
-        reader.shared.stop.clear();
+        reader.shared.mailbox.take(|_| {});
         assert!(epoll.wait(Some(Duration::ZERO)).unwrap().is_empty(), "nothing has grown");
         reader.set_reply(4, Script { passages: passages(), ..Script::for_reply("Say it.".into()) });
         assert_eq!(epoll.wait(Some(Duration::ZERO)).unwrap(), vec![7], "the reading is woken for what is new");

@@ -81,7 +81,7 @@ pub(super) fn find(characters: &[char]) -> Option<Emoji> {
 mod tests {
     use super::*;
     use crate::base::bytes::le32;
-    use crate::gfx::font::{spleen_12x24, spleen_16x32};
+    use crate::gfx::font::{graticule_12x24, graticule_16x32};
     use alloc::vec::Vec;
 
     fn keys() -> impl Iterator<Item = Vec<char>> {
@@ -93,7 +93,7 @@ mod tests {
 
     #[test]
     fn table_emoji_found() {
-        let (small, large) = (spleen_12x24(), spleen_16x32());
+        let (small, large) = (graticule_12x24(), graticule_16x32());
         assert_eq!(le32(TABLE, 0), Some(records().len() as u32), "as many records as the file counts");
         assert_eq!(TABLE.len(), COUNT_BYTES + records().len() * RECORD_BYTES, "and nothing behind them");
         let mut before: Option<Vec<char>> = None;
@@ -105,7 +105,7 @@ mod tests {
                 assert!(lit > 0, "{key:?} lights its picture of {side}");
             }
             if emoji.is_shown_bare() {
-                assert!(key.len() == 1 && !small.has(key[0]) && !large.has(key[0]), "{key:?} is none Spleen draws");
+                assert!(key.len() == 1 && !small.has(key[0]) && !large.has(key[0]), "{key:?} is none Graticule draws");
             }
             assert!(!key.iter().any(|character| TONES.contains(character)), "{key:?}: no tone");
             before = Some(key);

@@ -4,7 +4,7 @@ use super::seal::{Ciphertext, DIGEST, IV, KEYS, decrypt, encrypt, sealed_size};
 use crate::base::code::base64;
 use crate::base::json;
 use crate::codec::http::{
-    CLIENT_ERRORS, FORBIDDEN, GET, HEAD, Head, NOT_FOUND, PATCH, POST, PUT, REQUEST_TIMEOUT, SUCCESSFUL,
+    CLIENT_ERRORS, FORBIDDEN, GET, GONE, HEAD, Head, NOT_FOUND, PATCH, POST, PUT, REQUEST_TIMEOUT, SUCCESSFUL,
     TOO_MANY_REQUESTS, UNAUTHORIZED,
 };
 use crate::signal::address::{Peer, ServiceId};
@@ -372,6 +372,8 @@ impl Transfer {
                 Some(offset) if offset < blob_length => Stage::Resume(offset),
                 _ => Stage::End(Finish::Broke),
             },
+            // The CDN holds no such upload (TUS 1.0.0, HEAD): the request that broke never made it.
+            (Stage::Offset, false) if matches!(status, NOT_FOUND | GONE) => Stage::Create,
             (Stage::Begin, true) => match head.header("location") {
                 Some(location) => Stage::Put(String::from(location), 0),
                 None => Stage::End(Finish::Broke),
@@ -632,6 +634,16 @@ mod tests {
         }
         transfer.take_break();
         assert!(matches!(transfer.next(), Step::Finished(Finish::Broke)), "resumed as often as Desktop resumes");
+        let mut uncreated = Transfer::new(Job::Up(upload()));
+        uncreated.take_file(&crypto, bytes());
+        uncreated.take_answer(&crypto, &head(200, ""), form);
+        for status in [404, 410, 404] {
+            uncreated.take_break();
+            uncreated.take_answer(&crypto, &head(status, ""), b"");
+            assert_eq!(asked(&uncreated).0, "POST", "an upload its CDN does not hold is created anew");
+        }
+        uncreated.take_break();
+        assert!(matches!(uncreated.next(), Step::Finished(Finish::Broke)), "as often as one is resumed");
         let mut unkept = Transfer::new(Job::Up(upload()));
         unkept.take_file(&crypto, bytes());
         unkept.take_answer(&crypto, &head(200, ""), form);

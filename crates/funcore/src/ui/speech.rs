@@ -1,10 +1,9 @@
-use crate::base::text::capitalize_at;
+use crate::base::text::{SENTENCE_ENDS, capitalize_at};
 use alloc::string::String;
 use core::fmt::Write;
 
 const ACRONYMS: [&str; 10] = ["UTC", "MB", "MAH", "MA", "MV", "GIB", "CPU", "RAM", "IMEI", "PDF"];
 const RESPELLINGS: [(&str, &str); 2] = [("WIFI", "WiFi"), ("OPENAI", "OpenAI")];
-const SENTENCE_ENDS: [char; 3] = ['.', '?', '!'];
 const ELLIPSIS: char = '\u{2026}';
 const PARTICLES: [&str; 6] = ["UP", "OFF", "ON", "OUT", "IN", "DOWN"];
 

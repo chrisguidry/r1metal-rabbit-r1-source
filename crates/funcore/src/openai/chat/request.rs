@@ -1,7 +1,9 @@
 //! A turn's request: its tools, its items and its body.
 
+use super::answer::FUNCTION_OUTPUT;
 use crate::base::code::base64_onto;
 use crate::base::json::escape;
+use crate::base::text::has_words;
 use crate::openai::models::Thinking;
 use crate::openai::models::chat::{CACHE_HOURS, COMPACT_THRESHOLD, DETAIL, SEARCH_BUDGET, SEARCH_CONTEXT};
 use crate::openai::models::writer::VERBOSITY;
@@ -38,7 +40,7 @@ pub fn build_tools(location: Option<&Location>, has_search: bool, functions: &st
         for (name, value) in
             [("country", &place.country), ("region", &place.region), ("city", &place.city), ("timezone", &place.zone)]
         {
-            if !value.trim().is_empty() {
+            if has_words(value) {
                 let _ = write!(search, ",\"{name}\":\"{}\"", escape(value.trim()));
             }
         }
@@ -99,7 +101,7 @@ fn message(role: &str, text: &str, photos: &[&[u8]]) -> String {
 
 /// The item that answers a function call, by the call's id.
 pub fn function_output(call: &str, output: &str) -> String {
-    format!("{{\"type\":\"function_call_output\",\"call_id\":\"{}\",\"output\":\"{}\"}}", escape(call), escape(output))
+    format!("{{\"type\":\"{FUNCTION_OUTPUT}\",\"call_id\":\"{}\",\"output\":\"{}\"}}", escape(call), escape(output))
 }
 
 #[cfg(test)]

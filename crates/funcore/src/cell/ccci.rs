@@ -102,6 +102,8 @@ fn to_message_line(message: Message) -> String {
 pub enum Answer {
     // Hands the modem the battery's voltage it asked for (`SEND_BATTERY_INFO`).
     Battery,
+    // Hands the modem's thread the event.
+    Event(Event),
     // Answers nothing and logs the line.
     Log(String),
 }
@@ -110,6 +112,8 @@ pub enum Answer {
 pub fn answer_message(record: &[u8]) -> Option<Answer> {
     parse_message(record).map(|message| match message {
         Message::Battery => Answer::Battery,
+        Message::Exception => Answer::Event(Event::Exception),
+        Message::Reset => Answer::Event(Event::Reset),
         message => Answer::Log(to_message_line(message)),
     })
 }
@@ -120,7 +124,10 @@ pub enum Event {
     // Handshake 1: the modem runs and asked for its runtime data.
     Handshake,
     Ready,
+    // The monitor node tells each, the status node none of a handshake that ran out.
     Exception,
+    // The modem's watchdog ran out, which the monitor node alone tells.
+    Reset,
     Stop,
     // A request someone made, before it is carried out.
     Other(u32),
@@ -251,6 +258,10 @@ mod tests {
             Some(Answer::Battery),
             "the voltage asked for"
         );
+        for (message, event) in [(0xFAF5_0005, Event::Reset), (0xFAF5_0006, Event::Exception)] {
+            let answer = answer_message(&monitor(message, MONITOR_CHANNEL));
+            assert_eq!(answer, Some(Answer::Event(event)), "a failure of the modem, for its thread");
+        }
         assert_eq!(
             answer_message(&monitor(0xFAF5_0001, MONITOR_CHANNEL)),
             Some(Answer::Log("cell: the kernel's monitor says ForceStop, which nothing here asks for".into())),

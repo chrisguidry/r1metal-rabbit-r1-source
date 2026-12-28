@@ -12,8 +12,7 @@ pub(super) fn write_turns(shared: &Shared, account: &Account) -> ! {
             .inspect_err(|fault| log!("signal: auto mode's turn: {fault}"))
             .ok();
         let text = reply.as_ref().map(|reply| reply.text.as_str());
-        shared.board.lock().take_auto_answer(contact, text, sys::boottime_ms());
-        shared.wake_thread();
+        shared.hand(|state| state.take_auto_answer(contact, text, sys::boottime_ms()));
         shared.board.raise();
     }
 }

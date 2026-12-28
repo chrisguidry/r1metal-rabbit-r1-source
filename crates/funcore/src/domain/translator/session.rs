@@ -300,12 +300,10 @@ impl Session {
             ),
         ];
         let lasted_s = duration.saturating_sub(self.setup_time).as_secs();
-        // A close the service left unanswered gave no last count: what it told before is no more than a floor.
-        let is_unanswered = self.close_start.is_some() && !self.is_closed;
+        // A session that ended without the service's word gave no last count: what it told before is no more than a floor.
         let paid_s = match self.paid_s {
-            Some(told_s) if is_unanswered => told_s.max(lasted_s),
-            Some(told_s) => told_s,
-            None => lasted_s,
+            Some(told_s) if self.is_closed => told_s,
+            told_s => told_s.unwrap_or_default().max(lasted_s),
         };
         (lines, (paid_s > 0).then_some(paid_s))
     }
@@ -356,6 +354,7 @@ mod tests {
                 unhandled_kinds: Vec::new(),
             },
             paid_s: Some(94),
+            is_closed: true,
             ..Session::default()
         };
         assert_eq!(
@@ -495,11 +494,16 @@ mod tests {
         assert_eq!(Session::new(ms(900)).finish(1, ms(61_900), Playout::default()).1, Some(61));
         let mut unanswered = Session::new(ms(900));
         unanswered.take_message(Some(r#"{"type":"session.usage.updated","usage":{"seconds":29.4}}"#));
+        assert_eq!(
+            unanswered.finish(1, ms(61_900), Playout::default()).1,
+            Some(61),
+            "a session that broke is paid by the seconds it lasted"
+        );
         unanswered.should_close(false, ms(60_000));
         assert_eq!(
             unanswered.finish(1, ms(61_900), Playout::default()).1,
             Some(61),
-            "a close left unanswered is paid by the seconds the session lasted, not by an earlier count"
+            "and so is one whose close is left unanswered, not by an earlier count"
         );
         assert_eq!(Session::new(ms(900)).finish(1, ms(500), Playout::default()).1, None);
         assert_eq!(Session::new(ms(900)).to_unhandled_line(), None);

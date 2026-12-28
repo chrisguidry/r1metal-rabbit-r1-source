@@ -2,6 +2,7 @@
 
 use super::InputKind;
 use super::transcript::EntryKind;
+use crate::base::text::{SENTENCE_ENDS, is_sentence_end};
 use crate::base::time::Moment;
 use crate::domain::camera::Shot;
 use crate::openai::chat::request::user_message;
@@ -39,8 +40,9 @@ pub(super) fn to_heard_part(passages: &[String], heard_count: usize) -> Option<S
 }
 
 fn last_sentence(text: &str) -> &str {
-    let parts = text.rsplit(['.', '!', '?']).map(str::trim);
-    parts.into_iter().find(|part| !part.is_empty()).unwrap_or(text)
+    let start = text.char_indices().map(|(at, _)| at).rfind(|at| is_sentence_end(text, *at)).unwrap_or(0);
+    let sentence = text[start..].trim_start().trim_end_matches(SENTENCE_ENDS);
+    if sentence.is_empty() { text } else { sentence }
 }
 
 // A message for the model: its stamp, the heard part of the last reply, and its words.
@@ -108,6 +110,19 @@ mod tests {
             to_wake_message(&to_stamp(NOW, None, None))
                 .starts_with("[Friday 16 October 2026, 14:02] [You have just been switched on")
         );
+    }
+
+    #[test]
+    fn last_sentence_of_heard() {
+        for (heard, last, reason) in [
+            ("Regen ab Mittag. Nimm den Schirm, sonst", "Nimm den Schirm, sonst", "cut within a sentence"),
+            ("Regen ab Mittag. Nimm den Schirm!", "Nimm den Schirm", "without its sign"),
+            ("Gut. Es kostet 3.50 Euro.", "Es kostet 3.50 Euro", "a decimal ends none"),
+            ("Ja. Am 16. Oktober, z. B. morgen.", "Am 16. Oktober, z. B. morgen", "nor a date, nor an abbreviation"),
+            ("...", "...", "signs alone as they are"),
+        ] {
+            assert_eq!(last_sentence(heard), last, "{reason}");
+        }
     }
 
     #[test]

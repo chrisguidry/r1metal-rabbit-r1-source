@@ -6,7 +6,7 @@ mod huffman;
 use alloc::vec;
 use alloc::vec::Vec;
 use bits::Bits;
-use find::{Finder, REACH, Sequence};
+use find::{Finder, LEAST_MATCH, REACH, Sequence};
 use fse::Coder;
 
 const MAGIC: u32 = 0xFD2F_B528;
@@ -31,13 +31,12 @@ const SHORT_SIZE_SHIFT: u32 = 3;
 const SIZE_SHIFT: u32 = 4;
 // The bits of a raw or run-length section's size under the form of one bit and under form 1; form 3 has room for any block's.
 const PLAIN_SIZE_BITS: [u32; 2] = [5, 12];
-// The bits of each of a coded section's two sizes under forms 0 and 1, 2, and 3; form 0 is one stream.
+// The bits of each of a coded section's two sizes under forms 0, 2 and 3; form 0 is one stream.
 const CODED_SIZE_BITS: [u32; 3] = [10, 14, 18];
 const SINGLE_STREAM_BYTES: usize = (1 << CODED_SIZE_BITS[0]) - 1;
-// A count of sequences (RFC 8878, 3.1.1.3.2.1): a byte under 128, two bytes under 0x7F00 with 128 on the first, else 255 before the count less 0x7F00.
+// A count of sequences (RFC 8878, 3.1.1.3.2.1): a byte under 128, two bytes under 0x7F00 with 128 on the first; no block has more.
 const SHORT_COUNT: usize = 128;
-const LONG_COUNT: usize = 0x7F00;
-const LONG_COUNT_MARK: u8 = 255;
+const _: () = assert!(BLOCK / LEAST_MATCH < 0x7F00);
 // The byte of the three codes' modes, each predefined.
 const PREDEFINED_MODES: u8 = 0;
 const FIRST_OFFSETS: [u32; 3] = [1, 4, 8];
@@ -83,7 +82,6 @@ fn coded_head(literals: usize, coded: usize, is_single: bool) -> Vec<u8> {
     let [short, middle, long] = CODED_SIZE_BITS;
     let (format, width) = match literals.max(coded) {
         _ if is_single => (0, short),
-        size if size >> short == 0 => (1, short),
         size if size >> middle == 0 => (2, middle),
         _ => (3, long),
     };
@@ -134,8 +132,7 @@ fn sequences_section(sequences: &[Sequence], coders: &Coders) -> Vec<u8> {
     let count = sequences.len();
     let mut section = match count {
         0..SHORT_COUNT => vec![count as u8],
-        SHORT_COUNT..LONG_COUNT => vec![(count >> 8) as u8 + SHORT_COUNT as u8, count as u8],
-        _ => vec![LONG_COUNT_MARK, (count - LONG_COUNT) as u8, ((count - LONG_COUNT) >> 8) as u8],
+        _ => vec![(count >> 8) as u8 + SHORT_COUNT as u8, count as u8],
     };
     if count == 0 {
         return section;

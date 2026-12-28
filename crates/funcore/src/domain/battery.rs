@@ -172,16 +172,17 @@ impl Facts {
     }
 
     pub(crate) fn time_left(&self, cell: &Cell) -> TimeLeft {
-        let (out, usable) = (cell.figures.out, Some(cell.figures.capacity));
-        match self.reading.map(|reading| reading.1) {
-            Some(Supply::Cable | Supply::Charged) => TimeLeft::OnCable,
-            _ if out.is_none() => TimeLeft::Uncounted,
-            Some(Supply::Charging) => match cell.figures.time_to_goal(cell.goal) {
+        match (self.reading.map(|reading| reading.1), cell.figures.out) {
+            (Some(Supply::Cable | Supply::Charged), _) => TimeLeft::OnCable,
+            (_, None) => TimeLeft::Uncounted,
+            (Some(Supply::Charging), _) => match cell.figures.time_to_goal(cell.goal) {
                 Some(0) => TimeLeft::NearGoal(cell.goal),
                 Some(ms) => TimeLeft::ToGoal(ms, cell.goal),
                 None => TimeLeft::Measuring,
             },
-            _ => cell.usage.time_to_empty(out, usable).map_or(TimeLeft::Measuring, TimeLeft::ToEmpty),
+            (_, Some(out)) => {
+                cell.usage.time_to_empty(out, cell.figures.capacity).map_or(TimeLeft::Measuring, TimeLeft::ToEmpty)
+            }
         }
     }
 

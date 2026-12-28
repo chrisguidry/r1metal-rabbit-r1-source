@@ -111,6 +111,8 @@ pub struct Connection {
     is_relays_wanted: bool,
     // The groups whose calls' tokens are wanted, by their master keys.
     tokens: Vec<(Peer, [u8; 32])>,
+    // Those a fetch handed out asks for, until it is taken in.
+    fetching_tokens: Vec<Peer>,
 }
 
 struct ResendRequest {
@@ -121,9 +123,11 @@ struct ResendRequest {
 }
 
 impl Connection {
-    /// A stay begun at `now` by the wall clock and `paced` by the paced one, with the messages that wait and what a stay before it put off.
+    /// A stay begun at `now` by the wall clock and `paced` by the paced one, with the messages that wait and what a stay before it put off; the sync requests are made anew.
     pub fn new(device: &mut Device, crypto: &impl Crypto, (now, paced): (u64, u64)) -> Connection {
-        let deferred = core::mem::take(&mut device.deferred_orders).into_iter().filter(|(_, order)| !order.is_message);
+        let deferred = core::mem::take(&mut device.deferred_orders)
+            .into_iter()
+            .filter(|(_, order)| !order.is_message && !order.is_sync_request);
         let mut connection = Connection {
             keepalive_at: paced + KEEPALIVE_PERIOD,
             catch_up_limit: paced + ANSWER_TIMEOUT,
@@ -205,6 +209,7 @@ impl Connection {
                 && let Some(errand) = self.errands.front_mut()
             {
                 errand.note_lost(device);
+                self.is_ready = true;
             }
         }
     }
@@ -262,7 +267,8 @@ impl Connection {
         let kept = others.into_iter().filter(|errand| !errand.order.is_message && !errand.order.is_sync_request);
         device.deferred_orders.extend(kept.filter_map(Errand::unsent).map(|order| (NEXT_STAY, order)));
         let unsent = calls.into_iter().filter_map(|errand| errand.order.call).map(|call| Event::Unsent(Box::new(call)));
-        let tokens = self.tokens.drain(..).map(|(peer, _)| Event::Token(peer, None));
+        let tokens = self.fetching_tokens.drain(..).chain(self.tokens.drain(..).map(|(peer, _)| peer));
+        let tokens = tokens.map(|peer| Event::Token(peer, None));
         let mut events = core::mem::take(&mut self.events);
         events.extend(unsent.chain(tokens).chain(relays));
         events
@@ -297,6 +303,17 @@ impl Connection {
         // An ask made since this reading's own still waits for its answer and its reading.
         self.is_names_owed = !has_listed || self.is_asked(Pending::StorageAuth);
         line
+    }
+
+    /// Takes in a fetch from the groups server, as it ended (`Action::Groups`); the log line, the events, and why each message that waited for its group was dropped.
+    pub fn take_groups(
+        &mut self,
+        device: &mut Device,
+        crypto: &impl Crypto,
+        fetch: group::Fetch,
+    ) -> (String, Vec<Event>, Vec<DropReason>) {
+        self.fetching_tokens.clear();
+        device.take_group_fetch(crypto, fetch)
     }
 
     /// Takes what the transfers ended in: a message whose attachments all went up goes.
@@ -648,6 +665,7 @@ impl Connection {
         match &self.credential {
             Some(credential) if credential.redemption == day => {
                 let groups = due.iter().map(|(peer, master_key, ..)| (*peer, *master_key)).collect();
+                self.fetching_tokens.extend(self.tokens.iter().map(|(peer, _)| *peer));
                 let fetch =
                     group::Fetch::new(credential.clone(), groups).with_tokens(core::mem::take(&mut self.tokens));
                 out.push(Action::Groups(Box::new(fetch)));
@@ -833,6 +851,63 @@ mod tests {
     }
 
     #[test]
+    fn unopened_deliveries() {
+        use super::super::{content, message};
+        use crate::base::proto::Writer;
+        let (mut device, crypto, alice) = (Device::unkeyed(), Standin::default(), ServiceId::Aci([4; 16]));
+        device.is_synced = true;
+        let mut connection = new_unsealed(&mut device, (0, 0));
+        let delivery = |id, kind: u32, timestamp, content: &[u8]| {
+            let envelope = Writer::new().varint(1, kind.into()).varint(5, timestamp).bytes(8, content);
+            let body = envelope.bytes(19, &alice.to_binary()).finish();
+            Frame::Request { id, verb: PUT.into(), path: service::MESSAGE.into(), body, delivered: None }
+        };
+        let sealed = message::Outgoing {
+            ratchet_key: &[5; 32],
+            counter: 0,
+            previous_counter: 0,
+            ciphertext: b"sealed",
+            ratchet: &[],
+            addresses: None,
+        };
+        let sealed = message::write_message(&crypto, &sealed, &[1; 32], &[2; 32], &[3; 32]);
+        for id in [3, 4] {
+            let frame = delivery(id, content::DOUBLE_RATCHET, 5, &sealed);
+            let (out, events, reason) = connection.take_frame(&mut device, &crypto, frame, (0, 0));
+            assert!(
+                matches!(&out[..], [Action::Frame(answer)] if *answer == service::write_ok(id)) && events.is_empty(),
+                "answered, or it would come again"
+            );
+            assert!(matches!(reason, Some(DropReason::Unopened { timestamp: 5, .. })), "without a session");
+        }
+        connection.tick(&mut device, &crypto, (0, 0), false).expect("the capabilities");
+        assert_eq!((connection.owed_resends.len(), connection.errands.len()), (1, 0), "owed once, asked later");
+        let empty = Frame::Request {
+            id: 5,
+            verb: PUT.into(),
+            path: service::QUEUE_EMPTY.into(),
+            body: Vec::new(),
+            delivered: None,
+        };
+        connection.take_frame(&mut device, &crypto, empty, (0, 0));
+        connection.tick(&mut device, &crypto, (0, 0), false).expect("the request");
+        let plain = |connection: &Connection| -> Vec<bool> {
+            connection.errands.iter().map(|errand| errand.order.is_plain).collect()
+        };
+        assert_eq!(plain(&connection), [true], "its device asked to send it again, once the catch-up is done");
+        connection.take_frame(&mut device, &crypto, delivery(6, content::DOUBLE_RATCHET, 6, &sealed), (0, 0));
+        let due = connection.status(&device, (0, 0)).due_in;
+        assert!((1_000..=6_000).contains(&due), "one that comes later is asked for a moment on: {due}");
+        let request = content::write_decryption_error(&DecryptionError { ratchet: None, timestamp: 1, device: 2 });
+        connection.take_frame(&mut device, &crypto, delivery(7, content::PLAINTEXT, 6, &request), (0, 0));
+        assert_eq!(
+            (connection.owed_resends.len(), connection.resends.len()),
+            (0, 1),
+            "one of its time was read: nothing is owed, but what that one asks for"
+        );
+    }
+
+    #[test]
     fn stale_keys_hold_errands() {
         use super::super::keys::MAX_CONFIRMED_AGE;
         let crypto = Standin::default();
@@ -997,6 +1072,7 @@ mod tests {
             "an answer is taken as the account's socket's, one to no request changing nothing"
         );
         connection.note_anonymous_lost(&mut device);
+        assert_eq!(connection.status(&device, (0, 0)).due_in, 0, "the socket lost after a round: the next at once");
         connection.tick(&mut device, &crypto, (0, 0), false).expect("the socket answers");
         assert_eq!(
             (connection.is_anonymous_pending(), connection.errands.len(), device.deferred_orders.len()),
@@ -1148,6 +1224,13 @@ mod tests {
             [(true, false), (false, false), (false, true)],
             "the message from its conversation, then the receipt and the request to send again that the stay's end put off; the sync requests are made anew"
         );
+        let requests = device.sync_requests(&crypto, 0);
+        device.deferred_orders.extend(requests.into_iter().map(|order| (RETRY_DELAY, order)));
+        let after = Connection::new(&mut device, &crypto, (2, 2));
+        assert!(
+            after.errands.iter().all(|errand| !errand.order.is_sync_request),
+            "nor are those a wait had put off within the stay taken up"
+        );
     }
 
     #[test]
@@ -1214,19 +1297,28 @@ mod tests {
             Frame::Response { id: 1, status: 200, body: document.into_bytes() },
             (now, 0),
         );
-        let out = connection.tick(&mut device, &crypto, (now, 0), false).expect("the socket answers");
-        let fetches: Vec<String> = out
-            .iter()
-            .filter_map(|out| match out {
-                Action::Groups(fetch) => Some(format!("{fetch:?}")),
-                _ => None,
-            })
-            .collect();
+        let fetches = |connection: &mut Connection, device: &mut Device| -> Vec<group::Fetch> {
+            let out = connection.tick(device, &crypto, (now, 0), false).expect("the socket answers");
+            out.into_iter()
+                .filter_map(|out| if let Action::Groups(fetch) = out { Some(*fetch) } else { None })
+                .collect()
+        };
         assert_eq!(
-            fetches,
-            ["Fetching { groups: 0, tokens: 1, asked: 0, .. }"],
+            format!("{:?}", fetches(&mut connection, &mut device)),
+            "[Fetching { groups: 0, tokens: 1, asked: 0, .. }]",
             "the token asked as a group's state is"
         );
+        assert_eq!(
+            connection.end(&mut device, &crypto, now),
+            [Event::Token(group, None)],
+            "a stay that ends before the shell carries the fetch out: none"
+        );
+        connection.take_commands(&mut device, &crypto, vec![Command::Token(group)], now);
+        let mut fetch = fetches(&mut connection, &mut device).pop().expect("asked anew");
+        fetch.abort(String::from("timed out"));
+        let (_, events, _) = connection.take_groups(&mut device, &crypto, fetch);
+        assert_eq!(events, [Event::Token(group, None)], "a fetch taken in answers for itself");
+        assert_eq!(connection.end(&mut device, &crypto, now), [], "once");
         let mut refused = Connection { credential_day: Some(day), ..new_unsealed(&mut device, (now, 0)) };
         refused.take_commands(&mut device, &crypto, vec![Command::Token(group)], now);
         refused.tick(&mut device, &crypto, (now, 0), false).expect("the socket answers");

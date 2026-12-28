@@ -1,6 +1,6 @@
 //! A visit, step by step: what was asked resolved, the page fetched by the device where it can read it, and the model asked for what it cannot.
 
-use super::page::{Page, read_document, to_read_line, to_unread_line};
+use super::page::{Page, decode, read_document, to_read_line, to_unread_line};
 use super::{Reply, Request, parse, read_reply, to_input, to_page_input};
 use crate::base::text::has_words;
 use crate::codec::http::Target;
@@ -111,13 +111,15 @@ impl Visit {
             Err(fault) => (Stage::End(Outcome::Failed(fault)), None),
             Ok(Ok(Fetched::Redirect(next))) if *hops < MAX_HOPS => (Stage::Fetch(next, hops + 1), None),
             Ok(Ok(Fetched::Redirect(_))) => unread(SENT_ON),
-            Ok(Ok(Fetched::Document(bytes))) => match read_document(&String::from_utf8_lossy(&bytes), target) {
-                Some(page) => {
-                    let line = to_read_line(&page, bytes.len(), ms);
-                    (Stage::End(Outcome::Page(page)), Some(line))
+            Ok(Ok(Fetched::Document(bytes, charset))) => {
+                match read_document(&decode(&bytes, charset.as_deref()), target) {
+                    Some(page) => {
+                        let line = to_read_line(&page, bytes.len(), ms);
+                        (Stage::End(Outcome::Page(page)), Some(line))
+                    }
+                    None => unread(&format!("a document of {} bytes that holds no words", bytes.len())),
                 }
-                None => unread(&format!("a document of {} bytes that holds no words", bytes.len())),
-            },
+            }
             Ok(Err(reason)) => unread(&reason),
         };
         self.stage = stage;
@@ -175,7 +177,7 @@ mod tests {
     }
 
     fn document(words: &str) -> Result<Result<Fetched, String>, Fault> {
-        Ok(Ok(Fetched::Document(format!("<main><p>{words}</p></main>").into_bytes())))
+        Ok(Ok(Fetched::Document(format!("<main><p>{words}</p></main>").into_bytes(), None)))
     }
 
     #[test]

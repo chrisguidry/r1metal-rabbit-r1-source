@@ -5,11 +5,13 @@ use crate::base::math::round;
 use crate::base::pixel::Color;
 use crate::base::time::NANOS_PER_SECOND;
 use crate::gfx::Rect;
+use crate::gfx::font::Font;
 use crate::gfx::icon::Icon;
 use crate::gfx::motion::Edge;
 use crate::gfx::palette::Roles;
 use crate::gfx::pen::Pen;
 use crate::gfx::target::Target;
+use core::ops::Range;
 
 const OPEN: &str = "[";
 const CLOSE: &str = "]";
@@ -198,6 +200,20 @@ impl ClockPlace {
     }
 }
 
+// Draws text in one colour and its bytes in `glow` in another, each letter once: a second over it thickens its mixed edges.
+fn draw_with_glow(
+    pen: &mut Pen<'_, '_>,
+    (font, scale): (&Font, i32),
+    (left, top): (i32, i32),
+    (text, glow): (&str, Range<usize>),
+    (colour, lit): (Color, Color),
+) {
+    let mut x = left;
+    for (part, colour) in [(&text[..glow.start], colour), (&text[glow.clone()], lit), (&text[glow.end..], colour)] {
+        x = pen.text(None, font, (x, top), part, colour, scale);
+    }
+}
+
 impl Scale<'_> {
     pub(super) fn draw(&self, pen: &mut Pen<'_, '_>, kit: &Kit<'_>, place: &ClockPlace) {
         let (ruler, roles) = (kit.ruler, &kit.roles);
@@ -221,29 +237,18 @@ impl Scale<'_> {
     fn draw_time(&self, pen: &mut Pen<'_, '_>, kit: &Kit<'_>, place: &ClockPlace, time: &str) {
         let (ruler, roles) = (kit.ruler, &kit.roles);
         let (scale, top, date) = (place.time_scale, place.time_top, self.date);
-        let (cell, small_cell) = (ruler.cell() * scale, ruler.small_cell());
-        let date_top = top + ruler.large() * scale;
-        let left = place.time_left.unwrap_or(ruler.centre_left(time.len() as i32 * cell));
-        let start = place.time_left.unwrap_or(ruler.centre_left(date.len() as i32 * small_cell));
-        let is_time_part = matches!(self.glow, Some(Glow::Hour | Glow::Minute));
-        let colour = if is_time_part { roles.text_dim } else { roles.text };
-        pen.text(None, &ruler.heading, (left, top), time, colour, scale);
-        pen.text(None, &ruler.body, (start, date_top), date, roles.text_dim, 1);
+        let left = place.time_left.unwrap_or(ruler.centre_left(time.len() as i32 * ruler.cell() * scale));
+        let start = place.time_left.unwrap_or(ruler.centre_left(date.len() as i32 * ruler.small_cell()));
         let (hours, minutes) = time.split_once(':').unwrap_or((time, ""));
-        match self.glow {
-            Some(Glow::Hour) => {
-                pen.text(None, &ruler.heading, (left, top), hours, roles.glow, scale);
-            }
-            Some(Glow::Minute) => {
-                let x = left + (time.len() - minutes.len()) as i32 * cell;
-                pen.text(None, &ruler.heading, (x, top), minutes, roles.glow, scale);
-            }
-            Some(Glow::Date((at, end))) => {
-                if let Some(word) = date.get(at..end) {
-                    pen.text(None, &ruler.body, (start + at as i32 * small_cell, date_top), word, roles.glow, 1);
-                }
-            }
-            None => {}
-        }
+        let (time_glow, date_glow) = match self.glow {
+            Some(Glow::Hour) => (0..hours.len(), 0..0),
+            Some(Glow::Minute) => (time.len() - minutes.len()..time.len(), 0..0),
+            Some(Glow::Date((from, to))) => (0..0, from..to),
+            None => (0..0, 0..0),
+        };
+        let colour = if time_glow.is_empty() { roles.text } else { roles.text_dim };
+        draw_with_glow(pen, (&ruler.heading, scale), (left, top), (time, time_glow), (colour, roles.glow));
+        let date_at = (start, top + ruler.large() * scale);
+        draw_with_glow(pen, (&ruler.body, 1), date_at, (date, date_glow), (roles.text_dim, roles.glow));
     }
 }

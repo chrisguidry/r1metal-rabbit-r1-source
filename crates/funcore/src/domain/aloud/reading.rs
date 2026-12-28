@@ -522,7 +522,7 @@ impl Reading {
         let Some(flight) = self.in_flight.take() else {
             return (MessageOutcome::Nothing, None);
         };
-        let (micros, usage) = aloud::parse_done(message);
+        let (micros, usage, failure) = aloud::parse_done(message);
         self.micros = self.micros.saturating_add(micros);
         let characters = self.passages[self.next_index].chars().count();
         let first_voice = if flight.has_begun {
@@ -535,6 +535,9 @@ impl Reading {
             self.next_index + 1,
             self.passages.len()
         );
+        if let Some(reason) = failure {
+            return (MessageOutcome::Refused(reason), Some(line));
+        }
         self.next_index += 1;
         self.passage_ends.push(self.queued_samples);
         (MessageOutcome::Done, Some(line))
@@ -565,7 +568,7 @@ impl Reading {
             sessions.total.as_secs(),
             sessions.count
         );
-        (line, (self.next_index > 0).then_some(self.micros))
+        (line, (self.next_index > 0 || self.micros > 0).then_some(self.micros))
     }
 }
 
@@ -709,6 +712,24 @@ mod tests {
             Some(Ending::Failed(Fault::Temporary("the service ended the session".into())))
         );
         assert_eq!(MessageOutcome::Began.into_ending(), None);
+    }
+
+    #[test]
+    fn failed_passage_ends_reading() {
+        let mut reading = reading_of(&["Eins.", "Zwei."]);
+        reading.mark_asked(ms(0));
+        reading.take_message(Some(r#"{"type":"response.output_audio.delta","delta":"AAABAA=="}"#), ms(1), true);
+        let failed = r#"{"type":"response.done","response":{"status":"failed","status_details":{"type":"failed","error":{"code":"server_error","message":"No."}},"usage":{"output_token_details":{"audio_tokens":15}}}}"#;
+        let (outcome, line) = reading.take_message(Some(failed), ms(2), true);
+        assert!(line.unwrap().ends_with("300 millionths of a dollar, ended failed, server_error: No."));
+        assert_eq!(
+            outcome.into_ending(),
+            Some(Ending::Failed(Fault::Refused("failed, server_error: No.".into()))),
+            "a passage the service failed at is no passage read"
+        );
+        assert_eq!((reading.next_passage(), reading.heard_count(u64::MAX)), ((0, "Eins."), 0), "nor one heard");
+        assert!(!reading.should_settle(), "its cost is told");
+        assert_eq!(reading.finish(1, ms(3), (0, 0), &SessionStats::default()).1, Some(300), "and booked");
     }
 
     #[test]

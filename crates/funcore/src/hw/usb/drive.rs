@@ -38,6 +38,11 @@ impl HostChanges {
         self.is_shown && is_configured
     }
 
+    /// What is served of the medium that is in: none of it while the owner does not have the drive shown, though a host may hold on to it.
+    pub fn served<T>(&self, medium: Option<T>) -> Option<T> {
+        medium.filter(|_| self.is_shown)
+    }
+
     /// Whether the host went away in between; none where nothing changed.
     pub const fn take(&mut self) -> Option<bool> {
         if !self.is_changed {
@@ -66,43 +71,49 @@ enum Stage {
     Rest,
 }
 
-/// The drive's medium: whether one is in, and the pass over it.
+/// The drive's medium: whether one is in, whether a host held on to it as it was to go, and the pass over it.
 #[derive(Default)]
 pub struct Medium {
     is_loaded: bool,
+    is_held: bool,
     stage: Stage,
 }
 
 impl Medium {
-    const fn should_eject(&self, is_configured: bool, has_left: bool) -> bool {
-        self.is_loaded && (has_left || !is_configured)
+    const fn should_eject(&self, is_offered: bool, has_left: bool) -> bool {
+        self.is_loaded && (self.is_held || has_left || !is_offered)
     }
 
-    const fn should_load(&self, is_configured: bool) -> bool {
-        is_configured && !self.is_loaded
+    const fn should_load(&self, is_offered: bool) -> bool {
+        is_offered && !self.is_loaded
     }
 
     /// Takes whether a medium is in now.
     pub const fn set_loaded(&mut self, is_loaded: bool) {
-        self.is_loaded = is_loaded;
+        (self.is_loaded, self.is_held) = (is_loaded, false);
     }
 
-    /// Takes whether a host has the device, and whether it went away since the last look.
-    pub const fn begin_pass(&mut self, is_configured: bool, has_left: bool) {
-        self.stage = Stage::Eject(is_configured, has_left);
+    /// Takes that a host holds on to the medium that was to go: the next pass has it go before anything else.
+    pub const fn set_held(&mut self) {
+        self.is_held = true;
+    }
+
+    /// Takes whether a host is offered a medium, and whether it went away since the last look.
+    pub const fn begin_pass(&mut self, is_offered: bool, has_left: bool) {
+        self.stage = Stage::Eject(is_offered, has_left);
     }
 
     /// The next step of the pass.
     pub const fn next_step(&mut self) -> MediumStep {
-        if let Stage::Eject(is_configured, has_left) = self.stage {
-            self.stage = Stage::Load(is_configured);
-            if self.should_eject(is_configured, has_left) {
+        if let Stage::Eject(is_offered, has_left) = self.stage {
+            self.stage = Stage::Load(is_offered);
+            if self.should_eject(is_offered, has_left) {
                 return MediumStep::Eject;
             }
         }
-        if let Stage::Load(is_configured) = self.stage {
+        if let Stage::Load(is_offered) = self.stage {
             self.stage = Stage::Rest;
-            if self.should_load(is_configured) {
+            if self.should_load(is_offered) {
                 return MediumStep::Load;
             }
         }
@@ -238,6 +249,29 @@ mod tests {
         medium.set_loaded(true);
         medium.begin_pass(true, true);
         assert_eq!((medium.next_step(), medium.next_step()), (MediumStep::Eject, MediumStep::Wait), "it holds on");
+    }
+
+    #[test]
+    fn held_medium_hidden_and_ejected_later() {
+        let (mut changes, mut medium) = (HostChanges::default(), Medium::default());
+        changes.set_shown(true);
+        medium.set_loaded(true);
+        assert_eq!(changes.served(Some("files")), Some("files"));
+        changes.set_shown(false);
+        medium.begin_pass(changes.is_offered(true), false);
+        assert_eq!(medium.next_step(), MediumStep::Eject, "switched off, the medium is to go");
+        medium.set_held();
+        assert_eq!(medium.next_step(), MediumStep::Wait);
+        assert_eq!(changes.served(Some("files")), None, "a host that holds on to it reads nothing more of it");
+        changes.set_shown(true);
+        assert_eq!(changes.served(Some("files")), Some("files"), "switched on again, it reads on");
+        medium.begin_pass(changes.is_offered(true), false);
+        assert_eq!(medium.next_step(), MediumStep::Eject, "once more, as the host may have let go of it");
+        medium.set_loaded(false);
+        assert_eq!(medium.next_step(), MediumStep::Load, "and a new one goes in");
+        medium.set_loaded(true);
+        medium.begin_pass(true, false);
+        assert_eq!(medium.next_step(), MediumStep::Wait, "which nobody held");
     }
 
     #[test]

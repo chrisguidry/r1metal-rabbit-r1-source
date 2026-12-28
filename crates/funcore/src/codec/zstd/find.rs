@@ -3,7 +3,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 const TABLE_LOG: u32 = 17;
-const LEAST_MATCH: usize = 5;
+pub(super) const LEAST_MATCH: usize = 5;
 const SKIP_SHIFT: u32 = 8;
 const PRIME: u64 = 889_523_592_379;
 const NOWHERE: u32 = u32::MAX;

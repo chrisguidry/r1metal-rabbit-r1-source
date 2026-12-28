@@ -5,6 +5,8 @@ use alloc::string::String;
 
 const FEEDBURNER: &str = "feedburner.com";
 const WWW: &str = "www.";
+// The labels before a country's ending under which its names are given out, as in `bbc.co.uk`.
+const COUNTRY_LABELS: [&str; 7] = ["ac", "co", "com", "edu", "gov", "net", "org"];
 
 /// A feed's address, and its source name where the address does not tell it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -56,7 +58,10 @@ fn source_of(address: &str) -> String {
         return path.trim_matches('/').split('/').next().unwrap_or_default().into();
     }
     let name = host.strip_prefix(WWW).unwrap_or(&host);
-    match name.rmatch_indices('.').nth(1) {
+    let mut labels = name.rsplit('.');
+    let is_country = labels.next().is_some_and(|ending| ending.len() == 2)
+        && labels.next().is_some_and(|label| COUNTRY_LABELS.contains(&label));
+    match name.rmatch_indices('.').nth(if is_country { 2 } else { 1 }) {
         Some((dot, _)) => name[dot + 1..].into(),
         None => name.into(),
     }
@@ -99,6 +104,9 @@ mod tests {
             ("http://rss.slashdot.org/Slashdot/slashdotMain", "slashdot.org"),
             ("https://feeds.a.dj.com/rss/RSSMarketsMain.xml", "dj.com"),
             ("https://www.ecb.europa.eu/rss/press.html", "europa.eu"),
+            ("https://feeds.bbci.co.uk/news/rss.xml", "bbci.co.uk"),
+            ("https://www.abc.net.au/news/feed/51120/rss.xml", "abc.net.au"),
+            ("https://co.uk/feed", "co.uk"),
             ("https://feeds.feedburner.com/zerohedge/feed", "zerohedge"),
             ("https://feeds.feedburner.com/RockPaperShotgun", "RockPaperShotgun"),
             ("https://User:secret@WWW.Example.COM:8443/feed", "example.com"),

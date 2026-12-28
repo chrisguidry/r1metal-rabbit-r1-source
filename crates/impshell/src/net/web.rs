@@ -71,7 +71,7 @@ pub fn fetch<E: Into<Box<dyn Error + Send + Sync>>>(
     stream.set_fetch_start(start);
     ask_once(stream, (GET, target), (headers, &[]), |answer| match check(&answer.head).map_err(io::Error::other)? {
         ResponseKind::Redirect(next) => Ok(Fetched::Redirect(next)),
-        ResponseKind::Document => answer.read_document(start).map(Fetched::Document),
+        ResponseKind::Document(charset) => answer.read_document(start).map(|bytes| Fetched::Document(bytes, charset)),
     })
 }
 
@@ -106,7 +106,7 @@ mod tests {
         let given = to_wait(Duration::MAX, Some(Duration::ZERO)).unwrap();
         let begun = Instant::now().checked_sub(given).expect("a clock that has run longer than a document is given");
         let stream = reach(&target, Purpose::Http, &up()).unwrap();
-        let fetched = fetch(stream, &target, &[], begun, |_| Ok::<_, Fault>(ResponseKind::Document));
+        let fetched = fetch(stream, &target, &[], begun, |_| Ok::<_, Fault>(ResponseKind::Document(None)));
         assert_eq!(
             fetched.map_err(|e| e.to_string()),
             Err(Fault::TooSlow.to_string()),

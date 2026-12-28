@@ -181,8 +181,8 @@ impl Device {
         true
     }
 
-    /// Takes in a fetch from the groups server, then the messages that waited for each state (`handleDataMessage`), and hands on the tokens of groups' calls it asked; the log line, the events, and why each message that waited was dropped.
-    pub fn take_group_fetch(
+    // Takes in a fetch from the groups server, then the messages that waited for each state (`handleDataMessage`), and hands on the tokens of groups' calls it asked; the log line, the events, and why each message that waited was dropped.
+    pub(in crate::signal) fn take_group_fetch(
         &mut self,
         crypto: &impl Crypto,
         fetch: group::Fetch,

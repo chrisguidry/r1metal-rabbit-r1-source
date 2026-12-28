@@ -116,8 +116,8 @@ impl Error {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Counts {
     pending: u32,
-    /// Frames lost for want of a buffer.
-    pub drops: u32,
+    /// Frames lost for want of a buffer, in the 8 bits the block counts them by.
+    pub drops: u8,
 }
 
 impl Counts {
@@ -220,13 +220,13 @@ impl BufferQueue {
 #[derive(Default)]
 pub struct FrameCount {
     frames: u64,
-    drops: u32,
+    drops: u8,
 }
 
 impl FrameCount {
-    /// Takes `full` buffers and the block's count of drops, which only grows or starts anew; returns the frames sent.
-    pub fn add(&mut self, full: usize, drops: u32) -> u64 {
-        let new_drops = drops.checked_sub(self.drops).unwrap_or(drops);
+    /// Takes `full` buffers and the block's count of drops, which goes round past 255; returns the frames sent.
+    pub fn add(&mut self, full: usize, drops: u8) -> u64 {
+        let new_drops = drops.wrapping_sub(self.drops);
         (self.frames, self.drops) = (self.frames + full as u64 + u64::from(new_drops), drops);
         self.frames
     }
@@ -327,7 +327,7 @@ pub fn clocks_on<H: Hardware>(hw: &mut H) -> Result<(), Error> {
 
 pub fn counts<H: Hardware>(hw: &mut H) -> Counts {
     let word = hw.read(Block::Camsv, FBC_CTL2);
-    Counts { pending: word & FBC_PENDING, drops: word >> FBC_DROPS_SHIFT }
+    Counts { pending: word & FBC_PENDING, drops: (word >> FBC_DROPS_SHIFT) as u8 }
 }
 
 /// True while the view finder bit is set.
@@ -506,7 +506,7 @@ mod tests {
     fn frame_count() {
         let mut sent = FrameCount::default();
         assert_eq!([sent.add(1, 0), sent.add(2, 0), sent.add(1, 3), sent.add(1, 3)], [1, 3, 7, 8]);
-        assert_eq!(sent.add(1, 1), 10, "a count that started anew: what it shows was dropped since");
+        assert_eq!([sent.add(1, 254), sent.add(1, 3)], [260, 266], "a count that went round: five dropped since 254");
     }
 
     #[test]

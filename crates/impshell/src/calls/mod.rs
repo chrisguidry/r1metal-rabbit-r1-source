@@ -8,8 +8,9 @@ use crate::net::{dial, web};
 use crate::sound::{self, Capture, Played, SoundStream};
 use crate::storage::logs;
 use crate::sync::Mailbox;
-use crate::sys::{self, Epoll, Wake};
+use crate::sys::{self, Epoll, Wake, iface};
 use crate::wifi::radio::{Asking, Hold, Online};
+use r1_funcore::base::handoff::Latch;
 use r1_funcore::base::pixel::PixelFormat;
 use r1_funcore::domain::calls::state::{Answer, Report, State};
 use r1_funcore::domain::calls::{Machine, Order, Step};
@@ -26,7 +27,7 @@ use r1_funcore::signal::hosts::Request;
 use std::io;
 use std::mem;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -35,13 +36,14 @@ use stream::Stream;
 const NUDGE: u64 = 0;
 const DOWN: u64 = 1;
 const SOUND: u64 = 2;
+const ADDRESSES: u64 = 3;
 // The token before those the call's sockets are watched by, each socket the next.
-const SOCKETS: u64 = 3;
+const SOCKETS: u64 = 4;
 const TAG: &str = "calls";
 const FETCH_TAG: &str = "call requests";
 const HOLD_TAG: &str = "call hold";
 
-// Tells the board as the calls' thread ends, by an error or a panic, that no call stands and no picture goes, and wakes the main loop and the pictures' threads for it.
+// Tells the board as an error ends the calls' thread that no call stands and no picture goes, and wakes the main loop and the pictures' threads for it.
 struct Exit<'a>(&'a Mailbox<State>);
 
 impl Drop for Exit<'_> {
@@ -55,7 +57,7 @@ impl Drop for Exit<'_> {
 
 // The paced clock's time, and the wall clock's in milliseconds.
 fn clocks() -> (Duration, u64) {
-    (Duration::from_nanos(sys::boottime_ns()), sys::realtime_ms())
+    (sys::boottime(), sys::realtime_ms())
 }
 
 enum Wire {
@@ -68,6 +70,8 @@ struct Open {
     socket: Socket,
     token: u64,
     wire: Wire,
+    // The error of the last datagram told as not sent.
+    fault: Latch<Option<i32>>,
 }
 
 impl Open {
@@ -93,6 +97,8 @@ struct Worker<'a> {
     epoll: Epoll,
     asking: Option<Asking>,
     hold: Option<Hold>,
+    // The kernel's news of the device's IPv6 addresses, watched while the hold stands.
+    events: Option<OwnedFd>,
     opens: Vec<Open>,
     tokens: u64,
     // Raised by the microphone's thread where a packet of its sound waits.
@@ -167,6 +173,11 @@ impl Worker<'_> {
         {
             log!("calls: ending the watch of the stay's end: {e}");
         }
+        if let Some(events) = self.events.take()
+            && let Err(e) = self.epoll.remove(events.as_raw_fd())
+        {
+            log!("calls: ending the watch of the stay's addresses: {e}");
+        }
     }
 
     // Asks for the network on a thread beside this one, which tells the board once the radio has answered, so that this thread waits on no answer of the radio's; true where it is asked.
@@ -184,12 +195,15 @@ impl Worker<'_> {
         held.inspect_err(|fault| log!("calls: no stay in a network: {fault}")).ok()
     }
 
-    // Keeps the hold for the call and watches for its stay's end.
+    // Keeps the hold for the call and watches for its stay's end and for a change of its IPv6 addresses.
     fn keep(&mut self, hold: Hold) {
         if let Err(e) = self.epoll.add(hold.down().fd(), DOWN) {
             log!("calls: watching the stay's end: {e}");
         }
         self.hold = Some(hold);
+        let watched = iface::route_events(libc::RTMGRP_IPV6_IFADDR)
+            .and_then(|events| self.epoll.add(events.as_raw_fd(), ADDRESSES).map(|()| events));
+        self.events = watched.inspect_err(|e| log!("calls: watching the stay's addresses: {e}")).ok();
     }
 
     // Asks the calling server a request on a thread beside this one under a share of the hold, so that the stay stands while it is asked and this thread waits on no answer; what came of it is told on the board.
@@ -217,7 +231,7 @@ impl Worker<'_> {
     // Watches a socket of the agent's under a token of its own, which it gives back.
     fn watch(&mut self, socket: Socket, wire: Wire) -> io::Result<u64> {
         self.tokens += 1;
-        let open = Open { socket, token: SOCKETS + self.tokens, wire };
+        let open = Open { socket, token: SOCKETS + self.tokens, wire, fault: Latch::default() };
         self.epoll.add(open.fd(), open.token)?;
         self.opens.push(open);
         Ok(SOCKETS + self.tokens)
@@ -251,13 +265,14 @@ impl Worker<'_> {
         }
     }
 
-    // Sends a datagram from a socket; one there is no room for now is dropped, as a link drops it.
-    fn send(&self, socket: Socket, to: SocketAddr, datagram: &[u8]) {
-        let wire = self.opens.iter().find(|open| open.socket == socket).map(|open| &open.wire);
-        let Some(Wire::Datagrams(udp)) = wire else { return };
+    // Sends a datagram from a socket; one there is no room for now is dropped, as a link drops it, and any other error is told where it is not the one the socket told last.
+    fn send(&mut self, socket: Socket, to: SocketAddr, datagram: &[u8]) {
+        let Some(open) = self.opens.iter_mut().find(|open| open.socket == socket) else { return };
+        let Wire::Datagrams(udp) = &open.wire else { return };
         if let Err(e) = udp.send_to(datagram, to)
             && e.kind() != io::ErrorKind::WouldBlock
             && e.raw_os_error() != Some(libc::ENOBUFS)
+            && open.fault.change(e.raw_os_error()).is_some()
         {
             log!("calls: a datagram not sent: {e}");
         }
@@ -335,6 +350,10 @@ impl Worker<'_> {
                 machine.take_down();
             }
             SOUND => self.take_sound(machine),
+            ADDRESSES => {
+                self.events.iter().for_each(iface::drain);
+                machine.note_addresses();
+            }
             token => {
                 self.drain(machine, token, clocks().0);
                 self.serve_stream(machine, token, clocks().0);
@@ -423,6 +442,7 @@ fn work(shared: &Arc<Mailbox<State>>, online: &Online, epoll: Epoll, recorded: A
         epoll,
         asking: None,
         hold: None,
+        events: None,
         opens: Vec::new(),
         tokens: 0,
         recorded,
@@ -579,6 +599,7 @@ mod tests {
             epoll,
             asking: None,
             hold: None,
+            events: None,
             opens: Vec::new(),
             tokens: 0,
             recorded,

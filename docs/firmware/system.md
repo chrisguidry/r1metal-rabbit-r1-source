@@ -17,7 +17,7 @@
 
 ## The app
 
-`crates/impshell/src/app/`: the main loop draws the screen, handles input, decides when to sleep, and collects results from every thread. It reads the kernel's uevents: a device that appears later gets its node, and a new input device is opened and watched. Before a reboot or power off it has the `battery` thread save the gauge, writes the settings, makes the radio leave its network and stops the modem, then flushes the logs, waiting at most 10 s for all of it (`power::SHUTDOWN_TIMEOUT`), and calls `sync`. The app itself never asks to be started again: process 1 starts it again only where it ended by a fault.
+`crates/impshell/src/app/`: the main loop draws the screen, handles input, decides when to sleep, and collects results from every thread. It reads the kernel's uevents: a device that appears later gets its node, and a new input device is opened and watched. Before a reboot or power off (`App::go_down`) it has the `battery` thread save the gauge, writes the settings, has the files being recorded end complete (`reel::settle`) and the translator's session end with its words kept, makes the radio leave its network and flushes the logs; then the modem stops while the darkroom saves the photos taken (`Camera::settle`), and the logs are flushed once more. It waits at most 10 s for all of it (`power::SHUTDOWN_TIMEOUT`), and calls `sync`. The app itself never asks to be started again: process 1 starts it again only where it ended by a fault.
 
 | Thread | Does | Scheduling |
 |---|---|---|
@@ -34,7 +34,7 @@
 | `keys` | reports whether an OpenAI key is stored; checks and stores a key read from a QR code or sent by the console; [OpenAI](../app/openai.md#the-key) | ordinary |
 | `drive`, `drive fuse` | the USB drive's medium, and the answers to the kernel's reads of it; [Storage](storage.md#usb-drive) | ordinary |
 | `radio`, `radio power` | the radio core and the stay in a network; [Network](network.md) | ordinary |
-| `ccci_mdinit`, `modem monitor`, `modem rpc` | start the modem while mobile data is wanted, serve its files and AT channel; answer the kernel's monitor; answer the modem's RPC; [Modem](../hardware/modem.md#in-r1metal) | ordinary |
+| `ccci_mdinit`, `modem monitor`, `modem rpc` | start the modem while mobile data is wanted, serve its files and AT channel; answer the kernel's monitor and hand the first the failures it tells; answer the modem's RPC; [Modem](../hardware/modem.md#in-r1metal) | ordinary |
 | `router`, `relay`, `router hold`, `router names`, `router translation` | forward a computer's packets and the device's own through the translation and the tunnel; relay the computer's lookups while it is served without the tunnel; ask the radio for the forwarder's stay, look the tunnel's peer up, and find the translation of a network of IPv6 alone, each for as long as that takes, the translation no longer than the forwarder holds its stay; [Network](network.md#router) | ordinary |
 | `entropy` | seeds the random generator once, when the radio is first powered | ordinary |
 | `time` | checks the clocks and the UTC offset beside a stay once an hour, for the clock screen and for the console's `time`; [Sleep and clock](sleep.md#clock) | ordinary |

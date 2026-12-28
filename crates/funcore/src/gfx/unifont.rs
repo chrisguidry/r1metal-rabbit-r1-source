@@ -28,7 +28,7 @@ impl Drawing {
         x < self.width as usize && self.rows.get(y).is_some_and(|row| row & (0x8000 >> x) != 0)
     }
 
-    // The drawing `side` rows tall, a row a word from its highest bit, its strokes as strong as Spleen's at that height: a pixel is lit where every row it covers lights a column it covers, so at one and a half times its size an upright stroke is two pixels and a level one is one, and at twice both are two. Where two pixels that touch by their corners alone come a row apart, the pixel between them is lit too, so no stroke breaks.
+    // The drawing `side` rows tall, a row a word from its highest bit: a pixel is lit where every row it covers lights a column it covers, so at one and a half times its size an upright stroke is two pixels and a level one is one, and at twice both are two. Where two pixels that touch by their corners alone come a row apart, the pixel between them is lit too, so no stroke breaks.
     pub(super) fn grown(&self, side: usize) -> [u32; GROWN_ROWS] {
         let side = side.clamp(ROWS, GROWN_ROWS);
         let covered = |at: usize| at * ROWS / side..=((at + 1) * ROWS - 1) / side;
@@ -55,6 +55,18 @@ impl Drawing {
         }
         rows
     }
+}
+
+// Each run of lit pixels of a grown row, by its first and its length, from the left.
+pub(super) fn runs(mut lit: u32) -> impl Iterator<Item = (u32, u32)> {
+    core::iter::from_fn(move || {
+        let first = lit.leading_zeros();
+        (lit != 0).then(|| {
+            let run = (!(lit << first)).leading_zeros();
+            lit &= u32::MAX.checked_shr(first + run).unwrap_or(0);
+            (first, run)
+        })
+    })
 }
 
 fn count(kind: usize) -> usize {
@@ -102,7 +114,7 @@ pub(super) fn find(character: char) -> Option<Drawing> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gfx::font::{spleen_12x24, spleen_16x32};
+    use crate::gfx::font::{graticule_12x24, graticule_16x32};
 
     fn every(width: u32) -> impl Iterator<Item = (char, Drawing)> {
         records(width).map(move |record| {
@@ -113,13 +125,13 @@ mod tests {
 
     #[test]
     fn table_drawings_found() {
-        let (small, large) = (spleen_12x24(), spleen_16x32());
+        let (small, large) = (graticule_12x24(), graticule_16x32());
         for width in WIDTHS {
             let mut before = None;
             for (character, drawing) in every(width) {
                 assert!(before < Some(character), "{character:?} stands after the one before it");
                 assert_eq!(find(character), Some(drawing), "{character:?}");
-                assert!(!small.has(character) && !large.has(character), "{character:?} is none Spleen draws");
+                assert!(!small.has(character) && !large.has(character), "{character:?} is none Graticule draws");
                 assert!(
                     !PRIVATE.iter().any(|private| private.contains(&character)),
                     "{character:?} is in no private use"
@@ -147,7 +159,7 @@ mod tests {
             assert!(drawing.rows.iter().all(|row| row.trailing_zeros() >= u16::BITS - width), "within its width");
         }
         for none in ['a', '\u{E4}', '\u{E000}', '\u{F0000}', '\u{10FFFF}'] {
-            assert_eq!(find(none), None, "{none:?} is Spleen's or nobody's");
+            assert_eq!(find(none), None, "{none:?} is Graticule's or nobody's");
         }
     }
 
@@ -190,7 +202,7 @@ mod tests {
         assert_eq!(
             (stem(&source), stem(&cross.grown(24)), stem(&cross.grown(32))),
             (Some(1), Some(2), Some(2)),
-            "an upright stroke is two pixels at either size, as Spleen's are"
+            "an upright stroke is two pixels at either size"
         );
         let doubled = find('\u{4E2D}').expect("a sign of many strokes");
         for (x, y) in (0..32).flat_map(|y| (0..32).map(move |x| (x, y))) {

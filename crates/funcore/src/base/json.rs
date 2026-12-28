@@ -1,5 +1,6 @@
 //! JSON values read out of a document by path.
 
+use super::text::has_words;
 use alloc::string::String;
 use core::fmt::Write;
 use core::iter;
@@ -91,6 +92,11 @@ fn walk<'a>(document: &'a str, path: &[&str]) -> Option<&'a str> {
 pub fn text_at<'a>(document: &'a str, path: &[&str]) -> Option<&'a str> {
     let value = value_at(document, path)?;
     value.strip_prefix('"')?.strip_suffix('"')
+}
+
+// The text at a path with its escapes resolved, where it holds more than blanks.
+pub(crate) fn words_at(document: &str, path: &[&str]) -> Option<String> {
+    text_at(document, path).map(unescape).filter(|text| has_words(text))
 }
 
 /// The source text of the value at a path.
@@ -239,6 +245,16 @@ mod tests {
         assert_eq!(
             (value_length("}"), value_length("]"), value_length(", 1"), value_at("{\"n\": }", &["n"])),
             (None, None, None, None)
+        );
+    }
+
+    #[test]
+    fn words_by_path() {
+        let document = r#"{"a": " \"Ja\"\n", "b": " \n", "c": "", "d": null, "e": 3}"#;
+        assert_eq!(
+            ["a", "b", "c", "d", "e", "f"].map(|name| words_at(document, &[name])),
+            [Some(" \"Ja\"\n".into()), None, None, None, None, None],
+            "a text as it stands, and none of blanks alone, escaped ones too"
         );
     }
 

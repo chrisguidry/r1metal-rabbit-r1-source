@@ -52,6 +52,8 @@ impl core::fmt::Debug for Reaction {
 pub struct Entry {
     /// The sender's timestamp, the message's id, ms.
     pub timestamp: u64,
+    /// The timestamp of the words that stand, by which the next edit names it: the message's own, or its last edit's.
+    pub version: u64,
     /// When the R1 took it in or wrote it, ms.
     pub at: u64,
     pub is_owner: bool,
@@ -155,6 +157,7 @@ impl Entry {
     pub(super) fn incoming(text: &Text, at: u64, sender: Option<ServiceId>) -> Entry {
         Entry {
             timestamp: text.timestamp,
+            version: text.timestamp,
             at,
             is_owner: false,
             body: text.body.clone(),
@@ -179,7 +182,7 @@ impl Entry {
     }
 
     fn matches(&self, timestamp: u64, is_owner: bool, sender: Option<ServiceId>) -> bool {
-        self.timestamp == timestamp && self.is_owner == is_owner && self.sender == sender
+        [self.timestamp, self.version].contains(&timestamp) && self.is_owner == is_owner && self.sender == sender
     }
 
     pub(super) fn quote_author(&self) -> Option<ServiceId> {
@@ -254,7 +257,8 @@ impl Entry {
                     w.message(14, message)
                 }
             }))
-            .maybe(self.deleter.map(|deleter| move |w: Writer| w.varint(15, deleter_number(deleter))));
+            .maybe(self.deleter.map(|deleter| move |w: Writer| w.varint(15, deleter_number(deleter))))
+            .maybe((self.version != self.timestamp).then_some(|w: Writer| w.varint(18, self.version)));
         for placeholder in &self.placeholders {
             writer = writer.varint(5, placeholder_number(*placeholder));
         }
@@ -282,9 +286,10 @@ impl Entry {
     fn from_line(line: &str) -> Option<Entry> {
         let bytes = unbase64(line.trim())?;
         let message = Message::parse(&bytes)?;
-        let (at, expire) = (message.varint(2)?, message.u32(7).unwrap_or(0));
+        let (timestamp, at, expire) = (message.varint(1)?, message.varint(2)?, message.u32(7).unwrap_or(0));
         Some(Entry {
-            timestamp: message.varint(1)?,
+            timestamp,
+            version: message.varint(18).unwrap_or(timestamp),
             at,
             is_owner: message.bool(3)?,
             body: String::from(message.text(4).unwrap_or_default()),
@@ -526,7 +531,8 @@ impl Conversation {
 
     pub(super) fn edit(&mut self, target: u64, author: (bool, Option<ServiceId>), text: &Text) -> bool {
         let Some(entry) = self.entry_mut(target, author).filter(|entry| entry.deleter.is_none()) else { return false };
-        (entry.body, entry.placeholders, entry.is_edited) = (text.body.clone(), text.placeholders.clone(), true);
+        (entry.body, entry.placeholders) = (text.body.clone(), text.placeholders.clone());
+        (entry.is_edited, entry.version) = (true, text.timestamp);
         let attachments = text.attachments.iter().map(|new| new.clone().inheriting(&entry.attachments)).collect();
         (entry.attachments, entry.mentions, entry.quote) = (attachments, text.mentions.clone(), text.quote.clone());
         true
@@ -647,7 +653,10 @@ pub(crate) mod tests {
         assert!(conversation.add(Entry::outgoing(&text(20, "hi"), 90, Status::Sent)));
         assert_eq!(conversation.entries[0].body, "hi", "in the order they were taken in");
         let photos = alloc::vec![Placeholder::Photo, Placeholder::Sticker];
-        assert!(conversation.edit(10, (false, None), &Text { placeholders: photos, ..text(11, "hello there") }));
+        let edited = Text { placeholders: photos, ..text(11, "hello there") };
+        assert!(conversation.edit(10, (false, None), &edited));
+        assert!(conversation.edit(11, (false, None), &Text { timestamp: 12, ..edited }), "named by the edit before it");
+        assert_eq!((conversation.entries[1].timestamp, conversation.entries[1].version), (10, 12));
         let parsed = Conversation::read(conversation.peer, &conversation.write());
         assert_eq!(parsed, conversation);
         assert_eq!(parsed.unread(), 1);

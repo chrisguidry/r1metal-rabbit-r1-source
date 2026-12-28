@@ -50,24 +50,17 @@ pub enum Step {
 pub struct Motion {
     target: u32,
     deadline: Duration,
-    is_reached: bool,
 }
 
 impl Motion {
     /// A turn from `start` to `target` that the driver was told of at `now`.
     pub fn new(start: u32, target: u32, now: Duration) -> Motion {
-        Motion { target, deadline: now + timeout(start, target), is_reached: false }
-    }
-
-    /// True once the camera was found at its target.
-    pub const fn is_reached(&self) -> bool {
-        self.is_reached
+        Motion { target, deadline: now + timeout(start, target) }
     }
 
     /// Takes the driver's angle at `now`.
-    pub fn next_step(&mut self, angle: u32, now: Duration) -> Step {
+    pub fn next_step(&self, angle: u32, now: Duration) -> Step {
         if angle == self.target {
-            self.is_reached = true;
             return Step::Reached;
         }
         if now > self.deadline {
@@ -131,7 +124,7 @@ mod tests {
     fn turn_ends() {
         assert_eq!((to_order(90, 90), to_order(0, 90).as_deref()), (None, Some("90")));
         let now = Duration::from_secs(1);
-        let mut motion = Motion::new(PARKED, PARKED, now);
+        let motion = Motion::new(PARKED, PARKED, now);
         let deadline = now + timeout(PARKED, PARKED);
         assert_eq!(motion.next_step(0, deadline), Step::Wait(POLL));
         assert_eq!(
@@ -139,9 +132,7 @@ mod tests {
             Step::Late("the camera did not reach 90 degrees".into()),
             "looked at again after that it counts as stuck"
         );
-        assert!(!motion.is_reached());
         assert_eq!(motion.next_step(PARKED, deadline + POLL), Step::Reached);
-        assert!(motion.is_reached());
     }
 
     #[test]

@@ -21,7 +21,7 @@ pub(super) fn read(data: &Data) -> io::Result<Store> {
     if thread.needs_rewrite(&file) {
         match data.put(CHAT_PRIVATE, THREAD_FILE, thread.to_text().as_bytes()) {
             Ok(()) => log!("{THREAD_MENDED_LINE}"),
-            Err(e) => log!("chat: the thread's file holds what is no item, and is not written anew: {e}"),
+            Err(e) => log!("chat: the thread's file holds a broken item or call, and is not written anew: {e}"),
         }
     }
     Ok(Store {

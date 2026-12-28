@@ -165,7 +165,7 @@ fn open_v2(crypto: &impl Crypto, identity: &Pair, rest: &[u8]) -> Result<(Vec<u8
         return Err(Error::Unopened);
     }
     let k: [u8; 32] = hkdf(crypto, None, &m, &[LABEL_K]).ok_or(Error::Unopened)?;
-    let plain = crypto.siv_decrypt(&k, &[0; 12], &rest[80..]).ok_or(Error::Unopened)?;
+    let plain = crypto.siv_decrypt(&k, &NO_NONCE, &rest[80..]).ok_or(Error::Unopened)?;
     Ok((plain, SenderBinding::Tag { tag, key, ephemeral }))
 }
 
@@ -289,7 +289,7 @@ pub(super) fn open(crypto: &impl Crypto, identity: &Pair, bytes: &[u8], at: u64)
         _ => return Err(Error::Certificate),
     };
     if !curve::verify(crypto, &server, &[signed_bytes], &signature)
-        || at > certificate.fixed64(3).ok_or(Error::Malformed)?
+        || at > certificate.fixed64(CERTIFICATE_EXPIRES).ok_or(Error::Malformed)?
     {
         return Err(Error::Certificate);
     }
@@ -337,9 +337,9 @@ pub(super) mod tests {
             .varint(2, u64::from(address.device))
             .bytes(4, &identity)
             .message(5, server)
+            .fixed64(CERTIFICATE_EXPIRES, 1_000)
             .finish();
-        // The time it runs out at, a fixed64, which the writer has no call for.
-        certificate(&[&fields[..], &[0x19], &1_000u64.to_le_bytes()].concat()).finish()
+        certificate(&fields).finish()
     }
 
     fn content_of(
@@ -536,8 +536,8 @@ pub(super) mod tests {
             .varint(2, u64::from(address.device))
             .bytes(4, &encode_key(&sender.public))
             .bytes(5, &production)
+            .fixed64(CERTIFICATE_EXPIRES, 1_000)
             .finish();
-        let fields = [&fields[..], &[0x19], &1_000u64.to_le_bytes()].concat();
         let signature = curve::sign(&crypto, &sender.private, &[&fields], &[0; 64]);
         assert_eq!(
             open_under(&Writer::new().bytes(1, &fields).bytes(2, &signature).finish()),

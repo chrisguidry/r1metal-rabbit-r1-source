@@ -211,17 +211,17 @@ mod tests {
 
     #[test]
     fn letters_drawings_and_unseen() {
-        assert_eq!(kinds("a\u{E4}"), [('a', 1, 1), ('\u{E4}', 1, 1)], "Spleen's own letters, a cell each");
+        assert_eq!(kinds("a\u{E4}"), [('a', 1, 1), ('\u{E4}', 1, 1)], "Graticule's own letters, a cell each");
         let wide = glyphs("\u{4E2D}".chars()).next().map(|(glyph, _, _)| glyph);
         assert!(
             matches!(wide, Some(Glyph::Drawing(Drawing { width: 16, .. }))),
-            "a character Spleen lacks is Unifont's"
+            "a character Graticule lacks is Unifont's"
         );
         assert_eq!(kinds("\u{4E2D}\u{5D0}"), [('\u{4E2D}', 1, 2), ('\u{5D0}', 1, 1)], "two cells wide, or one");
         for unseen in ['\u{FE0F}', '\u{200D}', '\u{20E3}', '\u{1F3FD}', '\u{E0067}', '\u{200B}', '\u{FEFF}', '\u{AD}'] {
             assert_eq!(kinds(unseen.encode_utf8(&mut [0; 4])), [(unseen, 1, 0)], "{unseen:?} is drawn as nothing");
         }
-        for letter in ['\u{2665}', '\u{2192}', '\u{10FFFF}', '\u{E000}'] {
+        for letter in ['\u{20AC}', '\u{2192}', '\u{10FFFF}', '\u{E000}'] {
             let glyph = glyphs([letter].into_iter()).next().map(|(glyph, _, _)| glyph);
             assert_eq!(glyph, Some(Glyph::Letter), "{letter:?} is the font's, drawn or not");
         }

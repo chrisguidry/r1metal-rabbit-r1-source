@@ -21,6 +21,7 @@ use r1_funcore::domain::gallery::{
 use r1_funcore::domain::magic::Order;
 use r1_funcore::gfx::Picture;
 use r1_funcore::hw::CORES;
+use r1_funcore::hw::vdec::STUCK_LINE;
 use r1_funcore::input::pose::Pose;
 use std::io;
 use std::mem;
@@ -52,7 +53,10 @@ impl Decoders {
     }
 
     fn open_video(&self, sequence: &Sequence, spare: usize) -> io::Result<Decoder> {
-        self.stuck_list.retry();
+        // The kernel's wait for a decoder's lock has no limit, and this thread alone frees what holds the block.
+        if !self.stuck_list.retry() {
+            return Err(io::Error::other(STUCK_LINE));
+        }
         let decoder = lock(&self.decoder).take().filter(|decoder| decoder.fits(sequence));
         match decoder {
             Some(mut decoder) => {
@@ -266,13 +270,13 @@ fn run_roll(shared: &Shared, kind: Kind, format: PixelFormat, decoders: &Decoder
     let context = Context { data: &shared.data, format, refresh_ns: shared.refresh_ns, decoders };
     loop {
         let (request, generation, errands) = shared.board.lock().take_pass(kind);
+        // What the icons stamped on the roll's items ask is done before anything else is made, and though the roll was left meanwhile; the roll looks at its files again after it.
+        run_errands(&roll, shared, errands);
         let Some(request) = request else {
             return;
         };
         let grid = Grid::from_request(request);
         roll.set_grid(grid);
-        // What the icons stamped on the roll's items ask is done before anything else is made; the roll looks at its files again after it.
-        run_errands(&roll, shared, errands);
         roll.forget_redraws(&mem::take(&mut shared.board.lock().redraws));
         if roll.is_stale(generation) {
             // The roll's files have changed, or a photo's pixel art has come or is given up: the small pictures of the items that changed are made anew.

@@ -3,7 +3,7 @@
 use super::player::{Ask, Player, VideoStep};
 use super::roll::RoundThumbnail;
 use super::show::Show;
-use super::{Errand, Kind, Note, RollRequest, Sending};
+use super::{Errand, Kind, Note, RollRequest, Sending, Stamp};
 use crate::base::handoff::{Handover, Request};
 use crate::domain::magic::Order;
 use crate::domain::tally::{HomeView, Rolls};
@@ -92,10 +92,12 @@ impl State {
         }
     }
 
-    /// What a pass over a roll of that kind takes: its request, the generation and the errands.
+    /// What a pass over a roll of that kind takes: its request, the generation and the errands, but for one that sends an item where the roll shows no more, as that opens a screen.
     pub fn take_pass(&mut self, kind: Kind) -> (Option<RollRequest>, u32, Vec<Errand>) {
         let request = self.request.target.filter(|request| request.kind == kind);
-        (request, self.generation, core::mem::take(&mut self.errands))
+        let mut errands = core::mem::take(&mut self.errands);
+        errands.retain(|errand| request.is_some() || errand.stamp != Stamp::Send);
+        (request, self.generation, errands)
     }
 
     /// The screen's request of the video `request` shows.
@@ -206,9 +208,9 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::gallery::Thumbnail;
     use crate::domain::gallery::samples::request;
     use crate::domain::gallery::show::QUEUE_LENGTH;
-    use crate::domain::gallery::{Stamp, Thumbnail};
     use alloc::vec;
 
     fn is_renewed(state: &State, generation: u32) -> bool {
@@ -331,13 +333,20 @@ mod tests {
         assert_eq!(state.next_open(2, 0), Open::Item(open, 1));
         assert_eq!(state.next_open(1, 0), Open::Closed, "a thing beyond the roll's end");
         assert_eq!(state.next_open(2, 7), Open::Stale);
-        let errand = Errand { kind: Kind::Photo, file: "2.jpg".into(), stamp: Stamp::Trash, is_original: false };
-        state.add_errand(errand.clone());
-        assert_eq!(state.take_pass(Kind::Photo), (Some(open), 1, vec![errand]));
+        let errand = |stamp| Errand { kind: Kind::Photo, file: "2.jpg".into(), stamp, is_original: false };
+        state.add_errand(errand(Stamp::Trash));
+        assert_eq!(state.take_pass(Kind::Photo), (Some(open), 1, vec![errand(Stamp::Trash)]));
         assert_eq!(state.take_pass(Kind::Video), (None, 1, Vec::new()), "another roll, and taken once");
         state.request.click();
         assert_eq!(state.take_ask(open), Ask { is_wanted: true, clicks: 1, pose: state.pose });
         assert!(!state.take_ask(request(Kind::Video)).is_wanted);
+        let stamps = [Stamp::Send, Stamp::Trash, Stamp::Redraw];
+        for (request, expected) in [(Some(open), &stamps[..]), (None, &stamps[1..])] {
+            state.request.set(request);
+            stamps.into_iter().for_each(|stamp| state.add_errand(errand(stamp)));
+            let taken: Vec<Stamp> = state.take_pass(Kind::Photo).2.iter().map(|errand| errand.stamp).collect();
+            assert_eq!(taken, expected, "a roll left before the pass still deletes and redraws, and sends nothing");
+        }
     }
 
     #[test]

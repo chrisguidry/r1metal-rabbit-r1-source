@@ -182,6 +182,12 @@ impl Side {
             idle_since: None,
         }
     }
+
+    pub(super) fn trigger(&mut self, pair: u32) {
+        if !self.triggered.contains(&pair) {
+            self.triggered.push_back(pair);
+        }
+    }
 }
 
 /// An ICE agent of one stream and one component: its credentials, its candidates, and toward each far side the check list and the selected pair; it has no `Debug`, as it holds its password.

@@ -220,7 +220,7 @@ impl<C: RangeCoder> Coder<'_, C> {
         if steps != 1 {
             let qn = steps as u32;
             let mut index = ((wanted * steps + EIGHTH_TURN) / QUARTER_TURN) as u32;
-            if C::IS_ENCODER && !is_stereo && self.does_avoid_split_noise && index > 0 && index < qn {
+            if C::IS_ENCODER && self.does_avoid_split_noise && index > 0 && index < qn {
                 // An angle that would leave one half bits for noise alone goes all the way to the other.
                 let unquantized = index as i32 * QUARTER_TURN / steps;
                 let (imid, iside) = (cosine(unquantized), cosine(QUARTER_TURN - unquantized));
@@ -468,7 +468,7 @@ impl<C: RangeCoder> Coder<'_, C> {
         mask & ((1 << blocks) - 1)
     }
 
-    // A band of two channels coded as mid and side, at an angle between them (quant_band with two channels).
+    // A band of two channels coded as mid and side, at an angle between them, which a decoder alone reads (quant_band with two channels).
     fn stereo(
         &mut self,
         x: &mut [f32],
@@ -490,15 +490,12 @@ impl<C: RangeCoder> Coder<'_, C> {
             self.remaining -= theta.qalloc + sbits;
             let mid = Part { bits: mbits, ..part };
             let (first, second) = if theta.itheta > EIGHTH_TURN { (&mut *y, &mut *x) } else { (&mut *x, &mut *y) };
-            let is_negative = first[0] * second[1] - first[1] * second[0] < 0.0;
-            let sign = if sbits != 0 && self.range.bits(u32::from(is_negative), 1) == 1 { -1.0 } else { 1.0 };
+            let sign = if sbits != 0 && self.range.bits(0, 1) == 1 { -1.0 } else { 1.0 };
             let mask = self.mono(first, mid, lowband, lowband_out);
             (second[0], second[1]) = (-sign * first[1], sign * first[0]);
-            if !C::IS_ENCODER {
-                for at in 0..2 {
-                    let (a, b) = (theta.mid * x[at], theta.side * y[at]);
-                    (x[at], y[at]) = (a - b, a + b);
-                }
+            for at in 0..2 {
+                let (a, b) = (theta.mid * x[at], theta.side * y[at]);
+                (x[at], y[at]) = (a - b, a + b);
             }
             return mask;
         }
@@ -524,9 +521,7 @@ impl<C: RangeCoder> Coder<'_, C> {
             }
             mask | self.mono(x, Part { bits: mbits, ..mid }, lowband, lowband_out)
         };
-        if !C::IS_ENCODER {
-            merge(x, y, theta.mid);
-        }
+        merge(x, y, theta.mid);
         mask
     }
 }
@@ -652,10 +647,8 @@ pub(super) fn code<C: RangeCoder>(
         }
         if dual_stereo && band == allocation.intensity {
             dual_stereo = false;
-            if !C::IS_ENCODER {
-                for at in m * E_BANDS[start]..low {
-                    norm[at] = 0.5 * (norm[at] + norm2[at]);
-                }
+            for at in m * E_BANDS[start]..low {
+                norm[at] = 0.5 * (norm[at] + norm2[at]);
             }
         }
         let part = Part { bits, blocks, lm: lm as i32, gain: 1.0, fill: x_cm | y_cm };

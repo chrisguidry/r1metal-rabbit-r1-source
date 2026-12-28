@@ -147,7 +147,7 @@ mod tests {
         let down = up();
         let Fetched::Redirect(next) = fetch(&target, &down).unwrap() else { panic!("sent on") };
         assert_eq!(next.path, "/there");
-        assert_eq!(fetch(&next, &down).unwrap(), Fetched::Document(page.as_bytes().to_vec()));
+        assert_eq!(fetch(&next, &down).unwrap(), Fetched::Document(page.as_bytes().to_vec(), None));
         assert_eq!(
             fetch(&next, &down).map_err(|e| e.to_string()),
             Err("a document of the kind image/png".into()),

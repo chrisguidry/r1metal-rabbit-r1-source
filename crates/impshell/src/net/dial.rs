@@ -280,14 +280,15 @@ fn discover(resolvers: &[IpAddr], down: &NetworkDown) -> Option<Option<Prefix>> 
     }
 }
 
-// The prefix of the NAT64 of a network of IPv6 alone as far as this asker goes: searched for, or waited for while another searches.
-fn find_prefix(search: &Mutex<Search<Arc<Wake>>>, down: &NetworkDown) -> io::Result<Option<Prefix>> {
+// What a network of IPv6 alone tells of its NAT64's prefix, searched for, or waited for while another searches; none where no answer came.
+fn find_prefix(search: &Mutex<Search<Arc<Wake>>>, down: &NetworkDown) -> io::Result<Option<Option<Prefix>>> {
     let mut noted = None;
     loop {
         let mut state = lock(search);
         let step = state.next_step(&mut noted);
         match step {
-            nat64::Step::Known(prefix) => return Ok(prefix),
+            nat64::Step::Known(word) => return Ok(Some(word)),
+            nat64::Step::Unanswered => return Ok(None),
             nat64::Step::Ask(resolvers) => {
                 drop(state);
                 let word = discover(&resolvers, down);
@@ -299,7 +300,7 @@ fn find_prefix(search: &Mutex<Search<Arc<Wake>>>, down: &NetworkDown) -> io::Res
     }
 }
 
-/// What a routed stay in a network of IPv6 alone translates the host's packets by: the global address the kernel holds on the stay's interface, waited for until the stay ends or `stop` is raised, and the NAT64's prefix; none in a network that tells no NAT64, or one of IPv4.
+/// What a routed stay in a network of IPv6 alone translates the host's packets by: the global address the kernel holds on the stay's interface, waited for until the stay ends or `stop` is raised, and the NAT64's prefix; none in a network that tells no NAT64, or one of IPv4, and an error where no resolver answered.
 pub fn find_translation(down: &NetworkDown, stop: &Wake) -> io::Result<Option<(Ipv6Addr, Prefix)>> {
     let Some(search) = down.nat64() else {
         return Ok(None);
@@ -307,13 +308,14 @@ pub fn find_translation(down: &NetworkDown, stop: &Wake) -> io::Result<Option<(I
     let Some(address) = await_routes(down, None, Some(stop))? else {
         return Err(io::ErrorKind::Interrupted.into());
     };
-    Ok(find_prefix(search, down)?.map(|prefix| (address, prefix)))
+    let word = find_prefix(search, down)?.ok_or_else(|| io::Error::other("the network's NAT64 is not known"))?;
+    Ok(word.map(|prefix| (address, prefix)))
 }
 
 // The addresses the stay reaches of those given, an IPv4 one through the NAT64 of a network of IPv6 alone.
 fn reachable(addresses: &[SocketAddr], down: &NetworkDown) -> io::Result<Vec<SocketAddr>> {
     let reach = match down.nat64() {
-        Some(search) => Reach::Ipv6Alone(find_prefix(search, down)?),
+        Some(search) => Reach::Ipv6Alone(find_prefix(search, down)?.flatten()),
         None => Reach::Direct,
     };
     Ok(nat64::to_reachable(addresses, reach))

@@ -1,11 +1,7 @@
 use super::tables::{
     D45_PRED, D63_PRED, D117_PRED, D135_PRED, D153_PRED, D207_PRED, DC_PRED, H_PRED, MOST_SIDE, TM_PRED, V_PRED,
 };
-
-// The edges a missing row above or column to the left stands in with, and a DC of neither (VP9 8.5.1.1).
-const MISSING_ABOVE: u8 = 127;
-const MISSING_LEFT: u8 = 129;
-const MISSING_BOTH: u8 = 128;
+use crate::codec::intra::{self, ABOVE_EDGE, Edges, LEFT_EDGE, Predictor, average2, average3};
 
 // Where a transform block lies and which of its edges are decoded (VP9 8.5.1).
 #[derive(Clone, Copy)]
@@ -22,7 +18,7 @@ pub(super) struct Block {
 // A prediction's room: the largest block, a line of samples to each of its lines.
 pub(super) type Scratch = [[u8; MOST_SIDE]; MOST_SIDE];
 
-// Predicts a block of the plane from its edges, the plane's width and height being those of its 8x8 blocks, through `out`, whatever it holds (VP9 8.5.1).
+// Predicts a block of the plane from its edges, the plane's width and height being those of its 8x8 blocks, along a direction through `out`, whatever it holds (VP9 8.5.1).
 pub(super) fn predict(
     plane: &mut [u8],
     stride: usize,
@@ -36,7 +32,7 @@ pub(super) fn predict(
     let needs_left = !matches!(mode, V_PRED | D45_PRED | D63_PRED);
     let needs_above = !matches!(mode, H_PRED | D207_PRED);
     let needs_right = matches!(mode, D45_PRED | D63_PRED);
-    let mut left = [MISSING_LEFT; MOST_SIDE];
+    let mut left = [LEFT_EDGE; MOST_SIDE];
     if needs_left && block.has_left {
         let count = side.min(height.saturating_sub(block.y)).max(1);
         for (row, value) in left.iter_mut().take(side).enumerate() {
@@ -44,7 +40,7 @@ pub(super) fn predict(
         }
     }
     // The row above from its pixel above-left, then twice the block's width.
-    let mut above = [MISSING_ABOVE; 2 * MOST_SIDE + 1];
+    let mut above = [ABOVE_EDGE; 2 * MOST_SIDE + 1];
     if (needs_above || needs_right) && block.has_above {
         let row = at - stride;
         let limit = if needs_right && side == 4 && block.has_right { 2 * side } else { side };
@@ -52,40 +48,36 @@ pub(super) fn predict(
         for column in 0..2 * side {
             above[1 + column] = plane[row + column.min(count - 1)];
         }
-        above[0] = if block.has_left { plane[row - 1] } else { MISSING_LEFT };
+        above[0] = if block.has_left { plane[row - 1] } else { LEFT_EDGE };
     }
-    let a = |index: isize| i32::from(above[(index + 1) as usize]);
-    let l = |index: usize| i32::from(left[index]);
-    let average2 = |first: i32, second: i32| ((first + second + 1) >> 1) as u8;
-    let average3 = |first: i32, second: i32, third: i32| ((first + 2 * second + third + 2) >> 2) as u8;
+    let predictor = match mode {
+        DC_PRED => Predictor::Dc,
+        V_PRED => Predictor::Vertical,
+        H_PRED => Predictor::Horizontal,
+        TM_PRED => Predictor::TrueMotion,
+        _ => {
+            predict_along(mode, side, (&above, &left), out);
+            for (line, predicted) in plane[at..].chunks_mut(stride).zip(&out[..side]) {
+                line[..side].copy_from_slice(&predicted[..side]);
+            }
+            return;
+        }
+    };
+    let (has_above, has_left) = (block.has_above, block.has_left);
+    let edges = Edges { above: &above[1..=side], left: &left[..side], corner: above[0], has_above, has_left };
+    intra::predict(predictor, side, &edges, plane, at, stride);
+}
+
+// Predicts a block of `side` along the direction of `mode` into `out` from the row above, from its pixel above-left on, and the column to the left (VP9 8.5.1.1).
+fn predict_along(
+    mode: u8,
+    side: usize,
+    (above, left): (&[u8; 2 * MOST_SIDE + 1], &[u8; MOST_SIDE]),
+    out: &mut Scratch,
+) {
+    let a = |index: isize| above[(index + 1) as usize];
+    let l = |index: usize| left[index];
     match mode {
-        DC_PRED => {
-            let value = match (block.has_above, block.has_left) {
-                (true, true) => {
-                    let sum: i32 = (0..side).map(|index| a(index as isize) + l(index)).sum();
-                    (sum + side as i32) / (2 * side as i32)
-                }
-                (true, false) => {
-                    ((0..side).map(|index| a(index as isize)).sum::<i32>() + (side as i32 >> 1)) / side as i32
-                }
-                (false, true) => ((0..side).map(l).sum::<i32>() + (side as i32 >> 1)) / side as i32,
-                (false, false) => i32::from(MISSING_BOTH),
-            };
-            out.iter_mut().take(side).for_each(|line| line[..side].fill(value as u8));
-        }
-        V_PRED => out.iter_mut().take(side).for_each(|line| {
-            for (column, value) in line.iter_mut().take(side).enumerate() {
-                *value = a(column as isize) as u8;
-            }
-        }),
-        H_PRED => out.iter_mut().take(side).enumerate().for_each(|(row, line)| line[..side].fill(l(row) as u8)),
-        TM_PRED => {
-            for (row, line) in out.iter_mut().take(side).enumerate() {
-                for (column, value) in line.iter_mut().take(side).enumerate() {
-                    *value = (l(row) + a(column as isize) - a(-1)).clamp(0, 255) as u8;
-                }
-            }
-        }
         D45_PRED => {
             for (row, line) in out.iter_mut().take(side).enumerate() {
                 for (column, value) in line.iter_mut().take(side).enumerate() {
@@ -93,7 +85,7 @@ pub(super) fn predict(
                     *value = if row + column + 2 < 2 * side {
                         average3(a(index), a(index + 1), a(index + 2))
                     } else {
-                        a(2 * side as isize - 1) as u8
+                        a(2 * side as isize - 1)
                     };
                 }
             }
@@ -112,7 +104,7 @@ pub(super) fn predict(
         }
         D207_PRED => {
             // Two columns from the left edge, the last row its last sample, the rest two columns back a row down.
-            let last = l(side - 1) as u8;
+            let last = l(side - 1);
             for (row, line) in out.iter_mut().enumerate().take(side) {
                 line[0] = if row + 1 < side { average2(l(row), l(row + 1)) } else { last };
                 line[1] = match side - row {
@@ -187,9 +179,6 @@ pub(super) fn predict(
         }
         _ => out.iter_mut().take(side).for_each(|line| line[..side].fill(0)),
     }
-    for (row, line) in out.iter().take(side).enumerate() {
-        plane[at + row * stride..at + row * stride + side].copy_from_slice(&line[..side]);
-    }
 }
 
 #[cfg(test)]
@@ -208,8 +197,7 @@ mod tests {
 
     #[test]
     fn edges_and_their_stand_ins() {
-        // Room that comes filled: nothing of it reaches the plane.
-        let mut out = [[255; MOST_SIDE]; MOST_SIDE];
+        let mut out = [[0; MOST_SIDE]; MOST_SIDE];
         let mut pixels = plane();
         predict(&mut pixels, 16, (16, 16), block(false, false), DC_PRED, &mut out);
         assert_eq!(pixels[4 * 16 + 4], 128, "no edges: the middle grey");
@@ -230,7 +218,8 @@ mod tests {
 
     #[test]
     fn above_right_replicated() {
-        let mut out = [[0; MOST_SIDE]; MOST_SIDE];
+        // Room that comes filled: nothing of it reaches the plane.
+        let mut out = [[255; MOST_SIDE]; MOST_SIDE];
         let mut pixels = plane();
         predict(&mut pixels, 16, (16, 16), block(true, true), D45_PRED, &mut out);
         // Without the pixels above right, they repeat the last above: 73. The corner is that value.

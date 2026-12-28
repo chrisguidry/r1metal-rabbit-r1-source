@@ -125,7 +125,7 @@ impl P256 {
     fn power(&self, base: &Number, exponent: &Number) -> Option<Number> {
         let result = Number::new()?;
         (unsafe {
-            lc::BN_mod_exp_mont_consttime(result.0, base.0, exponent.0, self.prime.0, self.scratch.0, ptr::null())
+            lc::BN_mod_exp_mont_consttime(result.0, base.0, exponent.0, self.prime.0, self.scratch.0, self.montgomery.0)
         } == 1)
             .then_some(result)
     }

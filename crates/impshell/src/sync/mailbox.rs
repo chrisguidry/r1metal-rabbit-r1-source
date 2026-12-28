@@ -20,22 +20,23 @@ impl<T> Mailbox<T> {
         self.nudge.fd()
     }
 
-    /// Wakes the thread for what it was handed.
+    /// Wakes the thread for what it was handed, whether it waits on the nudge or sleeps on the board.
     pub fn nudge(&self) {
         self.nudge.raise();
+        self.board.notify();
     }
 
     /// Changes the state and wakes the thread; gives what `change` gives.
     pub fn hand<R>(&self, change: impl FnOnce(&mut T) -> R) -> R {
         let result = change(&mut self.board.lock());
-        self.nudge.raise();
+        self.nudge();
         result
     }
 
     /// Changes the state, and wakes the thread where `change` says that is news for it.
     pub fn tell(&self, change: impl FnOnce(&mut T) -> bool) {
         if change(&mut self.board.lock()) {
-            self.nudge.raise();
+            self.nudge();
         }
     }
 
@@ -50,7 +51,17 @@ impl<T> Mailbox<T> {
 mod tests {
     use super::*;
     use crate::sys::Epoll;
+    use std::sync::Arc;
     use std::time::Duration;
+
+    #[test]
+    fn handed_wakes_sleeper_on_board() {
+        let mailbox = Arc::new(Mailbox::new(None::<u32>).unwrap());
+        let sleeper = Arc::clone(&mailbox);
+        let sleeping = std::thread::spawn(move || sleeper.board.wait(Option::take));
+        mailbox.hand(|order| *order = Some(3));
+        assert_eq!(sleeping.join().unwrap(), 3);
+    }
 
     #[test]
     fn handed_wakes_thread() {

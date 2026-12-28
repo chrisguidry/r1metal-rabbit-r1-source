@@ -1,7 +1,7 @@
 //! A day of the conversation as a readable Markdown file.
 
 use super::InputKind;
-use crate::base::text::to_one_line;
+use crate::base::text::{has_words, to_one_line};
 use crate::base::time::Moment;
 use crate::base::time::stamp::is_compact_day;
 use crate::domain::paper::names::TEXT_EXTENSION;
@@ -206,7 +206,7 @@ pub fn parse(file: &str) -> Vec<Entry> {
             continue;
         };
         if !has_passed_label {
-            has_passed_label = !line.trim().is_empty();
+            has_passed_label = has_words(line);
             continue;
         }
         let text = if entry.kind.is_list() { line.trim().strip_prefix("- ") } else { Some(line) };

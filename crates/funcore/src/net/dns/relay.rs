@@ -4,10 +4,12 @@ use super::message::{
     TYPE_OPT, add_options, add_padding, count, record_at, skip_questions, to_frame,
 };
 use crate::base::bytes::be16;
+use crate::net::race::TIMEOUT;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::time::Duration;
 
 const EXTRA_COUNT_AT: usize = COUNTS_AT + 2 * EXTRAS;
 const TRUNCATED: u16 = 0x0200;
@@ -93,6 +95,8 @@ struct Asked<A> {
 pub struct Relay<A> {
     next: u16,
     asked: BTreeMap<u16, Asked<A>>,
+    // When the resolver last answered, or was sent a question while it owed no answer.
+    since: Duration,
     // How many questions went over the resolver's stream that stands, and how many of them it answered.
     sent: u64,
     answered: u64,
@@ -100,7 +104,7 @@ pub struct Relay<A> {
 
 impl<A> Default for Relay<A> {
     fn default() -> Relay<A> {
-        Relay { next: 0, asked: BTreeMap::new(), sent: 0, answered: 0 }
+        Relay { next: 0, asked: BTreeMap::new(), since: Duration::ZERO, sent: 0, answered: 0 }
     }
 }
 
@@ -140,10 +144,18 @@ impl<A> Relay<A> {
         Some(message)
     }
 
-    /// Takes an answer off the resolver's stream: its asker, and what goes back to it, a datagram or a message of a stream; none for an answer to nothing asked.
-    pub fn answer(&mut self, message: &[u8]) -> Option<(A, Vec<u8>)> {
+    /// Notes that the message of the question last taken went out at `now`.
+    pub fn note_sent(&mut self, now: Duration) {
+        if self.asked.len() == 1 {
+            self.since = now;
+        }
+    }
+
+    /// Takes an answer off the resolver's stream at `now`: its asker, and what goes back to it, a datagram or a message of a stream; none for an answer to nothing asked.
+    pub fn answer(&mut self, message: &[u8], now: Duration) -> Option<(A, Vec<u8>)> {
         let asked = self.asked.remove(&be16(message, 0).filter(|_| message.len() >= HEAD)?)?;
         self.answered += 1;
+        self.since = now;
         let mut message = message.to_vec();
         set_count(&mut message, 0, asked.id);
         // An asker that sent no options gets none back (RFC 6891, 6.1.1).
@@ -175,6 +187,16 @@ impl<A> Relay<A> {
         self.asked.retain(|_, asked| !is_gone(&asked.asker));
     }
 
+    /// How much longer the resolver is waited for; none while it owes no answer.
+    pub fn next_wait(&self, now: Duration) -> Option<Duration> {
+        (!self.asked.is_empty()).then(|| (self.since + TIMEOUT).saturating_sub(now))
+    }
+
+    /// True once the resolver owed answers and gave none for as long as a connection is waited on.
+    pub fn is_silent(&self, now: Duration) -> bool {
+        self.next_wait(now) == Some(Duration::ZERO)
+    }
+
     /// Forgets every question, as the resolver's stream that carried them ended; the log line of what it carried.
     pub fn end(&mut self) -> String {
         self.asked.clear();
@@ -187,6 +209,8 @@ mod tests {
     use super::super::message::{TYPE_A, question};
     use super::*;
     use alloc::vec;
+
+    const NOW: Duration = Duration::from_secs(9);
 
     // A question as a plain stub resolver sends it: no options.
     fn plain(id: u16) -> Vec<u8> {
@@ -261,28 +285,28 @@ mod tests {
     fn answer_fitted_to_its_asker() {
         let mut relay = Relay::default();
         let plain_sent = relay.ask('a', false, &plain(0x1234)).unwrap();
-        let (asker, datagram) = relay.answer(&answer_to(&plain_sent, 100)).expect("its asker's");
+        let (asker, datagram) = relay.answer(&answer_to(&plain_sent, 100), NOW).expect("its asker's");
         assert_eq!((asker, &datagram[..2], datagram.len(), datagram[11]), ('a', &[0x12, 0x34][..], 29 + 12 + 100, 0));
         assert!(datagram.ends_with(&[b'x'; 100]), "under the asker's number, without the options it did not send");
-        assert_eq!(relay.answer(&answer_to(&plain_sent, 100)), None, "once");
+        assert_eq!(relay.answer(&answer_to(&plain_sent, 100), NOW), None, "once");
         let sent = relay.ask('a', false, &plain(5)).unwrap();
-        let (_, cut) = relay.answer(&answer_to(&sent, 500)).unwrap();
+        let (_, cut) = relay.answer(&answer_to(&sent, 500), NOW).unwrap();
         assert_eq!(
             (cut.len(), &cut[..4], &cut[4..12]),
             (29, &[0, 5, 0x83, 0x80][..], &[0, 1, 0, 0, 0, 0, 0, 0][..]),
             "past 512 bytes: the question alone, marked as cut"
         );
         let sent = relay.ask('b', false, &with_options(6, 1232, &[])).unwrap();
-        let (_, whole) = relay.answer(&answer_to(&sent, 500)).unwrap();
+        let (_, whole) = relay.answer(&answer_to(&sent, 500), NOW).unwrap();
         assert_eq!(
             (whole.len(), whole[11]),
             (29 + 12 + 500 + 11, 1),
             "an asker that takes more gets it, its options with it"
         );
         let sent = relay.ask('b', false, &with_options(6, 100, &[])).unwrap();
-        assert_eq!(relay.answer(&answer_to(&sent, 480)).unwrap().1.len(), 29, "no asker takes less than 512");
+        assert_eq!(relay.answer(&answer_to(&sent, 480), NOW).unwrap().1.len(), 29, "no asker takes less than 512");
         let sent = relay.ask('s', true, &plain(7)).unwrap();
-        let (_, framed) = relay.answer(&answer_to(&sent, 2000)).unwrap();
+        let (_, framed) = relay.answer(&answer_to(&sent, 2000), NOW).unwrap();
         assert_eq!((&framed[..2], framed.len()), (&(2041u16).to_be_bytes()[..], 2043), "over a stream, whole");
         assert!(relay.asked.is_empty());
     }
@@ -293,9 +317,9 @@ mod tests {
         let first = relay.ask(1, false, &plain(9)).unwrap();
         let second = relay.ask(2, false, &plain(9)).unwrap();
         assert_ne!(first[..2], second[..2], "two askers' same number");
-        assert_eq!(relay.answer(&answer_to(&second, 10)).map(|(asker, _)| asker), Some(2));
+        assert_eq!(relay.answer(&answer_to(&second, 10), NOW).map(|(asker, _)| asker), Some(2));
         relay.forget(|asker| *asker == 1);
-        assert_eq!(relay.answer(&answer_to(&first, 10)), None, "an asker that left is answered nothing");
+        assert_eq!(relay.answer(&answer_to(&first, 10), NOW), None, "an asker that left is answered nothing");
         relay.ask(3, true, &plain(9));
         assert_eq!(
             relay.end(),
@@ -322,6 +346,33 @@ mod tests {
             )
         );
         assert!(question(1, "example.org", TYPE_A).is_some_and(|own| find_options(&own).is_some()));
+    }
+
+    #[test]
+    fn silent_resolver() {
+        let (mut relay, second) = (Relay::default(), Duration::from_secs(1));
+        let ask = |relay: &mut Relay<u8>, asker, now| {
+            let sent = relay.ask(asker, false, &plain(1)).unwrap();
+            relay.note_sent(now);
+            sent
+        };
+        assert_eq!(
+            (relay.next_wait(NOW), relay.is_silent(NOW + TIMEOUT)),
+            (None, false),
+            "asked nothing, it owes none"
+        );
+        let first = ask(&mut relay, 1, NOW);
+        ask(&mut relay, 2, NOW + 4 * second);
+        assert_eq!(relay.next_wait(NOW + 4 * second), Some(TIMEOUT - 4 * second), "since the oldest question");
+        relay.answer(&answer_to(&first, 10), NOW + 9 * second);
+        assert_eq!(relay.next_wait(NOW + 9 * second), Some(TIMEOUT), "an answer shows that it lives");
+        assert!(!relay.is_silent(NOW + 18 * second) && relay.is_silent(NOW + 19 * second));
+        relay.end();
+        assert_eq!((relay.next_wait(NOW + 20 * second), relay.is_silent(NOW + 20 * second)), (None, false));
+        ask(&mut relay, 2, NOW + 60 * second);
+        assert_eq!(relay.next_wait(NOW + 60 * second), Some(TIMEOUT), "a rest is no silence");
+        relay.forget(|asker| *asker == 2);
+        assert_eq!(relay.next_wait(NOW + 61 * second), None, "nor is a question whose asker left owed an answer");
     }
 
     #[test]

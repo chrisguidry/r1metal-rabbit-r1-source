@@ -674,6 +674,9 @@ impl Client {
             {
                 (channel.bound, channel.lapsed) = (None, Some(bound + CHANNEL_LIFE));
             }
+            if channel.lapsed.is_some_and(|lapsed| now >= lapsed + QUARANTINE) {
+                channel.lapsed = None;
+            }
             // A binding is refreshed as its permission is, which lasts the shorter.
             let is_due = channel.bound.is_none_or(|bound| now + AHEAD >= bound + PERMISSION_LIFE);
             if channel.is_wanted && !channel.is_asked && !channel.is_refused && is_due {
@@ -682,10 +685,7 @@ impl Client {
             }
         }
         self.channels.retain(|channel| {
-            channel.is_wanted
-                || channel.is_asked
-                || channel.bound.is_some()
-                || channel.lapsed.is_some_and(|lapsed| now < lapsed + QUARANTINE)
+            channel.is_wanted || channel.is_asked || channel.bound.is_some() || channel.lapsed.is_some()
         });
         for (number, peer) in asks {
             self.ask(crypto, Ask::Bind(number, peer), 0, now, events);

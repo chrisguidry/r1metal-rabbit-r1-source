@@ -16,7 +16,7 @@ use r1_funcore::domain::settings::{Settings, Tool};
 use r1_funcore::domain::signal::robot::Reply as Answered;
 use r1_funcore::domain::voice::Query;
 use r1_funcore::openai::chat::answer::{Answer, Call};
-use r1_funcore::openai::chat::request::{Location, build_tools, function_output, user_message};
+use r1_funcore::openai::chat::request::{Location, build_tools, user_message};
 use r1_funcore::openai::fault::Fault;
 use r1_funcore::openai::transcript::Subject;
 use std::ffi::CStr;
@@ -82,6 +82,14 @@ impl Shared<Robot> {
             files::write_item(&self.job.data, &change);
             change.is_folded()
         })
+    }
+
+    fn add_output(&self, call: &str, output: &str) {
+        self.change_store(|store| {
+            if let Some(change) = store.thread.add_output(call, output) {
+                files::write_item(&self.job.data, &change);
+            }
+        });
     }
 
     fn add_shown(&self, kept: String, sent: String) -> Shown {
@@ -247,7 +255,7 @@ impl Shared<Robot> {
             let tool_calls = answer.calls();
             for call in &tool_calls {
                 let output = self.run_call(call, &mut reply, (instructions, down), &settings);
-                self.add_item(function_output(&call.id, &output));
+                self.add_output(&call.id, &output);
             }
             if !reply.next_round(&answer, &tool_calls) {
                 break Ok(());
@@ -301,7 +309,11 @@ impl Shared<Robot> {
                 let memory = self.read_store(|store| store.memory.clone());
                 calls::to_forget_answer(which, &memory, &files::talk_days(&self.job.data))
             }
-            Step::Remember(call) => (self.remember(call, instructions), None),
+            Step::Remember(call) => {
+                let (answer, is_refused) = self.remember(call, instructions);
+                reply.note_refusal(is_refused);
+                (answer, None)
+            }
             Step::Answer(answer, act) => (answer.into(), Some(act)),
             Step::Hue(call) => (hue::run(&self.job.data, call.clone(), down), None),
             Step::Picture(call) => (self.show_picture(call.clone(), down), None),
@@ -313,19 +325,19 @@ impl Shared<Robot> {
         output
     }
 
-    fn remember(&self, call: &MemoryCall, instructions: &mut Option<Instructions>) -> String {
+    // The memory's answer to a call, and whether it refuses it.
+    fn remember(&self, call: &MemoryCall, instructions: &mut Option<Instructions>) -> (String, bool) {
         let today = Moment::from_seconds(clock::local());
-        let (output, previous_name, name, knows_enough) = self.change_store(|store| {
-            let memory = &mut store.memory;
+        let (answer, effects) = self.change_store(|store| {
+            let (is_meeting, memory) = (store.is_meeting(), &mut store.memory);
             let previous_name = memory.robot_name().map(String::from);
-            let output = calls::apply_to_memory(call, memory, &today);
+            let answer = calls::apply_to_memory(call, memory, &today, is_meeting);
             files::write_memory(&self.job.data, memory);
-            (output, previous_name, memory.robot_name().map(String::from), calls::knows_enough(memory))
+            let has_enough = calls::knows_enough(memory);
+            (answer, calls::effects_of(call, previous_name.as_deref(), memory.robot_name(), has_enough, is_meeting))
         });
-        let is_meeting = self.read_store(Store::is_meeting);
-        let effects = calls::effects_of(call, previous_name.as_deref(), name.as_deref(), knows_enough, is_meeting);
         self.make_effects(effects, instructions);
-        output
+        answer
     }
 
     fn make_effects(&self, effects: Vec<Effect>, instructions: &mut Option<Instructions>) {

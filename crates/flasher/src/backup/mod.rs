@@ -241,10 +241,9 @@ pub fn backup(choice: &Choice, file: &Path) -> Result<()> {
     let shut = console.run(&Command::Lock, remote::hush);
     interrupts.give_back()?;
     let (files, bytes) = copied.inspect_err(|_| drop(fs::remove_file(&partial)))?;
-    shut?;
     fs::rename(&partial, file).map_err(|e| of(file, e))?;
     eprintln!("{}: {files} files, {bytes} bytes, under the passphrase of the R1's safe", file.display());
-    Ok(())
+    shut
 }
 
 fn open(file: &Path, passphrase: &Passphrase) -> Result<records::Reader<BufReader<File>>> {
@@ -354,11 +353,12 @@ pub fn restore(choice: &Choice, file: &Path) -> Result<()> {
     let shut = console.run(&Command::Lock, remote::hush);
     interrupts.give_back()?;
     let (files, bytes) = staged?;
+    eprintln!(
+        "{files} files, {bytes} bytes staged: the R1 puts them in place at its next start, once its passphrase is typed"
+    );
     shut?;
     console.send(&Command::Reboot)?;
-    eprintln!(
-        "{files} files, {bytes} bytes staged: the R1 restarts, and puts them in place once its passphrase is typed"
-    );
+    eprintln!("the R1 restarts");
     Ok(())
 }
 

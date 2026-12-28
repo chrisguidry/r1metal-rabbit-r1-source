@@ -272,7 +272,7 @@ impl Calls {
     // A call begins: nothing of the one before holds, and this side's camera looks at the owner.
     const fn begin(&mut self) {
         (self.ended_ns, self.is_answered, self.is_ending, self.has_shown) = (None, false, false, false);
-        self.facing = Facing::Front;
+        (self.talking.start_ns, self.facing) = (None, Facing::Front);
     }
 
     fn find(&mut self) {
@@ -314,12 +314,17 @@ impl Ui {
             return (false, None);
         }
         let (before, after) = (self.call_phase(), view.as_ref().map(|view| view.phase));
-        if after.is_some_and(stands) && !before.is_some_and(stands) {
+        let (was_ringing, is_ringing) = (before == Some(Phase::Incoming), after == Some(Phase::Incoming));
+        // One that comes to ring is a new call even where the owner's own stood, which the call layer drops for it.
+        if is_ringing && !was_ringing || after.is_some_and(stands) && !before.is_some_and(stands) {
             self.calls.begin();
         }
         match view {
             Some(view) => self.take_call_view(view),
             None => self.calls.view = None,
+        }
+        if after == Some(Phase::Talking) {
+            self.calls.talking.start_ns.get_or_insert(now_ns);
         }
         if let Some(Phase::Ended(ending)) = after.filter(|_| before.is_some_and(stands)) {
             self.calls.ended_ns = Some(now_ns);
@@ -327,7 +332,6 @@ impl Ui {
                 self.react(Reaction::Slump, now_ns);
             }
         }
-        let (was_ringing, is_ringing) = (before == Some(Phase::Incoming), after == Some(Phase::Incoming));
         let is_rung = is_ringing && !was_ringing && self.does_call_ring();
         if is_rung {
             self.is_dark = false;
@@ -348,8 +352,6 @@ impl Ui {
 
     fn take_call_view(&mut self, view: CallView) {
         self.calls.call_title = name_of(view.name.as_deref()).to_uppercase();
-        let since = view.since.filter(|_| view.phase == Phase::Talking);
-        self.calls.talking.start_ns = since.and_then(|since| u64::try_from(since.as_nanos()).ok());
         self.calls.view = Some(view);
     }
 
@@ -616,7 +618,6 @@ impl Ui {
             is_outgoing: true,
             is_video,
             phase: Phase::Calling,
-            since: None,
             is_muted: false,
             is_video_on: is_video,
             has_far_video: false,
@@ -732,14 +733,16 @@ impl Ui {
         if self.pressed_on.is_some() {
             self.let_go(now_ns);
         }
-        let beneath = if self.screen == Some(Screen::Ring) {
-            let beneath = self.bells.window.beneath;
-            self.lower_ring();
-            beneath
-        } else {
-            self.screen
+        let beneath = match self.screen {
+            Some(Screen::Ring) => {
+                self.lower_ring();
+                self.bells.window.beneath
+            }
+            // The window of the call that rang before still falls.
+            Some(Screen::Incoming) => self.calls.window.beneath,
+            screen => screen,
         };
-        // A call's screen beneath is that of a call already over, whose place the one that rings takes: its way back is that call's.
+        // A call's screen beneath is that of a call already over or dropped for the one that rings, which takes its place: its way back is that call's.
         let beneath = if beneath == Some(Screen::Call) { self.calls.beneath.take() } else { beneath };
         self.passage = None;
         self.calls.has_shown = true;
@@ -829,10 +832,15 @@ impl Ui {
         self.calls.orders.push(if is_ringing { Order::Decline } else { Order::End });
     }
 
+    // True while the call's screen tells how long it has been talked in.
+    pub(in crate::ui) fn does_call_time_show(&self) -> bool {
+        self.screen == Some(Screen::Call) && self.call_phase() == Some(Phase::Talking)
+    }
+
     pub(in crate::ui) fn call_due(&self) -> Option<u64> {
         let is_shown = self.screen == Some(Screen::Call);
         let ended = self.calls.ended_ns.filter(|_| is_shown).map(|ended_ns| ended_ns + NOTE_NS);
-        ended.or(self.calls.talking.due(is_shown))
+        ended.or(self.calls.talking.due(self.does_call_time_show()))
     }
 
     pub(super) fn view_calls<'a>(&'a self, word: &'a mut String) -> View<'a> {

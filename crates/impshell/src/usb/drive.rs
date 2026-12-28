@@ -92,16 +92,24 @@ impl Source for Snapshot {
     }
 }
 
-#[derive(Default)]
-struct Slot(Mutex<Option<Arc<Snapshot>>>);
+// The snapshot that is in, and whether the owner has the drive shown, as the host's board tells it.
+struct Slot {
+    snapshot: Mutex<Option<Arc<Snapshot>>>,
+    host: Arc<Host>,
+}
 
 impl Slot {
+    fn new(host: &Arc<Host>) -> Slot {
+        Slot { snapshot: Mutex::default(), host: Arc::clone(host) }
+    }
+
     fn current(&self) -> Option<Arc<Snapshot>> {
-        lock(&self.0).clone()
+        let snapshot = lock(&self.snapshot).clone();
+        self.host.board.lock().served(snapshot)
     }
 
     fn set(&self, snapshot: Option<Arc<Snapshot>>) {
-        *lock(&self.0) = snapshot;
+        *lock(&self.snapshot) = snapshot;
     }
 }
 
@@ -149,7 +157,7 @@ impl Host {
     }
 }
 
-fn run(data: &Data, serial: u32, host: &Host) -> io::Result<()> {
+fn run(data: &Data, serial: u32, host: &Arc<Host>) -> io::Result<()> {
     let (mount_point, medium_file) = (Path::new(MOUNT_POINT), usb::medium_file());
     let volume_path = mount_point.join(FILE_NAME);
     // What the host did up to now shows in the state the drive reads first.
@@ -158,7 +166,7 @@ fn run(data: &Data, serial: u32, host: &Host) -> io::Result<()> {
     let _ = sys::detach(mount_point);
     fs::create_dir_all(mount_point)?;
     let connection = fuse::mount(mount_point)?;
-    let slot = Arc::new(Slot::default());
+    let slot = Arc::new(Slot::new(host));
     let source = Arc::clone(&slot);
     thread::Builder::new()
         .name("drive fuse".into())
@@ -174,7 +182,12 @@ fn run(data: &Data, serial: u32, host: &Host) -> io::Result<()> {
                         slot.set(None);
                         medium.set_loaded(false);
                     }
-                    Err(e) => log!("drive: the host holds on to the medium: {e}"),
+                    Err(e) => {
+                        log!("drive: the host holds on to the medium: {e}");
+                        medium.set_held();
+                        // An open has the kernel read the volume's size anew and drop the pages it kept of it (`fuse_finish_open`), which a drive switched off would go on serving.
+                        let _ = File::open(&volume_path);
+                    }
                 },
                 MediumStep::Load => {
                     let root = data.export_root();
@@ -222,7 +235,7 @@ impl Drive {
         self.host.note(state);
     }
 
-    /// Takes whether the owner has the drive shown to a host: off, no host is offered a medium, and one that is in goes.
+    /// Takes whether the owner has the drive shown to a host: off, no host is offered a medium, and one that is in goes, or is served no more where a host holds on to it.
     pub fn set_shown(&self, is_shown: bool) {
         self.host.set_shown(is_shown);
     }
@@ -315,6 +328,20 @@ mod tests {
         assert_eq!(&read(1, 0), b"anothe");
         assert_eq!(&read(0, 0), b"012345");
         assert_eq!(&read(2, 0), &[0; 6]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hidden_volume_reads_empty() {
+        let root = tree("hidden");
+        let host = Arc::new(Host::new().unwrap());
+        let slot = Slot::new(&host);
+        slot.set(Some(Arc::new(Snapshot::take(&root, 1).unwrap())));
+        assert_eq!(slot.size(), 0, "in, and the owner does not have the drive shown");
+        host.set_shown(true);
+        assert!(slot.size() > 0);
+        host.set_shown(false);
+        assert_eq!(slot.size(), 0, "switched off with the medium in");
         fs::remove_dir_all(root).unwrap();
     }
 

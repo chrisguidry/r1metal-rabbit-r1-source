@@ -173,7 +173,7 @@ impl Ui {
         };
         self.face.is_asking = false;
         self.react(if is_success { Reaction::Nod } else { Reaction::Slump }, now_ns);
-        self.set_note(word.into(), false, now_ns)
+        self.screen == Some(Screen::Clock) && self.set_note(word.into(), false, now_ns)
     }
 
     /// Sets the clock from the seconds of UTC; true if the picture changed.

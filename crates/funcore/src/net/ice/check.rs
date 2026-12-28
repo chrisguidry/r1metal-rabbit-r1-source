@@ -102,11 +102,7 @@ impl Agent {
             named.triggered.into_iter().filter(|pair| self.pairs.iter().any(|other| other.id == *pair)).collect();
         let Some(side) = self.side_mut(id) else { return };
         side.nominations = side.nominations.max(named.nominations);
-        for pair in queued {
-            if !side.triggered.contains(&pair) {
-                side.triggered.push_back(pair);
-            }
-        }
+        queued.into_iter().for_each(|pair| side.trigger(pair));
     }
 
     // Takes a candidate's attribute line from a far side, at any time.
@@ -583,10 +579,8 @@ impl Agent {
                     check.timer.stop();
                 }
             }
-            if let Some(entry) = self.side_mut(side)
-                && !entry.triggered.contains(&id)
-            {
-                entry.triggered.push_back(id);
+            if let Some(entry) = self.side_mut(side) {
+                entry.trigger(id);
             }
         }
         // The far side's nomination, which libwebrtc repeats and renews: the last one wins.
@@ -661,10 +655,8 @@ impl Agent {
                 if let Some(pair) = self.pair_mut(id) {
                     pair.status = Status::Waiting;
                 }
-                if let Some(entry) = self.side_mut(side)
-                    && !entry.triggered.contains(&id)
-                {
-                    entry.triggered.push_back(id);
+                if let Some(entry) = self.side_mut(side) {
+                    entry.trigger(id);
                 }
             } else if !is_consent {
                 self.fail_pair(id);
@@ -802,10 +794,8 @@ impl Agent {
         }
         failed.into_iter().for_each(|id| self.fail_pair(id));
         for (side, id) in queued {
-            if let Some(entry) = self.side_mut(side)
-                && !entry.triggered.contains(&id)
-            {
-                entry.triggered.push_back(id);
+            if let Some(entry) = self.side_mut(side) {
+                entry.trigger(id);
             }
         }
     }
@@ -1133,16 +1123,19 @@ impl Agent {
         true
     }
 
-    // Fails a far side once nothing was left to check toward it for `FAIL_WAIT`, its credentials and a pair of its known.
+    // Fails a far side once nothing was left to check toward it for `FAIL_WAIT`, its credentials known and, until it first connects, a pair of its. A STUN server's answer brings no pair, so only a relay still to come holds that up.
     fn judge(&mut self, now: Duration) {
-        let is_gathering = !self.gathers.is_empty() || self.relays.iter().any(|relay| relay.candidate.is_none());
+        let is_gathering = self.relays.iter().any(|relay| relay.candidate.is_none());
         let ids: Vec<u32> = self.sides.iter().map(|side| side.id).collect();
         for side in ids {
             let Some(entry) = self.side(side) else { continue };
             let own = |pair: &&Pair| pair.side == side;
-            let is_judged = matches!(entry.state, State::Connecting | State::Disconnected)
-                && entry.pwd.is_some()
-                && self.pairs.iter().any(|pair| own(&pair));
+            let is_judged = entry.pwd.is_some()
+                && match entry.state {
+                    State::Connecting => self.pairs.iter().any(|pair| own(&pair)),
+                    State::Disconnected => true,
+                    State::Connected | State::Failed => false,
+                };
             let is_busy = is_gathering
                 || entry.triggered.iter().any(|id| self.is_triggerable(*id))
                 || self.pairs.iter().filter(own).any(|pair| {

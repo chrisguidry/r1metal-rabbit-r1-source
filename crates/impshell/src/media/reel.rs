@@ -1,11 +1,50 @@
 use crate::log;
 use crate::pool::{JobHandle, ThreadPool};
+use crate::sync::wait_while_within;
+use crate::sys::lock;
+use r1_funcore::base::handoff::OpenFiles;
 use r1_funcore::codec::mp4::{BACKLOG, Content};
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Condvar, LazyLock, Mutex};
+use std::time::Instant;
 
 static WRITERS: ThreadPool = ThreadPool::new("recording");
+static FILES: LazyLock<Files> = LazyLock::new(Files::default);
+
+// The files the writer threads have open, whose last one's end wakes a way down.
+#[derive(Default)]
+struct Files {
+    state: Mutex<OpenFiles>,
+    closed: Condvar,
+}
+
+impl Files {
+    fn settle(&self, deadline: Instant) {
+        let mut state = lock(&self.state);
+        state.end();
+        let limit = deadline.saturating_duration_since(Instant::now());
+        if !wait_while_within(&self.closed, state, limit, |state| state.is_any_open()).1 {
+            log!("recording: a file is not complete before the way down");
+        }
+    }
+}
+
+// Counts its file as open until the file is on the medium or given up.
+struct OpenFile(&'static Files);
+
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        lock(&self.0.state).close();
+        self.0.closed.notify_all();
+    }
+}
+
+/// Ends every file being written with what it has, and waits until each is complete and on the medium, or until `deadline`.
+pub fn settle(deadline: Instant) {
+    FILES.settle(deadline);
+}
 
 enum Piece {
     Frame { bytes: Vec<u8>, is_key: bool, time: u64 },
@@ -102,6 +141,14 @@ impl Reel {
         open: impl FnOnce() -> io::Result<(File, String)> + Send + 'static,
         content: Content,
     ) -> io::Result<(Reel, SoundSender)> {
+        Reel::start_among(&FILES, open, content)
+    }
+
+    fn start_among(
+        files: &'static Files,
+        open: impl FnOnce() -> io::Result<(File, String)> + Send + 'static,
+        content: Content,
+    ) -> io::Result<(Reel, SoundSender)> {
         let (pieces, receiver) = sync_channel(BACKLOG);
         let (frames_back, frame_spare) = sync_channel(BACKLOG);
         let (packets_back, packet_spare) = sync_channel(BACKLOG);
@@ -115,11 +162,13 @@ impl Reel {
                     break;
                 }
             }
-            if !has_start {
+            if !has_start || !lock(&files.state).open() {
                 return Ok(None);
             }
+            let _open_file = OpenFile(files);
             let (mut file, name) = open()?;
-            let pieces = pending.into_iter().chain(receiver);
+            let more = receiver.into_iter().take_while(|_| !lock(&files.state).is_ending());
+            let pieces = pending.into_iter().chain(more);
             let summary = write(&mut file, name, content, pieces, |bytes, is_sound| {
                 drop(if is_sound { packets_back.try_send(bytes) } else { frames_back.try_send(bytes) })
             })?;
@@ -179,6 +228,8 @@ mod tests {
     use std::fs::{self, OpenOptions};
     use std::io::Cursor;
     use std::path::PathBuf;
+    use std::thread;
+    use std::time::Duration;
 
     const FRAME: u64 = 7999;
     const HEAD: usize = 48;
@@ -379,6 +430,31 @@ mod tests {
             "the index stands where the third sample began"
         );
         assert_eq!(word(&file, HEAD + 200), file.len() - HEAD - 200);
+    }
+
+    #[test]
+    fn way_down_completes_open_files() {
+        let files: &'static Files = Box::leak(Box::default());
+        let settle = || files.settle(Instant::now() + Duration::from_secs(10));
+        let (path, open) = scratch("settled", "note.m4a");
+        let content = || Content::Sound { sound: sound(), creation_time: 0 };
+        let (reel, sender) = Reel::start_among(files, open, content()).unwrap();
+        sender.send_packet(vec![7; 40]).unwrap();
+        wait_until(|| path.exists());
+        let sending = thread::spawn(move || while sender.send_packet(vec![8; 40]).is_ok() {});
+        settle();
+        let file = fs::read(&path).unwrap();
+        sending.join().unwrap();
+        let summary = reel.close().finish().unwrap().unwrap();
+        assert_eq!(summary.bytes, file.len() as u64, "complete as the wait ends, while its sound went on");
+        assert_eq!(&file[44 + 40 * summary.packets + 4..][..4], b"moov");
+        fs::remove_file(path).unwrap();
+        let (path, open) = scratch("late", "note.m4a");
+        let (reel, sender) = Reel::start_among(files, open, content()).unwrap();
+        sender.send_packet(vec![7; 40]).unwrap();
+        assert_eq!(reel.close().finish().unwrap(), None);
+        assert!(!path.exists(), "no file is begun on the way down");
+        settle();
     }
 
     #[test]

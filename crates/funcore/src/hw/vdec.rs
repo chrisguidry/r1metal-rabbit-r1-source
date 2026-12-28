@@ -277,13 +277,13 @@ pub enum Unsupported {
     TooLarge,
 }
 
-/// The result of one sample.
+/// The result of a sample's picture.
 #[derive(Default, Debug)]
 pub struct Outcome {
     /// The pictures due to show, oldest first; each buffer stays out until it is given back.
     pub outputs: Vec<Output>,
-    /// The buffer of the sample's picture; none for a sample without one.
-    pub buffer: Option<usize>,
+    /// The picture's buffer.
+    pub buffer: usize,
     /// How the decoder ended the picture; none if it never did.
     pub ending: Option<Ending>,
     /// A start command the decoder did not answer.
@@ -294,12 +294,12 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    /// True for a sample with a picture that did not end complete, in step and without an error.
+    /// True for a picture that did not end complete, in step and without an error.
     pub fn is_flawed(&self) -> bool {
         let is_clean = self.stall.is_none()
             && self.is_in_step
             && self.ending.is_some_and(|ending| ending.is_complete && ending.errors == 0);
-        self.buffer.is_some() && !is_clean
+        !is_clean
     }
 }
 
@@ -431,7 +431,7 @@ impl Job<'_> {
     pub fn start<H: Hardware>(self, hw: &mut H, work: &Work) -> Outcome {
         let result = start(hw, work, &self);
         let (stall, is_in_step) = (result.err(), result == Ok(true));
-        Outcome { outputs: self.outputs, buffer: Some(self.target.buffer), stall, is_in_step, ..Outcome::default() }
+        Outcome { outputs: self.outputs, buffer: self.target.buffer, stall, is_in_step, ..Outcome::default() }
     }
 }
 
@@ -1299,11 +1299,8 @@ mod tests {
     #[test]
     fn flawed_samples() {
         let complete = Ending { is_complete: true, errors: 0, column: 79, row: 44 };
-        let clean = || Outcome { buffer: Some(1), ending: Some(complete), is_in_step: true, ..Outcome::default() };
-        assert!(
-            !clean().is_flawed() && !Outcome::default().is_flawed(),
-            "a picture ended whole is none, nor a sample without one"
-        );
+        let clean = || Outcome { ending: Some(complete), is_in_step: true, ..Outcome::default() };
+        assert!(!clean().is_flawed(), "a picture ended whole is none");
         let flaws = [
             Outcome { ending: Some(Ending { is_complete: false, ..complete }), ..clean() },
             Outcome { ending: Some(Ending { errors: 3, ..complete }), ..clean() },
@@ -1417,10 +1414,7 @@ mod tests {
         let target = job.target.buffer;
         let outcome = job.start(&mut hw, &WORK);
         assert_eq!(hw.writes, programmed, "the decoder is started on the job the sample makes");
-        assert_eq!(
-            (outcome.buffer, outcome.is_in_step, outcome.stall, outcome.outputs.len()),
-            (Some(target), true, None, 0)
-        );
+        assert_eq!((outcome.buffer, outcome.is_in_step, outcome.stall, outcome.outputs.len()), (target, true, None, 0));
         let done = [(COLUMN_DONE, 79), (ROW_DONE, 44), (ERROR_MASK, ERROR_BITS), (ERRORS, 0)];
         hw.memory.extend(done);
         assert_eq!(stream.ending(&mut hw), Ending { is_complete: true, errors: 0, column: 79, row: 44 });

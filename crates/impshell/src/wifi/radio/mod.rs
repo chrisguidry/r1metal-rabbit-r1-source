@@ -31,7 +31,7 @@ use std::net::IpAddr;
 use std::os::fd::RawFd;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 const REQUEST: u64 = 0;
 const LINK_EVENTS: u64 = 1;
@@ -165,8 +165,7 @@ impl<'a> Worker<'a> {
         self.rounds.begin(requests);
         self.read_stay(ready);
         let (known, places) = (self.networks.known(), self.networks.places());
-        let now = Duration::from_nanos(sys::boottime_ns());
-        self.rounds.set_ways(self.cellular.is_usable(), &known, &places, now);
+        self.rounds.set_ways(self.cellular.is_usable(), &known, &places, sys::boottime());
         self.run_round();
     }
 

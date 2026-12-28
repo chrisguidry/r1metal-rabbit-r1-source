@@ -422,7 +422,8 @@ impl Ui {
     /// Takes the scribe's report; true if the screen changed.
     #[must_use]
     pub fn take_scribe_report(&mut self, report: ScribeReport, now_ns: u64) -> bool {
-        let (count, cause) = (report.kept_count, report.cause);
+        let is_scribes = self.visible_shelf().is_none_or(|shelf| shelf.summary_kind().is_some());
+        let (count, cause) = (report.kept_count, report.cause.filter(|_| is_scribes));
         self.memos.file_changes = self.memos.file_changes.wrapping_add(report.has_changed.into());
         self.memos.scribe = report;
         self.note_kept((count, true), cause, now_ns)

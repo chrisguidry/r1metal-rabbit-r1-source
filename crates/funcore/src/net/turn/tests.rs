@@ -898,3 +898,20 @@ fn permission_channel_refusals() {
     }
     assert_eq!(link.sent, sent, "neither is asked again");
 }
+
+#[test]
+fn channel_refresh_refused() {
+    let mut link = link(Transport::Udp, usize::MAX);
+    link.start(second(1));
+    let peer: SocketAddr = PEER.parse().unwrap();
+    let events = link.client.bind(&link.crypto, peer, second(2));
+    link.carry(events, second(2));
+    link.relay.refusals = vec![(CHANNEL_BIND, BAD_REQUEST)];
+    for at in 3..=902 {
+        link.tick(second(at));
+    }
+    let wait = link.client.next_wait(second(902)).unwrap();
+    assert!(wait > Duration::ZERO, "its number's quarantine over, the channel asks for no pass more");
+    let events = link.client.send(&link.crypto, &peer, b"indicated", second(902));
+    assert!(matches!(&events[..], [Event::Send(bytes)] if bytes[0] == 0x00), "its peer is reached by Send indications");
+}

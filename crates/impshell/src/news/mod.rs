@@ -266,7 +266,7 @@ impl Shared {
             {
                 log!("news: the day's {name} is not cancelled at the service: {e}");
             }
-            let topic = rundowns::to_anew(&topics, &entry, poller.is_ok());
+            let topic = rundowns::to_anew(&topics, &entry, &day, poller.is_ok());
             match topic.filter(|_| self.note(|text| editor::note_anew(text, &day, name))) {
                 Some(topic) => {
                     log!("{}", rundowns::to_anew_line(name, &fault));
@@ -292,7 +292,10 @@ impl Shared {
         let day = Moment::from_seconds(now).to_compact_date();
         self.set_stage(Some(&day), None);
         let stories = gather::stories(topics, down);
-        self.note_silent(topics, &stories);
+        // A feed the network went from under says nothing of itself.
+        if !down.is_raised() {
+            self.note_silent(topics, &stories);
+        }
         self.set_stage(None, Some(&day));
         // The rundowns in turns of as many as funcore has at once, as their feeds are read (`gather::fetch_all`).
         let turns = topics.chunks(fetch::most_at_once()).zip(stories.chunks(fetch::most_at_once()));

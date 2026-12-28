@@ -1,11 +1,11 @@
 //! The build on macOS: the same build, run in the Linux of the Lima VM that `scripts/setupcodebase.sh` makes from `lima/r1metal.yaml`, which sees the workspace at its path on the Mac.
 
 use super::process::run;
-use super::profile::Recording;
+use super::profile::Profiling;
 use crate::{Result, workspace_root};
 use clap::ValueEnum;
 use std::ffi::OsStr;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 // The VM's name.
@@ -32,29 +32,57 @@ pub(crate) fn r1(words: &[&str]) -> Result<()> {
     run(r1_in_vm(&workspace_root()).args(words))
 }
 
-// Builds in the VM into the paths given; each must lie in the workspace, the one directory of the Mac the VM sees.
+// A path as the VM has it, each `..` taken with the directory before it; an error for one outside the workspace, the one directory of the Mac the VM sees.
+fn seen(root: &Path, path: &Path) -> Result<PathBuf> {
+    let mut seen = PathBuf::new();
+    for part in std::path::absolute(path)?.components() {
+        if part == Component::ParentDir {
+            seen.pop();
+        } else {
+            seen.push(part);
+        }
+    }
+    if seen.starts_with(root) {
+        Ok(seen)
+    } else {
+        Err(format!("{}: the VM sees only the workspace, {}", seen.display(), root.display()).into())
+    }
+}
+
+// Builds in the VM into the paths given.
 pub(super) fn build(
     stock: &Path,
     out: &Path,
     overlay_out: &Path,
     extras: bool,
-    recording: Option<Recording>,
+    profiling: Option<Profiling>,
 ) -> Result<()> {
     let root = &workspace_root();
     let mut command = r1_in_vm(root);
     command.arg("build");
     for (flag, path) in [("--stock", stock), ("--out", out), ("--overlay", overlay_out)] {
-        let path = std::path::absolute(path)?;
-        if !path.starts_with(root) {
-            return Err(format!("{}: the VM sees only the workspace, {}", path.display(), root.display()).into());
-        }
-        command.arg(flag).arg(path);
+        command.arg(flag).arg(seen(root, path)?);
     }
     if extras {
         command.arg("--enable-extras");
     }
-    if let Some(value) = recording.and_then(|recording| recording.to_possible_value()) {
+    if let Some(value) = profiling.and_then(|profiling| profiling.to_possible_value()) {
         command.arg("--profile").arg(value.get_name());
     }
     run(&mut command)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_the_vm_sees() {
+        let seen = |path: &str| seen(Path::new("/work/r1metal"), Path::new(path)).ok();
+        let image = Some(PathBuf::from("/work/r1metal/out/boot.img"));
+        assert_eq!(seen("/work/r1metal/out/boot.img"), image);
+        assert_eq!(seen("/work/r1metal/crates/flasher/../../out/boot.img"), image, "a way up that stays inside");
+        assert_eq!(seen("/work/r1metal/../boot.img"), None, "one that leads out");
+        assert_eq!(seen("/work/r1metal-2/out/boot.img"), None, "a directory beside it");
+    }
 }

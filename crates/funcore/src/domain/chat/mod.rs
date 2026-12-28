@@ -16,6 +16,7 @@ pub mod thread;
 pub mod tools;
 pub mod transcript;
 
+use crate::base::text::has_words;
 use crate::domain::memos::Memo;
 use crate::hw::sound::playback::{MemoryFile, Playback};
 use alloc::format;
@@ -40,7 +41,7 @@ pub const WAKE_LINE: &str = "chat: the robot wakes for its first conversation";
 /// The log line of a first conversation's end.
 pub const MET_LINE: &str = "chat: the first conversation is over";
 /// The log line of a thread file rewritten.
-pub const THREAD_MENDED_LINE: &str = "chat: the thread's file held what is no item, and is written anew";
+pub const THREAD_MENDED_LINE: &str = "chat: the thread's file held a broken item or call, and is written anew";
 
 /// The input a message came by.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -85,7 +86,7 @@ pub fn to_listed_days(days: Vec<String>) -> Vec<String> {
 
 /// A day of the conversation as its list shows it: its recollection, and its words as read.
 pub fn to_day_entry(day: String, recollection: Option<String>, words: String) -> Memo {
-    let words = Some(words).filter(|words| !words.trim().is_empty());
+    let words = Some(words).filter(|words| has_words(words));
     Memo { stem: day, seconds: 0, words, summary: recollection, rundowns: Vec::new() }
 }
 

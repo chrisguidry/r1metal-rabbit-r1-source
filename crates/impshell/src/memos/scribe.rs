@@ -15,6 +15,7 @@ use r1_funcore::openai::background::{Text, Work};
 use r1_funcore::openai::fault::Fault;
 use r1_funcore::openai::ledger::SummaryKind;
 use r1_funcore::openai::transcript::Subject;
+use std::error::Error;
 use std::io;
 use std::os::fd::RawFd;
 use std::sync::Arc;
@@ -91,6 +92,10 @@ impl Desk for EntryDesk<'_, '_> {
 
     fn to_page_marks(&mut self) -> ((u64, i16), Roles) {
         ((clock::local(), clock::offset()), self.shared.board.lock().roles)
+    }
+
+    fn note_unpaged(&mut self, reason: &dyn Error) {
+        log!("scribe: {}: the summary is kept as Markdown, its pages are not: {reason}", self.entry.1);
     }
 }
 

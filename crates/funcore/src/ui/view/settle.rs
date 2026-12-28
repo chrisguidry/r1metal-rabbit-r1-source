@@ -156,7 +156,7 @@ impl Ui {
         let has_new_second = self.memos.recording.update(is_recording, now_ns);
         let has_new_second = has_new_second | self.translator.running.update(is_talk, now_ns);
         let has_new_second = has_new_second | self.count_voice_seconds(now_ns);
-        let has_new_second = has_new_second | self.calls.talking.update(self.screen == Some(Screen::Call), now_ns);
+        let has_new_second = has_new_second | self.calls.talking.update(self.does_call_time_show(), now_ns);
         let is_reader = self.screen == Some(Screen::Reader);
         let has_new_rows =
             is_reader && !self.is_script_done() && self.lay_more(self.reader.rows.height + self.ruler.under_bar().h);

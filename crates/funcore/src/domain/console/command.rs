@@ -47,6 +47,7 @@ pub const READ_MOST: u32 = 3 * 16384;
 /// Why a device refuses a parsed command.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Refusal {
+    WindowShows,
     NothingTurns,
     NoSuchZone,
     NoRecording,
@@ -61,6 +62,7 @@ impl Refusal {
     /// The words of the failed answer.
     pub const fn message(self) -> &'static str {
         match self {
+            Refusal::WindowShows => "a window shows on the device",
             Refusal::NothingTurns => "nothing that turns with the device shows",
             Refusal::NoSuchZone => "no zone is that far from UTC",
             Refusal::NoRecording => "the screen cannot be recorded: no frames function or no screen",
@@ -76,6 +78,7 @@ impl Refusal {
 /// What the device can do that a command may need.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Capabilities {
+    pub can_pace: bool,
     pub can_turn: bool,
     pub can_record: bool,
     pub can_link: bool,
@@ -321,6 +324,7 @@ impl Command {
 
     fn refusal(&self, capabilities: Capabilities) -> Option<Refusal> {
         match self {
+            Command::Anim(true) if !capabilities.can_pace => Some(Refusal::WindowShows),
             Command::Pose(_) if !capabilities.can_turn => Some(Refusal::NothingTurns),
             Command::Clock { offset, .. } if offset::checked(i64::from(*offset)).is_none() => Some(Refusal::NoSuchZone),
             Command::Record(_) if !capabilities.can_record => Some(Refusal::NoRecording),
@@ -330,7 +334,7 @@ impl Command {
         }
     }
 
-    /// The path of a verb on files, which `shell::is_denied` judges before it runs.
+    /// The path of a verb on files, which `shell::is_path_denied` judges before it runs.
     pub fn path(&self) -> Option<&str> {
         match self {
             Command::Ls(path)
@@ -596,32 +600,35 @@ mod tests {
         );
     }
 
+    const CAN: Capabilities =
+        Capabilities { can_pace: true, can_turn: true, can_record: true, can_link: true, can_cell: true };
+    const CANNOT: Capabilities =
+        Capabilities { can_pace: false, can_turn: false, can_record: false, can_link: false, can_cell: false };
+
     #[test]
     fn refusals() {
-        let (can, cannot) = (
-            Capabilities { can_turn: true, can_record: true, can_link: true, can_cell: true },
-            Capabilities { can_turn: false, can_record: false, can_link: false, can_cell: false },
-        );
         let cases = [
+            (Command::Anim(true), Refusal::WindowShows),
             (Command::Pose(Pose::RightUp), Refusal::NothingTurns),
             (Command::Record(false), Refusal::NoRecording),
             (Command::Link(Link::On), Refusal::NoKnownNetwork),
             (Command::Link(Link::Cell), Refusal::NoModem),
         ];
         for (command, refusal) in cases {
-            assert_eq!((command.refusal(can), command.refusal(cannot)), (None, Some(refusal)), "{command:?}");
+            assert_eq!((command.refusal(CAN), command.refusal(CANNOT)), (None, Some(refusal)), "{command:?}");
         }
         assert_eq!(
-            Command::Link(Link::Off).refusal(cannot),
+            Command::Link(Link::Off).refusal(CANNOT),
             None,
             "a link is let go of whether a network is known or not"
         );
+        assert_eq!(Command::Anim(false).refusal(CANNOT), None, "the pacing test ends whatever shows");
         assert_eq!(Refusal::NoKnownNetwork.message(), "no network is known");
         assert_eq!(Refusal::NoModem.message(), "the modem is not ready");
-        assert_eq!(Command::Clock { utc: 0, offset: 840 }.refusal(cannot), None, "the zone farthest east");
-        assert_eq!(Command::Clock { utc: 0, offset: 841 }.refusal(can), Some(Refusal::NoSuchZone), "and past it");
+        assert_eq!(Command::Clock { utc: 0, offset: 840 }.refusal(CANNOT), None, "the zone farthest east");
+        assert_eq!(Command::Clock { utc: 0, offset: 841 }.refusal(CAN), Some(Refusal::NoSuchZone), "and past it");
         assert_eq!(
-            Command::Clock { utc: 0, offset: -661 }.refusal(can),
+            Command::Clock { utc: 0, offset: -661 }.refusal(CAN),
             Some(Refusal::NoSuchZone),
             "past the farthest west"
         );
@@ -705,11 +712,9 @@ mod tests {
 
     #[test]
     fn line_to_command_or_failure() {
-        let can = Capabilities { can_turn: true, can_record: true, can_link: true, can_cell: true };
-        let cannot = Capabilities { can_turn: false, can_record: false, can_link: false, can_cell: false };
-        assert_eq!(read_line("record on", can), Ok(Command::Record(true)));
-        assert_eq!(read_line("record on", cannot), Err(Refusal::NoRecording.message()));
-        assert_eq!(read_line("frobnicate", can), Err(ParseError::UnknownVerb.message()));
+        assert_eq!(read_line("record on", CAN), Ok(Command::Record(true)));
+        assert_eq!(read_line("record on", CANNOT), Err(Refusal::NoRecording.message()));
+        assert_eq!(read_line("frobnicate", CAN), Err(ParseError::UnknownVerb.message()));
     }
 
     #[test]

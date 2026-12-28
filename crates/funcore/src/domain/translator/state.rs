@@ -38,12 +38,20 @@ pub struct State {
     report: Report,
     // The first turn that changed since the report was taken.
     first_change: Option<usize>,
+    is_standing: bool,
+    is_closed: bool,
 }
 
 impl State {
     /// Sets the number of the session wanted, none for no session; true where that is news for the thread.
     pub fn set_wanted(&mut self, round: Option<u32>) -> bool {
-        self.request.claim(round)
+        self.request.claim(round.filter(|_| !self.is_closed))
+    }
+
+    /// Wants no session from here on, whatever the main loop asks, for a coming way down.
+    pub fn close(&mut self) {
+        self.is_closed = true;
+        self.set_wanted(None);
     }
 
     /// The session the thread is to hold next.
@@ -65,11 +73,18 @@ impl State {
 
     /// Notes that the session of that number stands, the model asked to introduce itself; true where that is news.
     pub fn stand(&mut self, round: u32) -> bool {
+        self.is_standing = true;
         self.set_session(round, Phase::Listening)
+    }
+
+    /// True from a session's standing until its seconds are booked and its words kept.
+    pub const fn is_standing(&self) -> bool {
+        self.is_standing
     }
 
     /// Notes how the session of that number ended: one the screen let go of is no failure; true where that is news.
     pub fn end(&mut self, round: u32, ending: &Ending) -> bool {
+        self.is_standing = false;
         let phase = Phase::from_ending(ending, self.is_wanted(round));
         self.set_session(round, phase)
     }
@@ -136,6 +151,20 @@ mod tests {
         assert!(state.set_wanted(None) && state.is_off());
         assert!(state.set_wanted(Some(4)) && !state.is_off() && state.next_session().is_none());
         assert!(state.set_wanted(Some(5)) && state.next_session() == Some(5));
+    }
+
+    #[test]
+    fn way_down_ends_session() {
+        let mut state = State::default();
+        state.set_wanted(Some(4));
+        state.begin(4);
+        assert!(!state.is_standing(), "one that connects has no words to wait for");
+        state.stand(4);
+        state.close();
+        assert!(!state.is_wanted(4) && state.is_standing(), "let go of, and waited for until its words are kept");
+        assert!(!state.set_wanted(Some(5)) && state.next_session().is_none(), "no other begins");
+        state.end(4, &Ending::Done);
+        assert!(!state.is_standing());
     }
 
     #[test]

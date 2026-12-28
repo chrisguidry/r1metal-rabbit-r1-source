@@ -21,7 +21,7 @@ const LEAST_PITCH_GAIN: i32 = 11_469;
 const MOST_PITCH_GAIN: i32 = 15_565;
 // The chirp of the last LPC filter in each lost frame, 0.99 in Q16.
 const LPC_CHIRP: i32 = 64_880;
-// The excitation the noise is drawn from: the last 128 samples of the quieter of the last two subframes.
+// The excitation the noise is drawn from: the 128 samples that end with the quieter of the last two subframes, or the frame's first 128.
 const NOISE_SAMPLES: usize = 128;
 const NOISE_SHIFT: u32 = 25;
 // The least noise of a voiced frame, 0.2 in Q14, and the range of the inverse LPC gain that scales an unvoiced frame's, 2^-3 to 2^-8.

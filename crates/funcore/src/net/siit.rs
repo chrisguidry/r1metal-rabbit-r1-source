@@ -11,8 +11,10 @@ use core::net::{Ipv4Addr, Ipv6Addr};
 
 // The IPv4 address this end's packets carry before they are translated (RFC 7335).
 pub(crate) const ADDRESS: Ipv4Addr = Ipv4Addr::new(192, 0, 0, 1);
-// What a packet grows by as it is translated: the difference of the two heads.
-pub(crate) const GROWTH: usize = IPV6_HEAD - IP_HEAD;
+// What a whole packet grows by as it is translated: the difference of the two heads.
+const GROWTH: usize = IPV6_HEAD - IP_HEAD;
+// What a piece of a packet grows by, the most any does: the head of pieces beside that difference.
+pub(crate) const PIECE_GROWTH: usize = GROWTH + FRAGMENT_HEAD;
 // The bytes of an address that number its interface within its network.
 pub(crate) const NUMBER_BYTES: usize = 8;
 const TOS_AT: usize = 1;
@@ -548,6 +550,6 @@ mod tests {
             Some(DONT_FRAGMENT),
             "a large packet that came whole may not be cut"
         );
-        assert_eq!((GROWTH, WHOLE_EVERYWHERE), (20, 1260));
+        assert_eq!((GROWTH, PIECE_GROWTH, WHOLE_EVERYWHERE), (20, 28, 1260));
     }
 }

@@ -7,6 +7,8 @@ use alloc::vec::Vec;
 use core::net::{IpAddr, Ipv6Addr};
 use core::time::Duration;
 
+const THREAD_GONE: &str = "the router's thread has ended";
+
 /// Who hands the router a config.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Asker {
@@ -25,8 +27,8 @@ pub enum Order {
 /// What a thread beside the forwarder found for the stay of that number.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Answer {
-    // The addresses of the tunnel's peer, in the order to try them.
-    Endpoint(u64, Result<Vec<IpAddr>, String>),
+    // The addresses of the tunnel's peer of that name, in the order to try them.
+    Endpoint(u64, String, Result<Vec<IpAddr>, String>),
     // A network of IPv6 alone: the address the kernel holds in it and its NAT64's prefix, none where it tells none.
     Translation(u64, Result<Option<(Ipv6Addr, Prefix)>, String>),
     // The radio answered the asking for the network of that number.
@@ -67,6 +69,7 @@ pub struct State {
     standing: Option<Standing>,
     has_config: Option<bool>,
     is_routing: bool,
+    is_ended: bool,
 }
 
 impl State {
@@ -82,9 +85,15 @@ impl State {
         core::mem::replace(&mut self.is_route_asked, is_asked) != is_asked
     }
 
-    /// Queues an order.
-    pub fn order(&mut self, order: Order) {
-        self.orders.push(order);
+    /// Queues an order, or refuses it where the thread has ended; true where that is news for the main loop.
+    pub fn order(&mut self, order: Order) -> bool {
+        if !self.is_ended {
+            self.orders.push(order);
+            return false;
+        }
+        let Order::Keep(_, asker) = order else { return false };
+        self.report.store.push((asker, Err(THREAD_GONE.into())));
+        true
     }
 
     /// Queues what a thread beside the forwarder found.
@@ -118,10 +127,13 @@ impl State {
         is_news
     }
 
-    /// Notes that the thread ended: nothing is routed from then on.
+    /// Notes that the thread ended: nothing is routed from then on, and no order is done.
     pub fn end_thread(&mut self) {
-        (self.is_routing, self.standing, self.report.standing) =
-            (false, Some(Standing::Absent), Some(Standing::Absent));
+        (self.is_ended, self.is_routing) = (true, false);
+        (self.standing, self.report.standing) = (Some(Standing::Absent), Some(Standing::Absent));
+        for order in core::mem::take(&mut self.orders) {
+            self.order(order);
+        }
     }
 
     /// Takes the report.
@@ -157,12 +169,12 @@ mod tests {
         assert!(state.set_route_asked(true) && !state.set_route_asked(true), "asked: news for the forwarder once");
         state.order(Order::Keep(config(), Asker::Console));
         state.order(Order::Forget);
-        state.add_answer(Answer::Endpoint(3, Err("no such name".into())));
+        state.add_answer(Answer::Held(3));
         assert!(!state.is_off(), "an order waits");
         let wishes = state.take_wishes();
         assert!(wishes.is_wanted && wishes.uses_tunnel && wishes.is_route_asked);
         assert_eq!(wishes.orders, [Order::Keep(config(), Asker::Console), Order::Forget]);
-        assert_eq!(wishes.answers, [Answer::Endpoint(3, Err("no such name".into()))]);
+        assert_eq!(wishes.answers, [Answer::Held(3)]);
         let again = state.take_wishes();
         assert!(again.is_wanted && again.orders.is_empty() && again.answers.is_empty(), "orders and answers once");
         assert!(state.is_off());
@@ -188,6 +200,18 @@ mod tests {
         assert_eq!(state.take_report().standing, Some(Standing::Alone));
         state.end_thread();
         assert_eq!(state.take_report().standing, Some(Standing::Absent));
+    }
+
+    #[test]
+    fn orders_refused_after_end() {
+        let mut state = State::default();
+        assert!(!state.order(Order::Forget) && !state.order(Order::Keep(config(), Asker::Window)));
+        state.end_thread();
+        let refused = |asker| (asker, Err(THREAD_GONE.into()));
+        assert_eq!(state.take_report().store, [refused(Asker::Window)], "one that waited has its answer");
+        assert!(state.order(Order::Keep(config(), Asker::Console)), "one handed over later is answered at once");
+        assert_eq!(state.take_report().store, [refused(Asker::Console)]);
+        assert!(!state.order(Order::Forget) && state.is_off(), "and none waits, which would keep a suspend off");
     }
 
     #[test]

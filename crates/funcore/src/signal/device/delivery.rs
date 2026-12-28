@@ -476,6 +476,153 @@ impl Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::base::proto::Writer;
+    use crate::signal::curve::Pair;
+    use crate::signal::session::{Bundle, Ciphertext, Record};
+    use crate::signal::tests::Standin;
+    use alloc::vec;
+
+    const ALICE: Address = Address { service: ServiceId::Aci([4; 16]), device: 1 };
+
+    struct Sender<'a> {
+        crypto: &'a Standin,
+        identity: Pair,
+        record: Record,
+    }
+
+    impl Sender<'_> {
+        fn new(crypto: &Standin) -> Sender<'_> {
+            Sender { crypto, identity: Pair::new(crypto).unwrap(), record: Record::default() }
+        }
+
+        fn begin(&mut self, device: &Device, has_one_time: bool) {
+            let ring = &device.rings[&Identity::Aci];
+            let (signed, one_time) = (&ring.signed_keys[0], &ring.one_time[0]);
+            let kyber = if has_one_time { &ring.kyber[0] } else { &ring.last_resort[0] };
+            let bundle = Bundle {
+                registration: device.account.registration,
+                identity: device.account.aci_identity.public,
+                pre_key: has_one_time.then_some((one_time.id, one_time.pair.public)),
+                signed_pre_key: (signed.id, signed.pair.public, signed.signature),
+                kyber_pre_key: (kyber.id, kyber.public.clone(), kyber.signature),
+            };
+            self.record.promote(State::begin(self.crypto, &self.identity, 9, &bundle, false, 0).unwrap());
+        }
+
+        fn encrypt(&mut self, device: &Device, timestamp: u64, body: &str) -> Ciphertext {
+            let content = content::write_message(content::write_data(body, timestamp, None, (0, 1), None));
+            self.record.seal(self.crypto, &content::pad(&content), &ALICE, &device.own_address(), 0).unwrap()
+        }
+
+        fn send(&mut self, device: &Device, timestamp: u64, body: &str) -> Vec<u8> {
+            let message = self.encrypt(device, timestamp, body);
+            envelope(message.kind, timestamp, &message.bytes).finish()
+        }
+    }
+
+    fn envelope(kind: u32, timestamp: u64, content: &[u8]) -> Writer {
+        Writer::new()
+            .varint(1, u64::from(kind))
+            .varint(5, timestamp)
+            .varint(7, u64::from(ALICE.device))
+            .bytes(8, content)
+            .bytes(19, &ALICE.service.to_binary())
+    }
+
+    fn arrived(timestamp: u64, text: &str) -> Event {
+        Event::Arrived { peer: Peer::Contact(ALICE.service), timestamp, text: text.into(), is_noticed: true }
+    }
+
+    fn taken(device: &mut Device, crypto: &Standin, bytes: &[u8]) -> Result<Vec<Event>, DropReason> {
+        device.deliver(crypto, bytes, (1_000, None)).result.map(|effects| effects.events)
+    }
+
+    #[test]
+    fn session_a_contact_begins() {
+        let crypto = Standin::default();
+        let (mut device, mut alice) = (Device::keyed(&crypto, 0), Sender::new(&crypto));
+        let keys = |device: &Device| {
+            let ring = &device.rings[&Identity::Aci];
+            (ring.one_time.len(), ring.kyber.len(), ring.last_resort.len(), ring.uses.len())
+        };
+        alice.begin(&device, true);
+        let first = alice.send(&device, 5, "Lunch?");
+        device.take_dirty();
+        assert_eq!(taken(&mut device, &crypto, &first), Ok(vec![arrived(5, "Lunch?")]));
+        assert_eq!(keys(&device), (99, 99, 1, 0), "the two one-time keys it names are let go of");
+        let changed = device.take_dirty();
+        assert!([File::Ring(Identity::Aci), File::Session(ALICE)].iter().all(|file| changed.contains(file)));
+        let second = alice.send(&device, 6, "Or later");
+        assert_eq!(taken(&mut device, &crypto, &second), Ok(vec![arrived(6, "Or later")]), "before any answer");
+        assert_eq!(taken(&mut device, &crypto, &second), Err(DropReason::Session(Error::Duplicate)));
+        let own = device.own_address();
+        let (registration, answer) = device.encrypt_to(&crypto, b"Sure", &own, &ALICE, 1_000).unwrap();
+        assert_eq!((registration, answer.kind), (9, content::DOUBLE_RATCHET));
+        assert_eq!(alice.record.open(&crypto, &answer.bytes, &own, &ALICE), Ok(b"Sure".to_vec()));
+        let late = alice.send(&device, 7, "Late");
+        alice.begin(&device, false);
+        let anew = alice.send(&device, 8, "Anew");
+        assert_eq!(taken(&mut device, &crypto, &anew), Ok(vec![arrived(8, "Anew")]));
+        assert_eq!(keys(&device), (99, 99, 1, 1), "the last-resort key is kept, and that it was used");
+        assert_eq!(taken(&mut device, &crypto, &late), Ok(vec![arrived(7, "Late")]), "under the session before");
+        device.sessions.clear();
+        for used in [first, anew] {
+            let result = taken(&mut device, &crypto, &used);
+            assert!(
+                matches!(result, Err(DropReason::Unopened { sender: ALICE, reason: Error::BadKey, .. })),
+                "a pre-key message begins no second session: {result:?}"
+            );
+        }
+        let mut alice = Sender::new(&crypto);
+        alice.begin(&device, true);
+        let message = alice.send(&device, 9, "New phone");
+        assert_eq!(
+            taken(&mut device, &crypto, &message),
+            Ok(vec![Event::SafetyChanged(Peer::Contact(ALICE.service)), arrived(9, "New phone")]),
+            "under another identity key"
+        );
+    }
+
+    #[test]
+    fn sealed_delivery() {
+        let crypto = Standin::default();
+        let (mut device, mut alice) = (Device::keyed(&crypto, 0), Sender::new(&crypto));
+        alice.begin(&device, true);
+        let message = alice.encrypt(&device, 5, "Lunch?");
+        let certificate = sealed::tests::certificate_of(&crypto, &alice.identity, &ALICE);
+        let contents = sealed::write_content(sealed::kind_of(message.kind), &certificate, &message.bytes, 0, None);
+        let bytes =
+            sealed::seal(&crypto, &alice.identity, &device.account.aci_identity.public, &contents).expect("sealed");
+        let envelope = Writer::new().varint(1, u64::from(content::UNIDENTIFIED_SENDER)).varint(5, 5).bytes(8, &bytes);
+        assert_eq!(taken(&mut device, &crypto, &envelope.finish()), Ok(vec![arrived(5, "Lunch?")]));
+        assert_eq!(device.owed_receipts, [(ALICE.service, Peer::Contact(ALICE.service), 5)]);
+    }
+
+    #[test]
+    fn refused_envelopes() {
+        const SERVER_RECEIPT: u32 = 5;
+        let (crypto, mut device) = (Standin::default(), Device::unkeyed());
+        let own = device.own_address();
+        let of_kind = |kind| envelope(kind, 5, b"");
+        let refusals = [
+            (Writer::new(), DropReason::Malformed),
+            (of_kind(content::PREKEY_MESSAGE), DropReason::Malformed),
+            (of_kind(SERVER_RECEIPT), DropReason::Kind),
+            (
+                of_kind(content::DOUBLE_RATCHET).bytes(20, &ServiceId::Aci([8; 16]).to_binary()),
+                DropReason::WrongDestination,
+            ),
+            (
+                of_kind(content::DOUBLE_RATCHET).bytes(19, &own.service.to_binary()).varint(7, own.device.into()),
+                DropReason::OwnDevice,
+            ),
+            (of_kind(SERVER_RECEIPT).bytes(21, &[9; 16]), DropReason::Kind),
+            (of_kind(SERVER_RECEIPT).bytes(21, &[9; 16]), DropReason::Duplicate),
+        ];
+        for (envelope, reason) in refusals {
+            assert_eq!(taken(&mut device, &crypto, &envelope.finish()), Err(reason));
+        }
+    }
 
     #[test]
     fn message_age() {

@@ -90,8 +90,9 @@ impl Recorder {
             let fade = (self.settled + index).min(FADE_SAMPLES);
             if fade == FADE_SAMPLES { sample } else { (i32::from(sample) * fade as i32 / FADE_SAMPLES as i32) as i16 }
         }));
+        let is_whole = self.is_faded_in();
         self.settled += samples.len() - silent;
-        self.leveller.level(&mut block);
+        self.leveller.level(&mut block, is_whole.then_some(1.0));
         self.fill(&block, &mut out);
         self.block = block;
     }
@@ -184,6 +185,7 @@ impl Lineup {
 
 #[cfg(test)]
 mod tests {
+    use super::super::level::tests::{rms, steady_noise};
     use super::*;
     use crate::codec::aac::Decoder;
     use alloc::vec;
@@ -252,6 +254,21 @@ mod tests {
         assert!(!recorder.is_faded_in(), "nor are the first moments and the coming in");
         recorder.take(&hum(1, 2000), |_| {});
         assert!(recorder.is_faded_in(), "the sample behind them is the sound whole");
+    }
+
+    #[test]
+    fn steady_noise_stays() {
+        let (mut recorder, mut decoder, mut seed) = (Recorder::new(96_000), Decoder::new(), 9);
+        let (noise, mut heard) = (steady_noise(200 * FRAME, 100.0, &mut seed), Vec::new());
+        for block in noise.chunks(FRAME) {
+            recorder.take(block, |packet| {
+                let mut frame = [0i16; FRAME];
+                decoder.decode(packet, &mut frame).unwrap();
+                heard.extend_from_slice(&frame);
+            });
+        }
+        let level = rms(&heard[100 * FRAME..]);
+        assert!((80.0..120.0).contains(&level), "noise of 100 is no voice once it faded in, and stands at {level}");
     }
 
     #[derive(Default)]

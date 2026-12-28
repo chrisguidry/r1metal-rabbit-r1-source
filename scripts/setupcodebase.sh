@@ -85,7 +85,8 @@ take() {
     checked "$name"
     echo "taking $file from $BACKUPS/$name"
     mkdir -p "$(dirname "$file")"
-    cp --reflink=auto "$BACKUPS/$name" "$file"
+    cp --reflink=auto "$BACKUPS/$name" "$file.part"
+    mv "$file.part" "$file"
 }
 
 if [[ ! -f $UNPACKED || $(< "$UNPACKED") != "$STOCK_SHA256" ]]; then

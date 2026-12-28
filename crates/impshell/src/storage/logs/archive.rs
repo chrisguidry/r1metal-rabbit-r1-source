@@ -1,13 +1,12 @@
 use super::Shared;
 use super::folder::days;
 use crate::log;
-use crate::storage::files::{Folder, move_into_place};
+use crate::storage::files::{Folder, write_over_with};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use r1_funcore::base::file_names;
 use r1_funcore::fs::{tar, to_modified};
 use r1_funcore::logs;
-use r1_funcore::storage::paths;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
@@ -27,23 +26,25 @@ pub(super) fn list_files(folder: &Path, archive_path: &str, files: &mut Vec<(Str
     Ok(())
 }
 
-// Writes an archive's file: the tape `fill` writes, packed and committed.
+// Writes an archive in its place: the tape `fill` writes, packed; what `fill` gives, and the archive's bytes.
 pub(super) fn write_packed<T>(
-    path: &Path,
-    fill: impl FnOnce(&mut GzEncoder<File>) -> io::Result<T>,
-) -> io::Result<(File, T)> {
-    let mut packer = GzEncoder::new(File::create(path)?, Compression::default());
-    let filled = fill(&mut packer)?;
-    let archive = packer.finish()?;
-    archive.sync_all()?;
-    Ok((archive, filled))
+    root: &Path,
+    name: &str,
+    fill: impl FnOnce(&mut GzEncoder<&mut File>) -> io::Result<T>,
+) -> io::Result<(T, u64)> {
+    write_over_with(root, &root.join(name), |file| {
+        let mut packer = GzEncoder::new(file, Compression::default());
+        let filled = fill(&mut packer)?;
+        Ok((filled, packer.finish()?.metadata()?.len()))
+    })
 }
 
 fn write_tape<'a, R: Read>(
-    path: &Path,
+    root: &Path,
+    name: &str,
     files: impl Iterator<Item = io::Result<(&'a str, u64, u64, R)>>,
-) -> io::Result<(File, u64)> {
-    write_packed(path, |packer| {
+) -> io::Result<(u64, u64)> {
+    write_packed(root, name, |packer| {
         let mut total = 0;
         for file in files {
             let (name, size, modified, content) = file?;
@@ -62,7 +63,6 @@ fn write_tape<'a, R: Read>(
 fn pack(root: &Path, day: &str) -> io::Result<(String, u64, u64)> {
     let folder = root.join(day);
     let name = file_names::first_free(|count| logs::archive_name(day, count), Folder(root))?;
-    let temporary = root.join(paths::new_name(&name));
     let mut files = Vec::new();
     list_files(&folder, day, &mut files)?;
     let files = logs::to_tape_order(files);
@@ -71,9 +71,7 @@ fn pack(root: &Path, day: &str) -> io::Result<(String, u64, u64)> {
         let metadata = file.metadata()?;
         Ok((archive_path.as_str(), metadata.len(), to_modified(metadata.mtime()), file))
     });
-    let (archive, total) = write_tape(&temporary, entries)?;
-    let packed_bytes = archive.metadata()?.len();
-    move_into_place(&temporary, &root.join(&name), root)?;
+    let (total, packed_bytes) = write_tape(root, &name, entries)?;
     fs::remove_dir_all(&folder)?;
     Ok((name, total, packed_bytes))
 }

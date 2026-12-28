@@ -19,15 +19,15 @@ use crate::openai::Account;
 use crate::power::alarm::Alarm;
 use crate::storage::Data;
 use crate::storage::settings::Uses;
-use crate::sync::Board;
-use crate::sys::{self, Epoll, Wake};
+use crate::sync::Mailbox;
+use crate::sys::{self, Epoll};
 use crate::wifi::radio::{self, Online};
 use files::Traces;
 use r1_funcore::base::pixel::PixelFormat;
 use r1_funcore::domain::signal::auto::Limits;
 use r1_funcore::domain::signal::robot::{self, Question};
 use r1_funcore::domain::signal::state::{
-    Await, CallReport, FETCH_LINE, LEFTOVERS_LINE, LinkStep, Need, Publication, Report, State, View, Work,
+    Await, CallReport, Chore, FETCH_LINE, LEFTOVERS_LINE, LinkStep, Need, Publication, Report, State, View, Work,
 };
 use r1_funcore::gfx::palette::Roles;
 use r1_funcore::hw::power::alarm::Reason;
@@ -37,16 +37,13 @@ use r1_funcore::signal::device::{Device, Event, LinkState};
 use r1_funcore::signal::{AUTO_THREAD, MEDIA_THREAD, PICTURES_THREAD, THREAD, VOICES_THREAD};
 use std::io;
 use std::os::fd::RawFd;
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard};
 
 const SOCKET: u64 = 1;
-const POKE: u64 = 2;
+const NUDGE: u64 = 2;
 const ALARM: u64 = 3;
 
-struct Shared {
-    board: Board<State>,
-    poke: Wake,
-}
+type Shared = Mailbox<State>;
 
 struct Resources {
     online: Online,
@@ -70,11 +67,6 @@ impl Resources {
 }
 
 impl Shared {
-    fn wake_thread(&self) {
-        self.board.notify();
-        self.poke.raise();
-    }
-
     // Hands the state what a delivery, a fetch of groups or a stay's end told, and wakes the main loop where the call layer has news.
     fn take_events(&self, events: Vec<Event>) {
         if self.board.lock().take_events(events, sys::boottime_ms()) {
@@ -92,11 +84,8 @@ impl Shared {
     }
 
     // Answers the robot's question of the device as it is, linked or not, without the network.
-    fn answer(&self, device: Option<&Device>) {
-        let Some(question) = self.board.lock().take_question() else {
-            return;
-        };
-        let reply = robot::answer(device, &question, sys::realtime_ms(), clock::offset());
+    fn answer(&self, device: Option<&Device>, question: &Question) {
+        let reply = robot::answer(device, question, sys::realtime_ms(), clock::offset());
         self.board.lock().note_reply(reply);
         self.board.raise();
     }
@@ -113,34 +102,44 @@ impl Shared {
         self.board.raise();
     }
 
-    fn fail_and_wait(&self, fail: impl FnOnce(&mut State)) {
+    fn fail_and_wait(&self, resources: &Resources, device: &mut Device, fail: impl FnOnce(&mut State)) {
         fail(&mut self.board.lock());
         self.board.raise();
-        self.wait_retry();
+        self.wait_retry(self.finish_chores(resources, device));
     }
 
-    fn wait_retry(&self) {
-        let wait = self.board.lock().retry_wait();
-        if let Some(wait) = wait {
-            self.board.wait_change(wait);
+    fn wait_retry(&self, state: MutexGuard<'_, State>) {
+        let wait = state.retry_wait().unwrap_or_default();
+        drop(self.board.sleep_within(state, wait));
+    }
+
+    // Does what the thread owes without the network, and gives the state as nothing of it is left, still locked, so that no change is slept over.
+    fn finish_chores(&self, resources: &Resources, device: &mut Device) -> MutexGuard<'_, State> {
+        loop {
+            let mut state = self.board.lock();
+            let Some(chore) = state.next_chore() else { return state };
+            drop(state);
+            match chore {
+                Chore::Publish => self.publish(device),
+                Chore::KeepSends => self.keep_sends(resources, device),
+                Chore::Answer(question) => self.answer(Some(device), &question),
+            }
         }
     }
 
     fn keep_sends(&self, resources: &Resources, device: &mut Device) {
         let sends = self.board.lock().take_sends();
-        let has_sends = !sends.is_empty();
         resources.keep_sounds(device.keep_sends(&Library, sends, sys::realtime_ms()));
-        if has_sends {
-            resources.write(device);
-            self.publish(device);
-        }
+        resources.write(device);
+        self.publish(device);
     }
 }
 
 fn await_need(shared: &Shared, alarm: &Alarm, epoll: &mut Epoll, device: Option<&Device>) -> io::Result<Need> {
     loop {
-        shared.poke.clear();
-        shared.answer(device);
+        if let Some(question) = shared.take(State::take_question) {
+            shared.answer(device, &question);
+        }
         let next = shared.board.lock().next_wait();
         let at = match next {
             Await::Work(need) => return Ok(need),
@@ -164,7 +163,12 @@ fn await_need(shared: &Shared, alarm: &Alarm, epoll: &mut Epoll, device: Option<
     }
 }
 
-fn run(shared: &Shared, resources: &Resources, traces: &Traces, (alarm, epoll): (&Alarm, &mut Epoll)) -> io::Error {
+fn run(
+    shared: &Arc<Shared>,
+    resources: &Resources,
+    traces: &Traces,
+    (alarm, epoll): (&Alarm, &mut Epoll),
+) -> io::Error {
     let result = if resources.data.wait_decided() { files::read(&resources.data) } else { Ok(LinkState::Unlinked) };
     let mut device = match result {
         Ok(LinkState::Linked(device)) => Some(*device),
@@ -203,7 +207,7 @@ fn run(shared: &Shared, resources: &Resources, traces: &Traces, (alarm, epoll): 
                 }
                 shared.board.lock().note_stay_end(sys::realtime_seconds());
             }
-            Work::Rest => shared.wait_retry(),
+            Work::Rest => shared.wait_retry(shared.board.lock()),
         }
     }
 }
@@ -221,13 +225,13 @@ impl Signal {
         account: Account,
         (uses, format): (Uses, PixelFormat),
     ) -> io::Result<Signal> {
-        let shared = Arc::new(Shared { board: Board::new(State::default())?, poke: Wake::new()? });
+        let shared = Arc::new(Shared::new(State::default())?);
         let (writer, traces) = (Arc::clone(&shared), Traces { account: account.clone(), uses });
         sys::spawn_background(AUTO_THREAD, move || auto::write_turns(&writer, &account))?;
         let alarm = Alarm::new(Reason::SignalMessages)?;
         let mut epoll = Epoll::new()?;
         epoll.add_wakeup(alarm.fd(), ALARM)?;
-        epoll.add(shared.poke.fd(), POKE)?;
+        epoll.add(shared.nudge_fd(), NUDGE)?;
         let resources = Arc::new(Resources { online, data });
         let (carrier, decoder, player) = (Arc::clone(&shared), Arc::clone(&shared), Arc::clone(&shared));
         let (carrying, decoding, playing) = (Arc::clone(&resources), Arc::clone(&resources), Arc::clone(&resources));
@@ -254,19 +258,14 @@ impl Signal {
 
     /// Hands on the screens' commands.
     pub fn ask(&self, commands: Vec<Command>) {
-        if commands.is_empty() {
-            return;
+        if !commands.is_empty() {
+            self.shared.hand(|state| state.add_commands(commands));
         }
-        self.shared.board.lock().add_commands(commands);
-        self.shared.wake_thread();
     }
 
     /// Sets the Signal screen that shows, whether the device is awake, the alarm's fetch period in minutes, nought for none, auto mode's limits, and whether photos and voice notes are fetched.
     pub fn want(&self, view: View, is_awake: bool, period: u8, (limits, is_fetching): (Limits, bool)) {
-        let is_changed = self.shared.board.lock().set_wanted(view, is_awake, period, limits, is_fetching);
-        if is_changed {
-            self.shared.wake_thread();
-        }
+        self.shared.tell(|state| state.set_wanted(view, is_awake, period, limits, is_fetching));
     }
 
     /// Sets the voice note to play, by its file and the number of its playing, and the photos to decode with the width they stand at and the colours they are drawn over.
@@ -281,16 +280,13 @@ impl Signal {
 
     /// Hands the thread the robot's question, which it answers of the device as it is.
     pub fn ask_question(&self, question: Question) {
-        self.shared.board.lock().add_question(question);
+        self.shared.hand(|state| state.add_question(question));
         self.shared.board.raise();
-        self.shared.wake_thread();
     }
 
     /// Hands the thread the radio's grant for what it does while the device sleeps.
     pub fn grant_radio(&self, _: &radio::Grant) {
-        if self.shared.board.lock().grant_radio() {
-            self.shared.wake_thread();
-        }
+        self.shared.tell(State::grant_radio);
     }
 
     /// Takes the report for the screens.
@@ -305,9 +301,7 @@ impl Signal {
 
     /// Sets whether the calls hold the socket: a call stands, or their screen shows.
     pub fn set_calling(&self, is_calling: bool) {
-        if self.shared.board.lock().set_calling(is_calling) {
-            self.shared.wake_thread();
-        }
+        self.shared.tell(|state| state.set_calling(is_calling));
     }
 
     /// True while nothing of Signal stands in the way of a sleep.

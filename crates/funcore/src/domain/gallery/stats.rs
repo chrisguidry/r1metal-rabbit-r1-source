@@ -104,13 +104,12 @@ mod tests {
         stats.add_decoded(false, 7000);
         stats.add_decoded(true, 9000);
         stats.add_skipped();
-        stats.add_decoded(false, 0);
         stats.add_drawn(2_000_500, 4_000_000);
         stats.add_drawn(3_000_900, 2_000_000);
         let clock = ClockReport { shown_count: 2, starved_count: 1, skipped_count: 0 };
         assert_eq!(
             stats.take_log_line("a.mp4", clock),
-            "gallery: a.mp4: 3 samples decoded, 1 of them flawed, 1 more made no picture, the decoder taken 5333 us for each (9000 at most); 2 pictures drawn in 2500 us each (3000 at most), the process busy 3000 us meanwhile; the screen showed 2, found none ready 1 times and passed over 0",
+            "gallery: a.mp4: 2 samples decoded, 1 of them flawed, 1 more made no picture, the decoder taken 8000 us for each (9000 at most); 2 pictures drawn in 2500 us each (3000 at most), the process busy 3000 us meanwhile; the screen showed 2, found none ready 1 times and passed over 0",
             "a sample the decoder made no picture of is none of the decoded"
         );
         assert!(

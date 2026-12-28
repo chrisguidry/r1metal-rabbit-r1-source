@@ -24,6 +24,10 @@ const RESTART_LAST: u8 = 0xD7;
 const START_OF_SCAN: u8 = 0xDA;
 const QUANT_TABLES: u8 = 0xDB;
 const RESTART_MARKER_INTERVAL: u8 = 0xDD;
+// Adobe's segment, whose transform byte is 0 where the components are no luma and chroma (ITU T.872, 6.5.3).
+const APP14: u8 = 0xEE;
+const ADOBE: &[u8] = b"Adobe";
+const ADOBE_TRANSFORM: usize = 11;
 const COEFFICIENTS: usize = BLOCK * BLOCK;
 #[rustfmt::skip]
 const ZIGZAG: [u8; COEFFICIENTS] = [
@@ -203,6 +207,7 @@ impl<'a> Bits<'a> {
 
     fn restart(&mut self) -> Result<(), Error> {
         (self.hold, self.count) = (0, 0);
+        self.at = skip_fill(self.data, self.at);
         match self.data.get(self.at..self.at + 2) {
             Some(&[MARKER, RESTART_FIRST..=RESTART_LAST]) => {
                 self.at += 2;
@@ -288,6 +293,14 @@ fn cut(plane: &mut [u8], bytes: usize, parts: usize) -> impl Iterator<Item = &mu
     })
 }
 
+// Where the marker at `at` begins, past the bytes that may fill up to it (ITU T.81, B.1.1.2).
+fn skip_fill(bytes: &[u8], mut at: usize) -> usize {
+    while bytes.get(at..at + 2) == Some(&[MARKER, MARKER]) {
+        at += 1;
+    }
+    at
+}
+
 fn word(bytes: &[u8], at: usize) -> Result<usize, Error> {
     be16(bytes, at).map(usize::from).ok_or(Error::Truncated)
 }
@@ -309,13 +322,10 @@ impl<'a> Jpeg<'a> {
             orientation: UPRIGHT,
             scan: &[],
         };
-        let mut told = None;
+        let (mut told, mut is_untransformed) = (None, false);
         let mut at = 2;
         loop {
-            // A marker may follow bytes that fill up to it (ITU T.81, B.1.1.2).
-            while bytes.get(at..at + 2) == Some(&[MARKER, MARKER]) {
-                at += 1;
-            }
+            at = skip_fill(bytes, at);
             let (marker, length) = (*bytes.get(at + 1).ok_or(Error::Truncated)?, word(bytes, at + 2)?);
             if bytes[at] != MARKER || length < 2 {
                 return Err(Error::Corrupt);
@@ -333,7 +343,11 @@ impl<'a> Jpeg<'a> {
                 RESTART_MARKER_INTERVAL => jpeg.restart = word(body, 0)?,
                 // The first segment that holds EXIF tells how the picture stands.
                 APP1 => told = told.or_else(|| exif::orientation(body)),
+                APP14 if body.starts_with(ADOBE) => is_untransformed = body.get(ADOBE_TRANSFORM) == Some(&0),
                 START_OF_SCAN => {
+                    if is_untransformed && jpeg.components.len() == 3 {
+                        return Err(Error::Unsupported("a picture stored as red, green and blue"));
+                    }
                     jpeg.read_scan_header(body)?;
                     jpeg.scan = &bytes[at..];
                     jpeg.orientation = told.unwrap_or(UPRIGHT);
@@ -862,12 +876,17 @@ mod tests {
             plain,
             "restarts in the middle of rows"
         );
+        let restart = |pair: &[u8]| pair[0] == MARKER && (RESTART_FIRST..=RESTART_LAST).contains(&pair[1]);
+        for file in [RESTARTS_420, &asset!("odd_restarts_420.jpg")[..]] {
+            let first = file.windows(2).position(restart).unwrap();
+            let filled = [&file[..first], &[MARKER, MARKER], &file[first..]].concat();
+            assert_eq!(draw(&filled, WIDTH, HEIGHT, FORMAT).unwrap(), plain, "bytes that fill up to a restart");
+        }
         let jpeg = Jpeg::read(RESTARTS_420).unwrap();
         let plan = jpeg.plan(36, 26);
         let (parts, part_bytes) = plan.parts();
         let starts = jpeg.part_starts(&plan).unwrap();
         assert_eq!((parts, part_bytes, starts.len()), (4, [40 * 8; 3], 4));
-        let restart = |pair: &[u8]| pair[0] == MARKER && (RESTART_FIRST..=RESTART_LAST).contains(&pair[1]);
         let last = RESTARTS_420.windows(2).rposition(restart).unwrap();
         let cut = Jpeg::read(&RESTARTS_420[..last]).unwrap();
         assert_eq!(cut.part_starts(&cut.plan(36, 26)), Err(Error::Truncated), "a scan cut before its last part begins");
@@ -963,6 +982,21 @@ mod tests {
             draw(COLOURS_420, WIDTH, HEIGHT, FORMAT),
             "bytes that fill up to a marker"
         );
+        let with_adobe = |file: &[u8], transform: u8| {
+            let body = [ADOBE, &[0, 100, 0, 0, 0, 0, transform]].concat();
+            [&file[..2], &[MARKER, APP14, 0, body.len() as u8 + 2], &body, &file[2..]].concat()
+        };
+        assert!(
+            matches!(Jpeg::read(&with_adobe(COLOURS_420, 0)), Err(Error::Unsupported(_))),
+            "three components that Adobe's segment tells to be no luma and chroma"
+        );
+        for (file, transform) in [(COLOURS_420, 1), (&asset!("grey.jpg")[..], 0)] {
+            assert_eq!(
+                draw(&with_adobe(file, transform), WIDTH, HEIGHT, FORMAT),
+                draw(file, WIDTH, HEIGHT, FORMAT),
+                "luma and chroma, and a grey picture, are drawn as without the segment"
+            );
+        }
         let errors = [Error::NotJpeg, Error::Truncated, Error::Unsupported("arithmetic coding"), Error::Corrupt];
         assert_eq!(
             errors.map(|error| alloc::string::ToString::to_string(&error)),

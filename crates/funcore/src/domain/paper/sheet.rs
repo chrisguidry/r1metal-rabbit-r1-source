@@ -2,7 +2,7 @@
 
 use super::dates::{to_edition_name, to_entry_name, to_rundown_heading, to_sentence_date};
 use super::names::{rundown_file, sound_file, words_file};
-use crate::base::text::to_one_line;
+use crate::base::text::{is_sentence_end, to_one_line};
 use crate::base::time::to_duration_text;
 use crate::domain::dialogue::Turn;
 use crate::openai::ledger::SummaryKind;
@@ -14,7 +14,6 @@ use alloc::vec::Vec;
 const TRANSLATOR_MARK: &str = "**Translator:**";
 pub(crate) const HEAD_END: &str = "\n---\n";
 const PARAGRAPH_CHARS: usize = 600;
-const SENTENCE_ENDS: [char; 3] = ['.', '?', '!'];
 // What a summary is called over its text: on its document's bar, and where the interface names it.
 pub(crate) const SUMMARY: &str = "SUMMARY";
 
@@ -75,11 +74,7 @@ impl<'a> Subject<'a> {
 }
 
 fn paragraph_end(text: &str) -> Option<usize> {
-    text.char_indices().enumerate().find_map(|(count, (at, character))| {
-        let end = at + character.len_utf8();
-        let ends_sentence = SENTENCE_ENDS.contains(&character) && text[end..].starts_with(char::is_whitespace);
-        (ends_sentence && count + 1 >= PARAGRAPH_CHARS).then_some(end)
-    })
+    text.char_indices().skip(PARAGRAPH_CHARS).map(|(at, _)| at).find(|at| is_sentence_end(text, *at))
 }
 
 fn to_paragraphs(words: &str) -> String {
@@ -229,6 +224,8 @@ mod tests {
         assert_eq!(parts[0].len(), 12 * 52 - 1);
         assert_eq!(text.replace("\n\n", " "), long.trim());
         assert_eq!(to_paragraphs("One.\n\nTwo.\r\n  Three.  "), "One.\n\nTwo.\n\nThree.");
+        let dated = "word ".repeat(PARAGRAPH_CHARS / 5) + "on 3. May. Then";
+        assert_eq!(paragraph_end(&dated), dated.find(" Then"), "a date's stop ends no paragraph");
         assert_eq!(
             (to_paragraphs("3.14 is no end. Ok"), to_paragraphs("")),
             ("3.14 is no end. Ok".into(), String::new())

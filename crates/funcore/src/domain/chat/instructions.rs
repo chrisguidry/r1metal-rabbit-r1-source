@@ -3,7 +3,7 @@
 use super::memory::Memory;
 use super::onboarding::Plan;
 use super::tools::to_told;
-use crate::base::text::{AND, to_listing};
+use crate::base::text::{AND, has_words, to_listing};
 use crate::base::time::stamp::parse_compact_day;
 use crate::domain::settings::{Tool, Tools};
 use crate::openai::models::chat::CACHE_DURATION;
@@ -112,7 +112,7 @@ pub fn to_instructions(memory: &Memory, onboarding: Option<&Plan>, days: &[(Stri
     let _ = write!(text, "\n\n# What you remember\n\n{}", memory.to_digest().trim());
     let recollections: Vec<String> = days
         .iter()
-        .filter(|day| !day.1.trim().is_empty())
+        .filter(|day| has_words(&day.1))
         .map(|(day, recollection)| to_recollection(day, recollection))
         .collect();
     if !recollections.is_empty() {

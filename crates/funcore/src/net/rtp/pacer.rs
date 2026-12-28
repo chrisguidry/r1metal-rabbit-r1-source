@@ -9,7 +9,7 @@ const MOST_DEBT: Duration = Duration::from_millis(500);
 const MOST_ELAPSED: Duration = Duration::from_secs(2);
 const BURST: Duration = Duration::from_millis(40);
 const MOST_BURST_BITS: u64 = 63_000 * 8;
-pub(super) const QUEUE_LIMIT: Duration = Duration::from_secs(2);
+const QUEUE_LIMIT: Duration = Duration::from_secs(2);
 const LEAST_TIME_LEFT: Duration = Duration::from_millis(1);
 
 // The kinds of packets the pacer keeps, in the order it sends them (prioritized_packet_queue.cc, `GetPriorityForType`): audio, and RingRTC's data messages, which go beside the pacer, at once.
@@ -108,17 +108,6 @@ impl Pacer {
         Some(if self.burst(rate) > drain { last } else { last + drain })
     }
 
-    // How long what is queued takes at the pacing rate (pacing_controller.cc, `ExpectedQueueTime`).
-    pub(super) fn queue_time(&self, now: Duration) -> Duration {
-        if self.bits == 0 {
-            return Duration::ZERO;
-        }
-        match self.adjusted(now) {
-            0 => Duration::MAX,
-            rate => span_of(self.bits, rate),
-        }
-    }
-
     fn drain(&self, rate: u64) -> Duration {
         span_of(self.debt, rate)
     }
@@ -215,11 +204,7 @@ mod tests {
         for sequence in 0..50 {
             pacer.push(Class::Video, rtp(1, sequence, &[0; 1000]), Duration::ZERO);
         }
-        assert_eq!(
-            pacer.queue_time(Duration::ZERO),
-            Duration::from_nanos(400_000 * 1_000_000_000 / 200_000),
-            "400 000 bits, which the 2 s limit drains at 200 kbit/s"
-        );
+        assert_eq!(pacer.adjusted(Duration::ZERO), 200_000, "400 000 bits, which the 2 s limit drains at 200 kbit/s");
         pacer.push(Class::KeyFrame, rtp(1, 50, &[9; 1000]), Duration::ZERO);
         pacer.push(Class::KeyFrame, rtp(1, 51, &[8; 1000]), Duration::ZERO);
         assert_eq!(

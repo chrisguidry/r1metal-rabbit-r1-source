@@ -51,7 +51,7 @@ const fn powers_of_zeta(times: usize, plus: usize) -> [u16; 128] {
 const ZETAS: [u16; 128] = powers_of_zeta(1, 0);
 const GAMMAS: [u16; 128] = powers_of_zeta(2, 1);
 
-// Every `%` below is by the constant Q, which the compiler turns into a multiplication: no division instruction, whose time could tell a secret, is used.
+// Every `%` of a coefficient is by the constant Q, which the compiler turns into a multiplication: no division instruction, whose time could tell a secret, is used.
 fn product(a: u16, b: u16) -> u16 {
     (u32::from(a) * u32::from(b) % u32::from(Q)) as u16
 }

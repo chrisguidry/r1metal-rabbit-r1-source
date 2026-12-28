@@ -81,7 +81,7 @@ const BUILD_NUMBER: [&str; 3] = ["rev-list", "--count", "HEAD"];
 const BUILD_TIME: [&str; 4] = ["log", "-1", "--format=%cd", "--date=format-local:%a %b %e %H:%M:%S UTC %Y"];
 // Asks git for the commit a repository stands at.
 const STANDS_AT: [&str; 2] = ["rev-parse", "HEAD"];
-// The scripts of the kernel's build sort and compare as in the C locale, whatever this computer's is.
+// Git names days and months, and the scripts of the kernel's build sort and compare, as in the C locale, whatever this computer's is.
 const LOCALE: &str = "C";
 
 fn git(source: &Path) -> Command {
@@ -130,7 +130,9 @@ pub(super) fn tool(workspace: &Path, name: &str) -> PathBuf {
 
 // What git answers of the repository in `source`.
 fn told(source: &Path, asked: &[&str]) -> Result<String> {
-    let output = git(source).args(asked).env("TZ", "UTC").output().map_err(|e| format!("git: {e}"))?;
+    let mut command = git(source);
+    let output =
+        command.args(asked).env("TZ", "UTC").env("LC_ALL", LOCALE).output().map_err(|e| format!("git: {e}"))?;
     if !output.status.success() {
         let said = String::from_utf8_lossy(&output.stderr);
         return Err(format!("git {}: {}", asked.join(" "), said.trim()).into());

@@ -387,6 +387,7 @@ impl Ring {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::Standin;
     use super::*;
 
     #[test]
@@ -430,6 +431,26 @@ mod tests {
         );
         assert!(is_out_of_date([Some(now - MAX_CONFIRMED_AGE)], now));
         assert!(is_out_of_date([None, None], now), "none confirmed");
+    }
+
+    #[test]
+    fn ring_round_trip() {
+        let crypto = Standin::default();
+        let mut ring = Ring::generate(&crypto, &Pair::new(&crypto).unwrap(), 1_000).unwrap();
+        let (signed, last_resort) = (ring.signed_keys[0].id, ring.last_resort[0].id);
+        ring.confirm((Some(signed), None), 2_000);
+        ring.uses.push((last_resort, signed, [7; 32]));
+        assert_eq!(Ring::read(&ring.write()).as_ref(), Some(&ring));
+        let key = |id: u64| {
+            Writer::new().varint(1, id).bytes(2, &[1; 32]).bytes(3, &[2; 32]).bytes(4, &[3; 64]).varint(5, 900)
+        };
+        let ids = Writer::new().varint(5, 2).varint(6, 1).varint(7, 4);
+        let earlier = Ring::read(&ids.message(1, key(1)).message(2, key(2)).message(4, key(3)).finish()).unwrap();
+        assert_eq!(
+            (earlier.signed_keys[0].confirmed, earlier.last_resort[0].confirmed, earlier.kyber[0].confirmed),
+            (Some(900), Some(900), None),
+            "a file that kept no confirmations: a signed or last-resort key counts as confirmed when made"
+        );
     }
 
     #[test]

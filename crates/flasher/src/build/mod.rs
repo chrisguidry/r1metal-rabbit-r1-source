@@ -11,7 +11,7 @@ mod sysroot;
 
 pub use pack::Unflashed;
 
-use crate::{Result, of, part, read, release, workspace, workspace_root};
+use crate::{Result, of, part, put_in_place, read, release, workspace, workspace_root};
 use r1_image::bootimg::BootImage;
 use std::fs;
 use std::path::Path;
@@ -28,35 +28,35 @@ fn write_out(out: &Path, bytes: &[u8]) -> Result<()> {
         fs::create_dir_all(parent).map_err(|e| of(parent, e))?;
     }
     let partial = part(out);
-    fs::write(&partial, bytes).map_err(|e| of(&partial, e))?;
-    fs::rename(&partial, out).map_err(|e| of(out, e))
+    put_in_place(out, fs::write(&partial, bytes).map_err(|e| of(&partial, e)))
 }
 
-/// Builds everything and writes the boot image to `out` and the overlay to `overlay_out`, the firmware with its extras where `extras` says, recording what `recording` names, and with the profile of `profiles/` its plan takes; Rabbit's files come out of the firmware in `stock`.
+/// Builds everything and writes the boot image to `out` and the overlay to `overlay_out`, the firmware with its extras where `extras` says, recording a profile or taking the one of `profiles/` only as `profiling` says; Rabbit's files come out of the firmware in `stock`.
 pub fn build(
     stock: &Path,
     out: &Path,
     overlay_out: &Path,
     extras: bool,
-    recording: Option<profile::Recording>,
+    profiling: Option<profile::Profiling>,
 ) -> Result<()> {
     if cfg!(target_os = "macos") {
-        return lima::build(stock, out, overlay_out, extras, recording);
+        return lima::build(stock, out, overlay_out, extras, profiling);
     }
     if !BUILDS_HERE {
         return Err("r1 build needs Linux on x86-64 or arm64, for which LLVM publishes the release it builds with, or macOS, which builds in a Linux VM".into());
     }
-    // Rabbit's files are read and changed first, so that a missing or other release stops the build before anything is built.
+    // Rabbit's files are read and changed and the profile looked for first, so that one that is missing or another release stops the build before anything is built.
     let files = blobs::files(stock)?;
     let stock_boot = read(&stock.join(release::image(release::BOOT)))?;
     let trees = devicetree::rewritten(&BootImage::parse(&stock_boot)?.dtb, devicetree::base)?;
     let overlay = devicetree::rewritten(&read(&stock.join(release::image(release::DTBO)))?, devicetree::overlay)?;
     let workspace_root = &workspace_root();
+    let plan = profile::Plan::of(workspace_root, profiling)?;
     let kernel = kernel::build(workspace_root)?;
     sysroot::prepare(workspace_root)?;
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let target = workspace(BUILT);
-    let plan = profile::Plan::of(workspace_root, recording)?;
+    plan.write(workspace_root)?;
     // The kernel's LLVM compiles and archives the firmware's C; its Rust takes the workspace's flags and compiler wrapper and lands where init is read, whatever the shell sets.
     let built = process::run(
         std::process::Command::new(cargo)

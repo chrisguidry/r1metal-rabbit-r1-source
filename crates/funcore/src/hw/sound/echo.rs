@@ -441,8 +441,9 @@ pub(super) struct Canceller {
     ready: usize,
     far_hops: u64,
     realignments: u64,
-    // The share of the error's power the suppressor lets through, over hops of far sound.
+    // The share of the error's power the suppressor lets through, over hops of far sound, and of the last hop alone.
     passed: f32,
+    last_passed: f32,
     // The search for the echo's lag, the far side's hop it reads, and the samples the filter's reach stands behind the stamps by.
     lag: Lag,
     ahead: Vec<f32>,
@@ -484,6 +485,7 @@ impl Default for Canceller {
             far_hops: 0,
             realignments: 0,
             passed: 1.0,
+            last_passed: 1.0,
         }
     }
 }
@@ -496,14 +498,15 @@ impl Canceller {
         }
     }
 
-    // Takes a block the microphone recorded, `at` the card's sample its first was taken at, and gives it back a hop late with the speaker's sound taken out.
-    pub(super) fn record(&mut self, block: &mut [i16], at: u64) {
+    // Takes a block the microphone recorded, `at` the card's sample its first was taken at, and gives it back a hop late with the speaker's sound taken out; the least share of its size the suppressor left a hop of it.
+    pub(super) fn record(&mut self, block: &mut [i16], at: u64) -> f32 {
         let (start, is_moved) = place(self.near_next, at);
         if is_moved {
             self.realign();
         }
         self.near_next = Some(start.wrapping_add(block.len() as u64));
-        let mut done = 0;
+        // The last hop's frame ends in this block's first.
+        let (mut done, mut least) = (0, self.last_passed);
         while done < block.len() {
             let take = (HOP - self.filled).min(block.len() - done);
             for (to, &sample) in self.near[self.filled..].iter_mut().zip(&block[done..done + take]) {
@@ -513,11 +516,13 @@ impl Canceller {
             if self.filled == HOP {
                 self.filled = 0;
                 self.hop(start.wrapping_add(done as u64).wrapping_sub(HOP as u64));
+                least = least.min(self.last_passed);
             }
             for sample in &mut block[done - take..done] {
                 *sample = self.pop();
             }
         }
+        sqrt(least)
     }
 
     // Counts samples the microphone lost before its next block; a block the speaker lost is told by no count, and the next is placed by its stamp.
@@ -702,6 +707,14 @@ impl Canceller {
             self.filter.unlearn();
             return false;
         }
+        let far_sum: f32 = self.filter.far_power.iter().sum();
+        // A hop's far sound over the filter's reach, as the power of one hop, whose echo reaches the noise floor.
+        let far_hop = far_sum / (2 * PARTITIONS) as f32;
+        self.filter.echo_share = 0.0;
+        if COUPLING * far_hop < (BINS * HOP) as f32 * NOISE {
+            return false;
+        }
+        self.far_hops += 1;
         let estimate = core::mem::take(&mut self.learning_estimate);
         self.padded(&estimate);
         self.learning_estimate = estimate;
@@ -718,14 +731,6 @@ impl Canceller {
             *power_of = power(value);
         }
         let error_sum = dot(filter.error_bins.as_flattened(), filter.error_bins.as_flattened());
-        let far_sum: f32 = filter.far_power.iter().sum();
-        // A hop's far sound over the filter's reach, as the power of one hop, whose echo reaches the noise floor.
-        let far_hop = far_sum / (2 * PARTITIONS) as f32;
-        filter.echo_share = 0.0;
-        if COUPLING * far_hop < (BINS * HOP) as f32 * NOISE {
-            return false;
-        }
-        self.far_hops += 1;
         let (mut cross, mut square) = (0.0f32, 0.0f32);
         for bin in 0..BINS {
             let from_estimate = filter.estimate_power[bin] - filter.mean_estimate[bin];
@@ -862,8 +867,9 @@ impl Canceller {
             suppressor.clean[bin] = gain * gain * error;
             after += gain * gain * error;
         }
+        self.last_passed = if before > 0.0 { after / before } else { 1.0 };
         if is_far && before > 0.0 {
-            self.passed += LEAK_RATE * (after / before - self.passed);
+            self.passed += LEAK_RATE * (self.last_passed - self.passed);
         }
     }
 
@@ -1404,6 +1410,7 @@ mod tests {
             filter.heard_error,
             suppressor.mean_total,
             canceller.passed,
+            canceller.last_passed,
         ];
         complex.iter().chain(&more).all(|values| values.iter().flatten().all(|value| value.is_finite()))
             && real.iter().all(|values| values.iter().all(|value| value.is_finite()))
@@ -1823,7 +1830,10 @@ mod tests {
             };
             match random.bits() % 3 {
                 0 => canceller.play(&block, stamp),
-                1 => canceller.record(&mut block, stamp),
+                1 => {
+                    let share = canceller.record(&mut block, stamp);
+                    assert!((0.0..=1.001).contains(&share) && share > 0.0, "a share of the block: {share}");
+                }
                 _ => canceller.lose(random.bits()),
             }
             at = at.wrapping_add(length as u64);

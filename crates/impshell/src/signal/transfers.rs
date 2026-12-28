@@ -48,7 +48,6 @@ pub(super) fn work(shared: &Shared, resources: &Resources) -> ! {
         let job = shared.board.wait(State::take_job);
         let (job, finish) = carry(shared, resources, job);
         log!("{}", to_finished_line(&job, &finish));
-        shared.board.lock().note_finished(job, finish);
-        shared.wake_thread();
+        shared.hand(|state| state.note_finished(job, finish));
     }
 }

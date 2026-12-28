@@ -705,6 +705,7 @@ mod tests {
             message: Vec::new(),
         };
         let copy = record.clone();
+        assert_eq!(Record::read(&record.write()).as_ref(), Some(&copy), "read back with its earlier state");
         assert_eq!(record.promote_prekey_state(&prekey([9; 32], identity.public)), Ok(false), "a base key not held");
         assert_eq!(
             record.promote_prekey_state(&prekey(first.base_key, own.public)),

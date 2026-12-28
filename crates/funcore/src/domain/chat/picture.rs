@@ -1,7 +1,7 @@
 //! A picture the robot shows: drawn by the image model or taken from the web, kept beside the day's words, and the errand of its call, one effect a step.
 
 use super::transcript::{EntryKind, Origin, Pictured};
-use crate::base::json::{text_at, unescape};
+use crate::base::json::words_at;
 use crate::base::markup::{Piece, Pieces, attribute};
 use crate::base::time::stamp::to_stamp;
 use crate::codec::http::Target;
@@ -57,8 +57,7 @@ impl core::fmt::Debug for Call {
 
 // The call of the tool's function: words to draw or an address, one of the two alone.
 pub(super) fn parse_call(arguments: &str) -> Option<Call> {
-    let field = |name: &str| text_at(arguments, &[name]).map(unescape).filter(|text| !text.trim().is_empty());
-    match (field("prompt"), field("url")) {
+    match (words_at(arguments, &["prompt"]), words_at(arguments, &["url"])) {
         (Some(prompt), None) => Some(Call::Draw(prompt.trim().into())),
         (None, Some(address)) => Some(Call::Fetch(address.trim().into())),
         _ => None,
@@ -163,7 +162,7 @@ impl Errand {
                 Some((_, hops)) if hops < MAX_HOPS => self.fetch(next, hops + 1),
                 _ => done(SENT_ON),
             },
-            Some(Outcome::Fetched(Ok(Fetched::Document(file)))) => self.take_document(file),
+            Some(Outcome::Fetched(Ok(Fetched::Document(file, _)))) => self.take_document(file),
             Some(Outcome::Fetched(Err(reason))) => done(format!("The address gave no picture: {reason}.")),
             Some(Outcome::Kept(Ok(file))) => self.end(file),
             Some(Outcome::Kept(Err(reason))) => done(format!("The device could not keep the picture: {reason}.")),
@@ -239,7 +238,7 @@ mod tests {
     }
 
     fn document(file: &[u8]) -> Option<Outcome> {
-        Some(Outcome::Fetched(Ok(Fetched::Document(file.to_vec()))))
+        Some(Outcome::Fetched(Ok(Fetched::Document(file.to_vec(), None))))
     }
 
     #[test]

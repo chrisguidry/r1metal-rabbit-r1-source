@@ -12,11 +12,11 @@ pub struct Names {
     keys: Vec<(String, u32)>,
 }
 
-// A name as names are compared: lowercase plain letters and digits, its words joined by a dash, its other signs left out.
+// A name as names are compared: lowercase plain letters and digits, its words joined by a dash, the sign of its sex a word of its own, its other signs left out.
 pub(super) fn to_key(text: &str) -> String {
     let mut key = String::with_capacity(text.len());
     let mut has_gap = false;
-    for letter in to_folded(text).chars() {
+    for letter in to_folded(text).replace('♀', " f ").replace('♂', " m ").chars() {
         if !letter.is_ascii_alphanumeric() {
             has_gap |= letter.is_whitespace() || letter == '-';
             continue;
@@ -82,7 +82,7 @@ mod tests {
     use super::*;
     use alloc::vec;
 
-    const ANSWER: &str = r#"{"data":{"pokemonspeciesname":[{"name":"Bisasam","pokemon_species_id":1}, {"name":"Bulbasaur","pokemon_species_id":1}, {"name":"Glurak","pokemon_species_id":6}, {"name":"Charizard","pokemon_species_id":6}, {"name":"Pantimos","pokemon_species_id":122}, {"name":"Mr. Mime","pokemon_species_id":122}, {"name":"Nidoran♀","pokemon_species_id":29}, {"name":"Évoli","pokemon_species_id":133}, {"name":"...","pokemon_species_id":9}, {"name":"Mew"}]}}"#;
+    const ANSWER: &str = r#"{"data":{"pokemonspeciesname":[{"name":"Bisasam","pokemon_species_id":1}, {"name":"Bulbasaur","pokemon_species_id":1}, {"name":"Glurak","pokemon_species_id":6}, {"name":"Charizard","pokemon_species_id":6}, {"name":"Pantimos","pokemon_species_id":122}, {"name":"Mr. Mime","pokemon_species_id":122}, {"name":"Nidoran♀","pokemon_species_id":29}, {"name":"Nidoran♂","pokemon_species_id":32}, {"name":"Évoli","pokemon_species_id":133}, {"name":"...","pokemon_species_id":9}, {"name":"Mew"}]}}"#;
 
     #[test]
     fn answer_names() {
@@ -96,12 +96,13 @@ mod tests {
                 ("charizard".into(), 6),
                 ("pantimos".into(), 122),
                 ("mr-mime".into(), 122),
-                ("nidoran".into(), 29),
+                ("nidoran-f".into(), 29),
+                ("nidoran-m".into(), 32),
                 ("evoli".into(), 133)
             ],
             "every name with its number, in the order given; none without a letter or a number"
         );
-        assert_eq!(names.count(), 8);
+        assert_eq!(names.count(), 9);
         assert!(Names::parse(r#"{"errors":[{"message":"x"}]}"#, Language::German).is_none(), "an answer of none");
         assert!(Names::parse("", Language::English).is_none());
         assert!(needs_names(None, Language::German) && needs_names(Some(&names), Language::French));
@@ -123,7 +124,7 @@ mod tests {
                 "Lucario ♂"
             ]
             .map(to_key),
-            ["pikachu", "mr-mime", "farfetchd", "ho-oh", "porygon-2", "evoli", "flabebe", "mantelioss", "lucario"]
+            ["pikachu", "mr-mime", "farfetchd", "ho-oh", "porygon-2", "evoli", "flabebe", "mantelioss", "lucario-m"]
         );
         assert_eq!((to_key(" ... "), to_key("")), (String::new(), String::new()));
     }
@@ -137,6 +138,11 @@ mod tests {
             "a name of the language, one letter heard wrong, its English name, and without its accent"
         );
         assert_eq!(names.nearest("Mister Mime"), Some(122));
+        assert_eq!(
+            ["Nidoran♂", "Nidoran male", "Nidoran♀", "Nidoran female", "Nidoran"].map(|name| names.nearest(name)),
+            [Some(32), Some(32), Some(29), Some(29), Some(29)],
+            "the two of one name told apart by their sex, the first where none is said"
+        );
         assert_eq!(names.nearest("?"), None, "nothing said");
         assert_eq!(
             (edit_distance("kitten", "sitting"), edit_distance("", "abc"), edit_distance("abc", "abc")),

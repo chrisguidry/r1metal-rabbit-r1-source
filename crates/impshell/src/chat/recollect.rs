@@ -62,7 +62,7 @@ fn settle(shared: &Shared<Robot>, slot: &mut Option<Hold>, day: &str, is_kept: b
                 return false;
             }
         }
-        let text = match Recollection::parse(&answer) {
+        let text = match Recollection::parse(&answer, &memory) {
             Some(recollection) => {
                 store.memory.apply_recollection(&memory, recollection.core, recollection.knowledge);
                 files::write_memory(data, &store.memory);

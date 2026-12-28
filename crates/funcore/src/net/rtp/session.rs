@@ -8,8 +8,8 @@ use super::frames::{Assembler, Codec, Frame, Incoming};
 use super::history::History;
 use super::layout::{self, Kind, Own, Route};
 use super::nack::Missing;
-use super::pacer::{Class, Pacer, QUEUE_LIMIT};
-use super::packet::{Header, Packet};
+use super::pacer::{Class, Pacer};
+use super::packet::{Header, Packet, set_sequence};
 use super::receive::Receiver;
 use super::rtcp::{self, Packet as Control, ReportBlock, write_receiver_report, write_sender_report};
 use super::send::Sender;
@@ -227,7 +227,8 @@ impl Session {
         let mut packet = Vec::new();
         if header.write(&mut packet) {
             packet.extend_from_slice(opus);
-            self.audio.note_sent(opus.len(), timestamp, sampled);
+            self.audio.note_timestamp(timestamp, sampled);
+            self.audio.note_sent(opus.len());
             self.pacer.push(Class::Unpaced, packet, now);
         }
     }
@@ -254,9 +255,9 @@ impl Session {
         }
     }
 
-    // Cuts a VP8 frame into packets and queues them, as libwebrtc's sender does (rtp_sender_video.cc:606-830); false where the pacer holds more than it drains in its limit, which drops the frame (pacing_controller.h:99-104), or the frame fits no packet. A one-to-one call's packets carry a picture id of 15 bits; a group call's carry the descriptor's one byte (rtp_sender_video.cc:91-102), the dependency descriptor on every packet with the structure on a key frame's first, and the layers allocation on a key frame's first and where the rate changed (rtp_sender_video.cc:424-513, 588-591); the orientation goes on the last packet of a key frame, of a frame turned anew or turned at all (rtp_sender_video.cc:397-402).
+    // Cuts a VP8 frame into packets and queues them, as libwebrtc's sender does (rtp_sender_video.cc:606-830); false where the frame fits no packet. A one-to-one call's packets carry a picture id of 15 bits; a group call's carry the descriptor's one byte (rtp_sender_video.cc:91-102), the dependency descriptor on every packet with the structure on a key frame's first, and the layers allocation on a key frame's first and where the rate changed (rtp_sender_video.cc:424-513, 588-591); the orientation goes on the last packet of a key frame, of a frame turned anew or turned at all (rtp_sender_video.cc:397-402).
     pub(crate) fn send_video(&mut self, frame: Encoded<'_>, now: Duration) -> bool {
-        if frame.bytes.is_empty() || self.pacer.queue_time(now) > QUEUE_LIMIT {
+        if frame.bytes.is_empty() {
             return false;
         }
         let timestamp = units(frame.sampled, VIDEO_RATE).wrapping_add(self.offsets[1]);
@@ -297,7 +298,7 @@ impl Session {
             dependency = Some((chosen, structure));
         }
         let ssrc = self.own.video;
-        let header = |is_first: bool, is_last: bool, sequence: u16, out: &mut Vec<u8>| -> bool {
+        let header = |is_first: bool, is_last: bool, out: &mut Vec<u8>| -> bool {
             let mut written = Vec::new();
             let mut elements = vec![Element::TransportSequence(0)];
             if is_last && has_turn {
@@ -320,7 +321,8 @@ impl Session {
             let header = Header {
                 marker: is_last,
                 payload_type: layout::VP8,
-                sequence,
+                // Its own is written as it leaves (`poll`), as the pacer may let go of what waits.
+                sequence: 0,
                 timestamp,
                 ssrc,
                 csrcs: &[],
@@ -333,7 +335,7 @@ impl Session {
             sizes.iter_mut().zip([(false, false), (true, false), (false, true), (true, true)])
         {
             let mut out = Vec::new();
-            if !header(is_first, is_last, 0, &mut out) {
+            if !header(is_first, is_last, &mut out) {
                 return false;
             }
             *size = out.len();
@@ -357,14 +359,14 @@ impl Session {
             let (piece, after) = rest.split_at(size);
             rest = after;
             let mut packet = Vec::new();
-            if !header(is_first, is_last, self.video.next_sequence(), &mut packet) {
+            if !header(is_first, is_last, &mut packet) {
                 return false;
             }
             vp8::Descriptor { is_start: is_first, ..descriptor }.write(&mut packet);
             packet.extend_from_slice(piece);
-            self.video.note_sent(descriptor_bytes + piece.len(), timestamp, frame.sampled);
             self.pacer.push(class, packet, now);
         }
+        self.video.note_timestamp(timestamp, frame.sampled);
         if is_group {
             self.allocation = Some(kbps);
         }
@@ -395,7 +397,11 @@ impl Session {
         }
         while let Some((class, mut packet)) = self.pacer.pop(now) {
             match class {
-                Class::Video | Class::KeyFrame => self.history.keep(&packet, now),
+                Class::Video | Class::KeyFrame => {
+                    set_sequence(&mut packet, self.video.next_sequence());
+                    self.video.note_sent(Packet::read(&packet).map_or(0, |read| read.payload.len()));
+                    self.history.keep(&packet, now);
+                }
                 Class::Retransmission => {
                     if let Some(sequence) = rtx::original_sequence(&packet) {
                         self.history.note_resent(sequence, now);
@@ -455,14 +461,14 @@ impl Session {
             self.recorder.note(number, now);
             self.feedback_media = ssrc;
         }
-        let (route, packet) = match self.kind.route(ssrc, payload_type) {
+        let (route, packet, is_resent) = match self.kind.route(ssrc, payload_type) {
             Some(Route::Rtx { ssrc: original, payload_type: original_type }) => {
                 let Some(unwrapped) = rtx::unwrap(opened, original, original_type) else {
                     return Intake::Nothing;
                 };
-                (self.kind.route(original, original_type), unwrapped)
+                (self.kind.route(original, original_type), unwrapped, true)
             }
-            route => (route, opened),
+            route => (route, opened, false),
         };
         let Some(read) = Packet::read(packet) else {
             return Intake::Nothing;
@@ -483,8 +489,10 @@ impl Session {
             }
             Some(Route::Video { from, codec, is_red }) => {
                 let remote = self.remote(read.ssrc, from, Some(codec));
-                // The reports' count begins anew at a jump (RFC 3550, A.1); what is missing goes by the packets' own numbers.
-                remote.receiver.receive(read.sequence, read.timestamp, now);
+                // The reports count the stream's own packets, none sent again; what is missing goes by the numbers of both.
+                if !is_resent {
+                    remote.receiver.receive(read.sequence, read.timestamp, now);
+                }
                 remote.missing.receive(read.sequence);
                 let payload = match (is_red, red::primary(read.payload)) {
                     (false, _) => read.payload,
@@ -905,6 +913,37 @@ mod tests {
             "the packet lost is asked for by a NACK and sent again as RTX, and asked again a round trip after that copy, lost too, went"
         );
         assert_eq!(decoded(&call.frames(1)), CALL_CRCS, "every frame decodes, the one it completes among them");
+        let now = call.now;
+        let mut blocks = call.sides[1].remotes.iter_mut().filter_map(|remote| remote.receiver.block(now));
+        assert_eq!(
+            blocks.find(|block| block.ssrc == 1003).map(|block| block.cumulative_lost),
+            Some(1),
+            "the report tells the loss, though a copy mended it"
+        );
+    }
+
+    #[test]
+    fn numbers_follow_past_a_flush() {
+        let mut call = call([Kind::Direct { is_caller: true }, Kind::Direct { is_caller: false }]);
+        let key = ivf::frames(CALL)[0];
+        let delta = [1; 40_000];
+        for frame in [key, &delta[..], key] {
+            call.frame(frame, &mut none);
+        }
+        call.run(Duration::from_secs(1), &mut none);
+        let sent = call.sent.iter().filter(|(side, _)| *side == 0).filter_map(|(_, datagram)| Packet::read(datagram));
+        let video: Vec<(u16, usize)> = sent
+            .filter(|read| read.payload_type == layout::VP8)
+            .map(|read| (read.sequence, read.payload.len()))
+            .collect();
+        let bytes: usize = video.iter().map(|(_, bytes)| bytes).sum();
+        assert!(bytes < delta.len(), "the second key frame let go of the rest of the frame before it");
+        assert!(
+            video.is_sorted_by(|(before, _), (after, _)| before.wrapping_add(1) == *after),
+            "no number is missing on the wire"
+        );
+        let info = call.sides[0].video.info(call.now).unwrap();
+        assert_eq!(info.packets as usize, video.len(), "and the report counts what was sent");
     }
 
     #[test]
@@ -982,7 +1021,7 @@ mod tests {
         assert_eq!(
             callee.remotes[0].missing.due(Duration::ZERO, Duration::ZERO),
             [153, 154],
-            "two packets in a row sent again 130 behind begin the reports' count anew (RFC 3550, A.1): they are missing no more, and what is lost after them is"
+            "two packets in a row sent again 130 behind are missing no more, and what is lost after them is"
         );
     }
 

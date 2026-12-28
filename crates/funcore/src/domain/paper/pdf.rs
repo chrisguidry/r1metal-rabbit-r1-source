@@ -2,8 +2,9 @@ use crate::base::pixel::Color;
 use crate::base::time::MINUTES_PER_HOUR;
 use crate::base::time::Moment;
 use crate::gfx::Lettering;
-use crate::gfx::font::{Font, LEAN, row_bits, runs};
+use crate::gfx::font::{Font, outlines};
 use crate::gfx::glyph;
+use crate::gfx::truetype::{self, Outline};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -23,6 +24,8 @@ const UNKNOWN: char = '?';
 
 struct Face {
     font: Font,
+    // The font file of the lettering's style, whose outlines draw the face.
+    file: truetype::Face<'static>,
     characters: Vec<char>,
     base: usize,
     lettering: Lettering,
@@ -30,7 +33,19 @@ struct Face {
 
 impl Face {
     fn new(font: Font, base: usize, lettering: Lettering) -> Face {
-        Face { font, characters: Vec::from([UNKNOWN]), base, lettering }
+        let file = truetype::Face::parse(outlines(lettering)).expect("embedded font is valid");
+        Face { font, file, characters: Vec::from([UNKNOWN]), base, lettering }
+    }
+
+    // The pixels of the screen an em of the face takes, by which its cell is its file's advance.
+    fn em(&self) -> f32 {
+        self.font.width as f32 * f32::from(self.file.units) / f32::from(self.file.advance)
+    }
+
+    // The outline that draws a character: its own, or that of the letter the screen's font draws for it.
+    fn outline(&self, character: char) -> Outline {
+        let glyph = self.file.glyph(self.font.drawn(character));
+        glyph.and_then(|glyph| self.file.outline(glyph)).unwrap_or_default()
     }
 
     fn code(&mut self, character: char) -> u8 {
@@ -46,29 +61,44 @@ impl Face {
     }
 }
 
-fn to_rectangles(font: &Font, character: char) -> Vec<(u32, u32, u32, u32)> {
-    let (height, mut rows) = (font.height, font.glyph(character).chunks(font.row_bytes));
-    // Runs that go on from the row above: left, length, and the row they began in.
-    let mut open: Vec<(u32, u32, u32)> = Vec::new();
-    let mut rectangles = Vec::new();
-    for line in 0..=height {
-        let row = rows.next().filter(|_| line < height).map_or(0, |row| row_bits(row, font.width as i32));
-        let lit: Vec<(u32, u32)> = runs(row).collect();
-        // A run the row above had too goes on; one it does not have ends there, as a rectangle.
-        open.retain(|&(left, length, top)| {
-            let goes_on = lit.contains(&(left, length));
-            if !goes_on {
-                rectangles.push((left, height - line, length, line - top));
-            }
-            goes_on
-        });
-        for (left, length) in lit {
-            if !open.iter().any(|&(start, run, _)| (start, run) == (left, length)) {
-                open.push((left, length, line));
-            }
-        }
+// Lengths in a font file's units before the operator they belong to: two decimals, without those that are nought.
+fn put(procedure: &mut String, lengths: &[f32], operator: &str) {
+    for length in lengths {
+        let written = format!("{length:.2}");
+        procedure.push_str(written.trim_end_matches('0').trim_end_matches('.'));
+        procedure.push(' ');
     }
-    rectangles
+    procedure.push_str(operator);
+    procedure.push('\n');
+}
+
+// What draws a glyph: its advance and box, then its contours as the file has them, a quadratic piece as the cubic curve it is.
+fn to_procedure(advance: u16, outline: &Outline) -> String {
+    let [left, bottom, right, top] = outline.bounds;
+    let mut procedure = format!("{advance} 0 {left} {bottom} {right} {top} d1\n");
+    for contour in &outline.contours {
+        let Some(mut from) = contour.last().map(|piece| piece.to) else {
+            continue;
+        };
+        put(&mut procedure, &[from.0, from.1], "m");
+        for piece in contour {
+            let to = piece.to;
+            match piece.control {
+                Some(control) => {
+                    let toward = |end: (f32, f32)| {
+                        (end.0 + (control.0 - end.0) * 2.0 / 3.0, end.1 + (control.1 - end.1) * 2.0 / 3.0)
+                    };
+                    let (first, second) = (toward(from), toward(to));
+                    put(&mut procedure, &[first.0, first.1, second.0, second.1, to.0, to.1], "c");
+                }
+                None => put(&mut procedure, &[to.0, to.1], "l"),
+            }
+            from = to;
+        }
+        procedure.push_str("h\n");
+    }
+    procedure.push_str(if outline.contours.is_empty() { "" } else { "f" });
+    procedure
 }
 
 pub(super) struct Pdf {
@@ -140,7 +170,7 @@ impl Pdf {
         let Some(entry) = self.faces.get_mut(face).filter(|_| !self.pages.is_empty() && !text.is_empty()) else {
             return;
         };
-        let height = entry.font.height as f32;
+        let (em, baseline) = (entry.em(), entry.font.baseline as f32);
         // Each run of characters takes the cells the screen gives what it draws as, by which the rows were measured: a letter its own, what is drawn as nothing none, and a drawing or an emoji, which no face here draws, the unknown character in each of its cells.
         let mut codes = String::new();
         for (letter, cells) in glyph::letters(text) {
@@ -149,7 +179,7 @@ impl Pdf {
                 let _ = write!(codes, "{code:02X}");
             }
         }
-        let ((x, y), size) = (self.to_point(x, y + height), height * self.scale);
+        let ((x, y), size) = (self.to_point(x, y + baseline), em * self.scale);
         if let Some(page) = self.set_colour(colour) {
             let _ = writeln!(page, "BT /F{face} {size:.2} Tf {x:.2} {y:.2} Td <{codes}> Tj ET");
         }
@@ -162,38 +192,32 @@ impl Pdf {
         };
         let mut fonts = String::new();
         for (number, face) in self.faces.iter().enumerate() {
-            let (width, height, first) = (face.font.width, face.font.height, objects.len() + 1);
+            let (advance, first) = (face.file.advance, objects.len() + 1);
             let _ = write!(fonts, "/F{number} {first} 0 R ");
             // The font, the table of its characters, and behind them what draws each character.
             let (table, glyphs) = (first + 1, first + 2);
             let names: String = (0..face.characters.len()).map(|index| format!("/g{index} ")).collect();
             let procedures: String =
                 (0..face.characters.len()).map(|index| format!("/g{index} {} 0 R ", glyphs + index)).collect();
-            let widths: String = face.characters.iter().map(|_| format!("{width} ")).collect();
+            let widths: String = face.characters.iter().map(|_| format!("{advance} ")).collect();
             let last = FIRST_CODE + face.characters.len() - 1;
-            // A strong face has every stroke a pixel wider; a stressed one leans about the middle of its height, as the screen's does.
-            let (extra_width, size) = (u32::from(face.lettering.is_strong), 1.0 / height as f32);
-            let lean = if face.lettering.is_stressed {
-                format!("{:.6} {size:.6} {:.6}", size / LEAN as f32, -0.5 / LEAN as f32)
-            } else {
-                format!("0 {size:.6} 0")
-            };
+            let drawn: Vec<Outline> = face.characters.iter().map(|character| face.outline(*character)).collect();
+            // The box of all that is drawn, none where nothing is.
+            let boxes = || drawn.iter().filter(|outline| !outline.contours.is_empty()).map(|outline| outline.bounds);
+            let around = boxes().reduce(|[left, bottom, right, top], other| {
+                [left.min(other[0]), bottom.min(other[1]), right.max(other[2]), top.max(other[3])]
+            });
+            let [left, bottom, right, top] = around.unwrap_or_default();
+            let size = 1.0 / f32::from(face.file.units);
             objects.push(
                 format!(
-                    "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 {} {height}] /FontMatrix [{size:.6} 0 {lean} 0] /CharProcs << {procedures}>> /Encoding << /Type /Encoding /Differences [{FIRST_CODE} {names}] >> /FirstChar {FIRST_CODE} /LastChar {last} /Widths [{widths}] /Resources << /ProcSet [/PDF] >> /ToUnicode {table} 0 R >>",
-                    width + extra_width
+                    "<< /Type /Font /Subtype /Type3 /FontBBox [{left} {bottom} {right} {top}] /FontMatrix [{size:.6} 0 0 {size:.6} 0 0] /CharProcs << {procedures}>> /Encoding << /Type /Encoding /Differences [{FIRST_CODE} {names}] >> /FirstChar {FIRST_CODE} /LastChar {last} /Widths [{widths}] /Resources << /ProcSet [/PDF] >> /ToUnicode {table} 0 R >>"
                 )
                 .into_bytes(),
             );
             objects.push(stream(to_unicode_map(&face.characters).as_bytes()));
-            for &character in &face.characters {
-                let mut glyph = format!("{width} 0 0 0 {} {height} d1\n", width + extra_width);
-                let rectangles = to_rectangles(&face.font, character);
-                for (left, bottom, box_width, box_height) in &rectangles {
-                    let _ = writeln!(glyph, "{left} {bottom} {} {box_height} re", box_width + extra_width);
-                }
-                glyph.push_str(if rectangles.is_empty() { "" } else { "f" });
-                objects.push(stream(glyph.as_bytes()));
+            for outline in &drawn {
+                objects.push(stream(to_procedure(advance, outline).as_bytes()));
             }
         }
         let mut kids = String::new();
@@ -270,45 +294,65 @@ fn to_unicode_map(characters: &[char]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gfx::font::spleen_12x24;
-    use crate::gfx::font::spleen_16x32;
+    use crate::gfx::font::{graticule_12x24, graticule_16x32};
+
+    const STRONG: Lettering = Lettering { is_strong: true, is_stressed: false };
+    const STRESSED: Lettering = Lettering { is_strong: false, is_stressed: true };
 
     fn count(file: &[u8], pattern: &str) -> usize {
         file.windows(pattern.len()).filter(|window| *window == pattern.as_bytes()).count()
     }
 
     #[test]
-    fn character_rectangles() {
-        let font = spleen_12x24();
-        for character in ['A', 'g', '?', '\u{E4}', ' ', '-', '#'] {
-            let mut covered = alloc::vec![0u8; 12 * 24];
-            for (left, bottom, width, height) in to_rectangles(&font, character) {
-                assert!(
-                    width > 0 && height > 0 && left + width <= 12 && bottom + height <= 24,
-                    "{character:?} in its cell"
-                );
-                for y in bottom..bottom + height {
-                    for x in left..left + width {
-                        covered[((23 - y) * 12 + x) as usize] += 1;
-                    }
-                }
-            }
-            let lit: Vec<u8> = font
-                .glyph(character)
-                .chunks(font.row_bytes)
-                .flat_map(|row| (0..12).map(move |column| u8::from(row[column / 8] & (0x80 >> (column % 8)) != 0)))
-                .collect();
-            assert_eq!(covered, lit, "{character:?}: every lit pixel once and no other");
+    fn character_procedures() {
+        let face = Face::new(graticule_12x24(), 0, Lettering::default());
+        let procedure = |character: char| to_procedure(face.file.advance, &face.outline(character));
+        assert_eq!(procedure(' '), "600 0 0 0 0 0 d1\n", "a space moves on and draws nothing");
+        let dash = face.outline('-');
+        let [left, bottom, right, top] = dash.bounds;
+        let corners: Vec<String> =
+            dash.contours[0].iter().map(|piece| format!("{} {}", piece.to.0, piece.to.1)).collect();
+        assert_eq!(
+            procedure('-'),
+            format!(
+                "600 0 {left} {bottom} {right} {top} d1\n{} m\n{} l\n{} l\n{} l\n{} l\nh\nf",
+                corners[3], corners[0], corners[1], corners[2], corners[3]
+            ),
+            "a level stroke: from its last corner round its four, closed and filled"
+        );
+        for character in ['A', 'g', '?', '\u{E4}', '#', 'o'] {
+            let (outline, written) = (face.outline(character), procedure(character));
+            let pieces = |is_curved: bool| -> usize {
+                outline.contours.iter().flatten().filter(|piece| piece.control.is_some() == is_curved).count()
+            };
+            assert_eq!(
+                (written.matches(" m\n").count(), written.matches(" l\n").count(), written.matches(" c\n").count()),
+                (outline.contours.len(), pieces(false), pieces(true)),
+                "{character:?}: a contour a path, a piece a line or a curve"
+            );
+            assert!(written.ends_with("h\nf") && written.matches("h\n").count() == outline.contours.len());
         }
-        assert!(to_rectangles(&font, ' ').is_empty());
-        assert_eq!(to_rectangles(&font, '-').len(), 1, "a dash is one rectangle: rows that are the same go together");
-        assert!(to_rectangles(&font, 'A').len() < 24, "fewer rectangles than runs of pixels");
+        let mut bent = String::new();
+        put(&mut bent, &[0.0, 300.0, 100.0 / 3.0, -0.5, 12.25, 7.0], "c");
+        assert_eq!(bent, "0 300 33.33 -0.5 12.25 7 c\n", "two decimals at the most");
+        let curve = Outline {
+            bounds: [0, 0, 30, 30],
+            contours: Vec::from([Vec::from([
+                truetype::Piece { control: Some((30.0, 0.0)), to: (30.0, 30.0) },
+                truetype::Piece { control: None, to: (0.0, 0.0) },
+            ])]),
+        };
+        assert_eq!(
+            to_procedure(600, &curve),
+            "600 0 0 0 30 30 d1\n0 0 m\n20 0 30 10 30 30 c\n0 0 l\nh\nf",
+            "a quadratic piece as the cubic whose controls lie two thirds of the way to its own"
+        );
     }
 
     #[test]
     fn file_structure() {
         let mut pdf = Pdf::new(100.0, 200.0, 0.5);
-        let (body, heading) = (pdf.add_face(spleen_12x24()), pdf.add_face(spleen_16x32()));
+        let (body, heading) = (pdf.add_face(graticule_12x24()), pdf.add_face(graticule_16x32()));
         pdf.fill_rect(Color(0xFF_0000), (0.0, 0.0, 1.0, 1.0));
         pdf.add_text(body, Color(0), (0.0, 0.0), "before a page");
         assert_eq!(pdf.pages.len(), 0, "nothing is drawn before a page is begun");
@@ -329,11 +373,12 @@ mod tests {
         );
         assert!(text.contains("1.000 0.690 0.000 rg\n5.00 95.00 m\n10.00 95.00 l\n10.00 85.00 l\nh\nf\n"));
         assert!(
-            text.contains("BT /F0 12.00 Tf 4.00 68.00 Td <2122232425262127232324> Tj ET"),
-            "a character is written as the byte it got when it was first set, at its cell's bottom left"
+            text.contains("BT /F0 10.00 Tf 4.00 70.50 Td <2122232425262127232324> Tj ET"),
+            "a character is written as the byte it got when it was first set, on its cell's baseline, an em of 20 pixels"
         );
-        assert!(text.contains("BT /F1 16.00 Tf 4.00 44.00 Td <21222324> Tj ET"), "each font counts its own");
-        assert!(text.contains("/FontBBox [0 0 12 24] /FontMatrix [0.041667 0 0 0.041667 0 0]"));
+        assert!(text.contains("BT /F1 13.33 Tf 4.00 47.50 Td <21222324> Tj ET"), "each font counts its own");
+        assert!(text.contains(" /FontMatrix [0.001000 0 0 0.001000 0 0]"), "glyphs in the file's units, 1000 an em");
+        assert!(text.contains("/Widths [600 600 ") && text.contains("600 0 "), "each a cell wide");
         assert!(
             text.contains("<20> <003F>") && text.contains("<22> <00E4>") && text.contains("/LastChar 42 "),
             "the unknown character first, then the ten that were set in the small font"
@@ -358,46 +403,41 @@ mod tests {
     #[test]
     fn face_letterings() {
         let mut pdf = Pdf::new(100.0, 200.0, 0.5);
-        let body = pdf.add_face(spleen_12x24());
-        let (strong, stressed) =
-            (Lettering { is_strong: true, is_stressed: false }, Lettering { is_strong: false, is_stressed: true });
+        let body = pdf.add_face(graticule_12x24());
         assert_eq!(
             (pdf.variant_of(body, Lettering::default()), pdf.faces.len()),
             (body, 1),
             "plain strokes upright are the face itself"
         );
-        let (heavy, leaning) = (pdf.variant_of(body, strong), pdf.variant_of(body, stressed));
+        let (heavy, leaning) = (pdf.variant_of(body, STRONG), pdf.variant_of(body, STRESSED));
         assert_eq!(
-            (pdf.variant_of(body, strong), pdf.variant_of(heavy, stressed)),
+            (pdf.variant_of(body, STRONG), pdf.variant_of(heavy, STRESSED)),
             (1, 2),
             "each lettering is made once, whichever of the face's letterings it is asked of"
         );
         assert_eq!((heavy, leaning, pdf.faces.len()), (1, 2, 3));
         pdf.add_page();
-        pdf.add_text(body, Color(0xDF_9A00), (8.0, 8.0), "-");
-        pdf.add_text(heavy, Color(0xFF_B000), (20.0, 8.0), "-");
-        pdf.add_text(leaning, Color(0xDF_9A00), (32.0, 8.0), "-");
+        pdf.add_text(body, Color(0xDF_9A00), (8.0, 8.0), "l");
+        pdf.add_text(heavy, Color(0xFF_B000), (20.0, 8.0), "l");
+        pdf.add_text(leaning, Color(0xDF_9A00), (32.0, 8.0), "l");
         let file = pdf.into_file("", None);
         let text = String::from_utf8_lossy(&file);
-        assert!(text.contains("/FontBBox [0 0 12 24] /FontMatrix [0.041667 0 0 0.041667 0 0]"), "the face as it is");
+        let written = |lettering: Lettering| {
+            let face = Face::new(graticule_12x24(), 0, lettering);
+            to_procedure(face.file.advance, &face.outline('l'))
+        };
+        let procedures = [Lettering::default(), STRONG, STRESSED].map(written);
         assert!(
-            text.contains("/FontBBox [0 0 13 24] /FontMatrix [0.041667 0 0 0.041667 0 0]")
-                && text.contains("12 0 0 0 13 24 d1\n"),
-            "its strong lettering reaches a pixel further and moves on by the same cell"
+            procedures.iter().all(|procedure| text.contains(procedure.as_str())),
+            "each lettering's letter is the outline its style's font file has of it"
         );
         assert!(
-            text.contains("/FontMatrix [0.041667 0 0.006944 0.041667 -0.083333 0]"),
-            "its stressed lettering leans by a sixth about the middle of its height"
+            procedures[0] != procedures[1] && procedures[0] != procedures[2] && procedures[1] != procedures[2],
+            "which no style shares with another"
         );
-        let dash = to_rectangles(&spleen_12x24(), '-');
-        let (left, bottom, width, height) = dash[0];
+        assert_eq!(count(&file, "/FontMatrix [0.001000 0 0 0.001000 0 0]"), 3, "none is leaned or widened");
         assert!(
-            text.contains(&format!("{left} {bottom} {width} {height} re"))
-                && text.contains(&format!("{left} {bottom} {} {height} re", width + 1)),
-            "a stroke of the strong lettering is the face's own, a pixel wider"
-        );
-        assert!(
-            text.contains("BT /F1 12.00 Tf") && text.contains("BT /F2 12.00 Tf"),
+            text.contains("BT /F1 10.00 Tf") && text.contains("BT /F2 10.00 Tf"),
             "text is set in each by its number"
         );
     }
@@ -405,7 +445,7 @@ mod tests {
     #[test]
     fn cells_as_the_screen_counts() {
         let mut pdf = Pdf::new(100.0, 200.0, 0.5);
-        let body = pdf.add_face(spleen_12x24());
+        let body = pdf.add_face(graticule_12x24());
         pdf.add_page();
         let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
         pdf.add_text(body, Color(0), (0.0, 0.0), &format!("a\u{4E2D}\u{200B}b{family}c"));
@@ -418,17 +458,20 @@ mod tests {
 
     #[test]
     fn one_byte_codes() {
-        let mut face = Face::new(spleen_12x24(), 0, Lettering::default());
+        let mut face = Face::new(graticule_12x24(), 0, Lettering::default());
         assert_eq!((face.code('A'), face.code('\u{1F407}'), face.code('?'), face.code('A')), (0x21, 0x20, 0x20, 0x21));
         assert_eq!(
-            (face.code('\u{201E}'), face.code('\u{201C}')),
+            (face.code('\u{201F}'), face.code('\u{201C}')),
             (0x22, 0x23),
-            "the low quotation mark the font lacks has a byte of its own, as the high one has, and no unknown one's"
+            "the reversed quotation mark the font lacks has a byte of its own, as one it has, and no unknown one's"
         );
-        assert_eq!(to_rectangles(&face.font, '\u{201E}'), to_rectangles(&face.font, '"'), "drawn as the straight one");
-        assert!(to_unicode_map(&face.characters).contains("<22> <201E>"), "and found and copied as itself");
+        assert!(
+            face.outline('\u{201F}') == face.outline('"') && !face.outline('"').contours.is_empty(),
+            "drawn as the straight one"
+        );
+        assert!(to_unicode_map(&face.characters).contains("<22> <201F>"), "and found and copied as itself");
         let characters: Vec<char> =
-            (0x21..0x250u32).filter_map(char::from_u32).filter(|character| face.font.has(*character)).collect();
+            (0x21..0x2600u32).filter_map(char::from_u32).filter(|character| face.font.has(*character)).collect();
         assert!(characters.len() > CODES, "the font draws more characters than a byte tells apart");
         let codes: Vec<u8> = characters.iter().map(|character| face.code(*character)).collect();
         assert_eq!((face.characters.len(), codes.iter().max()), (CODES, Some(&0xFF)));

@@ -135,6 +135,34 @@ fn lost_packets_made_up() {
     assert_eq!((Decoder::samples_of(packets[0]), Decoder::samples_of(&[0xFF, 0x03])), (Ok(960), Ok(2880)));
 }
 
+#[test]
+fn hybrid_without_copy_conceals() {
+    let packets: Vec<&[u8]> = read_demo(HYBRID).into_iter().map(|(packet, _)| packet).collect();
+    let is_hybrid = |packet: &[u8]| Toc::read(packet[0]).mode == Mode::Hybrid;
+    let mut cases = 0;
+    for next in (1..packets.len()).filter(|&next| Decoder::copy_of(packets[next]).is_none()).take(8) {
+        assert!(is_hybrid(packets[next - 1]) && is_hybrid(packets[next]), "packet {next}: hybrid behind hybrid");
+        let samples = Toc::read(packets[next][0]).frame;
+        let make_up = |by_recovery: bool| {
+            let (mut decoder, mut out) = (Decoder::new(), [0i16; 5760]);
+            for packet in &packets[..next] {
+                decoder.decode(packet, &mut out).expect("a packet that parses");
+            }
+            let lost = if by_recovery {
+                decoder.recover(packets[next], samples, &mut out)
+            } else {
+                decoder.conceal(samples, &mut out)
+            };
+            assert_eq!(lost, Ok(samples), "packet {next}: the lost frame's samples");
+            out[..samples].to_vec()
+        };
+        let recovered = make_up(true);
+        assert!(recovered == make_up(false), "packet {next}: neither layer is read from the frame behind the lost one");
+        cases += usize::from(recovered.iter().any(|&sample| sample != 0));
+    }
+    assert!(cases > 0, "frames with sound behind them");
+}
+
 // Fixtures of SILK with copies of 40 ms in two channels, and of 60 ms with none asked for.
 const STEREO_COPIES: &[u8] = include_bytes!("../../../assets/sound/opus/silk_wb_40ms_32k_stereo_fec.packets");
 const NO_COPIES: &[u8] = include_bytes!("../../../assets/sound/opus/silk_wb_60ms_16k_mono.packets");

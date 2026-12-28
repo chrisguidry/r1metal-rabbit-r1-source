@@ -93,13 +93,18 @@ impl Account {
         Ok(self.read_key()?.is_some())
     }
 
-    /// Fails where no key is stored, or where the partition cannot tell.
-    pub fn check_key(&self) -> Result<(), Fault> {
+    fn check_key(&self) -> Result<(), Fault> {
         match self.has_key() {
             Ok(true) => Ok(()),
             Ok(false) => Err(Fault::NoKey),
             Err(e) => Err(Fault::Temporary(format!("the key: {e}"))),
         }
+    }
+
+    /// Fails where work paid for anew would: no key is stored, the partition cannot tell, or the month's cost is at the owner's limit.
+    pub fn check_paying(&self) -> Result<(), Fault> {
+        self.check_key()?;
+        self.check_limit()
     }
 
     /// Holds the network for a service, once a key is known to be stored.
@@ -233,10 +238,13 @@ pub(crate) mod tests {
         account.0.data.put(OPENAI, ledger::FILE, ledger.to_text().as_bytes()).unwrap();
         assert!(account.paying().is_ok(), "no limit, no hold");
         account.set_terms(Terms { limit: Some(2), ..Terms::default() });
-        assert!(matches!(account.paying(), Err(Fault::Limit)), "two dollars spent of two");
+        assert!(
+            matches!(account.paying(), Err(Fault::Limit)) && matches!(account.check_paying(), Err(Fault::Limit)),
+            "two dollars spent of two"
+        );
         assert!(account.key().is_ok(), "what was asked for already is asked after all the same");
         account.set_terms(Terms { limit: Some(5), ..Terms::default() });
-        assert!(account.paying().is_ok(), "a higher limit lets work through");
+        assert!(account.paying().is_ok() && account.check_paying().is_ok(), "a higher limit lets work through");
         std::fs::remove_dir_all(root).unwrap();
     }
 

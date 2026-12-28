@@ -365,7 +365,6 @@ mod tests {
             is_outgoing: true,
             is_video: false,
             phase,
-            since: None,
             is_muted: false,
             is_video_on: false,
             has_far_video: false,

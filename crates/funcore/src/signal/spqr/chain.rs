@@ -197,3 +197,24 @@ impl Chain {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::signal::tests::Standin;
+
+    #[test]
+    fn keys_out_of_order() {
+        let (crypto, limits) = (Standin::default(), Limits { jump: 5, out_of_order: 3 });
+        let mut sending = Lane::new([7; 32]);
+        let sent: Vec<[u8; 32]> = (0..100).map(|_| sending.step(&crypto).unwrap().1).collect();
+        let mut lane = Lane::new([7; 32]);
+        let mut is_sent = |at: u32| lane.key(at, &limits, &crypto).map(|key| key == sent[at as usize - 1]);
+        assert_eq!([3, 3, 1, 1].map(&mut is_sent), [Some(true), None, Some(true), None], "each key once, in any order");
+        assert_eq!(is_sent(9), None, "further ahead than the jump");
+        assert_eq!([8, 2, 4, 5].map(&mut is_sent), [Some(true), None, None, Some(true)], "none from behind the window");
+        assert!((10..=98).step_by(2).all(|at| is_sent(at) == Some(true)), "every second one never came");
+        assert_eq!(is_sent(93), None, "one behind the window, though its key is still held");
+        assert!(lane.skipped.len() <= trim_size(limits.out_of_order), "those behind the window are let go of");
+    }
+}

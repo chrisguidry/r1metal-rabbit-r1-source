@@ -14,23 +14,25 @@ pub(super) fn write_over(directory: &Path, path: &Path, content: &[u8]) -> io::R
     write_over_with(directory, path, |file| file.write_all(content))
 }
 
-// Writes a file anew beside itself, as `fill` writes it, commits it and puts it in its place.
-pub(super) fn write_over_with(
+// Writes a file anew beside itself, as `fill` writes it, commits it and puts it in its place; where a step fails, what was written beside it goes.
+pub(super) fn write_over_with<T>(
     directory: &Path,
     path: &Path,
-    fill: impl FnOnce(&mut File) -> io::Result<()>,
-) -> io::Result<()> {
+    fill: impl FnOnce(&mut File) -> io::Result<T>,
+) -> io::Result<T> {
     let name = path.file_name().and_then(|name| name.to_str()).ok_or_else(|| sys::invalid(NO_NAME))?;
     let temporary = path.with_file_name(paths::new_name(name));
     let mut file = File::create(&temporary)?;
-    fill(&mut file)?;
-    file.sync_all()?;
-    move_into_place(&temporary, path, directory)
-}
-
-pub(super) fn move_into_place(temporary: &Path, path: &Path, directory: &Path) -> io::Result<()> {
-    fs::rename(temporary, path)?;
-    File::open(directory)?.sync_all()
+    let written = fill(&mut file).and_then(|filled| {
+        file.sync_all()?;
+        fs::rename(&temporary, path)?;
+        File::open(directory)?.sync_all()?;
+        Ok(filled)
+    });
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    written
 }
 
 // True where something stands at the path; a path that leads through a file names nothing, and any other failure to look is told.
@@ -80,9 +82,25 @@ pub(super) fn trim(root: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::scratch;
 
     #[test]
     fn fitrim_number() {
         assert_eq!(FITRIM, 0xc018_5879);
+    }
+
+    #[test]
+    fn failed_write_leaves_old_file() {
+        let root = scratch("write-over");
+        let path = root.join("photo.jpg");
+        write_over(&root, &path, b"old").unwrap();
+        let written = write_over_with(&root, &path, |file| {
+            file.write_all(b"a part")?;
+            Err::<(), _>(io::Error::from_raw_os_error(libc::ENOSPC))
+        });
+        assert_eq!(written.unwrap_err().raw_os_error(), Some(libc::ENOSPC), "the failure is told as it came");
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1, "nothing is left of the writing");
+        fs::remove_dir_all(root).unwrap();
     }
 }

@@ -1,8 +1,8 @@
-use super::Surface;
+use super::{Surface, halves, to_weight, toward_halves};
 use crate::base::pixel::Color;
 use crate::gfx::Rect;
 use crate::gfx::emoji::Emoji;
-use crate::gfx::font::{self, Font, row_bits, runs};
+use crate::gfx::font::{Font, Strike};
 use crate::gfx::glyph::{self, Glyph};
 use crate::gfx::unifont::{self, Drawing};
 
@@ -12,19 +12,8 @@ pub(crate) struct Lettering {
     pub(crate) is_stressed: bool,
 }
 
-fn text_box(font: &Font, x: i32, y: i32, text_width: i32, lettering: Lettering) -> Rect {
-    let height = font.height as i32;
-    let middle = height / 2;
-    let (least, most) = if lettering.is_stressed {
-        ((middle - (height - 1)).div_euclid(font::LEAN).min(0), middle.div_euclid(font::LEAN).max(0))
-    } else {
-        (0, 0)
-    };
-    let width = text_width - least + most + i32::from(lettering.is_strong);
-    Rect::new(x + least, y, width, height)
-}
-
 impl Surface<'_> {
+    // Writes over what the surface holds: a letter's ink is mixed into the pixels its outline covers in part.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn text(
         &mut self,
@@ -36,104 +25,80 @@ impl Surface<'_> {
         scale: i32,
         lettering: Lettering,
     ) -> i32 {
-        if scale > 1 {
-            debug_assert!(lettering == Lettering::default(), "letters grown are drawn plain");
-            return self.text_scaled(within, font, (x, y), text, ink, scale);
-        }
-        let Lettering { is_strong, is_stressed } = lettering;
-        let (cell_width, middle) = (font.width as i32, font.height as i32 / 2);
-        let text_width = font.text_width(text);
-        let after = x + text_width;
-        let Some(visible) = self.to_visible(text_box(font, x, y, text_width, lettering), within) else {
+        let scale = scale.max(1);
+        let (strike, zoom) = font.strike(scale, lettering);
+        let (cell, height, reach) = (font.width as i32 * scale, font.height as i32 * scale, strike.reach * zoom);
+        let after = x + font.text_width(text) * scale;
+        let Some(visible) = self.to_visible(Rect::new(x - reach, y, after - x + 2 * reach, height), within) else {
             return after;
         };
-        let word = self.format.pack(ink);
-        let rows = (visible.y - y).max(0) as usize..(visible.bottom() - y).min(font.height as i32).max(0) as usize;
         let mut pen = x;
         for (glyph, character, _) in glyph::glyphs(text.chars()) {
-            // No glyph lights a pixel further left of its pen than a letter leans, so none from here on lights one.
-            if pen - middle / font::LEAN > visible.right() {
+            // No letter reaches further left of its pen than its strike's reach, so none from here on is visible.
+            if pen - reach >= visible.right() {
                 break;
             }
-            let width = glyph.cells() as i32 * cell_width;
-            // A letter whose cell, leaning or stronger, lies outside what is visible lights nothing there.
-            let is_outside = pen + cell_width + middle / font::LEAN + 1 < visible.x;
-            let place = Rect::new(pen, y, width, font.height as i32);
-            if let Glyph::Emoji(emoji) = glyph {
-                self.emoji_within(visible, place, &emoji);
-            } else if let Glyph::Drawing(drawing) = glyph {
-                self.drawing_within(visible, place, &drawing, ink, 1);
-            } else if glyph == Glyph::Letter && !is_outside {
-                let glyph = font.glyph(character).chunks(font.row_bytes).enumerate().skip(rows.start).take(rows.len());
-                for (row, bits) in glyph {
-                    let lit = row_bits(bits, cell_width);
-                    if lit == 0 {
-                        continue;
-                    }
-                    let aside = if is_stressed { (middle - row as i32).div_euclid(font::LEAN) } else { 0 };
-                    let left = pen + aside;
-                    // A strong letter lights the column right of each it lights.
-                    let (from, to) = ((visible.x - left).max(0), (visible.right() - left).min(u64::BITS as i32));
-                    if from >= to {
-                        continue;
-                    }
-                    let visible_bits = (u64::MAX >> from) & !u64::MAX.checked_shr(to as u32).unwrap_or(0);
-                    let lit = (if is_strong { lit | lit >> 1 } else { lit }) & visible_bits;
-                    let line = (y + row as i32) as usize * self.stride;
-                    for (first, run) in runs(lit) {
-                        let at = line + (left + first as i32) as usize;
-                        self.pixels[at..at + run as usize].fill(word);
-                    }
+            let width = glyph.cells() as i32 * cell;
+            let place = Rect::new(pen, y, width, height);
+            match glyph {
+                Glyph::Emoji(emoji) => self.emoji_within(visible, place, &emoji),
+                Glyph::Drawing(drawing) => self.drawing_within(visible, place, &drawing, ink, scale),
+                Glyph::Letter if pen + width + reach > visible.x => {
+                    self.letter_within(
+                        visible,
+                        (pen - reach, y),
+                        strike.drawing(font.place(character)),
+                        strike,
+                        zoom,
+                        ink,
+                    );
                 }
+                Glyph::Letter | Glyph::Nothing => {}
             }
             pen += width;
         }
         after
     }
 
-    // Letters of `scale` screen pixels to each of the font's, every run of lit pixels a fill.
-    fn text_scaled(
+    // A letter's drawing from its top left corner, each share over `zoom` screen pixels a side: the ink where a pixel is covered whole, mixed into what lies there by the share where it is covered in part.
+    fn letter_within(
         &mut self,
-        within: Rect,
-        font: &Font,
-        (x, y): (i32, i32),
-        text: &str,
+        visible: Rect,
+        (left, top): (i32, i32),
+        shares: &[u8],
+        strike: &Strike,
+        zoom: i32,
         ink: Color,
-        scale: i32,
-    ) -> i32 {
-        let cell = font.width as i32;
-        let after = x + font.text_width(text) * scale;
-        let Some(within) = within.clip(self.bounds()) else {
-            return after;
+    ) {
+        let (word, columns) = (self.format.pack(ink), strike.columns as i32);
+        let over = halves(word);
+        let shade = |pixel: &mut u32, share: u8| match share {
+            0 => {}
+            u8::MAX => *pixel = word,
+            share => *pixel = toward_halves(*pixel, over, to_weight(share)),
         };
-        let rows = (within.y - y).div_euclid(scale).max(0) as usize
-            ..(within.bottom() - y + scale - 1).div_euclid(scale).max(0) as usize;
-        let mut pen = x;
-        for (glyph, character, _) in glyph::glyphs(text.chars()) {
-            if pen >= within.right() {
-                break;
+        if zoom == 1 {
+            let rows = (visible.y - top).max(0)..(visible.bottom() - top).min(strike.rows as i32);
+            let across = (visible.x - left).max(0)..(visible.right() - left).min(columns);
+            for row in rows.filter(|_| across.start < across.end) {
+                let line = &shares[(row * columns) as usize..][across.start as usize..across.end as usize];
+                let at = (top + row) as usize * self.stride + (left + across.start) as usize;
+                self.pixels[at..at + line.len()].iter_mut().zip(line).for_each(|(pixel, share)| shade(pixel, *share));
             }
-            let width = glyph.cells() as i32 * cell * scale;
-            let place = Rect::new(pen, y, width, font.height as i32 * scale);
-            if let Glyph::Emoji(emoji) = glyph {
-                self.emoji_within(within, place, &emoji);
-            } else if let Glyph::Drawing(drawing) = glyph {
-                self.drawing_within(within, place, &drawing, ink, scale);
-            } else if glyph == Glyph::Letter && pen + width > within.x {
-                let glyph = font.glyph(character).chunks(font.row_bytes).enumerate().skip(rows.start).take(rows.len());
-                for (row, bits) in glyph {
-                    let top = y + row as i32 * scale;
-                    for (first, run) in runs(row_bits(bits, cell)) {
-                        let square = Rect::new(pen + first as i32 * scale, top, run as i32 * scale, scale);
-                        if let Some(visible) = square.clip(within) {
-                            self.fill(visible, ink);
-                        }
-                    }
+            return;
+        }
+        for (row, line) in shares.chunks(strike.columns).enumerate() {
+            for (column, share) in line.iter().enumerate().filter(|(_, share)| **share != 0) {
+                let square = Rect::new(left + column as i32 * zoom, top + row as i32 * zoom, zoom, zoom);
+                let Some(part) = square.clip(visible) else {
+                    continue;
+                };
+                for y in part.y..part.bottom() {
+                    let at = y as usize * self.stride + part.x as usize;
+                    self.pixels[at..at + part.w as usize].iter_mut().for_each(|pixel| shade(pixel, *share));
                 }
             }
-            pen += width;
         }
-        after
     }
 
     // A drawing grown as tall as its cells, `scale` screen pixels to each of its own.
@@ -145,7 +110,7 @@ impl Surface<'_> {
             return;
         }
         for (row, bits) in drawing.grown(side).into_iter().take(side).enumerate() {
-            for (first, run) in runs(u64::from(bits) << (u64::BITS - u32::BITS)) {
+            for (first, run) in unifont::runs(bits) {
                 let square =
                     Rect::new(place.x + first as i32 * scale, place.y + row as i32 * scale, run as i32 * scale, scale);
                 if let Some(visible) = square.clip(within) {
@@ -183,19 +148,29 @@ impl Surface<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gfx::support::RGBX;
+    use crate::gfx::font::{graticule_12x24, graticule_16x32};
+    use crate::gfx::support::{RGBX, speckle};
     use crate::gfx::surface::WHITE;
     use alloc::vec;
     use alloc::vec::Vec;
 
+    const STRONG: Lettering = Lettering { is_strong: true, is_stressed: false };
+    const STRESSED: Lettering = Lettering { is_strong: false, is_stressed: true };
+
+    // A pixel word with another mixed into it by a share of 255, each byte by itself: none at 0, the other at 255.
+    fn mixed(under: u32, over: u32, share: u8) -> u32 {
+        let weight = u32::from(share) + u32::from(share >> 7);
+        let byte = |at: u32| ((under >> at & 0xFF) * (256 - weight) + (over >> at & 0xFF) * weight) >> 8 << at;
+        byte(0) | byte(8) | byte(16) | byte(24)
+    }
+
     #[test]
-    fn strong_and_stressed_lettering() {
+    fn lettering_draws_other_styles() {
         const WIDTH: usize = 64;
-        let font = font::spleen_12x24();
-        let lettered = |is_strong: bool, is_stressed: bool| {
+        let font = graticule_12x24();
+        let lettered = |lettering: Lettering| {
             let mut memory = vec![0u32; WIDTH * 24];
             let mut surface = Surface::new(&mut memory, WIDTH as u32, 24, WIDTH, RGBX).unwrap();
-            let lettering = Lettering { is_strong, is_stressed };
             assert_eq!(
                 surface.text(surface.bounds(), &font, (12, 0), "Hg", WHITE, 1, lettering),
                 36,
@@ -203,32 +178,21 @@ mod tests {
             );
             memory
         };
-        let (plain, strong, stressed) = (lettered(false, false), lettered(true, false), lettered(false, true));
-        let lit = |memory: &[u32]| memory.iter().filter(|&&pixel| pixel != 0).count();
+        let (plain, strong, stressed) = (lettered(Lettering::default()), lettered(STRONG), lettered(STRESSED));
+        let lit = |memory: &[u32]| memory.iter().map(|pixel| u64::from(pixel & 0xFF)).sum::<u64>();
+        assert!(lit(&strong) > lit(&plain), "the strong style's strokes cover more");
+        assert!(stressed != plain && stressed != strong, "the stressed style is drawn of a file of its own");
+        let reach = font.strike(1, STRESSED).0.reach as usize;
+        let is_outside = |at: usize| !(12 - reach..36 + reach).contains(&(at % WIDTH));
         assert!(
-            lit(&strong) > lit(&plain) && plain.iter().zip(&strong).all(|(plain, strong)| *plain == 0 || *strong != 0),
-            "every stroke is a pixel wider, and none is thinner"
+            (0..WIDTH * 24).all(|at| !is_outside(at) || stressed[at] == 0),
+            "and hangs over its cells by no more than its strike's reach"
         );
-        assert_eq!(lit(&stressed), lit(&plain), "leaning, a letter lights as many pixels as upright");
-        for row in 0..24 {
-            let aside = (12 - row as i32).div_euclid(font::LEAN);
-            for x in 0..WIDTH as i32 {
-                let upright = usize::try_from(x - aside)
-                    .ok()
-                    .filter(|from| *from < WIDTH)
-                    .map_or(0, |from| plain[row * WIDTH + from]);
-                assert_eq!(stressed[row * WIDTH + x as usize], upright, "row {row} stands {aside} pixels aside");
-            }
-        }
-        assert_eq!(
-            [0i32, 6, 12, 18, 23].map(|row| (12 - row).div_euclid(font::LEAN)),
-            [2, 1, 0, -1, -2],
-            "a pixel to the right for every six rows above the middle, one to the left for every six below"
-        );
+        assert!((0..WIDTH * 24).all(|at| (12..36).contains(&(at % WIDTH)) || plain[at] == 0 && strong[at] == 0));
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn by_bits(
+    fn by_pixels(
         surface: &mut Surface<'_>,
         within: Rect,
         font: &Font,
@@ -238,37 +202,25 @@ mod tests {
         ink: Color,
         lettering: Lettering,
     ) {
-        let Lettering { is_strong, is_stressed } = lettering;
-        let (cell_width, middle) = (font.width as i32, font.height as i32 / 2);
-        let bounds = text_box(font, x, y, font.text_width(text), lettering);
-        let Some(visible) = within.clip(surface.bounds()).and_then(|area| area.clip(bounds)) else {
+        let (strike, _) = font.strike(1, lettering);
+        let Some(visible) = within.clip(surface.bounds()) else {
             return;
         };
         let word = surface.format.pack(ink);
         for (place, character) in text.chars().enumerate() {
-            let pen = x + place as i32 * cell_width;
-            for (row, bits) in font.glyph(character).chunks(font.row_bytes).enumerate() {
-                let line_y = y + row as i32;
-                if line_y < visible.y || line_y >= visible.bottom() {
-                    continue;
-                }
-                let aside = if is_stressed { (middle - row as i32).div_euclid(font::LEAN) } else { 0 };
-                for column in 0..cell_width {
-                    if bits[column as usize / 8] & (0x80 >> (column % 8)) == 0 {
-                        continue;
-                    }
-                    for pixel_x in pen + column + aside..=pen + column + aside + i32::from(is_strong) {
-                        if pixel_x >= visible.x && pixel_x < visible.right() {
-                            surface.pixels[line_y as usize * surface.stride + pixel_x as usize] = word;
-                        }
-                    }
+            let left = x + place as i32 * font.width as i32 - strike.reach;
+            for (at, share) in strike.drawing(font.place(character)).iter().enumerate() {
+                let (pixel_x, pixel_y) = (left + (at % strike.columns) as i32, y + (at / strike.columns) as i32);
+                if visible.contains(pixel_x, pixel_y) {
+                    let pixel = &mut surface.pixels[pixel_y as usize * surface.stride + pixel_x as usize];
+                    *pixel = mixed(*pixel, word, *share);
                 }
             }
         }
     }
 
     #[test]
-    fn runs_match_bits() {
+    fn letters_mixed_by_their_shares() {
         const WIDTH: u32 = 200;
         const STRIDE: usize = 211;
         let places: [(i32, i32, Rect); 6] = [
@@ -279,45 +231,52 @@ mod tests {
             (-30, 9, Rect::new(-50, -50, 500, 500)),
             (12, -40, Rect::new(0, 0, 200, 40)),
         ];
-        for font in [font::spleen_12x24(), font::spleen_16x32()] {
+        let ink = Color(0xFF_B000);
+        let ground: Vec<u32> = (0..STRIDE as u32 * 40).map(speckle).collect();
+        for font in [graticule_12x24(), graticule_16x32()] {
             let is_letter = |character: &char| {
                 font.has(*character)
                     && glyph::glyphs([*character].into_iter()).next().map(|read| read.0) == Some(Glyph::Letter)
             };
             let letters: Vec<char> = (0x20u32..0x2600).filter_map(char::from_u32).filter(is_letter).collect();
-            assert!(letters.len() > 300, "the letters the font draws: {}", letters.len());
+            assert!(letters.len() > 200, "the letters the font draws: {}", letters.len());
             for line in letters.chunks(17) {
                 let line: alloc::string::String = line.iter().collect();
                 for (x, y, within) in places {
                     for (is_strong, is_stressed) in [(false, false), (true, false), (false, true), (true, true)] {
                         let lettering = Lettering { is_strong, is_stressed };
-                        let (mut runs, mut bits) = (vec![0u32; STRIDE * 40], vec![0u32; STRIDE * 40]);
-                        let mut surface = Surface::new(&mut runs, WIDTH, 40, STRIDE, RGBX).unwrap();
-                        let after = surface.text(within, &font, (x, y), &line, WHITE, 1, lettering);
-                        by_bits(
-                            &mut Surface::new(&mut bits, WIDTH, 40, STRIDE, RGBX).unwrap(),
+                        let (mut drawn, mut truth) = (ground.clone(), ground.clone());
+                        let mut surface = Surface::new(&mut drawn, WIDTH, 40, STRIDE, RGBX).unwrap();
+                        let after = surface.text(within, &font, (x, y), &line, ink, 1, lettering);
+                        by_pixels(
+                            &mut Surface::new(&mut truth, WIDTH, 40, STRIDE, RGBX).unwrap(),
                             within,
                             &font,
                             x,
                             y,
                             &line,
-                            WHITE,
+                            ink,
                             lettering,
                         );
-                        assert!(runs == bits, "{line:?} at ({x}, {y}) within {within:?}, {lettering:?}");
+                        assert!(drawn == truth, "{line:?} at ({x}, {y}) within {within:?}, {lettering:?}");
                         assert_eq!(after, x + line.chars().count() as i32 * font.width as i32);
                     }
                 }
             }
         }
+        assert_eq!(
+            [0, 128, 255].map(|share| mixed(0x0040_6080, 0x00FF_B000, share)),
+            [0x0040_6080, 0x00A0_883F, 0x00FF_B000],
+            "what lies under a letter where it covers none of a pixel, half way where it covers half, the ink where all"
+        );
     }
 
     #[test]
     fn drawing_in_two_cells() {
         let Some((Glyph::Drawing(sign), _, _)) = glyph::glyphs("\u{4E2D}".chars()).next() else {
-            panic!("a character Spleen lacks is Unifont's drawing")
+            panic!("a character the font lacks is Unifont's drawing")
         };
-        for (font, scale) in [(font::spleen_12x24(), 1), (font::spleen_16x32(), 1), (font::spleen_12x24(), 2)] {
+        for (font, scale) in [(graticule_12x24(), 1), (graticule_16x32(), 1), (graticule_12x24(), 2)] {
             let (cell, height) = (font.width as i32 * scale, font.height as i32 * scale);
             let (width, grown) = (3 * cell, sign.grown(font.height as usize));
             let (mut memory, mut alone) = (vec![0u32; (width * height) as usize], vec![0u32; (cell * height) as usize]);
@@ -331,17 +290,18 @@ mod tests {
             let mut letter = Surface::new(&mut alone, cell as u32, height as u32, cell as usize, RGBX).unwrap();
             letter.text(letter.bounds(), &font, (0, 0), "A", WHITE, scale, plain);
             for (y, x) in (0..height).flat_map(|y| (0..width).map(move |x| (y, x))) {
-                let lit = if x < 2 * cell {
-                    grown[(y / scale) as usize] & (0x8000_0000 >> (x / scale)) != 0
+                let pixel = memory[(y * width + x) as usize];
+                if x < 2 * cell {
+                    let is_lit = grown[(y / scale) as usize] & (0x8000_0000 >> (x / scale)) != 0;
+                    assert_eq!(
+                        pixel,
+                        if is_lit { RGBX.pack(WHITE) } else { 0 },
+                        "({x}, {y}): the drawing grown to the font's {} rows, {scale} a pixel, over both its cells",
+                        font.height
+                    );
                 } else {
-                    alone[(y * cell + x - 2 * cell) as usize] != 0
-                };
-                assert_eq!(
-                    memory[(y * width + x) as usize] != 0,
-                    lit,
-                    "({x}, {y}): the drawing grown to the font's {} rows, {scale} a pixel, over both its cells",
-                    font.height
-                );
+                    assert_eq!(pixel, alone[(y * cell + x - 2 * cell) as usize], "({x}, {y}): the letter behind it");
+                }
             }
         }
     }
@@ -351,7 +311,7 @@ mod tests {
         let Some((Glyph::Emoji(face), _, _)) = glyph::glyphs("\u{1F600}".chars()).next() else {
             panic!("a face is an emoji")
         };
-        for (font, scale) in [(font::spleen_12x24(), 1), (font::spleen_16x32(), 1), (font::spleen_16x32(), 2)] {
+        for (font, scale) in [(graticule_12x24(), 1), (graticule_16x32(), 1), (graticule_16x32(), 2)] {
             let (side, cell) = (font.height as usize, font.width as i32 * scale);
             let (width, height) = (3 * cell as usize, side * scale as usize);
             let mut memory = vec![0u32; width * height];
@@ -367,7 +327,7 @@ mod tests {
                 );
             }
         }
-        let font = font::spleen_12x24();
+        let font = graticule_12x24();
         let mut memory = vec![0u32; 24 * 24];
         let mut part = Surface::new(&mut memory, 24, 24, 24, RGBX).unwrap();
         part.text(Rect::new(5, 7, 9, 11), &font, (0, 0), "\u{1F600}", WHITE, 1, Lettering::default());
@@ -381,7 +341,9 @@ mod tests {
     #[test]
     fn cut_text_as_whole() {
         let text = "a\u{1F600}b\u{4E2D}c\u{1F600}\u{5D0}";
-        for (font, scale) in [(font::spleen_12x24(), 1), (font::spleen_16x32(), 1), (font::spleen_12x24(), 2)] {
+        for (font, scale) in
+            [(graticule_12x24(), 1), (graticule_16x32(), 1), (graticule_12x24(), 2), (graticule_12x24(), 4)]
+        {
             let cell = font.width as i32 * scale;
             let (width, height) = (24 * cell, font.height as i32 * scale);
             let within = Rect::new(3 * cell, 0, 2 * cell + 5, height);
@@ -405,36 +367,56 @@ mod tests {
     }
 
     #[test]
-    fn scaled_text_lights_squares() {
-        let font = font::spleen_12x24();
-        let (mut small, mut large) = (vec![0u32; 24 * 24], vec![0u32; 72 * 72]);
-        let plain = Lettering::default();
-        let mut once = Surface::new(&mut small, 24, 24, 24, RGBX).unwrap();
-        once.text(once.bounds(), &font, (0, 0), "5%", WHITE, 1, plain);
-        let mut thrice = Surface::new(&mut large, 72, 72, 72, RGBX).unwrap();
-        assert_eq!(thrice.text(thrice.bounds(), &font, (0, 0), "5%", WHITE, 3, plain), 72);
-        for y in 0..72 {
-            for x in 0..72 {
-                assert_eq!(large[y * 72 + x], small[(y / 3) * 24 + x / 3], "({x}, {y})");
+    fn scaled_text_from_its_size() {
+        let (font, plain) = (graticule_12x24(), Lettering::default());
+        let drawn = |scale: i32| {
+            let side = (24 * scale) as usize;
+            let mut memory = vec![0u32; side * side];
+            let mut surface = Surface::new(&mut memory, side as u32, side as u32, side, RGBX).unwrap();
+            assert_eq!(surface.text(surface.bounds(), &font, (0, 0), "5%", WHITE, scale, plain), 24 * scale);
+            memory
+        };
+        let (once, twice, four) = (drawn(1), drawn(2), drawn(4));
+        let (grown, zoom) = font.strike(2, plain);
+        assert_eq!(zoom, 1);
+        for (at, character) in "5%".chars().enumerate() {
+            for (cell, share) in grown.drawing(font.place(character)).iter().enumerate() {
+                let (x, y) = (at * 24 + cell % 24, cell / 24);
+                assert_eq!(
+                    twice[y * 48 + x],
+                    mixed(0, RGBX.pack(WHITE), *share),
+                    "({x}, {y}): at twice the size the letter is its outline filled at that size"
+                );
+            }
+        }
+        assert!(
+            (0..48 * 48).any(|at| twice[at] != once[(at / 48 / 2) * 24 + at % 48 / 2]),
+            "which is no letter of the first size in squares"
+        );
+        for y in 0..96 {
+            for x in 0..96 {
+                assert_eq!(four[y * 96 + x], once[(y / 4) * 24 + x / 4], "({x}, {y}): a size without a strike is");
             }
         }
         for within in
-            [Rect::new(5, 7, 20, 31), Rect::new(37, -4, 9, 90), Rect::new(0, 50, 72, 22), Rect::new(80, 9, 5, 5)]
+            [Rect::new(5, 7, 20, 31), Rect::new(37, -4, 9, 90), Rect::new(0, 50, 96, 22), Rect::new(100, 9, 5, 5)]
         {
-            let mut cut = vec![0u32; 72 * 72];
-            let mut part = Surface::new(&mut cut, 72, 72, 72, RGBX).unwrap();
-            assert_eq!(part.text(within, &font, (0, 0), "5%", WHITE, 3, plain), 72);
-            let expected = |at: usize| if within.contains((at % 72) as i32, (at / 72) as i32) { large[at] } else { 0 };
+            let mut cut = vec![0u32; 96 * 96];
+            let mut part = Surface::new(&mut cut, 96, 96, 96, RGBX).unwrap();
+            assert_eq!(part.text(within, &font, (0, 0), "5%", WHITE, 4, plain), 96);
+            let expected = |at: usize| if within.contains((at % 96) as i32, (at / 96) as i32) { four[at] } else { 0 };
             assert!(
-                (0..72 * 72).all(|at| cut[at] == expected(at)),
+                (0..96 * 96).all(|at| cut[at] == expected(at)),
                 "within {within:?} as much as lies there, and nothing else"
             );
         }
-        let mut over = Surface::new(&mut large, 72, 72, 72, RGBX).unwrap();
+        let mut memory = four;
+        let mut over = Surface::new(&mut memory, 96, 96, 96, RGBX).unwrap();
         assert_eq!(
-            over.text(over.bounds(), &font, (-50, 60), "5", WHITE, 4, plain),
+            over.text(over.bounds(), &font, (-50, 80), "5", WHITE, 4, plain),
             -2,
             "and writing that hangs over the edges is cut there"
         );
+        assert_eq!(over.text(over.bounds(), &font, (0, 0), "5", WHITE, 0, plain), 12, "no scale is the first");
     }
 }

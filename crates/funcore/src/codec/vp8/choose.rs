@@ -272,7 +272,8 @@ pub(super) fn band(
             let choice = if inputs.header.is_key {
                 Choice { record: intra_modes(inputs, &lines, (row, column), beside).record, ..Choice::default() }
             } else {
-                let context = grid.context(inputs.header, (local, column), LAST_FRAME);
+                let position = ((row, column), inputs.size);
+                let context = grid.neighbours_of((local, column)).context(inputs.header, position, LAST_FRAME);
                 let mut coder = Coder {
                     source: inputs.source,
                     geometries: inputs.geometries,

@@ -46,7 +46,7 @@ impl Dispatch {
     fn note_hang_up(&mut self) {
         self.queue.note_hang_up();
         #[cfg(feature = "debug-shell")]
-        self.shell.iter().for_each(super::shell::Shell::lock);
+        self.shell.iter().for_each(super::shell::Shell::end_host);
     }
 }
 
@@ -66,6 +66,7 @@ fn execute(
     (is_recordable, is_cell_usable): (bool, bool),
 ) {
     let capabilities = Capabilities {
+        can_pace: ui.can_pace(),
         can_turn: ui.does_turn_show(),
         can_record: is_recordable,
         can_link: ui.can_link(is_cell_usable),

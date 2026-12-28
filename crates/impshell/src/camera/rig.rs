@@ -1,8 +1,7 @@
 use super::frames::Frames;
 use super::isp::Isp;
 use super::sensor::Sensor;
-use super::swivel::Swivel;
-use super::{Shared, Stats, Stop, draw, to_error};
+use super::{Shared, Stats, Stop, draw, swivel, to_error};
 use crate::crew::Crew;
 use crate::media::ion::Ion;
 use crate::{log, sys};
@@ -78,7 +77,7 @@ impl Stream<'_> {
 pub(super) struct FullSlot {
     pub(super) slot: usize,
     pub(super) count: usize,
-    pub(super) drops: u32,
+    pub(super) drops: u8,
 }
 
 pub(super) struct DrawnFrame<'s> {
@@ -348,12 +347,11 @@ impl<'a> Rig<'a> {
     // Brings the camera up for the stream of `viewfinder`: power, its mode, the stream's slots, and the finder that draws its view in `format`.
     pub(super) fn bring_up<'s>(
         &mut self,
-        swivel: &mut Swivel,
         (viewfinder, format): (Viewfinder, PixelFormat),
         auto: &Auto,
         slots: &'s mut Option<Frames>,
     ) -> io::Result<(&'s Frames, Finder)> {
-        self.power_up(swivel, viewfinder.facing)?;
+        self.power_up(viewfinder.facing)?;
         let mode = viewfinder.mode();
         let frame = mode.frame();
         self.configure(mode, auto.exposure(), auto.pace())?;
@@ -365,10 +363,10 @@ impl<'a> Rig<'a> {
         Ok((slots, finder))
     }
 
-    fn power_up(&mut self, swivel: &mut Swivel, facing: Facing) -> io::Result<()> {
+    fn power_up(&mut self, facing: Facing) -> io::Result<()> {
         self.isp.translate()?;
         // The turn ends before the sensor's rails come on: both inrushes at once pull a nearly empty cell under the PMIC's 2.6 V undervoltage lockout.
-        swivel.begin(angle(facing))?.finish()?;
+        swivel::turn(angle(facing))?;
         self.sensor.master_clock(true)?;
         seninf::master_clock(&mut self.isp.registers);
         self.sensor.power_on()

@@ -1,6 +1,7 @@
 //! The day's recollection that settles the robot's memory.
 
 use super::memory::{ALWAYS, Memory, join_day, list_items, split_day, to_bullets};
+use crate::base::text::has_words;
 use crate::base::time::Moment;
 use crate::domain::paper::sheet::HEAD_END;
 use crate::openai::background;
@@ -48,9 +49,16 @@ pub fn to_request(thinking: Thinking, input: &str) -> String {
     background::request(thinking, PROMPT, input)
 }
 
+// A section's items; none where it has words but no item, though facts are kept there that an empty list would take away.
+fn to_items(section: &[&str], has_kept: bool) -> Option<Vec<String>> {
+    let items = list_items(section.iter().copied());
+    let is_blank = !section.iter().any(|line| has_words(line));
+    (!items.is_empty() || is_blank || !has_kept).then_some(items)
+}
+
 impl Recollection {
-    /// Parses an answer; none without its three sections or with an empty day.
-    pub fn parse(answer: &str) -> Option<Recollection> {
+    /// Parses an answer that settles `memory`; none without its three sections and their items, or with an empty day.
+    pub fn parse(answer: &str, memory: &Memory) -> Option<Recollection> {
         let heads = [DAY, ALWAYS, KNOWLEDGE];
         let mut sections: [Option<Vec<&str>>; 3] = [None, None, None];
         let mut current = None;
@@ -71,8 +79,9 @@ impl Recollection {
             return None;
         };
         let day = day.join("\n");
-        let knowledge = list_items(knowledge).into_iter().map(split_day).collect();
-        Some(Recollection { day: day.trim().into(), core: list_items(core), knowledge })
+        let core = to_items(&core, !memory.core.is_empty())?;
+        let knowledge = to_items(&knowledge, !memory.knowledge.is_empty())?.into_iter().map(split_day).collect();
+        Some(Recollection { day: day.trim().into(), core, knowledge })
             .filter(|recollection| !recollection.day.is_empty())
     }
 }
@@ -91,9 +100,11 @@ pub fn to_unread_line(day: &str) -> String {
     format!("chat: the words of {day} cannot be read, and the day is not settled")
 }
 
-/// The log line of an answer without its sections.
+/// The log line of an answer without its sections or their items.
 pub fn to_unsectioned_line(day: &str) -> String {
-    format!("chat: the recollection of {day} lacks its sections and is kept as it came, the memory as it was")
+    format!(
+        "chat: the recollection of {day} lacks its sections or their items and is kept as it came, the memory as it was"
+    )
 }
 
 /// The log line of a day forgotten while it settled.
@@ -140,8 +151,9 @@ mod tests {
     #[test]
     fn parse_sections() {
         let answer = "## Day\n\nRain all day.\n\n## Always\n\n- Lives in Graz.\n\n## Knowledge\n\n- 2026-10-16: Likes tea.\n- No day.\n";
+        let empty = Memory::default();
         assert_eq!(
-            Recollection::parse(answer),
+            Recollection::parse(answer, &empty),
             Some(Recollection {
                 day: "Rain all day.".into(),
                 core: vec!["Lives in Graz.".into()],
@@ -149,12 +161,28 @@ mod tests {
             })
         );
         assert_eq!(
-            format!("{:?}", Recollection::parse(answer)),
+            format!("{:?}", Recollection::parse(answer, &empty)),
             "Some(Recollection { core: 1, knowledge: 2, .. })",
             "formatted, it tells how many facts it holds and none of them"
         );
-        assert_eq!(Recollection::parse("## Day\n\nx\n"), None);
-        assert_eq!(Recollection::parse("## Day\n\n## Always\n\n## Knowledge\n"), None);
+        assert_eq!(Recollection::parse("## Day\n\nx\n", &empty), None);
+        assert_eq!(Recollection::parse("## Day\n\n## Always\n\n## Knowledge\n", &empty), None);
+    }
+
+    #[test]
+    fn sections_without_items() {
+        let mut memory = Memory::default();
+        memory.core = vec!["Lives in Vienna.".into()];
+        let counts = |answer: &str, memory: &Memory| {
+            Recollection::parse(answer, memory).map(|settled| (settled.core.len(), settled.knowledge.len()))
+        };
+        for always in ["* Lives in Graz.", "1. Lives in Graz.", "-Lives in Graz.", "None."] {
+            let answer = format!("## Day\n\nRain.\n\n## Always\n\n{always}\n\n## Knowledge\n\nNone.\n");
+            assert_eq!(counts(&answer, &memory), None, "{always}: words that are no item take no kept fact away");
+            assert_eq!(counts(&answer, &Memory::default()), Some((0, 0)), "with no fact kept there is none to lose");
+        }
+        let emptied = "## Day\n\nRain.\n\n## Always\n\n## Knowledge\n";
+        assert_eq!(counts(emptied, &memory), Some((0, 0)), "a section left empty empties the facts, as it says");
     }
 
     #[test]
@@ -182,7 +210,7 @@ mod tests {
         assert_eq!(to_unread_line("1"), "chat: the words of 1 cannot be read, and the day is not settled");
         assert_eq!(
             to_unsectioned_line("1"),
-            "chat: the recollection of 1 lacks its sections and is kept as it came, the memory as it was"
+            "chat: the recollection of 1 lacks its sections or their items and is kept as it came, the memory as it was"
         );
         assert_eq!(to_settled_line("1", "Grün"), "chat: 1 settled in 4 characters");
         assert_eq!(to_forgotten_line("1"), "chat: 1 was forgotten while it settled, and keeps nothing of it");

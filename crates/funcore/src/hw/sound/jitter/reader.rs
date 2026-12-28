@@ -60,6 +60,9 @@ pub(super) struct Reader {
     silence: usize,
     stalled: i64,
     moved: i64,
+    // Whether the line holds sound made up, noughts among it, and whether any was given since it was last asked.
+    is_made_up: bool,
+    gave_made_up: bool,
     // The sample given from which the next try at accelerating may be.
     next_try: u64,
     pub(super) rooms: Rooms,
@@ -88,6 +91,8 @@ impl Default for Reader {
             silence: 0,
             stalled: 0,
             moved: 0,
+            is_made_up: false,
+            gave_made_up: false,
             next_try: 0,
             rooms: Rooms::default(),
             stats: Stats::default(),
@@ -117,6 +122,8 @@ impl Reader {
             silence,
             stalled,
             moved,
+            is_made_up,
+            gave_made_up,
             next_try,
             rooms,
             stats: _,
@@ -128,6 +135,7 @@ impl Reader {
         line.clear();
         (*held_back, *inserted, *quiet, *next, *played, *fed, *given) = (0, 0, 0, None, 0, 0, 0);
         (*is_silent, *silence, *stalled, *moved, *next_try, *rooms) = (false, 0, 0, 0, 0, Rooms::default());
+        (*is_made_up, *gave_made_up) = (false, false);
     }
 
     // The far side's place of the next sample given that is not made up.
@@ -142,6 +150,11 @@ impl Reader {
     // The samples the plan moved by since it was last asked: more for sound made up while the far side's clock stood, less for silence cut.
     pub(super) const fn take_moved(&mut self) -> i64 {
         core::mem::replace(&mut self.moved, 0)
+    }
+
+    // Whether sound made up was among the samples given since it was last asked.
+    pub(super) const fn take_made_up(&mut self) -> bool {
+        core::mem::replace(&mut self.gave_made_up, false)
     }
 
     // The samples of a wait already played that a gap behind it may still take back.
@@ -232,12 +245,14 @@ impl Reader {
     fn conceal(&mut self, count: usize) -> usize {
         self.scratch.resize(UNIT, 0);
         let made = self.decoder.conceal(UNIT, &mut self.scratch).unwrap_or(0).min(count);
+        self.is_made_up = true;
         self.line.extend(&self.scratch[..made]);
         made
     }
 
     // Fills the line, which is empty, with what comes next at the far side's place.
     fn refill(&mut self) {
+        self.is_made_up = false;
         let place = self.fed;
         self.pass(place, true);
         let Some((at, sequence)) = self.held.front().map(|first| (first.at, first.sequence)) else {
@@ -274,17 +289,18 @@ impl Reader {
             return;
         };
         self.scratch.resize(held.samples, 0);
-        let count = match self.decoder.decode(&held.bytes, &mut self.scratch) {
-            Ok(count) => count,
-            Err(_) => self.decoder.conceal(held.samples, &mut self.scratch).unwrap_or(0),
-        };
+        let is_silent = held.bytes.len() <= SILENT_BYTES;
+        let decoded = self.decoder.decode(&held.bytes, &mut self.scratch);
+        // The decoder conceals the frames of a silent packet by itself.
+        self.is_made_up = is_silent || decoded.is_err();
+        let count = decoded.unwrap_or_else(|_| self.decoder.conceal(held.samples, &mut self.scratch).unwrap_or(0));
         let skip = usize::try_from(place.saturating_sub(held.at)).unwrap_or(0).min(count);
         self.line.extend(&self.scratch[skip..count]);
         self.fed = held.at.saturating_add(count as i64).max(place);
         self.mark(held.sequence);
         // What was made up while waiting for this packet is set against no gap: the delay grew by it.
         self.stats.waited += self.stalled.max(0) as u64;
-        (self.is_silent, self.silence, self.stalled) = (held.bytes.len() <= SILENT_BYTES, 0, 0);
+        (self.is_silent, self.silence, self.stalled) = (is_silent, 0, 0);
         self.spare.push(held.bytes);
     }
 
@@ -359,6 +375,7 @@ impl Reader {
     fn wait(&mut self) {
         if self.rooms.is_resting {
             self.line.extend([0; UNIT]);
+            self.is_made_up = true;
             self.stats.concealed += UNIT as u64;
             return self.lose(UNIT);
         }
@@ -448,6 +465,7 @@ impl Source for Reader {
             let back = usize::try_from(self.given - sample).unwrap_or(usize::MAX).min(MOST_SPREAD as usize);
             (0..back).for_each(|_| self.line.push_front(0));
             self.held_back += back;
+            self.is_made_up = true;
         }
         (self.given, self.quiet) = (sample, 0);
     }
@@ -460,6 +478,7 @@ impl Source for Reader {
             }
             if let Some(sample) = self.line.pop_front() {
                 self.quiet = self.quiet.saturating_sub(1);
+                self.gave_made_up |= self.is_made_up;
                 if self.held_back > 0 {
                     self.held_back -= 1;
                 } else if self.inserted > 0 {

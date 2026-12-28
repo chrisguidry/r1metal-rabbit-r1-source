@@ -1,12 +1,11 @@
 use super::archive::{list_files, write_packed};
 use crate::log;
-use crate::storage::files::{move_into_place, write_over_with};
+use crate::storage::files::write_over_with;
 use flate2::read::GzDecoder;
 use r1_funcore::fs::tar::{self, Head};
 use r1_funcore::logs::scrub::{Entry, Filter, Holding, blank_signal, to_entry, to_holding};
 use r1_funcore::logs::to_unreadable_line;
 use r1_funcore::signal::THREADS;
-use r1_funcore::storage::paths;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
@@ -163,9 +162,7 @@ fn scrub_archive(root: &Path, name: &str) -> io::Result<()> {
         }
         Err(e) => return Err(e),
     };
-    let temporary = root.join(paths::new_name(name));
-    write_packed(&temporary, |packer| copy_tape(&mut open()?, Some(&sizes), packer))?;
-    move_into_place(&temporary, &path, root)
+    write_packed(root, name, |packer| copy_tape(&mut open()?, Some(&sizes), packer)).map(drop)
 }
 
 #[cfg(test)]
@@ -176,6 +173,7 @@ mod tests {
     use flate2::write::GzEncoder;
     use r1_funcore::logs::scrub::blank_signal;
     use r1_funcore::logs::{CRASH, LOG, POWER};
+    use r1_funcore::storage::paths;
     use std::io::Write;
 
     const SIGNALS: &[u8] =

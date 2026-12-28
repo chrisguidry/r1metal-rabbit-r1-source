@@ -204,6 +204,11 @@ impl Ui {
         self.set_fact(Part::Logs, Some(status.to_word()))
     }
 
+    /// True while the frame pacing test's screen may take the place of what shows, which no window gives up.
+    pub fn can_pace(&self) -> bool {
+        self.open_window().is_none()
+    }
+
     /// Starts the frame pacing test on its screen, or stops it and keeps its measures; true if the screen changed.
     #[must_use]
     pub fn set_pacing(&mut self, is_on: bool) -> bool {

@@ -1,7 +1,7 @@
-//! Writes what the screen draws of the characters Spleen lacks: GNU Unifont's drawings and Noto Emoji's pictures.
+//! Writes Graticule Mono's strikes of its font files, and what the screen draws of the characters it lacks: GNU Unifont's drawings and Noto Emoji's pictures.
 
 use r1_funcore::gfx::emoji::{CODE_BYTES, COLOURS, KEY_CODES, PICTURE, SIDES, TONES};
-use r1_funcore::gfx::{font, unifont};
+use r1_funcore::gfx::{font, truetype, unifont};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
@@ -245,13 +245,31 @@ fn to_drawings(hex: &str, left_out: &BTreeSet<u32>) -> Fallible<Vec<u8>> {
     Ok(bytes)
 }
 
+// Writes each font's strikes beside the font files they are made of, the plain style's at every scale and the others' at the first; the characters the files draw.
+fn write_strikes(graticule: &Path) -> Fallible<BTreeSet<u32>> {
+    let read = |style: &str| fs::read(graticule.join(format!("GraticuleMono-{style}.ttf")));
+    for (at, style) in font::STYLES.iter().enumerate() {
+        let file = read(style)?;
+        let scales = if at == 0 { &font::SCALES[..] } else { &font::SCALES[..1] };
+        for (cell, scale) in font::CELLS.iter().flat_map(|cell| scales.iter().map(move |scale| (*cell, *scale))) {
+            let strike = font::to_strike(&file, cell, scale)
+                .ok_or_else(|| format!("{style}: no strike of a cell of {cell:?}, {scale} times as large"))?;
+            let name = format!("{}-{}x{}.bin", style.to_lowercase(), cell.0 * scale, cell.1 * scale);
+            fs::write(graticule.join(name), strike)?;
+        }
+    }
+    let plain = read(font::STYLES[0])?;
+    let face = truetype::Face::parse(&plain).ok_or("Graticule's font file is not read")?;
+    Ok(face.characters().map(|(character, _)| u32::from(character)).collect())
+}
+
 fn main() -> Fallible<()> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let [unifont, emoji_data, noto, assets] = arguments.as_slice() else {
         return Err("usage: glyphs UNIFONT.hex EMOJI-DATA.txt NOTO-EMOJI ASSETS".into());
     };
     let assets = Path::new(assets);
-    let spleen: BTreeSet<u32> = font::spleen_characters().map(u32::from).collect();
+    let graticule = write_strikes(&assets.join("graticule"))?;
     let shown = read_property(&fs::read_to_string(emoji_data)?, "Emoji_Presentation")?;
     let emoji = read_emoji(Path::new(noto))?;
     let mut bare = BTreeSet::new();
@@ -259,8 +277,8 @@ fn main() -> Fallible<()> {
     for (key, picture) in &emoji {
         let is_bare = single(key).is_some_and(|code| shown.contains(&code));
         if let Some(code) = single(key).filter(|_| is_bare) {
-            if spleen.contains(&code) {
-                return Err(format!("{code:04X}: an emoji shown by itself that Spleen draws").into());
+            if graticule.contains(&code) {
+                return Err(format!("{code:04X}: an emoji shown by itself that Graticule draws").into());
             }
             bare.insert(code);
         }
@@ -268,11 +286,17 @@ fn main() -> Fallible<()> {
         pictures.push(u8::from(is_bare));
         pictures.extend(picture);
     }
-    let left_out: BTreeSet<u32> = spleen.union(&bare).copied().collect();
+    let left_out: BTreeSet<u32> = graticule.union(&bare).copied().collect();
     let drawings = to_drawings(&fs::read_to_string(unifont)?, &left_out)?;
     fs::create_dir_all(assets.join("noto"))?;
     fs::write(assets.join("noto/emoji.bin"), &pictures)?;
     fs::write(assets.join("unifont/glyphs.bin"), &drawings)?;
-    println!("{} emoji in {} bytes, Unifont's drawings in {} bytes", emoji.len(), pictures.len(), drawings.len());
+    println!(
+        "Graticule's strikes of {} characters, {} emoji in {} bytes, Unifont's drawings in {} bytes",
+        graticule.len(),
+        emoji.len(),
+        pictures.len(),
+        drawings.len()
+    );
     Ok(())
 }

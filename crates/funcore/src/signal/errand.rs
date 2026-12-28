@@ -506,10 +506,12 @@ impl Errand {
                 .iter()
                 .copied()
                 .filter(|recipient| {
+                    let targets = device.sendable_devices(*recipient, now);
                     !group_send.one_to_one.contains(recipient)
                         && device.endorses(&peer, recipient, now)
                         && !device.is_off_signal(recipient, now)
-                        && !device.sendable_devices(*recipient, now).is_empty()
+                        && !targets.is_empty()
+                        && targets.iter().all(|target| device.session_trust(target, now) == Trust::Trusted)
                         && device.identity_key(recipient).is_some()
                 })
                 .collect();
@@ -1095,6 +1097,32 @@ mod tests {
             Distribution::read(&second).unwrap(),
             "a new chain of the same distribution"
         );
+    }
+
+    #[test]
+    fn unverified_member_not_among_many() {
+        let (mut device, crypto) = (Device::unkeyed(), Standin::default());
+        let (group, [_, boris, carol], now) = endorsed_group(&mut device, &crypto);
+        let mut first = Errand::begin(Order::message(group, vec![1], now, true));
+        to_many(&mut first, &mut device, &crypto, now, &carol);
+        first.take_answer(&mut device, &crypto, 200, b"{}", now);
+        device.leave_unverified(BORIS);
+        let mut next = Errand::begin(Order::message(group, vec![2], now + 1, true));
+        let (paths, many) = to_many(&mut next, &mut device, &crypto, now, &carol);
+        let Step::Multi { body, .. } = many else { panic!("sealed to many") };
+        assert_eq!(
+            (paths, to_shares(&body).iter().map(|share| share.0).collect::<Vec<_>>()),
+            (vec![], vec![ANNA, CAROL]),
+            "every device has the sender key, and none of Boris's gets the message"
+        );
+        next.take_answer(&mut device, &crypto, 200, b"{}", now);
+        assert!(
+            matches!(next.next(&mut device, &crypto, now), Step::Keys { ref path, .. } if *path == service::bundles_path(&BORIS)),
+            "left to go one to one, his pre-keys asked anew"
+        );
+        next.take_answer(&mut device, &crypto, 200, keys_document(&crypto, &boris).as_bytes(), now);
+        assert_eq!(next.next(&mut device, &crypto, now), Step::Done(Outcome::Sent), "the others took it");
+        assert_eq!(next.accepted_recipients, [ANNA, CAROL], "nothing goes to him until the phone verifies his key");
     }
 
     #[test]

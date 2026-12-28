@@ -24,6 +24,11 @@ pub fn boottime_ns() -> u64 {
     clock_ns(libc::CLOCK_BOOTTIME)
 }
 
+/// Time since boot with suspends, as a span.
+pub fn boottime() -> Duration {
+    Duration::from_nanos(boottime_ns())
+}
+
 /// Time since boot with suspends, in milliseconds.
 pub fn boottime_ms() -> u64 {
     boottime_ns() / NANOS_PER_MS

@@ -13,7 +13,6 @@ use super::cause::Cause;
 use crate::signal::address::Peer;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::time::Duration;
 
 /// What the owner asks of a call.
 #[derive(Clone, PartialEq, Eq)]
@@ -28,8 +27,6 @@ pub enum Order {
     End,
     // Has the microphone heard no more, or again.
     Mute(bool),
-    // Sends this side's picture, or no more.
-    Video(bool),
 }
 
 impl core::fmt::Debug for Order {
@@ -40,7 +37,6 @@ impl core::fmt::Debug for Order {
             Order::Decline => f.write_str("Decline"),
             Order::End => f.write_str("End"),
             Order::Mute(is_muted) => f.debug_tuple("Mute").field(is_muted).finish(),
-            Order::Video(is_on) => f.debug_tuple("Video").field(is_on).finish(),
         }
     }
 }
@@ -113,8 +109,6 @@ pub struct View {
     // Begun as a video call: an offer of one, or a group's call.
     pub is_video: bool,
     pub phase: Phase,
-    // When the talking began, by the paced clock.
-    pub since: Option<Duration>,
     pub is_muted: bool,
     // This side's picture is sent.
     pub is_video_on: bool,
@@ -153,7 +147,6 @@ mod tests {
             is_outgoing: true,
             is_video: true,
             phase: Phase::Ended(Ending::Failed(Cause::NoNetwork)),
-            since: None,
             is_muted: false,
             is_video_on: true,
             has_far_video: false,

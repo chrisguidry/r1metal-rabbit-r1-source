@@ -6,6 +6,7 @@ use super::money::{cost_by_minute, parse_whole_seconds};
 use super::refusal::{Refusal, parse_document, parse_refusal};
 use crate::base::json::text_at;
 use crate::base::json::unescape;
+use crate::base::text::has_words;
 use crate::codec::aac;
 use crate::codec::form::Form;
 use crate::openai::fault::Fault;
@@ -88,7 +89,7 @@ pub fn request_form(
     let told = prompt.len() + keywords.iter().map(String::len).sum::<usize>();
     let form = Form::new(boundary, recording.len() + told + FORM_SLACK).text("model", MODEL);
     let form = if is_streamed { form.text("stream", "true") } else { form };
-    let form = if prompt.trim().is_empty() { form } else { form.text("prompt", prompt.trim()) };
+    let form = if has_words(prompt) { form.text("prompt", prompt.trim()) } else { form };
     let form = keywords.iter().fold(form, |form, keyword| form.text(KEYWORD, keyword));
     form.file("file", FILE_NAME, FILE_KIND, recording).end()
 }

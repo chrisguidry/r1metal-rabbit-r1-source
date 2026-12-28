@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
+use std::time::Instant;
 
 const STOP: u64 = 0;
 const DOWN: u64 = 1;
@@ -44,6 +45,7 @@ struct Worker<'a> {
     streams: Streams,
     resolver: Option<Resolver>,
     relay: Relay<Asker>,
+    start: Instant,
 }
 
 impl Worker<'_> {
@@ -68,7 +70,9 @@ impl Worker<'_> {
         let resolver = self.resolver.as_mut().ok_or_else(|| io::Error::other("no connection"))?;
         let bytes = resolver.transport.write(&[message]).ok_or_else(http::bad_header_error)?;
         resolver.stream.write_all(&bytes)?;
-        resolver.stream.flush()
+        resolver.stream.flush()?;
+        self.relay.note_sent(self.start.elapsed());
+        Ok(())
     }
 
     fn ask(&mut self, asker: Asker, is_stream: bool, question: &[u8]) {
@@ -168,7 +172,7 @@ impl Worker<'_> {
                 return Ok(());
             }
             let message = names::read_answer(&mut resolver.stream, resolver.transport, &mut resolver.input)?;
-            if let Some((asker, answer)) = self.relay.answer(&message) {
+            if let Some((asker, answer)) = self.relay.answer(&message, self.start.elapsed()) {
                 self.answer(asker, &answer);
             }
         }
@@ -176,7 +180,7 @@ impl Worker<'_> {
 
     fn serve(&mut self) -> io::Result<()> {
         loop {
-            for token in self.epoll.wait(None)? {
+            for token in self.epoll.wait(self.relay.next_wait(self.start.elapsed()))? {
                 match token {
                     STOP | DOWN => return Ok(()),
                     DATAGRAMS => self.take_datagrams(),
@@ -188,6 +192,9 @@ impl Worker<'_> {
                     }
                     connection => self.take_question(connection - CONNECTIONS),
                 }
+            }
+            if self.relay.is_silent(self.start.elapsed()) {
+                self.drop_resolver();
             }
         }
     }
@@ -213,6 +220,7 @@ pub(super) fn run(hold: &Hold, stop: &Wake) -> io::Result<()> {
         streams: Streams::default(),
         resolver: None,
         relay: Relay::default(),
+        start: Instant::now(),
     };
     let served = worker.serve();
     worker.drop_resolver();

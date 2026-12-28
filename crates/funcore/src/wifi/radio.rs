@@ -512,7 +512,7 @@ pub struct Rounds {
     stay_count: u64,
     waiters: Vec<u64>,
     is_known: bool,
-    // A known network has a place, which a narrow look reaches.
+    // A known network that is not passed over has a place, which a narrow look reaches.
     is_placed: bool,
     // The modem takes asks for a data connection.
     is_cellular: bool,
@@ -563,13 +563,13 @@ impl Rounds {
     pub fn set_ways(&mut self, is_cellular: bool, known: &Known, places: &Places, now: Duration) {
         self.passed_over.retain(|(_, until)| now < *until);
         (self.is_cellular, self.now) = (is_cellular, now);
-        let joinable = self.to_joinable(known.clone());
-        (self.is_known, self.is_placed) = (!joinable.is_empty(), places.holds_known(&joinable));
+        self.is_known = !known.is_empty();
+        self.is_placed = places.holds_known(&self.to_joinable(known.clone()));
     }
 
-    /// Those of `known` a stay's join looks for: where the modem takes asks, none that is passed over.
+    /// Those of `known` a stay's join looks for: where the modem stands in, none that is passed over.
     pub fn to_joinable(&self, mut known: Known) -> Known {
-        if self.is_cellular {
+        if self.is_backed() {
             known.retain(|network| !self.passed_over.iter().any(|(passed, _)| passed == network));
         }
         known
@@ -625,7 +625,7 @@ impl Rounds {
 
     // A look can tell the next stay's way: the modem takes asks, and a network a stay may join has a place to look at.
     const fn can_look(&self) -> bool {
-        self.is_cellular && self.is_known && self.is_placed && !self.wants.is_cell_alone()
+        self.is_cellular && self.is_placed && !self.wants.is_cell_alone()
     }
 
     /// True where the stay a join of the modem's makes this round is to be routed.
@@ -642,13 +642,10 @@ impl Rounds {
         }
     }
 
-    // A WiFi join can serve: a network is known, its join has not failed this round, the console has not passed WiFi over, a narrow look has a place to look at, and where the modem stands in the last look heard a known network.
+    // A WiFi join can serve: it has not failed this round, WiFi is not passed over whole, and where the modem stands in a narrow look has a place to look at and the last look heard a known network; alone, any known network will do.
     const fn can_join_wifi(&self) -> bool {
-        self.is_known
-            && !self.is_wifi_failed
-            && !self.wants.is_cell_alone()
-            && (self.is_placed || !self.is_backed())
-            && !(self.is_backed() && self.is_wifi_away)
+        let can_look = if self.is_backed() { self.is_placed && !self.is_wifi_away } else { self.is_known };
+        can_look && !self.is_wifi_failed && !self.wants.is_cell_alone()
     }
 
     // The link wanted goes over WiFi: a WiFi stay stands, or no stay stands and a WiFi join can serve.
@@ -1515,6 +1512,23 @@ mod tests {
             rounds.to_joinable(known.clone()) == known && !rounds.is_wifi_away,
             "a network its owner's join proved is passed over no more, and WiFi is looked for first"
         );
+    }
+
+    #[test]
+    fn passed_over_network_after_modem_failure() {
+        let known = Known::parse("name home\npassword secret12\n");
+        let (mut rounds, mut places) = (Rounds::default(), Places::default());
+        places.add_if_known(Place { network: home(), frequency: 2412, other_band: None }, &known);
+        rounds.set_ways(true, &known, &places, Duration::ZERO);
+        assert!(rounds.pass_over(home()).is_some());
+        rounds.begin(alloc::vec![Request::Hold(1)]);
+        rounds.set_ways(true, &known, &places, Duration::ZERO);
+        assert_eq!(rounds.next_step(), Step::CellJoin, "the only known network passed over: the modem at once");
+        rounds.fail_join(String::from("no network took the device in"));
+        assert_eq!(rounds.next_step(), Step::PowerUp, "nothing stands in any more: it is tried after all");
+        rounds.set_powered(true);
+        assert_eq!(rounds.next_step(), Step::Join);
+        assert_eq!((rounds.to_joinable(known.clone()), rounds.join_limits(Purpose::Stay)), (known, Limits::ALONE));
     }
 
     #[test]

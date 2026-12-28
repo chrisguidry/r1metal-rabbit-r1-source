@@ -50,19 +50,18 @@ bundle() {
 bundle "$KERNEL"
 bundle "$MODULES"
 
-# LLVM's release archive as the build fetched it.
-if [[ ! -f $BACKUPS/$(basename "$TOOLCHAIN") ]]; then
-    cp --reflink=auto "$TOOLCHAIN" "$BACKUPS/"
-fi
-
-if [[ ! -f $BACKUPS/$(basename "$STOCK_ZIP") ]]; then
-    cp --reflink=auto "$STOCK_ZIP" "$BACKUPS/"
-fi
-
-# The C library's source as the build fetched it.
-if [[ ! -f $BACKUPS/$(basename "$MUSL") ]]; then
-    cp --reflink=auto "$MUSL" "$BACKUPS/"
-fi
+# An archive as it was fetched, copied once and put in place whole.
+keep() {
+    local copy
+    copy=$BACKUPS/$(basename "$1")
+    if [[ ! -f $copy ]]; then
+        cp --reflink=auto "$1" "$copy.part"
+        mv "$copy.part" "$copy"
+    fi
+}
+keep "$TOOLCHAIN"
+keep "$STOCK_ZIP"
+keep "$MUSL"
 
 # The source of every crate Cargo.lock names, packed anew whenever that file has changed.
 if [[ ! -f $BACKUPS/$CRATES.tar.gz || Cargo.lock -nt $BACKUPS/$CRATES.tar.gz ]]; then

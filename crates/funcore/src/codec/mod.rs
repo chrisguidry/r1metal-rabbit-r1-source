@@ -6,6 +6,7 @@ mod edge;
 pub mod form;
 pub mod h264;
 pub mod http;
+mod intra;
 pub(crate) mod ivf;
 pub mod jpeg;
 pub mod mp4;

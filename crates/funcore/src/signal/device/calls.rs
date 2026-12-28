@@ -479,21 +479,21 @@ impl Device {
         self.change_log(&note, Happened::Remote(event.outcome)).is_some()
     }
 
-    // The place of the call a change of the log names (`getCallHistoryForCallLogEventTarget`): by its conversation and id, else the newest no later than the change's time.
+    // The place of the call a change of the log names (`getCallHistoryForCallLogEventTarget`): by its conversation and id, else, as where it names a call by a link, which the log keeps none of, the newest no later than the change's time.
     fn log_target(&self, change: &LogChange) -> Option<usize> {
-        let calls = self.calls.iter().enumerate();
-        match change.target {
-            Some(target) => self.calls.iter().position(|call| (call.peer, call.id) == target),
-            None => {
-                calls.filter(|(_, call)| call.at <= change.timestamp).max_by_key(|(_, call)| call.at).map(|(at, _)| at)
-            }
-        }
+        let newest = || {
+            let calls = self.calls.iter().enumerate().filter(|(_, call)| call.at <= change.timestamp);
+            calls.max_by_key(|(_, call)| call.at).map(|(place, _)| place)
+        };
+        let named = change.target.and_then(|target| self.calls.iter().position(|call| (call.peer, call.id) == target));
+        named.or_else(newest)
     }
 
     // Takes a change of the log made on another device of the account (`onCallLogEventSync`): the calls up to its target deleted, or seen, of its conversation alone where it says so; true where the log changed.
     pub(super) fn take_log_change(&mut self, change: &LogChange, now: u64) -> bool {
         let Some(target) = self.log_target(change) else { return false };
         let Call { at, peer, status, .. } = self.calls[target];
+        let peer = change.target.map_or(peer, |(named, _)| named);
         let mut is_changed = false;
         match change.kind {
             // Every call no later than the target, deleted ones among them (`clearCallHistory`).
@@ -1149,7 +1149,7 @@ mod tests {
         assert_eq!(seen(&device), [true, true, true], "in every conversation");
         assert!(!device.take_log_change(&change(MARKED_AS_READ, 2, None), NOW), "once");
         assert!(!device.take_log_change(&change(3, 3, None), NOW), "clearing a conversation is not done");
-        assert!(!device.take_log_change(&change(CLEAR, 3, Some((group, 9))), NOW), "a call not held");
+        assert!(!device.take_log_change(&change(CLEAR, 0, Some((group, 9))), NOW), "a call older than any held");
         assert!(device.take_log_change(&change(CLEAR, 0, Some((group, 2))), NOW), "a call held");
         let statuses: Vec<(Status, u64)> = device.calls().iter().map(|call| (call.status, call.at)).collect();
         assert_eq!(
@@ -1164,6 +1164,29 @@ mod tests {
         );
         assert!(device.take_log_change(&change(CLEAR, 0, Some((ALICE_CHAT, 1))), NOW + 1), "cleared again");
         assert_eq!(device.calls()[1].at, NOW + 1, "a deleted call stamped anew, as Signal-Desktop stamps it");
+    }
+
+    #[test]
+    fn log_changes_naming_calls_not_held() {
+        let mut device = with_alice(true);
+        three_calls(&mut device);
+        let mut take = |kind, target| {
+            assert!(device.take_log_change(&LogChange { kind, timestamp: 2, target: Some(target) }, NOW));
+            device.calls().iter().map(|call| (call.is_seen, call.status)).collect::<Vec<_>>()
+        };
+        let by_link = (Peer::Group([1; 32]), 9);
+        let (unseen, seen) = ((false, Status::Missed), (true, Status::Missed));
+        assert_eq!(
+            take(MARKED_AS_READ_IN_CONVERSATION, (ALICE_CHAT, 9)),
+            [seen, unseen, unseen],
+            "read up to its time in the conversation it names, whosever call stands there"
+        );
+        assert_eq!(take(MARKED_AS_READ, by_link), [seen, seen, unseen], "read up to a call by a link");
+        assert_eq!(
+            take(CLEAR, by_link),
+            [(true, Status::Deleted), (true, Status::Deleted), unseen],
+            "cleared up to a call by a link"
+        );
     }
 
     #[test]

@@ -93,7 +93,7 @@ pub struct Report {
     pub status: Option<Status>,
 }
 
-/// The state the modem's thread, the radio's thread and the main loop share; `G` is a link granted.
+/// The state the modem's thread, the monitor's, the radio's and the main loop share; `G` is a link granted.
 pub struct State<G> {
     is_wanted: bool,
     keeps_pin: bool,
@@ -103,6 +103,8 @@ pub struct State<G> {
     has_wishes: bool,
     commands: Vec<at::Command>,
     pin: Option<Pin>,
+    // An event the monitor told and the thread has not taken yet.
+    event: Option<Event>,
     asks: u64,
     // The ask the radio waits on, and the one the thread has not taken yet.
     awaited: Option<u64>,
@@ -130,6 +132,7 @@ impl<G> Default for State<G> {
             has_wishes: false,
             commands: Vec::new(),
             pin: None,
+            event: None,
             asks: 0,
             awaited: None,
             ask: None,
@@ -146,9 +149,10 @@ impl<G> Default for State<G> {
     }
 }
 
-/// What the main loop and the radio asked of the modem's thread since it last looked.
+/// What the main loop and the radio asked of the modem's thread, and the monitor told it, since it last looked.
 #[derive(Default, PartialEq, Eq, Debug)]
 pub struct Wishes {
+    event: Option<Event>,
     is_wanted: bool,
     keeps_pin: bool,
     // The console's word that the attach outlasts the stays.
@@ -209,6 +213,11 @@ impl<G> State<G> {
         self.is_off = false;
     }
 
+    /// Hands the thread an event of the modem's state the monitor told.
+    pub const fn tell(&mut self, event: Event) {
+        (self.event, self.is_off) = (Some(event), false);
+    }
+
     /// Asks for a link; the number is the answer's.
     pub fn ask_link(&mut self) -> u64 {
         self.asks += 1;
@@ -264,6 +273,7 @@ impl<G> State<G> {
     pub fn take_wishes(&mut self) -> Wishes {
         self.has_wishes = false;
         Wishes {
+            event: self.event.take(),
             is_wanted: self.is_wanted,
             keeps_pin: self.keeps_pin,
             holds_attach: self.holds_attach,
@@ -292,6 +302,7 @@ impl<G> State<G> {
         let is_usable_news = mem::replace(&mut self.usable_from, usable_from) != usable_from;
         self.is_running = machine.is_running();
         let is_asked = self.has_wishes
+            || self.event.is_some()
             || self.pin.is_some()
             || !self.commands.is_empty()
             || self.ask.is_some()
@@ -690,9 +701,12 @@ impl Machine {
         self.should_arm = true;
     }
 
-    /// Takes what was asked of the thread.
+    /// Takes what the thread was asked and told.
     pub fn take_wishes(&mut self, wishes: Wishes, now: Duration, utc: u64) {
         self.at(now, utc);
+        if let Some(event) = wishes.event {
+            self.take_event(event, "from the kernel's monitor");
+        }
         self.is_awake = wishes.is_awake;
         if wishes.is_wanted != self.is_wanted {
             self.is_wanted = wishes.is_wanted;
@@ -817,9 +831,14 @@ impl Machine {
                 self.set_status(Status::Off);
                 self.steps.push_back(Step::Unload);
             }
-            (Event::Exception | Event::Stop, Stage::Off | Stage::Stopping | Stage::Failed(_)) => {}
-            (Event::Exception, _) => self.fail("the modem met an exception"),
-            (Event::Stop, _) => self.fail("the modem stopped by itself"),
+            (Event::Exception, Stage::Starting | Stage::Opening | Stage::Ready) => {
+                self.fail("the modem met an exception");
+            }
+            (Event::Reset, Stage::Starting | Stage::Opening | Stage::Ready) => {
+                self.fail("the modem's watchdog ran out");
+            }
+            // In a start it ends a stop the run before asked for, which the kernel's start waits behind.
+            (Event::Stop, Stage::Opening | Stage::Ready) => self.fail("the modem stopped by itself"),
             _ => {}
         }
     }
@@ -934,7 +953,10 @@ impl Machine {
             }
             Urc::PdnDown(id) if aid == Some(id) => self.lose("the network ended the connection"),
             Urc::InterfaceDown(id) if interface_id == Some(id) => self.lose("the modem took the interface down"),
-            Urc::Detached if self.connection.is_some() => self.lose("the network detached the device"),
+            // With the radio off or on its way off, it is of the connection left before.
+            Urc::Detached if self.is_radio_on && self.connection.is_some() => {
+                self.lose("the network detached the device")
+            }
             Urc::PdnDown(_) | Urc::InterfaceDown(_) | Urc::Detached => {}
         }
     }
@@ -1500,14 +1522,20 @@ mod tests {
             self.next()
         }
 
-        // A modem the kernel told ready, its AT channel yet to open.
-        fn started(sim: Sim) -> Bench {
+        // A modem told to start, its handshakes yet to come.
+        fn starting(sim: Sim) -> Bench {
             let mut bench = Bench::new(sim);
             bench.wish(Wishes::default());
             assert_eq!(bench.next(), Step::Seed);
             bench.modem.take_seed(Ok(()));
             assert!(matches!(bench.start(), Step::Start(_)));
             bench.modem.take_start(Ok(()));
+            bench
+        }
+
+        // A modem the kernel told ready, its AT channel yet to open.
+        fn started(sim: Sim) -> Bench {
+            let mut bench = Bench::starting(sim);
             bench.modem.take_event(Event::Ready, "");
             bench
         }
@@ -1965,6 +1993,17 @@ mod tests {
     }
 
     #[test]
+    fn detach_of_a_left_connection() {
+        let mut bench = Bench::ready();
+        bench.join(1);
+        bench.wish(Wishes { release: true, ask: Some(2), ..Wishes::default() });
+        assert_eq!(bench.next(), Step::Unconfigure(interface()));
+        bench.talk("AT+EIF=100,\"ifst\",\"down\",1", &["OK"]);
+        bench.talk("AT+CFUN=4", &["+CGEV: ME DETACH", "OK"]);
+        assert_eq!(bench.sent(), "AT+CFUN=1", "the detach of the radio turned off fails no join asked meanwhile");
+    }
+
+    #[test]
     fn registration_denied_and_late() {
         let mut bench = Bench::ready();
         bench.ask(3);
@@ -2371,6 +2410,49 @@ mod tests {
     }
 
     #[test]
+    fn failures_the_monitor_tells() {
+        let told = |event| Wishes { event: Some(event), ..Wishes::default() };
+        let mut bench = Bench::starting(Sim::default());
+        assert_eq!(bench.next(), Step::Wait(None));
+        bench.wish(told(Event::Exception));
+        assert_eq!(bench.next(), Step::Wait(None));
+        assert_eq!(bench.modem.take_status(), Some(Status::Failed), "a handshake that ran out fails the start");
+        assert_eq!(
+            bench.lines,
+            ["cell: the modem's state: Exception from the kernel's monitor", "cell: the modem met an exception"]
+        );
+        bench.modem.take_wishes(Wishes::default(), bench.now, bench.utc);
+        assert_eq!(bench.steps(), [Step::Stop(false)], "and switched off, the modem is stopped, to start anew");
+        bench.modem.take_wishes(told(Event::Exception), bench.now, bench.utc);
+        assert_eq!(bench.next(), Step::Wait(None));
+        bench.modem.take_event(Event::Stop, "");
+        assert_eq!(bench.steps(), [Step::Unload]);
+        assert_eq!(bench.modem.take_status(), Some(Status::Off), "a stop under way goes on whatever is told");
+        let mut bench = Bench::ready();
+        bench.join(1);
+        bench.wish(told(Event::Reset));
+        assert_eq!(
+            bench.steps(),
+            [Step::Lose, Step::Unconfigure(interface()), Step::Close],
+            "a watchdog that ran out ends the stay"
+        );
+        assert_eq!(bench.modem.take_status(), Some(Status::Failed));
+        bench.lines.clear();
+        bench.modem.take_event(Event::Exception, "");
+        assert_eq!(bench.next(), Step::Wait(None));
+        assert_eq!(bench.lines, ["cell: the modem's state: Exception "], "what both nodes tell fails it once");
+    }
+
+    #[test]
+    fn stop_of_the_run_before() {
+        let mut bench = Bench::starting(Sim::default());
+        bench.modem.take_event(Event::Stop, "");
+        assert_eq!(bench.next(), Step::Wait(None));
+        bench.modem.take_event(Event::Ready, "");
+        assert_eq!(bench.steps(), [Step::Open], "the start queued behind it goes on");
+    }
+
+    #[test]
     fn second_failure_still_stops() {
         let mut bench = Bench::ready();
         bench.modem.take_event(Event::Exception, "");
@@ -2488,6 +2570,12 @@ mod tests {
         state.take_wishes();
         state.note(&mut idle);
         assert!(state.is_off() && !state.is_usable(SECOND) && !state.is_running());
+        state.tell(Event::Reset);
+        assert!(!state.is_off(), "an event the monitor told keeps it from sleep");
+        state.note(&mut idle);
+        assert!(!state.is_off(), "until the thread takes it");
+        assert_eq!(state.take_wishes().event, Some(Event::Reset));
+        assert_eq!(state.take_wishes().event, None, "once");
         let number = state.ask_link();
         state.end_thread();
         assert_eq!(state.take_answer(number), Some(Err(THREAD_GONE.into())), "nobody waits on a thread that has ended");

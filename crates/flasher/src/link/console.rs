@@ -60,7 +60,7 @@ impl Console {
 
     /// Claims the console and sends a command whose answer is not read.
     pub fn tell(info: &DeviceInfo, command: &Command) -> Result<()> {
-        Console::claim(info)?.send(command)
+        Console::claim(info)?.send_first(command)
     }
 
     /// Claims the console and settles it; every answer is waited for as long as the device takes.
@@ -90,7 +90,7 @@ impl<T: Transport> Console<T> {
     // Reads past what an earlier session left unread of the device's answers: up to the answer to a ping with a word of this session's own, or to the refusal of the word by a firmware that takes none.
     fn settle(&mut self) -> Result<()> {
         let word = session_word();
-        self.send(&Command::Ping(Some(word.clone())))?;
+        self.send_first(&Command::Ping(Some(word.clone())))?;
         loop {
             match classify(&self.next_line()?) {
                 ReplyLine::Data(said) if said == word => return self.verdict(|_| {}),
@@ -116,6 +116,11 @@ impl<T: Transport> Console<T> {
             let silent = self.until.is_some_and(|until| Instant::now() >= until);
             self.pending.extend(packet.map_err(|e| if silent { SILENT.into() } else { e })?);
         }
+    }
+
+    // Sends a session's first command behind a line's end, which ends a line an earlier session left half sent.
+    fn send_first(&mut self, command: &Command) -> Result<()> {
+        self.link.send(format!("\n{}", command.to_line()).as_bytes())
     }
 
     pub fn send(&mut self, command: &Command) -> Result<()> {
@@ -168,7 +173,7 @@ pub mod samples {
 mod tests {
     use super::*;
     use r1_funcore::domain::console::answer::KEY_STORED;
-    use r1_funcore::domain::console::wire::Reply;
+    use r1_funcore::domain::console::wire::{Line, Reply, TOO_LONG, take_lines};
 
     // Bytes a packet of the scripted device carries: few, so that lines cross packets.
     const PACKET: usize = 7;
@@ -181,32 +186,37 @@ mod tests {
         Stuck,
     }
 
-    // A device's console as the host meets it: what an earlier session left unread, then the answer to every line sent.
+    // A device's console as the host meets it: what an earlier session left half sent and unread, then the answer to every line sent.
     struct Device {
+        inbox: Vec<u8>,
         queued: Vec<u8>,
         firmware: Firmware,
     }
 
     impl Transport for Device {
         fn send(&mut self, data: &[u8]) -> Result<()> {
-            let line = std::str::from_utf8(data)?.trim_end();
-            let mut answer = Reply::default();
-            match (Command::parse(line), self.firmware) {
-                (_, Firmware::Stuck) => return Ok(()),
-                (Ok(Command::Ping(Some(word))), Firmware::Words) => {
-                    answer.data(&word);
-                    answer.ok();
+            self.inbox.extend(data);
+            for line in take_lines(&mut self.inbox, &mut false) {
+                let mut answer = Reply::default();
+                let Line::Command(line) = line else { return Err(TOO_LONG.into()) };
+                match (Command::parse(&line), self.firmware) {
+                    (_, Firmware::Stuck) => return Ok(()),
+                    (Ok(Command::Ping(Some(word))), Firmware::Words) => {
+                        answer.data(&word);
+                        answer.ok();
+                    }
+                    (Ok(Command::Ping(Some(_))), _) => {
+                        answer.err(ParseError::UnexpectedArgument.message());
+                    }
+                    (Ok(Command::Key(None)), _) => {
+                        answer.data(KEY_STORED);
+                        answer.ok();
+                    }
+                    (Ok(_), _) => return Err("a command the device is not scripted for".into()),
+                    (Err(e), _) => drop(answer.err(e.message())),
                 }
-                (Ok(Command::Ping(Some(_))), _) => {
-                    answer.err(ParseError::UnexpectedArgument.message());
-                }
-                (Ok(Command::Key(None)), _) => {
-                    answer.data(KEY_STORED);
-                    answer.ok();
-                }
-                _ => return Err("a line the device is not scripted for".into()),
+                self.queued.extend(answer.bytes());
             }
-            self.queued.extend(answer.bytes());
             Ok(())
         }
 
@@ -219,7 +229,7 @@ mod tests {
     }
 
     fn console(left: &[u8], firmware: Firmware, until: Option<Instant>) -> Console<Device> {
-        samples::console(Device { queued: left.to_vec(), firmware }, until)
+        samples::console(Device { inbox: Vec::new(), queued: left.to_vec(), firmware }, until)
     }
 
     #[test]
@@ -233,6 +243,20 @@ mod tests {
             assert_eq!(said, [format!("{:?}", ReplyLine::Data(KEY_STORED))], "{firmware:?}");
             assert!(console.link.queued.is_empty() && console.pending.is_empty(), "nothing is left for the next");
             assert_eq!(console.searched, 0, "and a line taken leaves what follows it unsearched");
+        }
+    }
+
+    #[test]
+    fn settle_past_half_line() {
+        for firmware in [Firmware::Words, Firmware::Wordless] {
+            let mut console = console(b"", firmware, None);
+            console.link.inbox = b"append /data/notes/a".to_vec();
+            console.settle().unwrap();
+            console.run(&Command::Key(None), |_| {}).unwrap();
+            assert!(
+                console.link.queued.is_empty(),
+                "{firmware:?}: the half line's refusal stands before the ping's answer"
+            );
         }
     }
 

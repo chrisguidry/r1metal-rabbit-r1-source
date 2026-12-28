@@ -22,6 +22,7 @@ pub(crate) mod store;
 mod surface;
 pub(crate) mod target;
 pub mod theme;
+pub mod truetype;
 pub mod unifont;
 pub(crate) mod wrap;
 

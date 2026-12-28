@@ -23,7 +23,6 @@ pub struct Rate {
     frame_bits: i64,
     quantiser: u32,
     debt: i64,
-    is_keys_only: bool,
     period_frames: u32,
     period_bits: u64,
 }
@@ -44,14 +43,12 @@ fn steps(bits: u64, target: u64) -> i32 {
 impl Rate {
     /// A control for a mean of `frame_bits` bits a frame and a key frame every `group` frames.
     pub fn new(frame_bits: u64, group: u32) -> Rate {
-        let group = u64::from(group.max(1));
-        let inter = if group == 1 { frame_bits } else { frame_bits * group / (group - 1 + KEY_SHARE) };
+        let group = u64::from(group);
         Rate {
-            inter_bits: inter as i64,
+            inter_bits: (frame_bits * group / (group + KEY_SHARE - 1)) as i64,
             frame_bits: frame_bits as i64,
             quantiser: START,
             debt: 0,
-            is_keys_only: group == 1,
             period_frames: 0,
             period_bits: 0,
         }
@@ -59,15 +56,15 @@ impl Rate {
 
     /// The quantiser of the next frame.
     pub fn quantiser(&self, is_key: bool) -> u32 {
-        if is_key && !self.is_keys_only { self.quantiser.saturating_sub(KEY_FINER).max(FINEST) } else { self.quantiser }
+        if is_key { self.quantiser.saturating_sub(KEY_FINER).max(FINEST) } else { self.quantiser }
     }
 
-    /// Takes the size of the last frame; a key frame among inter frames counts toward the budget alone.
+    /// Takes the size of the last frame; a key frame's counts toward the budget alone.
     pub fn take_frame(&mut self, is_key: bool, bytes: usize) {
         let bits = 8 * bytes as i64;
         let window = WINDOW_FRAMES * self.frame_bits;
         self.debt = (self.debt + bits - self.frame_bits).clamp(-window, window);
-        if is_key && !self.is_keys_only {
+        if is_key {
             return;
         }
         self.period_frames += 1;
@@ -218,15 +215,6 @@ mod tests {
             (63 * rate.inter_bits).abs_diff(60 * FRAME_BITS as i64) < 64,
             "59 inter frames and a key frame of four times their share add up to the budget of 60"
         );
-        let mut all_keys = Rate::new(FRAME_BITS, 1);
-        assert_eq!(
-            (all_keys.inter_bits, all_keys.quantiser(true)),
-            (FRAME_BITS as i64, START),
-            "a stream of key frames gives each the whole share"
-        );
-        (0..PERIOD_FRAMES).for_each(|_| all_keys.take_frame(true, 10_000_000));
-        assert_eq!(all_keys.quantiser(true), START + 2, "and follows their sizes");
-        assert_eq!(Rate::new(FRAME_BITS, 0).inter_bits, FRAME_BITS as i64, "a group of no frames counts as one of one");
         let mut fine = Rate::new(FRAME_BITS, GROUP);
         (0..40).for_each(|_| fine.take_frame(false, 1));
         assert_eq!(

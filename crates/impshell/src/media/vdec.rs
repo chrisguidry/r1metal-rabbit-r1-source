@@ -50,12 +50,13 @@ struct Hardware {
 pub struct StuckList(Arc<Mutex<Vec<Hardware>>>);
 
 impl StuckList {
-    /// Polls each decoder's feed, breaking its picture off first, and frees those that rest: the codec block, then the buffers.
-    pub fn retry(&self) {
+    /// Polls each decoder's feed, breaking its picture off first, and frees those that rest: the codec block, then the buffers; true where none is left.
+    pub fn retry(&self) -> bool {
         let mut list = lock(&self.0);
         let count = list.len();
         list.retain_mut(|hardware| !vdec::is_at_rest(&mut hardware.registers, true));
         vdec::to_retry_line(count, list.len()).iter().for_each(|line| log!("{line}"));
+        list.is_empty()
     }
 }
 
@@ -163,10 +164,10 @@ impl Decoder {
         Ok(false)
     }
 
-    /// Waits for the picture begun last, releases the block and tells how the sample went and which pictures show now.
-    pub fn end(&mut self) -> io::Result<Outcome> {
+    /// Waits for the picture begun last, releases the block and tells how it went and which pictures show now; none where no picture is in work.
+    pub fn end(&mut self) -> io::Result<Option<Outcome>> {
         let Some(Decode { start, mut outcome }) = self.decode.take() else {
-            return Ok(Outcome::default());
+            return Ok(None);
         };
         // The encoders share the block: the decoder's registers are handed to funcore only while it is held.
         debug_assert!(self.hardware.lock.is_held(), "a picture in work without the codec block");
@@ -184,11 +185,9 @@ impl Decoder {
             log!("{UNSTOPPED_LINE}");
         }
         outcome.lock_micros = start.elapsed().as_micros() as u64;
-        if let Some(buffer) = outcome.buffer {
-            self.hardware.pictures[buffer].refresh(0..self.stream.layout().picture_bytes())?;
-        }
+        self.hardware.pictures[outcome.buffer].refresh(0..self.stream.layout().picture_bytes())?;
         self.stream.finish(&mut outcome);
-        Ok(outcome)
+        Ok(Some(outcome))
     }
 
     /// The pictures that wait to be shown when the stream has ended.

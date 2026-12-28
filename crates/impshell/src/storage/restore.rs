@@ -1,10 +1,11 @@
 use super::{files, safe};
-use crate::log;
+use crate::{log, sys};
 use r1_funcore::domain::backup::{self, Found, Step};
 use r1_funcore::storage::paths::staging;
 use r1_funcore::storage::{PRIVATE, RESTORE};
 use std::fs::{self, File};
 use std::io;
+use std::os::fd::AsRawFd;
 use std::path::Path;
 
 fn remove(path: &Path) -> io::Result<()> {
@@ -31,7 +32,7 @@ fn run(root: &Path, steps: &[Step]) -> io::Result<()> {
         match step {
             Step::Remove(path) => remove(&root.join(path))?,
             Step::Move { from, to } => move_to(&root.join(from), &root.join(to))?,
-            Step::Sync => File::open(root)?.sync_all()?,
+            Step::Sync => drop(sys::check(unsafe { libc::syncfs(File::open(root)?.as_raw_fd()) })?),
             Step::Trim => files::trim(root),
         }
     }

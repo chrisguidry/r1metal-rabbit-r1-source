@@ -25,9 +25,10 @@ const OPEN_WORD: &str = "OPEN";
 const LINKS_WORD: &str = "LINKS";
 const BACK_WORDS: [&str; 2] = ["back", "go back"];
 // The words a link's number is said among, which name no link themselves.
-const FILLERS: [&str; 9] = ["the", "link", "number", "open", "go", "to", "one", "please", "result"];
+const FILLERS: [&str; 8] = ["the", "link", "number", "open", "go", "to", "please", "result"];
+const ONE: &str = "one";
 const NUMBERS: [(&str, &str); 20] = [
-    ("one", "first"),
+    (ONE, "first"),
     ("two", "second"),
     ("three", "third"),
     ("four", "fourth"),
@@ -96,11 +97,17 @@ fn parse(said: &str, link_count: usize) -> Request {
     if let Some(address) = address_of(text) {
         return Request::Address(address);
     }
-    let words: Vec<&str> = lower.split_whitespace().collect();
-    let mut numbers =
-        words.iter().filter(|word| !FILLERS.contains(word) || words.len() == 1).map(|word| number_of(word));
-    match (numbers.next(), numbers.next()) {
-        (Some(Some(number)), None) if (1..=link_count).contains(&number) => Request::Link(number),
+    let words = lower.split_whitespace().map(|word| word.trim_matches(|sign: char| !sign.is_alphanumeric()));
+    let words: Vec<&str> = words.filter(|word| !FILLERS.contains(word)).collect();
+    let is_ordinal = |word: &str| NUMBERS.iter().any(|(_, ordinal)| word == *ordinal);
+    let number = match words[..] {
+        [word] => number_of(word),
+        // Behind an ordinal it stands for the link: "the second one".
+        [word, ONE] if is_ordinal(word) => number_of(word),
+        _ => None,
+    };
+    match number {
+        Some(number) if (1..=link_count).contains(&number) => Request::Link(number),
         _ => Request::Ask(text.into()),
     }
 }
@@ -193,15 +200,26 @@ mod tests {
                 parse("the third link", 5),
                 parse("Link number two.", 5),
                 parse("open twenty", 20),
-                parse("one", 2)
+                parse("one", 2),
+                parse("Link one.", 2),
+                parse("the second one", 2),
+                parse("Open link 3, please.", 5)
             ],
-            [Request::Link(3), Request::Link(3), Request::Link(2), Request::Link(20), Request::Link(1)]
+            [3, 3, 2, 20, 1, 1, 2, 3].map(Request::Link),
+            "among the words it is said with, `one` a number but behind an ordinal, a word's signs no part of it"
         );
         assert_eq!(
-            [parse("6", 5), parse("three or four", 5), parse("the one about batteries", 5), parse("0", 5)],
+            [
+                parse("6", 5),
+                parse("three or four", 5),
+                parse("link twenty one", 30),
+                parse("the one about batteries", 5),
+                parse("0", 5)
+            ],
             [
                 Request::Ask("6".into()),
                 Request::Ask("three or four".into()),
+                Request::Ask("link twenty one".into()),
                 Request::Ask("the one about batteries".into()),
                 Request::Ask("0".into())
             ],

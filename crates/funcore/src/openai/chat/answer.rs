@@ -5,6 +5,7 @@ use crate::base::json::number_at;
 use crate::base::json::text_at;
 use crate::base::json::unescape;
 use crate::base::json::value_at;
+use crate::base::text::has_words;
 use crate::openai::ledger::{Entry, Kind, Ledger};
 use crate::openai::output::{COMPLETED, MESSAGE, SEARCH_CALL, SEARCH_MICROS, output_text, search_count};
 use crate::openai::refusal::{Refusal, parse_refusal};
@@ -14,6 +15,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 const FUNCTION_CALL: &str = "function_call";
+pub(super) const FUNCTION_OUTPUT: &str = "function_call_output";
 const COMPACTION: &str = "compaction";
 const CITATION: &str = "url_citation";
 
@@ -27,6 +29,18 @@ fn item_type(item: &str) -> &str {
 
 pub(crate) fn is_compaction(item: &str) -> bool {
     item_type(item) == COMPACTION
+}
+
+fn call_id_in<'a>(item: &'a str, kind: &str) -> Option<&'a str> {
+    if item_type(item) == kind { text_at(item, &["call_id"]) } else { None }
+}
+
+pub(crate) fn call_id(item: &str) -> Option<&str> {
+    call_id_in(item, FUNCTION_CALL)
+}
+
+pub(crate) fn answered_call_id(item: &str) -> Option<&str> {
+    call_id_in(item, FUNCTION_OUTPUT)
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -91,7 +105,7 @@ impl Answer {
             .filter_map(|item| {
                 text_at(item, &["action", "query"]).or_else(|| text_at(item, &["action", "url"])).map(unescape)
             })
-            .filter(|term| !term.trim().is_empty())
+            .filter(|term| has_words(term))
             .collect()
     }
 

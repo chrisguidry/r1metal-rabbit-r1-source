@@ -1,19 +1,21 @@
 //! The firmware's profile: what a build records on the R1 or takes of `profiles/`, and its pull from a running R1 into `profiles/`.
 
 use super::process::{checksum, run};
-use super::{BUILT, FIRMWARE_TARGET, kernel, lima};
+use super::{BUILT, FIRMWARE_TARGET, kernel, lima, write_out};
 use crate::link::Transport;
 use crate::link::console::{Console, Refusal};
-use crate::{Result, make_empty, of, part, remote, workspace_root};
+use crate::{Result, make_empty, of, part, read, remote, workspace_root};
 use r1_funcore::domain::console::command::Command;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// What a build records of the firmware as it runs, for `r1 profile pull`.
+/// What a build does with the firmware's profile; told neither, it records none and takes none.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, clap::ValueEnum)]
-pub enum Recording {
-    /// The counts of its Rust's branches and calls (PGO), which the debug shell's `profile` writes into /profile
+pub enum Profiling {
+    /// Record the counts of its Rust's branches and calls (PGO), which the debug shell's `profile` writes into /profile
     Instrument,
+    /// Optimize init by profiles/init.profdata
+    Use,
 }
 
 // Where an instrumented build writes its counts on the R1, in the file rustc names: the root file system, which takes writes from process 1's start.
@@ -41,32 +43,39 @@ fn llvm(root: &Path, name: &str) -> std::process::Command {
     if cfg!(target_os = "macos") { lima::in_vm(root, tool) } else { std::process::Command::new(tool) }
 }
 
-// What a build of the workspace takes of `profiles/` and records: a recording takes no profile of what it counts.
+// What a build of the workspace records and takes of `profiles/`: only what it is told to.
 pub(super) struct Plan {
-    recording: Option<Recording>,
+    is_recording: bool,
     // The copy of the profile the build takes, by its absolute path, as rustc reads it from the directory of each crate.
     taken: Option<PathBuf>,
 }
 
 impl Plan {
-    pub(super) fn of(root: &Path, recording: Option<Recording>) -> Result<Plan> {
+    pub(super) fn of(root: &Path, profiling: Option<Profiling>) -> Result<Plan> {
+        let is_recording = profiling == Some(Profiling::Instrument);
+        if profiling != Some(Profiling::Use) {
+            return Ok(Plan { is_recording, taken: None });
+        }
         let profdata = root.join(PROFDATA);
-        if recording.is_some() || !profdata.is_file() {
-            return Ok(Plan { recording, taken: None });
+        if !profdata.is_file() {
+            return Err(format!("{PROFDATA}: no profile to take: r1 profile pull merges one").into());
         }
-        let directory = root.join(BUILT).join(TAKEN);
-        let taken = directory.join(format!("{}.profdata", checksum(&profdata)?));
-        if !taken.is_file() {
-            fs::create_dir_all(&directory).map_err(|e| of(&directory, e))?;
-            fs::copy(&profdata, &taken).map_err(|e| of(&taken, e))?;
+        let taken = root.join(BUILT).join(TAKEN).join(format!("{}.profdata", checksum(&profdata)?));
+        Ok(Plan { is_recording, taken: Some(taken) })
+    }
+
+    // Writes the copy of the profile the build takes.
+    pub(super) fn write(&self, root: &Path) -> Result<()> {
+        match &self.taken {
+            Some(taken) => write_out(taken, &read(&root.join(PROFDATA))?),
+            None => Ok(()),
         }
-        Ok(Plan { recording, taken: Some(taken) })
     }
 
     // What cargo is told besides the build's words: Rust flags after `.cargo/config.toml`'s; a recording's `--cfg profile` has the debug shell's `profile` write it, where a cargo feature would change the crates' symbol names, by which a build takes the profile.
     pub(super) fn cargo_args(&self) -> Vec<String> {
         let mut flags = Vec::new();
-        if self.recording == Some(Recording::Instrument) {
+        if self.is_recording {
             flags.extend([format!("-Cprofile-generate={DEVICE_PROFILE}"), "--cfg".into(), "profile".into()]);
         }
         if let Some(taken) = &self.taken {
@@ -83,7 +92,7 @@ impl Plan {
     // The lines that tell what the build took and records.
     pub(super) fn told(&self) -> Vec<String> {
         let mut lines = vec![format!("profile: {}", if self.taken.is_some() { PROFDATA } else { "none" })];
-        if self.recording == Some(Recording::Instrument) {
+        if self.is_recording {
             lines.push(format!("records: {DEVICE_PROFILE}"));
         }
         lines
@@ -190,11 +199,15 @@ mod tests {
     fn plans_take_and_record() {
         let root = std::env::temp_dir().join(format!("r1-profile-plan-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        let args = |recording| Plan::of(&root, recording).unwrap().cargo_args();
-        assert!(args(None).is_empty(), "without profiles the build stays as it is");
+        let args = |profiling| Plan::of(&root, profiling).unwrap().cargo_args();
+        assert!(args(None).is_empty(), "told nothing, the build stays as it is");
+        assert!(
+            Plan::of(&root, Some(Profiling::Use)).is_err(),
+            "and told to take a profile there is none of, it stops"
+        );
         let rustflags = |flags: &str| format!("target.{FIRMWARE_TARGET}.rustflags=[{flags}]");
         let instrument = ["--config".to_string(), rustflags("\"-Cprofile-generate=/profile\", \"--cfg\", \"profile\"")];
-        assert_eq!(args(Some(Recording::Instrument)), instrument, "no feature, which would rename the crate's symbols");
+        assert_eq!(args(Some(Profiling::Instrument)), instrument, "no feature, which would rename the crate's symbols");
         fs::create_dir_all(root.join("profiles")).unwrap();
         let used = |counts: &[u8]| {
             fs::write(root.join(PROFDATA), counts).unwrap();
@@ -206,17 +219,23 @@ mod tests {
             )
         };
         let first = used(b"counts");
-        assert_eq!(args(Some(Recording::Instrument)), instrument, "what it counts is taken of no profile");
+        assert_eq!(args(Some(Profiling::Instrument)), instrument, "what it counts is taken of no profile");
+        assert!(args(None).is_empty(), "a profile that lies there is taken only where the build is told to");
         assert_eq!(
-            args(None),
+            args(Some(Profiling::Use)),
             ["--config".to_string(), rustflags(&first)],
             "the profile by its content, and the cold blocks split off by it"
         );
         let second = used(b"more counts");
         assert_ne!(first, second, "another profile is another flag, which has cargo build the C anew");
-        assert_eq!(args(None), ["--config".to_string(), rustflags(&second)]);
-        assert_eq!(Plan::of(&root, None).unwrap().told(), ["profile: profiles/init.profdata"]);
-        let recording = Plan::of(&root, Some(Recording::Instrument)).unwrap();
+        assert_eq!(args(Some(Profiling::Use)), ["--config".to_string(), rustflags(&second)]);
+        let using = Plan::of(&root, Some(Profiling::Use)).unwrap();
+        assert_eq!(using.told(), ["profile: profiles/init.profdata"]);
+        assert!(!root.join(BUILT).exists(), "a plan alone writes nothing");
+        using.write(&root).unwrap();
+        assert_eq!(fs::read(using.taken.unwrap()).unwrap(), b"more counts", "the copy the flags name");
+        assert_eq!(Plan::of(&root, None).unwrap().told(), ["profile: none"]);
+        let recording = Plan::of(&root, Some(Profiling::Instrument)).unwrap();
         assert_eq!(recording.told(), ["profile: none", "records: /profile"]);
         fs::remove_dir_all(root).unwrap();
     }

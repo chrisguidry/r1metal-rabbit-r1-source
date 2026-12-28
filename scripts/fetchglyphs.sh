@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Takes what the screen draws of the characters Spleen lacks into crates/funcore/assets, each with its font's license: GNU Unifont's drawings (unifont/glyphs.bin) and Noto Emoji's pictures with the flags it carries (noto/emoji.bin), as crates/funcore/examples/glyphs.rs writes them.
+# Writes Graticule Mono's strikes beside its font files in crates/funcore/assets/graticule, and takes what the screen draws of the characters Graticule lacks into crates/funcore/assets, each with its font's license: GNU Unifont's drawings (unifont/glyphs.bin) and Noto Emoji's pictures with the flags it carries (noto/emoji.bin), all as crates/funcore/examples/glyphs.rs writes them.
 set -euo pipefail
 export LC_ALL=C
 cd "$(dirname "$0")/.."

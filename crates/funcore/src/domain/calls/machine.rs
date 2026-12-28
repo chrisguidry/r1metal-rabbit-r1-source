@@ -162,7 +162,6 @@ struct Standing {
     locals: Vec<IpAddr>,
     is_muted: bool,
     is_video_on: bool,
-    since: Option<Duration>,
     // The microphone and the speaker run for the call.
     is_sounding: bool,
     // The next frame of this side's picture is to be a key frame, and none but a key frame goes, as one before was not sent.
@@ -251,7 +250,6 @@ impl Standing {
             locals: Vec::new(),
             is_muted: false,
             is_video_on: false,
-            since: None,
             is_sounding: false,
             wants_key: true,
             is_picture_cut: false,
@@ -276,7 +274,6 @@ impl Standing {
             is_outgoing,
             is_video,
             phase,
-            since: self.since,
             is_muted: self.is_muted,
             is_video_on: self.is_video_on,
             has_far_video,
@@ -527,6 +524,15 @@ impl Machine {
         self.proceed(crypto, Clock { now, wall });
     }
 
+    /// Takes the word that the device's IPv6 addresses changed: a call that has none has them read again, as a network may announce its prefix after the stay began.
+    pub fn note_addresses(&mut self) {
+        let has_none =
+            |standing: &Standing| !standing.addresses.as_ref().unwrap_or(&standing.locals).iter().any(IpAddr::is_ipv6);
+        if self.hold.is_held() && self.standing.as_ref().is_some_and(has_none) {
+            self.steps.push_back(Step::Addresses);
+        }
+    }
+
     fn take_order(&mut self, crypto: &impl Library, order: Order, clock: Clock) {
         let Some(standing) = self.standing.as_mut() else {
             match order {
@@ -552,19 +558,12 @@ impl Machine {
             }
             return;
         };
-        // What the owner set of this side's sound and picture is the standing call's, whatever its sort.
-        match order {
-            Order::Mute(is_muted) => {
-                standing.is_muted = is_muted;
-                if standing.is_sounding {
-                    self.steps.push_back(Step::Mute(is_muted));
-                }
+        // The owner's mute is the standing call's, whatever its sort.
+        if let Order::Mute(is_muted) = order {
+            standing.is_muted = is_muted;
+            if standing.is_sounding {
+                self.steps.push_back(Step::Mute(is_muted));
             }
-            Order::Video(is_on) => {
-                standing.is_video_on = is_on;
-                standing.wants_key |= is_on;
-            }
-            _ => {}
         }
         let direct = match &mut standing.sort {
             Sort::Direct(direct) => direct,
@@ -583,7 +582,6 @@ impl Machine {
                     }
                     Order::Decline | Order::End => group.call.end(crypto),
                     Order::Mute(is_muted) => group.call.mute(crypto, is_muted),
-                    Order::Video(is_on) => group.call.video(crypto, is_on),
                     Order::Call { .. } => return,
                 };
                 return self.apply_group(crypto, effects, clock);
@@ -596,9 +594,7 @@ impl Machine {
                 direct.call.accept(clock.now)
             }
             Order::Decline | Order::End => direct.call.end(),
-            Order::Mute(_) | Order::Video(_) => {
-                direct.call.set_sending(to_sending(standing.is_muted, standing.is_video_on))
-            }
+            Order::Mute(_) => direct.call.set_sending(to_sending(standing.is_muted, standing.is_video_on)),
             Order::Call { .. } => return,
         };
         self.apply(crypto, effects, clock);
@@ -763,11 +759,8 @@ impl Machine {
                         standing.is_sounding = group.is_flowing;
                         self.steps.push_back(Step::Sound(group.is_flowing));
                     }
-                    if group.is_flowing {
-                        standing.since.get_or_insert(clock.now);
-                        if standing.is_muted {
-                            self.steps.push_back(Step::Mute(true));
-                        }
+                    if group.is_flowing && standing.is_muted {
+                        self.steps.push_back(Step::Mute(true));
                     }
                 }
                 group::Effect::Muted => {
@@ -886,7 +879,7 @@ impl Machine {
                 }
                 Effect::Regather => self.steps.push_back(Step::Addresses),
                 Effect::Media(device) => {
-                    (standing.since, direct.media, standing.is_sounding) = (Some(clock.now), Some(device), true);
+                    (direct.media, standing.is_sounding) = (Some(device), true);
                     self.steps.push_back(Step::Sound(true));
                     if standing.is_muted {
                         self.steps.push_back(Step::Mute(true));
@@ -1562,7 +1555,7 @@ mod tests {
             "the way stands: it rings on both sides"
         );
         let callee = world.sides[1].machine.view().unwrap();
-        assert_eq!((callee.name.as_deref(), callee.is_outgoing, callee.since), (Some("Far"), false, None));
+        assert_eq!((callee.name.as_deref(), callee.is_outgoing), (Some("Far"), false));
         world.order(1, Order::Accept);
         world.run(Duration::from_secs(1));
         assert_eq!(
@@ -1570,7 +1563,6 @@ mod tests {
             (Some(Phase::Talking), Some(Phase::Talking)),
             "taken: the callee's word over the sealed way reached the caller"
         );
-        assert!(world.sides[0].machine.view().unwrap().since.is_some(), "the talking's start told its screen");
         assert_eq!(world.sides[0].courses, [Course::Ringing, Course::Accepted], "the log's words of the caller");
         assert_eq!(world.sides[1].courses, [Course::Ringing, Course::Accepted], "and of the callee");
         assert!(world.sides.iter().all(|side| side.is_sounding && !side.is_muted), "both sides' sound runs");
@@ -1593,10 +1585,10 @@ mod tests {
         );
         assert!(heard.windows(2).all(|pair| pair[1].1 == pair[0].1 + 1), "numbered one after another");
         assert!(world.sides[1].is_muted && world.sides[0].heard.is_empty(), "the callee's microphone muted");
-        world.order(0, Order::Video(true));
-        world.run(Duration::from_secs(1));
-        let (caller, callee) = (world.sides[0].machine.view().unwrap(), world.sides[1].machine.view().unwrap());
-        assert!(caller.is_video_on && callee.has_far_video, "the caller's picture is told the callee over the way");
+        assert!(
+            world.sides.iter().all(|side| side.machine.video_rate().is_none()),
+            "a call of sound alone codes no picture"
+        );
         world.run(Duration::from_secs(20));
         assert_eq!(world.sides[1].phase(), Some(Phase::Talking), "consent kept and nothing times out while they talk");
         world.sides[1].ip = "203.0.113.77".parse().unwrap();
@@ -1636,6 +1628,8 @@ mod tests {
         assert_eq!(world.sides[0].machine.video_rate(), None, "no picture goes before the call is talked in");
         world.order(1, Order::Accept);
         world.run(Duration::from_secs(1));
+        let (caller, callee) = (world.sides[0].machine.view().unwrap(), world.sides[1].machine.view().unwrap());
+        assert!(caller.is_video_on && callee.has_far_video, "the caller's picture is told the callee over the way");
         let room = (240, 141);
         world.sides[1].state.want(room);
         let caller = &mut world.sides[0].machine;
@@ -1676,17 +1670,6 @@ mod tests {
             world.sides[0].machine.take_key_wish(),
             "a frame that did not decode there: a key frame asked of the encoder here"
         );
-        world.order(0, Order::Video(false));
-        let count = world.sides[1].pictures.len();
-        let frames = alloc::vec![frame(clip[0], world.now)];
-        world.sides[0].machine.take_frames(&world.crypto, frames, world.now);
-        world.run(Duration::from_millis(300));
-        assert!(
-            world.sides[0].machine.video_rate().is_none() && world.sides[1].pictures.len() == count,
-            "the picture switched off: no rate and no frame goes"
-        );
-        world.order(0, Order::Video(true));
-        assert!(world.sides[0].machine.take_key_wish(), "switched on again: from a key frame");
     }
 
     #[test]
@@ -1868,6 +1851,40 @@ mod tests {
         assert!(matches!(machine.next(&crypto, now, WALL), Step::TakeHold(2)));
         assert!(machine.take_hold(&crypto, 2, true, now, WALL), "its own answer's hold is the call's");
         assert!(matches!(machine.next(&crypto, now, WALL), Step::Addresses), "and the stay's addresses are read");
+    }
+
+    #[test]
+    fn ipv6_address_that_comes_late() {
+        let (crypto, now, mut machine) = (Standin::default(), Duration::from_secs(100), Machine::default());
+        // How often the addresses are asked for until the thread waits, and the addresses sockets are opened on.
+        let run = |machine: &mut Machine| {
+            let (mut asked, mut locals) = (0, Vec::new());
+            loop {
+                match machine.next(&crypto, now, WALL) {
+                    Step::Wait(_) => return (asked, locals),
+                    Step::Addresses => asked += 1,
+                    Step::Bind { local, .. } => locals.push(local),
+                    _ => {}
+                }
+            }
+        };
+        let [ipv4, ipv6]: [IpAddr; 2] = ["198.51.100.10", "2001:db8::10"].map(|text| text.parse().unwrap());
+        let call = Order::Call { peer: Peer::Contact(BEN), name: None, is_video: false };
+        let ordered = Wishes { orders: alloc::vec![call], ..Wishes::default() };
+        machine.take_wishes(&crypto, ordered, now, WALL);
+        machine.note_addresses();
+        assert_eq!(run(&mut machine), (0, Vec::new()), "no stay: nothing to read");
+        machine.take_wishes(&crypto, Wishes { relays: Some(Vec::new()), ..Wishes::default() }, now, WALL);
+        assert!(machine.take_hold(&crypto, 1, true, now, WALL));
+        assert_eq!(run(&mut machine), (1, Vec::new()), "read as the stay begins");
+        machine.take_addresses(&crypto, alloc::vec![ipv4], now, WALL);
+        assert_eq!(run(&mut machine), (0, alloc::vec![ipv4]), "a way sought from the one there is");
+        machine.note_addresses();
+        assert_eq!(run(&mut machine), (1, Vec::new()), "a change while the call has no IPv6 address: read again");
+        machine.take_addresses(&crypto, alloc::vec![ipv4, ipv6], now, WALL);
+        assert_eq!(run(&mut machine), (0, alloc::vec![ipv6]), "and a way sought from the new one alone");
+        machine.note_addresses();
+        assert_eq!(run(&mut machine), (0, Vec::new()), "a change after that leaves the ways as they are");
     }
 
     const GROUP: Peer = Peer::Group([7; 32]);
@@ -2161,7 +2178,7 @@ mod tests {
             "the server told of a device that joined: the devices asked anew, and this side's key sent Ben"
         );
         assert_eq!(world.side.phase(), Some(Phase::Talking), "talked in once Ben's device is in the call");
-        assert!(world.side.is_sounding && world.side.machine.view().unwrap().since.is_some(), "the sound runs");
+        assert!(world.side.is_sounding, "the sound runs");
         world.deliver(BEN, GroupSignal::MediaKey { group: GROUP, demux_id: THERE, ratchet: 0, secret: [0xB2; 32] });
         let beat = Heartbeat { is_audio_muted: Some(false), is_video_muted: Some(false), ..Heartbeat::default() };
         let sealed = world.server.ben.seal(&world.crypto, &DeviceToDevice::Heartbeat(beat).write()).unwrap();

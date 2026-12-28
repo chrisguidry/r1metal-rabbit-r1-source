@@ -104,6 +104,10 @@ impl Device {
         Some((record.content.clone(), record.is_urgent))
     }
 
+    pub(in crate::signal) fn leave_unverified(&mut self, service: ServiceId) {
+        self.identities.get_mut(&service).expect("a key held").verified = UNVERIFIED;
+    }
+
     pub(in crate::signal) fn has_session(&self, address: &Address) -> bool {
         self.sessions.contains_key(address)
     }
@@ -852,9 +856,8 @@ fn changed_identity_holds_errands() {
 }
 
 pub(in crate::signal) fn certificate_answer(expires: u64, has_number: bool) -> String {
-    let inner = Writer::new().maybe(has_number.then_some(|w: Writer| w.text(1, "+15550000000"))).finish();
-    // The time it runs out at, a fixed64, which the writer has no call for.
-    let inner = [&inner[..], &[0x19], &expires.to_le_bytes()].concat();
+    let inner =
+        Writer::new().maybe(has_number.then_some(|w: Writer| w.text(1, "+15550000000"))).fixed64(3, expires).finish();
     let certificate = Writer::new().bytes(1, &inner).bytes(2, &[0; 64]).finish();
     format!(r#"{{"certificate":"{}"}}"#, crate::base::code::base64(&certificate))
 }
@@ -1554,19 +1557,62 @@ fn early_edit() {
     let crypto = Standin::default();
     let mut device = Device::unkeyed();
     let alice = Address { service: ALICE, device: 1 };
-    let edit = Writer::new()
-        .message(
-            11,
-            Writer::new().varint(1, 1_000).message(2, content::write_data("Lunch at one?", 1_500, None, (0, 1), None)),
-        )
-        .finish();
-    device.receive_content(&crypto, &edit, alice, (1_500, true, 1_500), 1_500, false).unwrap();
-    assert_eq!(device.early_contents.len(), 1);
-    device
-        .receive_content(&crypto, &content_of(1_000, "Lunch?", None), alice, (1_000, true, 1_000), 1_600, false)
-        .unwrap();
-    let entry = &device.entries(&Peer::Contact(ALICE))[0];
-    assert_eq!((entry.body.as_str(), entry.is_edited, device.early_contents.len()), ("Lunch at one?", true, 0));
+    let edit = |target: u64, timestamp: u64, body: &str| {
+        let data = content::write_data(body, timestamp, None, (0, 1), None);
+        Writer::new().message(11, Writer::new().varint(1, target).message(2, data)).finish()
+    };
+    let mut take = |bytes: &[u8], timestamp: u64, now: u64| {
+        device.receive_content(&crypto, bytes, alice, (timestamp, true, timestamp), now, false).unwrap();
+        let entry = device.entries(&Peer::Contact(ALICE)).first();
+        (entry.map(|entry| (entry.body.clone(), entry.is_edited)), device.early_contents.len())
+    };
+    assert_eq!(take(&edit(1_000, 1_500, "Lunch at one?"), 1_500, 1_500), (None, 1));
+    assert_eq!(
+        take(&content_of(1_000, "Lunch?", None), 1_000, 1_600),
+        (Some(("Lunch at one?".into(), true)), 0),
+        "applied as its message comes"
+    );
+    assert_eq!(
+        take(&edit(1_700, 1_800, "At three?"), 1_800, 1_800),
+        (Some(("Lunch at one?".into(), true)), 1),
+        "one that names an edit not come yet waits for it"
+    );
+    assert_eq!(
+        take(&edit(1_500, 1_700, "At two?"), 1_700, 1_900),
+        (Some(("At three?".into(), true)), 0),
+        "a second edit names the first, and the one that waited for it follows"
+    );
+}
+
+#[test]
+fn early_read() {
+    let crypto = Standin::default();
+    let mut device = Device::unkeyed();
+    let (alice, own) = (Address { service: ALICE, device: 1 }, Address { service: device.account.aci(), device: 1 });
+    let group = device.add_group(&crypto, &[8; 32], &[own.service, ALICE]);
+    for timestamp in [1, 5] {
+        device.apply(&crypto, Content::Text(text_with_timer(timestamp, 0, 1)), &alice, timestamp);
+    }
+    let reads = content::write_read_sync(&[(ALICE, 1), (ALICE, 7)], &[0; 3]);
+    let reception = device.receive_content(&crypto, &reads, own, (300, true, 300), 300, false);
+    assert!(matches!(reception, Ok(Reception::Event(Event::Changed(peer))) if peer == Peer::Contact(ALICE)));
+    assert_eq!(
+        device.entries(&Peer::Contact(ALICE)).iter().map(|entry| entry.is_read).collect::<Vec<_>>(),
+        [true, false],
+        "a read of a message not held marks nothing else read"
+    );
+    assert_eq!(
+        content::parse_content(&device.early_contents[0].content, 300, true),
+        Some(Content::ReadElsewhere { reads: vec![(ALICE, 7)], at: 300 }),
+        "held for that message alone"
+    );
+    device.receive_content(&crypto, &content_of(7, "Up?", Some(0)), alice, (7, true, 400), 400, false).unwrap();
+    let entry = &device.entries(&group)[0];
+    assert_eq!(
+        (entry.is_read, entry.started, device.early_contents.len()),
+        (true, Some(300), 0),
+        "read as it comes, from when the phone read it"
+    );
 }
 
 #[test]

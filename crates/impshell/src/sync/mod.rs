@@ -27,8 +27,8 @@ pub fn wait_while<'a, T>(
     guard
 }
 
-// Sleeps on a condition while `should_wait` holds, for `limit` at most, and retakes the lock; false if it still holds.
-fn wait_while_within<'a, T>(
+/// Sleeps on a condition while `should_wait` holds, for `limit` at most, and retakes the lock; false if it still holds.
+pub fn wait_while_within<'a, T>(
     condition: &Condvar,
     guard: MutexGuard<'a, T>,
     limit: Duration,

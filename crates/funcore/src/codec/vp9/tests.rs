@@ -24,6 +24,11 @@ const WIDTH_BIT: usize = 36;
 const SHOW_SLOT_0: u8 = 0x88;
 
 // Streams encoded with libvpx 1.17.0, each frame shown as libvpx's vpxdec decodes it.
+const ADAPTIVE: &[u8] = asset!("adaptive.ivf");
+const ADAPTIVE_CRCS: [u32; 18] = [
+    0xFD0B790A, 0xDDCA46C3, 0xBDC1A5E3, 0x400E8EEB, 0x0CDFF2DF, 0x751417E9, 0x0A3F8006, 0xA15D52E0, 0xC151582B,
+    0xB1532917, 0xD304AD12, 0xC498618A, 0xF83187E6, 0xBD839BC6, 0x4BA028D1, 0x5E4E577C, 0x78F170E9, 0x0F27F8A1,
+];
 const ALTREF: &[u8] = asset!("altref.ivf");
 const ALTREF_CRCS: [u32; 16] = [
     0x2EB1D4CB, 0x1B8BEC75, 0xF327F3C4, 0xED714CA1, 0x3CE59296, 0x17FADE8D, 0xD531BF79, 0x57AF29CF, 0xB5F2655D,
@@ -113,7 +118,8 @@ fn set_bits(frame: &mut [u8], at: usize, count: usize, value: u32) {
 
 #[test]
 fn streams_match_libvpx() {
-    let streams: [(&str, &[u8], &[u32]); 9] = [
+    let streams: [(&str, &[u8], &[u32]); 10] = [
+        ("every probability adapted backward, from each frame's counts", ADAPTIVE, &ADAPTIVE_CRCS),
         ("hidden alternate reference frames in superframes, compound prediction", ALTREF, &ALTREF_CRCS),
         ("lossless: the Walsh-Hadamard transform", LOSSLESS, &LOSSLESS_CRCS),
         ("error resilient and frame parallel, no adaptation", RESILIENT, &RESILIENT_CRCS),
@@ -220,7 +226,8 @@ fn frames_refused_by_name() {
 
 #[test]
 fn damaged_frames_return() {
-    let streams = [TILES, LOSSLESS, RESILIENT, ALTREF, SIZE_33X17, SIZE_2X2, SIZE_1X1, SVC, RESIZE].map(ivf::frames);
+    let streams = [TILES, LOSSLESS, RESILIENT, ALTREF, SIZE_33X17, SIZE_2X2, SIZE_1X1, SVC, RESIZE, ADAPTIVE];
+    let streams = streams.map(ivf::frames);
     let key = streams[0][0];
     let mut state = 0x5650_3920_5250u64;
     let mut below = |bound: usize| {

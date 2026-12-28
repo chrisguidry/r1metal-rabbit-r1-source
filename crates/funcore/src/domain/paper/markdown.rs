@@ -1,4 +1,5 @@
 use crate::gfx::Lettering;
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -323,13 +324,16 @@ impl Block {
         matches!(self, Block::Item { .. })
     }
 
+    // An item's number is said, as a date that begins a line reads as one; its bullet is not.
     pub(crate) fn to_voice_text(&self) -> Option<String> {
-        let spans = match self {
-            Block::Heading(_, spans) | Block::Paragraph(spans) | Block::Item { text: spans, .. } => spans,
+        let (number, spans) = match self {
+            Block::Heading(_, spans) | Block::Paragraph(spans) => (None, spans),
+            Block::Item { mark, text, .. } => (Some(mark).filter(|mark| *mark != BULLET), text),
             Block::Rule | Block::Table { .. } => return None,
         };
         let words: String = spans.iter().map(|span| span.text.as_str()).collect();
-        Some(words.trim().into()).filter(|words: &String| !words.is_empty())
+        let words = Some(words.trim()).filter(|words| !words.is_empty())?;
+        Some(number.map_or_else(|| words.into(), |number| format!("{number} {words}")))
     }
 }
 

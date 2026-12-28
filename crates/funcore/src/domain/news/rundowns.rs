@@ -228,9 +228,9 @@ pub enum Seen {
     Overdue(Fault),
 }
 
-/// The rundown an overdue one is asked for anew as: the one of its name that the owner keeps and has made still; none where the service cannot be asked.
-pub fn to_anew<'a>(topics: &'a Topics, overdue: &Rundown, is_reachable: bool) -> Option<&'a Topic> {
-    topics.get_made(&overdue.topic).filter(|_| is_reachable)
+/// The rundown an overdue one is asked for anew as on `day`: the one of its name that the owner keeps and has made still; none where its own day is over or the service cannot be asked.
+pub fn to_anew<'a>(topics: &'a Topics, overdue: &Rundown, day: &str, is_reachable: bool) -> Option<&'a Topic> {
+    topics.get_made(&overdue.topic).filter(|_| is_reachable && overdue.day == day)
 }
 
 // The result of a look that found `poll`, and whether the rundown is overdue: one still open at the last look within `PATIENCE_SECONDS` of its asking fails as overdue, to be cancelled.
@@ -459,10 +459,16 @@ mod tests {
         );
         assert_eq!(remaining.entries.len(), 2, "an overdue one is kept no longer");
         let kept = Topics::parse("rundown news on\nrundown finance off\n");
-        assert_eq!(to_anew(&kept, &entry, true).map(|topic| topic.name.as_str()), Some("news"));
-        assert_eq!(to_anew(&kept, &entry, false), None, "nothing is asked anew where the service cannot be asked");
+        let day = "20261014";
+        assert_eq!(to_anew(&kept, &entry, day, true).map(|topic| topic.name.as_str()), Some("news"));
+        assert_eq!(to_anew(&kept, &entry, day, false), None, "nothing is asked anew where the service cannot be asked");
+        assert_eq!(to_anew(&kept, &entry, "20261015", true), None, "nor past its day, as the next day's");
         let (off, gone) = (to_rundown("finance", "resp_3", 1000), to_rundown("tech", "resp_4", 1000));
-        assert_eq!((to_anew(&kept, &off, true), to_anew(&kept, &gone, true)), (None, None), "nor one made no more");
+        assert_eq!(
+            (to_anew(&kept, &off, day, true), to_anew(&kept, &gone, day, true)),
+            (None, None),
+            "nor one made no more"
+        );
         assert_eq!(
             [to_anew_line("news", &late), to_unwritten_line("news", &late)],
             [

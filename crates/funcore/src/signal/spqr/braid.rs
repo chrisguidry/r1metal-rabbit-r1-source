@@ -397,10 +397,75 @@ impl Braid {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::signal::tests::Standin;
     use alloc::vec;
 
     fn read_back(braid: &Braid) -> Option<Braid> {
         Braid::read(&Message::parse(&braid.write().finish())?)
+    }
+
+    fn sides(crypto: &Standin) -> (Braid, Braid) {
+        (Braid::alice(crypto, &[7; 32]).unwrap(), Braid::bob(crypto, &[7; 32]).unwrap())
+    }
+
+    // One side's messages alone up to the other's next stage: the secrets the last one gave the two, none where one is refused.
+    fn carry(crypto: &Standin, from: &mut Braid, to: &mut Braid) -> Option<[Option<[u8; 32]>; 2]> {
+        let stage = core::mem::discriminant(&to.stage);
+        for _ in 0..kem::T_BYTES {
+            let (sent, payload, made) = from.clone().send(crypto)?;
+            let (received, opened) = to.clone().receive(crypto, sent.epoch, &payload)?;
+            (*from, *to) = (sent, received);
+            for side in [&*from, &*to] {
+                assert_eq!(read_back(side).as_ref(), Some(side), "read back as it was written");
+            }
+            if core::mem::discriminant(&to.stage) != stage {
+                return Some([made, opened].map(|secret| secret.map(|secret| secret.secret)));
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn key_before_ciphertext() {
+        let crypto = Standin::default();
+        let (mut alice, mut bob) = sides(&crypto);
+        carry(&crypto, &mut alice, &mut bob).expect("the header");
+        let [made, _] = carry(&crypto, &mut bob, &mut alice).expect("the ciphertext's first chunk");
+        carry(&crypto, &mut alice, &mut bob).expect("the key");
+        assert!(
+            matches!(bob.stage, Stage::KeyReceivedFirstSent { .. }),
+            "the key came whole before the ciphertext went"
+        );
+        carry(&crypto, &mut bob, &mut alice).expect("the ciphertext's first half");
+        carry(&crypto, &mut alice, &mut bob).expect("its acknowledgement");
+        carry(&crypto, &mut bob, &mut alice).expect("the second half's first chunk");
+        let [_, opened] = carry(&crypto, &mut bob, &mut alice).expect("the second half");
+        assert!(made.is_some() && made == opened, "both sides hold the epoch's secret");
+        carry(&crypto, &mut alice, &mut bob).expect("the next epoch");
+        assert_eq!((alice.epoch, bob.epoch), (2, 2));
+        assert!(matches!(bob.stage, Stage::KeysUnsampled), "the next key is the other side's to make");
+    }
+
+    #[test]
+    fn unauthentic_objects_refused() {
+        let crypto = Standin::default();
+        let (mut alice, mut bob) = sides(&crypto);
+        let mut stranger = Braid::bob(&crypto, &[8; 32]).unwrap();
+        assert_eq!(carry(&crypto, &mut alice.clone(), &mut stranger), None, "a header signed under another key");
+        carry(&crypto, &mut alice, &mut bob).expect("the header");
+        assert!(bob.clone().receive(&crypto, 2, &Payload::Nothing).is_none(), "an epoch not begun");
+        carry(&crypto, &mut bob, &mut alice).expect("the ciphertext's first chunk");
+        let mut changed = alice.clone();
+        if let Stage::HeaderSent { encoder, .. } = &mut changed.stage {
+            *encoder = new_encoder(&[9; kem::T_BYTES]);
+        }
+        assert_eq!(carry(&crypto, &mut changed, &mut bob.clone()), None, "a key that is not its header's");
+        for _ in 0..2 {
+            carry(&crypto, &mut alice, &mut bob).expect("the key, then the acknowledgement");
+            carry(&crypto, &mut bob, &mut alice).expect("the first half, then the second's first chunk");
+        }
+        alice.authenticator.root = [0; 32];
+        assert_eq!(carry(&crypto, &mut bob, &mut alice), None, "a ciphertext signed under another key");
     }
 
     #[test]

@@ -113,9 +113,9 @@ enum Task {
         /// Build the firmware with its extras, which the menus show only then: the Pokédex
         #[arg(long)]
         enable_extras: bool,
-        /// Build the firmware to record a profile as it runs, which `r1 profile pull` takes; without it, the build takes profiles/init.profdata where it is there
+        /// What the build does with a profile, which without this it neither records nor takes: `instrument` builds the firmware to record one as it runs, which `r1 profile pull` takes; `use` optimizes it by profiles/init.profdata
         #[arg(long, value_enum)]
-        profile: Option<build::profile::Recording>,
+        profile: Option<build::profile::Profiling>,
     },
     /// Take the profile a running R1 recorded, built with `r1 build --profile instrument`
     Profile {
@@ -165,7 +165,7 @@ enum Task {
 
 #[derive(Subcommand, PartialEq, Debug)]
 enum ProfileTask {
-    /// Copy what the R1 recorded and merge it into profiles/, which a build then takes
+    /// Copy what the R1 recorded and merge it into profiles/, which `r1 build --profile use` then takes
     ///
     /// Has the R1 run the bench's work and write its profile with the debug shell's `profile`, copies /profile, merges it with `llvm-profdata` of the build's release (in the VM on macOS) into profiles/init.profdata, with what that file holds, and has the R1 delete what was merged.
     Pull,
@@ -197,6 +197,13 @@ fn part(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(PART);
     PathBuf::from(name)
+}
+
+// Puts a file made under its `.part` name in place where it was made whole; where either fails, nothing is left under that name.
+fn put_in_place<T>(path: &Path, made: Result<T>) -> Result<T> {
+    let partial = part(path);
+    let placed = made.and_then(|told| fs::rename(&partial, path).map(|()| told).map_err(|e| of(path, e)));
+    placed.inspect_err(|_| drop(fs::remove_file(&partial)))
 }
 
 // What went wrong with a file, told with its path.
@@ -250,8 +257,11 @@ fn run(task: Task, choice: &link::Choice) -> Result<()> {
         Task::Visibility => visibility::check_workspace(),
         Task::Sh { command } if command == [remote::BATCH_ARGUMENT] => remote::run_batch(&mut console()?),
         Task::Sh { command } => {
-            let command = remote::command(&command.join(" "))?;
-            remote::send_or_run(&mut console()?, &command)
+            let line = command.join(" ");
+            // Refused before an R1 is waited for, and made once it is there, as `clock` tells the time then.
+            remote::command(&line)?;
+            let mut console = console()?;
+            remote::send_or_run(&mut console, &remote::command(&line)?)
         }
         Task::Logs { follow: true, .. } => console()?.follow(remote::show),
         Task::Logs { local, .. } => {
@@ -315,7 +325,8 @@ mod tests {
         let recording = |profile| Task::Build { stock: None, out: None, overlay: None, enable_extras: false, profile };
         let lines = [
             ("r1 build", Some((None, recording(None)))),
-            ("r1 build --profile instrument", Some((None, recording(Some(build::profile::Recording::Instrument))))),
+            ("r1 build --profile instrument", Some((None, recording(Some(build::profile::Profiling::Instrument))))),
+            ("r1 build --profile use", Some((None, recording(Some(build::profile::Profiling::Use))))),
             ("r1 build --profile layout", None),
             ("r1 profile pull", Some((None, Task::Profile { task: ProfileTask::Pull }))),
             ("r1 profile", None),

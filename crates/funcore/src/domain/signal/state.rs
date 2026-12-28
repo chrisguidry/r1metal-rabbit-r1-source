@@ -126,6 +126,14 @@ pub enum Await {
     Arm(Option<u64>),
 }
 
+/// What the thread owes that needs no network.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Chore {
+    Publish,
+    KeepSends,
+    Answer(Question),
+}
+
 /// The next step of a link.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CodeStep {
@@ -141,6 +149,8 @@ pub enum CodeStep {
 pub struct Round {
     /// True if a turn of auto mode waits for its writer.
     pub is_turn_due: bool,
+    /// True if the report has contacts' new messages for the screens.
+    pub has_arrivals: bool,
     pub should_leave: bool,
     pub wait_ms: u64,
 }
@@ -273,6 +283,8 @@ pub struct State {
     // What the conversations are published for changed since they last were: the screen that shows, or whether photos and voice notes are fetched and of which conversation.
     is_republish_due: bool,
     is_catching_up: bool,
+    // The radio was asked for the network and has not answered.
+    is_joining: bool,
     has_radio: bool,
     fetch_every_min: u8,
     last_fetch_s: u64,
@@ -297,6 +309,8 @@ pub struct State {
     // The files photos went up from and those their messages hold them in, for the next publishing.
     moved: Vec<(String, String)>,
     question: Option<Question>,
+    // Contacts' new messages while what waited at the service still comes, a read of one maybe behind it: conversation, timestamp, text, and whether the notice tells it.
+    arrivals: Vec<(Peer, u64, String, bool)>,
     voices: voices::State,
     pictures: pictures::State,
     errand_count: usize,
@@ -319,6 +333,7 @@ impl Default for State {
             view: View::Nothing,
             is_republish_due: false,
             is_catching_up: true,
+            is_joining: false,
             has_radio: false,
             fetch_every_min: 0,
             last_fetch_s: 0,
@@ -339,6 +354,7 @@ impl Default for State {
             refusals: Vec::new(),
             moved: Vec::new(),
             question: None,
+            arrivals: Vec::new(),
             voices: voices::State::default(),
             pictures: pictures::State::default(),
             errand_count: 0,
@@ -447,7 +463,11 @@ impl State {
 
     fn set_view(&mut self, view: View) -> bool {
         let is_new = core::mem::replace(&mut self.view, view) != view;
-        self.is_republish_due |= is_new;
+        if is_new {
+            // A screen left lets go of its conversation, which is told anew as it shows again.
+            (self.conversation, self.report.conversation) = (None, None);
+            self.is_republish_due = true;
+        }
         self.end_shown_failure();
         is_new
     }
@@ -466,6 +486,10 @@ impl State {
         }
         if is_new && is_awake {
             self.auto.resume();
+            // What came asleep into the conversation left open shows from now on.
+            if let View::Conversation(peer) = self.view {
+                self.commands.push_back(Command::Read(peer));
+            }
         }
         if !is_awake && self.fetch_every_min == 0 {
             self.auto.set(None);
@@ -576,11 +600,20 @@ impl State {
         codes.time_left(now_ms).filter(|_| self.need() == Need::Provision).map(Duration::from_millis)
     }
 
-    fn note_arrival(&mut self, peer: Peer, (text, is_noticed): (String, bool), now_ms: u64) {
-        self.report.arrivals.push((peer, text, is_noticed));
+    fn note_arrival(&mut self, peer: Peer, now_ms: u64) {
         if let Peer::Contact(sender) = peer {
             self.auto.note_message(sender, now_ms);
         }
+    }
+
+    // Hands the arrivals to the report, one read by now without its notice; true if there were any.
+    fn tell_arrivals(&mut self, is_unread: impl Fn(&Peer, u64) -> bool) -> bool {
+        let count = self.report.arrivals.len();
+        for (peer, timestamp, text, is_noticed) in self.arrivals.drain(..) {
+            let is_noticed = is_noticed && is_unread(&peer, timestamp);
+            self.report.arrivals.push((peer, text, is_noticed));
+        }
+        self.report.arrivals.len() > count
     }
 
     fn note_owner_wrote(&mut self, peer: Peer) {
@@ -589,13 +622,14 @@ impl State {
         }
     }
 
-    /// Takes the events of a delivery, a fetch of groups or a stay; what is for the call layer goes into its report, and the log that changed is published with the conversations. True where the call layer has news, which waits for no publishing.
+    /// Takes the events of a delivery, a fetch of groups or a stay; contacts' new messages wait for the stay's round, what is for the call layer goes into its report, and the log that changed is published with the conversations. True where the call layer has news, which waits for no publishing.
     pub fn take_events(&mut self, events: Vec<Event>, now_ms: u64) -> bool {
         let mut has_call_news = false;
         for event in events {
             match event {
-                Event::Arrived { peer, text, is_noticed, .. } => {
-                    self.note_arrival(peer, (text, is_noticed), now_ms);
+                Event::Arrived { peer, timestamp, text, is_noticed } => {
+                    self.arrivals.push((peer, timestamp, text, is_noticed));
+                    self.note_arrival(peer, now_ms);
                     continue;
                 }
                 Event::Wrote(peer) => {
@@ -615,11 +649,16 @@ impl State {
         has_call_news
     }
 
-    /// Takes a stay's round: its status, a due turn of auto mode, and whether the stay ends.
+    /// Takes a stay's round: its status, a due turn of auto mode, whether the stay ends, and, once what waited has come, the contacts' new messages for the report.
     pub fn take_round(&mut self, status: Status, device: &Device, now_ms: u64) -> Round {
         self.errand_count = status.errands;
         self.is_busy = status.is_busy;
         self.is_catching_up &= !status.is_caught_up;
+        let is_unread = |peer: &Peer, timestamp| {
+            let mut unread = device.entries(peer).iter().filter(|entry| !entry.is_owner && !entry.is_read);
+            unread.any(|entry| entry.timestamp == timestamp)
+        };
+        let has_arrivals = !self.is_catching_up && self.tell_arrivals(is_unread);
         let turn = self.begin_auto_turn(now_ms).map(|contact| {
             let peer = Peer::Contact(contact);
             let name = device.name_of(&peer);
@@ -631,7 +670,34 @@ impl State {
             self.turn = turn;
         }
         let due_ms = self.auto.next_turn_ms().map_or(u64::MAX, |at| at.saturating_sub(now_ms));
-        Round { is_turn_due, should_leave: self.need() != Need::Connect, wait_ms: status.due_in.min(due_ms) }
+        let should_leave = self.need() != Need::Connect;
+        Round { is_turn_due, has_arrivals, should_leave, wait_ms: status.due_in.min(due_ms) }
+    }
+
+    /// Notes that the radio is asked for the network a stay takes.
+    pub fn begin_join(&mut self) {
+        self.is_joining = true;
+    }
+
+    /// Notes that the radio has answered.
+    pub fn end_join(&mut self) {
+        self.is_joining = false;
+    }
+
+    /// True until the radio has answered.
+    pub const fn is_joining(&self) -> bool {
+        self.is_joining
+    }
+
+    /// The next thing owed that needs no network, for a thread that waits for one.
+    pub fn next_chore(&mut self) -> Option<Chore> {
+        if self.is_republish_due {
+            return Some(Chore::Publish);
+        }
+        if self.commands.iter().any(|command| matches!(command, Command::Send(_))) {
+            return Some(Chore::KeepSends);
+        }
+        self.question.take().map(Chore::Answer)
     }
 
     /// The turn of auto mode that waits for its writer: the contact and what the model is handed of the conversation.
@@ -888,6 +954,7 @@ impl State {
     fn fail_with(&mut self, cause: Cause) {
         self.failure = Some(cause);
         self.is_catching_up = false;
+        self.tell_arrivals(|_, _| true);
         self.drop_call_asks();
         if !self.is_awake {
             self.has_reply_waiting = false;
@@ -970,6 +1037,7 @@ mod tests {
     use crate::gfx::Picture;
     use crate::signal::attachment::Enclosure;
     use crate::signal::attachment::samples::uploaded;
+    use crate::signal::connection::Connection;
     use crate::signal::tests::Standin;
 
     const ALICE: ServiceId = ServiceId::Aci([1; 16]);
@@ -1063,7 +1131,7 @@ mod tests {
     fn auto_turns_and_stops() {
         let mut state = with_auto();
         assert_eq!((state.auto.contact, state.need()), (Some(ALICE), Need::Nothing), "on, it holds nothing of its own");
-        state.note_arrival(PEER_ALICE, ("hi".into(), true), 1_000);
+        state.note_arrival(PEER_ALICE, 1_000);
         assert_eq!(state.begin_auto_turn(1_000 + SETTLE_MS), Some(ALICE));
         state.take_auto_answer(ALICE, Some(" Soon\n"), 9_000);
         assert_eq!(
@@ -1078,12 +1146,12 @@ mod tests {
         state.note_owner_wrote(PEER_ALICE);
         assert_eq!(state.auto.contact, None, "and so does one the owner sent from the phone");
         state.add_commands([Command::Auto(Some(ALICE))]);
-        state.note_arrival(PEER_ALICE, ("hi".into(), true), 100_000);
+        state.note_arrival(PEER_ALICE, 100_000);
         assert_eq!(state.begin_auto_turn(100_000 + SETTLE_MS), Some(ALICE));
         state.take_auto_answer(ALICE, Some(" \n"), 110_000);
         assert_eq!((state.auto.contact, state.is_off()), (None, true), "a turn that says nothing ends it");
         state.add_commands([Command::Auto(Some(ALICE))]);
-        state.note_arrival(PEER_ALICE, ("hi".into(), true), 200_000);
+        state.note_arrival(PEER_ALICE, 200_000);
         assert_eq!(state.begin_auto_turn(200_000 + SETTLE_MS), Some(ALICE));
         state.take_auto_answer(ALICE, None, 210_000);
         assert_eq!((state.auto.contact, state.is_off()), (None, true), "and so does a turn that fails");
@@ -1111,7 +1179,7 @@ mod tests {
             "awake, nothing until the fetch"
         );
         assert!(state.take_alarm(1_300) && state.need() == Need::Connect);
-        state.note_arrival(PEER_ALICE, ("hi".into(), true), 0);
+        state.note_arrival(PEER_ALICE, 0);
         state.is_catching_up = false;
         assert_eq!(
             (state.need(), state.begin_auto_turn(SETTLE_MS)),
@@ -1120,7 +1188,7 @@ mod tests {
         );
         state.take_auto_answer(ALICE, Some("Later"), 20_000);
         state.take_commands();
-        state.note_arrival(PEER_ALICE, ("and?".into(), true), 30_000);
+        state.note_arrival(PEER_ALICE, 30_000);
         assert_eq!(
             (state.need(), state.auto.next_turn_ms()),
             (Need::Nothing, Some(50_000)),
@@ -1152,7 +1220,7 @@ mod tests {
         assert_eq!((state.need(), state.is_off()), (Need::Nothing, true));
         state.begin_fetch();
         state.grant_radio();
-        state.note_arrival(PEER_ALICE, ("hi".into(), true), 200_000);
+        state.note_arrival(PEER_ALICE, 200_000);
         state.fail(&Fault::Temporary("the socket broke".into()));
         assert_eq!(
             (state.need(), state.is_off(), state.auto.contact),
@@ -1317,7 +1385,7 @@ mod tests {
         state.set_awake(false);
         assert_eq!(state.retry_wait(), None, "asleep with nothing to do nothing is tried again before the alarm");
         assert!(state.take_alarm(u64::MAX / 2) && state.grant_radio());
-        state.note_arrival(PEER_ALICE, ("hi".into(), true), 0);
+        state.note_arrival(PEER_ALICE, 0);
         state.is_catching_up = false;
         assert_eq!(state.begin_auto_turn(SETTLE_MS), Some(ALICE), "a turn at work");
         state.fail(&Fault::Offline("the network is gone".into()));
@@ -1380,7 +1448,7 @@ mod tests {
         state.note_files_read(true, 0);
         state.add_commands([Command::Auto(Some(ALICE))]);
         state.take_commands();
-        state.note_arrival(PEER_ALICE, ("hi".into(), true), 0);
+        state.note_arrival(PEER_ALICE, 0);
         let round = state.take_round(status(0, false), &device, 1_000);
         assert_eq!(
             (state.turn.take(), round.should_leave, round.wait_ms),
@@ -1448,6 +1516,13 @@ mod tests {
             "the list as it was"
         );
         assert!(!state.is_republish_due);
+        state.set_view(View::List);
+        state.set_view(View::Conversation(PEER_ALICE));
+        state.publish(&device, 0);
+        assert!(
+            state.take_report().conversation.is_some(),
+            "left and opened again before a publishing, it is told anew"
+        );
     }
 
     #[test]
@@ -1464,9 +1539,76 @@ mod tests {
         let mut state = with_auto();
         let event = Event::Arrived { peer: PEER_ALICE, timestamp: 7, text: "hi".into(), is_noticed: true };
         assert!(!state.take_events(alloc::vec![event, Event::Changed(PEER_ALICE)], 0), "nothing of a call's");
-        assert_eq!(state.report.arrivals, [(PEER_ALICE, "hi".into(), true)]);
+        assert_eq!(state.auto.next_turn_ms(), Some(SETTLE_MS), "a message for auto mode");
         assert!(!state.take_events(alloc::vec![Event::Wrote(PEER_ALICE)], 0));
         assert_eq!(state.auto.contact, None, "the owner wrote");
+    }
+
+    #[test]
+    fn arrivals_told_once_caught_up() {
+        let (mut device, crypto) = (Device::unkeyed(), Standin::default());
+        let arrive = |state: &mut State, device: &mut Device, timestamp| {
+            device.add_incoming(ALICE, ("hi", &[]), timestamp, timestamp);
+            let event = Event::Arrived { peer: PEER_ALICE, timestamp, text: "hi".into(), is_noticed: true };
+            state.take_events(alloc::vec![event], timestamp);
+        };
+        let round = |state: &mut State, device: &Device, is_caught_up| {
+            let status = Status { errands: 0, is_busy: false, is_caught_up, due_in: 30_000 };
+            let has_arrivals = state.take_round(status, device, 0).has_arrivals;
+            let noticed: Vec<bool> = state.take_report().arrivals.iter().map(|arrival| arrival.2).collect();
+            assert_eq!(has_arrivals, !noticed.is_empty());
+            noticed
+        };
+        let mut state = State::default();
+        state.note_files_read(true, 0);
+        arrive(&mut state, &mut device, 1_000);
+        assert!(round(&mut state, &device, false).is_empty(), "held while what waited still comes");
+        let read = alloc::vec![Command::Read(PEER_ALICE)];
+        Connection::new(&mut device, &crypto, (1_500, 0)).take_commands(&mut device, &crypto, read, 1_500);
+        arrive(&mut state, &mut device, 2_000);
+        assert_eq!(round(&mut state, &device, true), [false, true], "one read by then gives no notice");
+        arrive(&mut state, &mut device, 3_000);
+        assert_eq!(round(&mut state, &device, true), [true], "from then on each is told as it comes, once");
+        state.begin_fetch();
+        arrive(&mut state, &mut device, 4_000);
+        state.fail(&Fault::Temporary("the socket broke".into()));
+        assert_eq!(
+            state.take_report().arrivals,
+            [(PEER_ALICE, String::from("hi"), true)],
+            "what a stay held as it broke is told as it came"
+        );
+    }
+
+    #[test]
+    fn chores_without_network() {
+        let device = Device::unkeyed();
+        let mut state = linked();
+        state.begin_join();
+        assert!(state.next_chore().is_none() && state.is_joining(), "nothing but the wait for the radio");
+        state.set_view(View::Conversation(PEER_ALICE));
+        state.add_commands([Command::Relays, Command::Send(say("hi", false))]);
+        state.add_question(Question::Read(None));
+        assert_eq!(state.next_chore(), Some(Chore::Publish), "the conversation opened meanwhile");
+        state.publish(&device, 0);
+        assert_eq!(state.next_chore(), Some(Chore::KeepSends));
+        state.take_sends();
+        assert_eq!(state.next_chore(), Some(Chore::Answer(Question::Read(None))));
+        state.end_join();
+        assert!(state.next_chore().is_none() && !state.is_joining());
+        assert_eq!(state.take_commands(), [Command::Relays], "what asks the service waits for the stay");
+    }
+
+    #[test]
+    fn open_conversation_read_as_device_wakes() {
+        let conversation = View::Conversation(PEER_ALICE);
+        let mut state = linked();
+        state.set_wanted(conversation, false, 5, Limits::default(), true);
+        assert!(state.take_commands().is_empty(), "asleep nobody reads it");
+        state.set_wanted(conversation, true, 5, Limits::default(), true);
+        assert_eq!(state.take_commands(), [Command::Read(PEER_ALICE)], "awake what a fetch brought into it shows");
+        state.set_wanted(View::List, false, 5, Limits::default(), true);
+        state.set_wanted(View::List, true, 5, Limits::default(), true);
+        assert!(state.take_commands().is_empty(), "a list reads nothing");
     }
 
     #[test]
@@ -1475,9 +1617,8 @@ mod tests {
         device.compose(&Standin::default(), PEER_ALICE, ("hi", &[]), 1_000, false);
         let mut state = State::default();
         state.publish(&device, 0);
-        state.note_arrival(PEER_ALICE, ("hi".into(), true), 0);
         let report = core::mem::take(&mut state.report);
-        assert_eq!((report.summaries.map(|list| list.len()), report.arrivals.len()), (Some(1), 1));
+        assert_eq!(report.summaries.map(|list| list.len()), Some(1));
         state.publish(&device, 0);
         assert!(core::mem::take(&mut state.report) == Report::default(), "the same again is no change");
     }

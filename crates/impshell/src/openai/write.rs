@@ -211,7 +211,7 @@ mod tests {
     #[test]
     fn slow_poll_lets_stay_go() {
         use r1_funcore::openai::background::Standing;
-        let (online, now) = (without_networks().online(), Duration::from_nanos(sys::boottime_ns()));
+        let (online, now) = (without_networks().online(), sys::boottime());
         let mut slot = Some(crate::wifi::radio::tests::hold(&online));
         // A machine just started has no such past: there the last poll is yet to come, and the next is waited for.
         let start = now.saturating_sub(Duration::from_secs(100));

@@ -5,7 +5,7 @@ use crate::base::time::{MILLIS_PER_SECOND, SECONDS_PER_DAY};
 use crate::signal::Crypto;
 use crate::signal::account::derive_master_key;
 use crate::signal::content::{self, Content, DeleteForMe, Identifier};
-use crate::signal::conversation::{Deleter, Entry, Status};
+use crate::signal::conversation::{Deleter, Entry, OWN, Status};
 use crate::signal::group::Context;
 use crate::signal::keys::QUEUE_TIME;
 use alloc::vec::Vec;
@@ -101,10 +101,6 @@ impl Device {
         let take_timer = |device: &mut Device, peer: Peer, text: &content::Text| {
             matches!(peer, Peer::Contact(_)) && device.conversation_mut(peer).take_timer(text)
         };
-        // An edit names a message the R1 may not hold yet, and is then held for it.
-        let to_edit_result = |is_changed: bool, peer: Peer| {
-            if is_changed { Ok(Some(Event::Changed(peer))) } else { Err(MissingTarget::default()) }
-        };
         Ok(match content {
             Content::Text(text) => {
                 if let Some(key) = text.profile_key {
@@ -178,17 +174,11 @@ impl Device {
             }
             Content::Edit { target, text } => {
                 let (peer, author) = peer_and_author(self, text.group.as_ref());
-                let is_edited =
-                    self.change_conversation(peer, |conversation| conversation.edit(target, (false, author), &text));
-                self.is_dropped |= is_edited;
-                return to_edit_result(is_edited, peer);
+                return self.apply_edit(crypto, peer, (target, (false, author)), &text, now);
             }
             Content::SentEdit { to, target, text } => {
                 let Some(peer) = self.peer_of_sent(crypto, to, text.group.as_ref()) else { return Ok(None) };
-                let is_edited =
-                    self.change_conversation(peer, |conversation| conversation.edit(target, (true, None), &text));
-                self.is_dropped |= is_edited;
-                return to_edit_result(is_edited, peer);
+                return self.apply_edit(crypto, peer, (target, OWN), &text, now);
             }
             Content::Delete { target, group } => {
                 let (peer, author) = peer_and_author(self, group.as_ref());
@@ -196,7 +186,7 @@ impl Device {
             }
             Content::SentDelete { to, target, group } => {
                 let Some(peer) = self.peer_of_sent(crypto, to, group.as_ref()) else { return Ok(None) };
-                return self.erase(peer, (target, (true, None)), (own, Deleter::Author), server);
+                return self.erase(peer, (target, OWN), (own, Deleter::Author), server);
             }
             Content::AdminDelete { author, target, group: Some(context) } => {
                 let peer = self.note_group(crypto, &context);
@@ -221,21 +211,24 @@ impl Device {
             Content::ReadElsewhere { reads, at } => {
                 // Read on another device at `at`, as that device stamped it, which begins the messages' timers then.
                 let at = at.min(now);
-                let mut event = None;
+                let (mut event, mut missing) = (None, Vec::new());
                 for (sender, timestamp) in reads {
-                    // The message read is the sender's own conversation's, or a group's that holds it from the sender.
-                    let groups = self.conversations.iter().filter(|(peer, conversation)| {
-                        matches!(peer, Peer::Group(_)) && conversation.has_message(Some(sender), timestamp)
+                    let holders = self.conversations.iter().filter(|(peer, conversation)| match peer {
+                        Peer::Group(_) => conversation.has_message(Some(sender), timestamp),
+                        Peer::Contact(contact) => *contact == sender && conversation.has_message(None, timestamp),
                     });
-                    let mut peers: Vec<Peer> = groups.map(|(peer, _)| *peer).collect();
+                    let peers: Vec<Peer> = holders.map(|(peer, _)| *peer).collect();
                     if peers.is_empty() {
-                        peers.push(Peer::Contact(sender));
+                        missing.push((sender, timestamp));
                     }
                     for peer in peers {
                         if self.change_conversation(peer, |conversation| conversation.read_up_to(timestamp, at)) {
                             event = Some(Event::Changed(peer));
                         }
                     }
+                }
+                if !missing.is_empty() {
+                    return Err(MissingTarget { event, rest: Some(content::write_read_sync(&missing, &[])) });
                 }
                 event
             }
@@ -266,6 +259,23 @@ impl Device {
             (Some(context), _) => Some(self.note_group(crypto, context)),
             (None, recipient) => recipient.map(Peer::Contact),
         }
+    }
+
+    // An edit names the words before it, the message's or an earlier edit's; it waits where the R1 does not hold them yet, and those that wait for its own are tried once it stands (Signal-Desktop's `handleEditMessage`).
+    fn apply_edit(
+        &mut self,
+        crypto: &impl Crypto,
+        peer: Peer,
+        (target, author): (u64, (bool, Option<ServiceId>)),
+        text: &content::Text,
+        now: u64,
+    ) -> Result<Option<Event>, MissingTarget> {
+        if !self.change_conversation(peer, |conversation| conversation.edit(target, author, text)) {
+            return Err(MissingTarget::default());
+        }
+        self.is_dropped = true;
+        self.retry_early(crypto, now);
+        Ok(Some(Event::Changed(peer)))
     }
 
     fn erase(

@@ -41,12 +41,10 @@ pub(super) fn work(shared: &Arc<Shared>, resources: &Resources) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sync::Board;
-    use crate::sys::Wake;
 
     #[test]
     fn unplayable_voice_note_ends() {
-        let shared = Arc::new(Shared { board: Board::new(State::default()).unwrap(), poke: Wake::new().unwrap() });
+        let shared = Arc::new(Shared::new(State::default()).unwrap());
         assert!(play(&shared, &Data::unusable(), ("attachments/a.m4a", 7)).is_none());
         assert_eq!(shared.board.lock().take_report().ended, [7], "the screen is told, by the number of its playing");
     }

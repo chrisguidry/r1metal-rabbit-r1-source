@@ -1,6 +1,6 @@
 //! A call's sound: the microphone's blocks cleared of the speaker's echo, levelled and coded into Opus packets, the far members' packets mixed into the speaker's blocks, and what passes between the two sound threads and the calls' own.
 
-use super::card::RATE;
+use super::card::{CALL_PERIODS, RATE};
 use super::echo::{self, Canceller, Figures};
 use super::jitter::{self, Stats, Stream};
 use super::level::Leveller;
@@ -30,7 +30,7 @@ pub struct Packet {
     pub(crate) is_voice: bool,
 }
 
-// What the card did to a call's sound: the speaker's underruns, the microphone's overruns and the samples they lost, and the samples the speaker's ring held as each block was asked for, the least and their sum over the blocks.
+// What the card did to a call's sound: the speaker's underruns, the microphone's overruns and the samples they lost, and the samples the speaker's ring, once filled, held as each block was asked for, the least and their sum over the blocks.
 #[derive(Clone, Copy, Default)]
 struct Card {
     underruns: u64,
@@ -39,9 +39,21 @@ struct Card {
     least: Option<usize>,
     held: u64,
     blocks: u64,
+    // The blocks asked for since the stream's start or the last underrun: the first ones find a ring that is still being filled.
+    filled: usize,
 }
 
 impl Card {
+    // Counts what the speaker's ring held as a block was asked for, once the ring was filled.
+    fn note_block(&mut self, delay: usize) {
+        if self.filled < CALL_PERIODS {
+            self.filled += 1;
+            return;
+        }
+        self.least = Some(self.least.map_or(delay, |least| least.min(delay)));
+        (self.held, self.blocks) = (self.held + delay as u64, self.blocks + 1);
+    }
+
     // The log line of what the card did.
     fn to_line(self) -> String {
         let ms = |samples: f64| samples * 1000.0 / f64::from(RATE);
@@ -102,7 +114,7 @@ impl Sound {
 
     /// Counts an underrun of the speaker: the card ran dry before a block.
     pub const fn note_underrun(&mut self) {
-        self.card.underruns += 1;
+        (self.card.underruns, self.card.filled) = (self.card.underruns + 1, 0);
     }
 
     /// Swaps the packets that wait for the far side into `taken`, whose room is left for the next.
@@ -202,8 +214,8 @@ impl Microphone {
         let at = samples_in(now, RATE).wrapping_sub((delay + block.len()) as u64);
         self.block.clear();
         self.block.extend_from_slice(block);
-        self.canceller.record(&mut self.block, at);
-        self.has_voice |= self.leveller.level(&mut self.block);
+        let share = self.canceller.record(&mut self.block, at);
+        self.has_voice |= self.leveller.level(&mut self.block, Some(share));
         self.taken.extend_from_slice(&self.block);
         while self.taken.len() >= PACKET_SAMPLES {
             let mut opus = self.spare.pop().unwrap_or_default();
@@ -255,9 +267,7 @@ pub struct Speaker {
 impl Speaker {
     /// Takes the far members' packets that came, leaves what each member's sound tells in the call's sound, and tells it where the block filled next is heard from: `delay` samples after `now`, what the card's ring holds.
     pub fn exchange(&mut self, sound: &mut Sound, now: Duration, delay: usize) {
-        let card = &mut sound.card;
-        (card.least, card.held, card.blocks) =
-            (Some(card.least.map_or(delay, |least| least.min(delay))), card.held + delay as u64, card.blocks + 1);
+        sound.card.note_block(delay);
         sound.spare.append(&mut self.spent);
         self.arrivals.append(&mut sound.arrivals);
         sound.members.resize(self.members.len(), (0, Stats::default()));
@@ -284,6 +294,7 @@ impl Speaker {
 
 #[cfg(test)]
 mod tests {
+    use super::super::level::tests::{rms, steady_noise};
     use super::*;
     use crate::base::alloc_count::allocations;
     use crate::base::math::{sine_cosine, xorshift64};
@@ -393,6 +404,80 @@ mod tests {
         );
     }
 
+    // Blocks a second.
+    const SECOND: usize = RATE as usize / BLOCK;
+
+    // Which of the microphone's packets hold voice, over that many seconds of noise near and far, each of the size `sizes` gives a block; the echo is half of what is played.
+    fn voiced(seconds: usize, sizes: impl Fn(usize) -> (f32, f32)) -> Vec<bool> {
+        let (mut microphone, mut sound) = (Microphone::default(), Sound::default());
+        let (mut seed, mut packets) = (9, Vec::new());
+        for block in 0..seconds * SECOND {
+            let (near, far) = sizes(block);
+            let played = steady_noise(BLOCK, far, &mut seed);
+            sound.heard_at = (block * BLOCK) as u64;
+            sound.hear(&played);
+            let near = steady_noise(BLOCK, near, &mut seed);
+            let recorded: Vec<i16> = near.iter().zip(&played).map(|(near, far)| near + far / 2).collect();
+            if record(&mut microphone, &mut sound, &recorded, at(block + 1)) {
+                packets.extend(sent(&mut sound).iter().map(|packet| packet.is_voice));
+            }
+        }
+        packets
+    }
+
+    #[test]
+    fn voice_among_noise_and_far_sound() {
+        let packet_at = |seconds: usize| seconds * 1000 / PACKET_MS;
+        let behind = voiced(16, |block| (100.0, if (SECOND..9 * SECOND).contains(&block) { 3000.0 } else { 0.0 }));
+        assert!(
+            !behind[packet_at(1)..].contains(&true),
+            "steady noise is no voice while the far side sounds, nor once it falls silent"
+        );
+        let words = |block: usize| block % SECOND >= SECOND / 2;
+        let over = voiced(10, |block| (if words(block) { 2000.0 } else { 100.0 }, 300.0));
+        let count = over[packet_at(5)..].iter().filter(|&&is_voice| is_voice).count();
+        let share = count as f32 / over[packet_at(5)..].len() as f32;
+        assert!(
+            (0.4..0.7).contains(&share),
+            "words half the time are told from the pauses over a far side that is never silent: {share}"
+        );
+    }
+
+    #[test]
+    fn far_noise_behind_gaps() {
+        for (name, gap, is_told) in
+            [("lost", 2, false), ("lost", 5, false), ("lost", 10, false), ("silent", 2, true), ("silent", 10, true)]
+        {
+            let (mut speaker, mut sound, mut seed) = (Speaker::default(), Sound::default(), 9);
+            let (mut encoder, mut out, mut heard) = (Encoder::new(Bandwidth::Wide), [0i16; BLOCK], Vec::new());
+            let mut sequence = 0;
+            for block in 0..12 * SECOND {
+                let now = at(block + 1);
+                while (sequence + 1) * PACKET_SAMPLES <= (block + 1) * BLOCK {
+                    let mut opus = [0; PACKET_BYTES];
+                    encoder.encode(&steady_noise(PACKET_SAMPLES, 100.0, &mut seed), &mut opus).unwrap();
+                    // Three frames that hold nothing are the far side's word that it is silent.
+                    let silent = [opus[0], 3];
+                    let is_gap = (50..50 + gap).contains(&sequence);
+                    if !is_gap || is_told {
+                        let payload = if is_gap { &silent[..] } else { &opus[..] };
+                        sound.push(7, sequence as u64, (sequence * PACKET_SAMPLES) as u32, now, payload);
+                    }
+                    sequence += 1;
+                }
+                speaker.exchange(&mut sound, now, 2 * BLOCK);
+                speaker.play(now, 2 * BLOCK, &mut out);
+                heard.extend_from_slice(&out);
+            }
+            let second = |number: usize| rms(&heard[number * RATE as usize..][..RATE as usize]);
+            let (before, after) = (second(1), second(10));
+            assert!(
+                (after / before - 1.0).abs() < 0.1,
+                "{gap} packets {name}: a far member's noise stands behind them as before: {before} and {after}"
+            );
+        }
+    }
+
     #[test]
     fn card_line() {
         let (mut microphone, mut speaker, mut sound) = (Microphone::default(), Speaker::default(), Sound::default());
@@ -400,17 +485,21 @@ mod tests {
             sound.to_lines()[1],
             "sound: card: 0 underruns of the speaker, 0 overruns of the microphone losing 0 samples, no block asked for"
         );
-        for delay in [2048, 1024, 1536] {
-            speaker.exchange(&mut sound, Duration::ZERO, delay);
-        }
+        let mut ask = |sound: &mut Sound, delays: &[usize]| {
+            delays.iter().for_each(|&delay| speaker.exchange(sound, Duration::ZERO, delay));
+        };
+        ask(&mut sound, &[0, 1024, 2048]);
+        assert!(sound.to_lines()[1].ends_with("no block asked for"), "a ring being filled tells nothing");
+        ask(&mut sound, &[2048, 1024, 1536]);
         sound.note_underrun();
+        ask(&mut sound, &[0, 1024, 2048]);
         microphone.lose(480);
         microphone.lose(960);
         microphone.give(&mut sound);
         assert_eq!(
             sound.to_lines()[1],
             "sound: card: 1 underruns of the speaker, 2 overruns of the microphone losing 1440 samples, the speaker's ring 21 ms at the least and 32 ms on average",
-            "the card's underruns, overruns and how full the speaker's ring stood as each block was asked for"
+            "the card's underruns, overruns and how full the speaker's ring stood as each block was asked for, its filling at the start and behind an underrun left out"
         );
     }
 

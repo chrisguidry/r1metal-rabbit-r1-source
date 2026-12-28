@@ -6,7 +6,7 @@ The source of [r1metal](https://github.com/nesdeq/r1metal-rabbit-r1), custom fir
 
 ## Start here
 
-**This is a LARGE codebase:** 271,000 lines of Rust in 869 files with 3,100 tests, 262 kernel patches and 32 pages of documents. It stays workable because all of it follows two rules, without exception.
+**This is a LARGE codebase:** 275,000 lines of Rust in 872 files with 3,200 tests, 262 kernel patches and 32 pages of documents. It stays workable because all of it follows two rules, without exception.
 
 - **Functional core, imperative shell.** `funcore` makes every decision: it takes values and returns values, has no dependencies, no I/O, no threads and no clock, and is tested on the host. `impshell` performs the effects, system calls, threads, files and sockets, and decides nothing. For firmware this is the best design pattern there is, hands down: every decision is deterministic and tested without a device, the code that touches hardware is thin enough to read whole, and a bug is either a wrong decision, which a host test reproduces, or a wrong effect, which is one call.
 - **Separation of concerns, across both layers.** One module, one concern, named for it. One concept, one implementation, in the lowest layer that owns it. A change extends a concept's one home and never builds a second beside it.
@@ -86,6 +86,7 @@ cargo r1 devices                # list connected R1s: what each runs, its port, 
 cargo r1 build                  # build out/boot.img and out/dtbo.img
 cargo r1 build --enable-extras  # the same with the extras shown: the Pokédex
 cargo r1 build --profile instrument   # a firmware that counts its branches and calls (PGO) for profile pull
+cargo r1 build --profile use    # a firmware optimized by profiles/init.profdata; no other build takes a profile
 cargo r1 profile pull           # have the R1 run the bench, write its profile, copy and merge it into profiles/, and delete it
 cargo r1 sh cat /proc/cmdline   # run one console command; sh - runs one per line of stdin
 cargo r1 sh clock               # set the R1's clocks and UTC offset to this computer's
@@ -128,16 +129,16 @@ cargo test -p r1-impshell -- --ignored live_pages_read --nocapture     # fetch t
 cargo test -p r1-impshell -- --ignored service_caches_turns_12_hours --nocapture   # three turns of the conversation with OpenAI over the host's network, the key in OPENAI_API_KEY: none sent ahead, every cache write for 12 hours, read on the same socket and a new one
 cargo run -p r1-funcore --example shot -- debug out/debug.png     # render a screen to a PNG on the host (out/ is git-ignored)
 scripts/fetchicons.sh                                             # download every icon of Material Symbols Rounded and the older Material Icons Round from Google again
-scripts/fetchglyphs.sh                                            # take what Spleen lacks from GNU Unifont and the emoji from Noto Emoji again
+scripts/fetchglyphs.sh                                            # write Graticule's strikes of its font files, and take what Graticule lacks from GNU Unifont and the emoji from Noto Emoji again
 ```
 
 The first six commands are the gates every change must pass; `scripts/gates.sh` runs all six in turn, a clippy warning failing its gate, and exits non-zero if any gate failed. `r1-impshell` builds only on Linux, so on macOS each runs in the VM from the workspace's root, as in `limactl shell --workdir "$PWD" r1metal scripts/vmdisk.sh cargo test --workspace`; `scripts/gates.sh` runs there by itself.
 
-`r1 build` optimizes `init` by `profiles/init.profdata` (PGO) where it is there, and prints whether it took it ([Kernel](docs/hardware/kernel.md)). The profile is in git, recorded by the firmware of the commit it is committed with. It is made and used in this order:
+`r1 build` takes no profile: only `r1 build --profile use` optimizes `init` by `profiles/init.profdata` (PGO), and every build prints whether it took one ([Kernel](docs/hardware/kernel.md)). A profile holds for the firmware that recorded it, so one is recorded once the firmware's features are settled, and committed with the commit whose firmware recorded it. It is made and used in this order:
 
 1. Delete `profiles/init.profdata`; `cargo r1 build --profile instrument`, `cargo r1 flash`.
 2. `cargo r1 profile pull`, which has the R1 run the bench, every function's work on data the bench makes, before it writes the counts; use the R1 by hand before it as well, as the counts weigh what runs most. Pull before a reboot or a flash, as the R1 keeps the counts in memory until a pull.
-3. Commit `profiles/init.profdata` and tag the commit; `cargo r1 build`, `cargo r1 flash`.
+3. Commit `profiles/init.profdata` and tag the commit; `cargo r1 build --profile use`, `cargo r1 flash`.
 
 ## License
 

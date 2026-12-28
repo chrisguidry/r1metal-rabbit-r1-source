@@ -235,6 +235,16 @@ impl TalkForm<'_> {
         self.push(lines, top, LineKind::Day, Row::plain(to_edition_name(day), false));
     }
 
+    // From where down a line that changed has the room drawn anew: from the gap over its card, whose ground is as wide as its widest row, else from the line.
+    pub(in crate::ui) fn stale_top(&self, lines: &[Line], at: usize) -> Option<i32> {
+        let mut back = lines.get(..=at)?.iter().rev();
+        let line = match self.style {
+            TalkStyle::Cards => back.find(|line| line.row.kind == Kind::Gap),
+            TalkStyle::Log | TalkStyle::Sides | TalkStyle::Named => back.next(),
+        };
+        line.map(|line| line.top)
+    }
+
     pub(in crate::ui) fn paint(
         &self,
         surface: &mut Surface<'_>,

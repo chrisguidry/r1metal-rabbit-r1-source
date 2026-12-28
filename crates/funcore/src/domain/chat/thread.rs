@@ -3,13 +3,15 @@
 use super::onboarding::{Plan, SEED_BYTES};
 use crate::base::code::{hex, unhex};
 use crate::base::json::value_at;
-use crate::openai::chat::answer::is_compaction;
+use crate::openai::chat::answer::{answered_call_id, call_id, is_compaction};
+use crate::openai::chat::request::function_output;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 const WORD_ONBOARDED: &str = "onboarded";
 const WORD_MUTED: &str = "muted";
+const CUT_OFF: &str = "Cut off before its answer was kept: whether it was carried out is not known.";
 
 /// The conversation's stored switches.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -90,13 +92,30 @@ fn to_line(item: &str) -> String {
 }
 
 impl Thread {
-    /// Parses the file, skipping a line a cut write left, so it costs its own item and no later turn.
+    /// Parses the file, skipping a line a cut write left, so it costs its own item and no later turn: the service refuses a thread with an output of no call, which is skipped too, or a call of no output, which is answered as cut off.
     pub fn parse(file: &str) -> Thread {
         let mut thread = Thread::default();
         for line in file.lines().map(str::trim).filter(|line| is_item(line)) {
-            thread.push(line.into());
+            if answered_call_id(line).is_none_or(|call| thread.has_call(call)) {
+                thread.push(line.into());
+            }
         }
+        thread.answer_cut_calls();
         thread
+    }
+
+    fn has_call(&self, id: &str) -> bool {
+        self.items.iter().rev().any(|item| call_id(item) == Some(id))
+    }
+
+    fn answer_cut_calls(&mut self) {
+        for at in (0..self.items.len()).rev() {
+            let Some(call) = call_id(&self.items[at]) else { continue };
+            if !self.items[at + 1..].iter().any(|item| answered_call_id(item) == Some(call)) {
+                let output = function_output(call, CUT_OFF);
+                self.items.insert(at + 1, output);
+            }
+        }
     }
 
     /// Adds an item and returns the file's change.
@@ -112,6 +131,11 @@ impl Thread {
         }
         self.items.push(item);
         is_fold
+    }
+
+    /// Adds the output of the call of that id and returns the file's change; none where the thread was forgotten since the call.
+    pub fn add_output(&mut self, call: &str, output: &str) -> Option<FileChange> {
+        self.has_call(call).then(|| self.add(function_output(call, output)))
     }
 
     /// Adds a message as it is `kept`, without its photo; beside the file's change, how the turn's requests send it.
@@ -184,6 +208,34 @@ mod tests {
         let parsed = Thread::parse(&file);
         assert_eq!(parsed.items.len(), 1);
         assert!(parsed.needs_rewrite(&file) && !parsed.needs_rewrite(&thread.to_text()));
+    }
+
+    #[test]
+    fn calls_and_outputs_paired() {
+        let call = |id: &str| format!(r#"{{"type":"function_call","name":"x","call_id":"{id}","arguments":"{{}}"}}"#);
+        let mut thread = Thread::default();
+        thread.add(call("1"));
+        assert_eq!(thread.add_output("1", "saved"), Some(FileChange::Line(to_line(&function_output("1", "saved")))));
+        let file = thread.to_text();
+        assert_eq!(Thread::parse(&file), thread, "a call with its output stays as it is");
+        thread.add(call("2"));
+        thread.add(call("3"));
+        thread.add_output("3", "done");
+        let file = thread.to_text();
+        let parsed = Thread::parse(&file);
+        assert_eq!(
+            parsed.items[2..],
+            [call("2"), function_output("2", CUT_OFF), call("3"), function_output("3", "done")],
+            "a call whose output was never written is answered as cut off"
+        );
+        assert!(parsed.needs_rewrite(&file) && Thread::parse(&parsed.to_text()) == parsed, "once");
+        assert_eq!(Thread::parse(&function_output("1", "saved")), Thread::default(), "an output of no call goes");
+        thread.clear();
+        assert_eq!(
+            (thread.add_output("3", "done"), thread.items.len()),
+            (None, 0),
+            "a thread forgotten during a turn takes no output of a call it let go of"
+        );
     }
 
     #[test]

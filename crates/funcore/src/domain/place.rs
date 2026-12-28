@@ -1,6 +1,7 @@
 //! Where the device is, as a place service tells it.
 
 use crate::base::json;
+use crate::base::text::has_words;
 use crate::base::time::SECONDS_PER_MINUTE;
 use crate::base::time::offset;
 use crate::codec::http::{CLOSE, USER_AGENT};
@@ -69,7 +70,7 @@ pub fn has_offset_changed(stored: Option<&str>, offset: i16) -> bool {
 pub fn parse_answer(answer: &str) -> Option<Location> {
     let field = |path: &[&str]| json::text_at(answer, path).map(json::unescape).unwrap_or_default();
     let city = field(&["city"]);
-    if !is_success(answer) || city.trim().is_empty() {
+    if !is_success(answer) || !has_words(&city) {
         return None;
     }
     Some(Location { country: field(&["country_code"]), region: field(&["region"]), city, zone: field(&[ZONE, "id"]) })

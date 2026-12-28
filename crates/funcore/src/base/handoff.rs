@@ -187,6 +187,42 @@ impl Asks {
     }
 }
 
+/// The files that threads of their own write, which a way down has end early and waits for.
+#[derive(Default)]
+pub struct OpenFiles {
+    count: u32,
+    is_ending: bool,
+}
+
+impl OpenFiles {
+    /// Counts one more file; false once they are ending, when none is begun.
+    pub const fn open(&mut self) -> bool {
+        if !self.is_ending {
+            self.count += 1;
+        }
+        !self.is_ending
+    }
+
+    /// Counts a file that is complete or given up.
+    pub const fn close(&mut self) {
+        self.count -= 1;
+    }
+
+    /// Has every file end with what it has.
+    pub const fn end(&mut self) {
+        self.is_ending = true;
+    }
+
+    pub const fn is_ending(&self) -> bool {
+        self.is_ending
+    }
+
+    /// True while a file is being written.
+    pub const fn is_any_open(&self) -> bool {
+        self.count > 0
+    }
+}
+
 /// The main loop's requests to a thread that answers in order, the current target, and the newest answer.
 pub struct Fetch<R, A> {
     pub orders: Orders<R>,
@@ -465,6 +501,19 @@ mod tests {
         assert_eq!((asks.is_done(1), asks.is_done(2), asks.due()), (true, false, Some(2)), "done up to a number");
         asks.end_next();
         assert_eq!((asks.is_done(2), asks.due()), (true, None), "or one by one");
+    }
+
+    #[test]
+    fn no_file_opens_while_ending() {
+        let mut files = OpenFiles::default();
+        assert!(!files.is_any_open() && !files.is_ending());
+        assert!(files.open() && files.open());
+        files.close();
+        files.end();
+        assert!(files.is_ending() && files.is_any_open(), "one of the two is still written");
+        assert!(!files.open(), "none is begun on the way down");
+        files.close();
+        assert!(!files.is_any_open(), "and the one refused is not waited for");
     }
 
     #[test]
