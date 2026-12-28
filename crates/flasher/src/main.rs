@@ -64,7 +64,7 @@ enum Task {
         #[arg(long)]
         wipe: bool,
         /// How much the R1 logs from its first line until LOG is set on it: off, on or debug
-        #[arg(long, default_value = "on", value_parser = logging)]
+        #[arg(long, default_value = "off", value_parser = logging)]
         log: Logging,
     },
     /// Put Rabbit's firmware back and boot Rabbit OS, erasing user data
@@ -337,8 +337,9 @@ mod tests {
             ("r1 logs -f", Some((None, logs(true)))),
             ("r1 logs --follow", Some((None, logs(true)))),
             ("r1 logs -f here", None),
-            ("r1 flash", Some((None, flash(Logging::On)))),
+            ("r1 flash", Some((None, flash(Logging::Off)))),
             ("r1 flash --log off", Some((None, flash(Logging::Off)))),
+            ("r1 flash --log on", Some((None, flash(Logging::On)))),
             ("r1 flash --log debug", Some((None, flash(Logging::Debug)))),
             ("r1 flash --log loud", None),
             ("r1 backup r1.age", Some((None, Task::Backup { file: "r1.age".into() }))),

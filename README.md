@@ -76,7 +76,7 @@ On macOS, `scripts/setupcodebase.sh` first makes the Lima VM `r1metal` from `lim
 ```
 cargo r1 flash                  # write r1metal to the slot the R1 is not booted from, then boot it
 cargo r1 flash --both --wipe    # factory clean: erase user data, write both slots
-cargo r1 flash --log off        # log nothing from the kernel's first line until LOG is switched on; --log debug also logs debug lines
+cargo r1 flash --log on         # log from the kernel's first line; without it nothing is logged until LOG is switched on; --log debug also logs debug lines
 cargo r1 stock                  # put Rabbit's firmware back and boot Rabbit OS, erasing user data
 cargo r1 backup r1.age          # copy what the running R1 keeps into a file, encrypted under its safe's passphrase
 cargo r1 restore r1.age         # put a backup's files on a running R1 in place of what it keeps
