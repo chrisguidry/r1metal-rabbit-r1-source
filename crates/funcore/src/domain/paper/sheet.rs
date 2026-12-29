@@ -6,7 +6,7 @@ use crate::base::text::{is_sentence_end, to_one_line};
 use crate::base::time::to_duration_text;
 use crate::domain::dialogue::Turn;
 use crate::openai::ledger::SummaryKind;
-use crate::openai::models::{Model, interpreter, transcriber};
+use crate::openai::models::interpreter;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -94,13 +94,18 @@ fn to_paragraphs(words: &str) -> String {
     text
 }
 
-pub(crate) fn to_words_file(stem: &str, seconds: u64, words: &str) -> String {
+// The model that wrote a file and whose it is: DeepInfra names a model by its maker, a slash and its name, as OpenAI names none.
+fn to_writer(writer: &str) -> String {
+    if writer.contains('/') { format!("`{writer}` on DeepInfra") } else { format!("OpenAI's `{writer}`") }
+}
+
+pub(crate) fn to_words_file(stem: &str, seconds: u64, words: &str, writer: &str) -> String {
     format!(
-        "# Note of {}\n\nTranscript of `{}` ({}), written down by OpenAI's `{}`.\n{HEAD_END}\n{}\n",
+        "# Note of {}\n\nTranscript of `{}` ({}), written down by {}.\n{HEAD_END}\n{}\n",
         to_sentence_date(stem),
         sound_file(stem),
         to_duration_text(seconds),
-        transcriber::MODEL,
+        to_writer(writer),
         to_paragraphs(words)
     )
 }
@@ -126,24 +131,24 @@ pub fn to_remarks_file(stem: &str, seconds: u64, turns: &[Turn]) -> String {
     turns.iter().map(to_remark_lines).fold(head, |file, lines| file + &lines)
 }
 
-/// The Markdown file of a summary or of a rundown that `model` wrote.
-pub fn to_summary_file(subject: Subject<'_>, text: &str, model: Model) -> String {
-    let model = model.to_word();
+/// The Markdown file of a summary or of a rundown that the model `writer` wrote.
+pub fn to_summary_file(subject: Subject<'_>, text: &str, writer: &str) -> String {
+    let writer = to_writer(writer);
     let head = match subject {
         Subject::Rundown(day, topic, sources) => format!(
-            "# {}\n\nThe day's rundown, written by OpenAI's `{model}` from what the feeds told that morning. {}.",
+            "# {}\n\nThe day's rundown, written by {writer} from what the feeds told that morning. {}.",
             to_rundown_heading(day, topic),
             sources.trim().trim_end_matches('.')
         ),
         Subject::Note(stem, seconds) => format!(
-            "# Note of {}\n\nSummary of `{}` ({}), made by OpenAI's `{model}` from its [transcript]({}).",
+            "# Note of {}\n\nSummary of `{}` ({}), made by {writer} from its [transcript]({}).",
             to_sentence_date(stem),
             sound_file(stem),
             to_duration_text(seconds),
             words_file(SummaryKind::Note, stem)
         ),
         Subject::Talk(stem) => format!(
-            "# Conversation of {}\n\nSummary, in both of its languages, of the [conversation]({}) the translator rendered, made by OpenAI's `{model}`.",
+            "# Conversation of {}\n\nSummary, in both of its languages, of the [conversation]({}) the translator rendered, made by {writer}.",
             to_sentence_date(stem),
             words_file(SummaryKind::Talk, stem)
         ),
@@ -171,13 +176,13 @@ mod tests {
 
     #[test]
     fn words_and_summary_files() {
-        let file = to_words_file(STEM, 42, " Buy milk. And call Anna. ");
+        let file = to_words_file(STEM, 42, " Buy milk. And call Anna. ", "gpt-transcribe");
         assert_eq!(
             file,
             "# Note of 12 October 2026, 19:03\n\nTranscript of `20261012_190328.m4a` (0:42), written down by OpenAI's `gpt-transcribe`.\n\n---\n\nBuy milk. And call Anna.\n"
         );
         assert_eq!(body(&file), "Buy milk. And call Anna.");
-        let summary = to_summary_file(NOTE, "Shopping.\n\n## To do\n\n- **Anna**: call\n\n---\n\nEnd\n", Model::Luna);
+        let summary = to_summary_file(NOTE, "Shopping.\n\n## To do\n\n- **Anna**: call\n\n---\n\nEnd\n", "gpt-6-luna");
         assert!(summary.starts_with(
             "# Note of 12 October 2026, 19:03\n\nSummary of `20261012_190328.m4a` (0:42), made by OpenAI's `gpt-6-luna` from its [transcript](20261012_190328_transcript.md).\n\n---\n\nShopping."
         ));
@@ -203,7 +208,7 @@ mod tests {
         let summary = to_summary_file(
             TALK,
             "## Deutsch\n\nEs ging um den Bahnhof.\n\n## English\n\nIt was about the station.\n",
-            Model::Terra,
+            "gpt-6.1-terra",
         );
         assert!(
             summary.starts_with(
@@ -211,6 +216,14 @@ mod tests {
             ),
             "the model that wrote it"
         );
+    }
+
+    #[test]
+    fn writer_on_deepinfra() {
+        let summary = to_summary_file(NOTE, "Shopping.", "example/Small-1");
+        assert!(summary.contains(", made by `example/Small-1` on DeepInfra from its [transcript]"), "{summary}");
+        let words = to_words_file(STEM, 42, "Buy milk.", "example/Hears-1");
+        assert!(words.contains(", written down by `example/Hears-1` on DeepInfra.\n"), "{words}");
     }
 
     #[test]
@@ -239,7 +252,7 @@ mod tests {
         let file = to_summary_file(
             Subject::Rundown(DAY, "finance", SOURCES),
             "\n## Markets\n\n**Stocks** fell.\n",
-            Model::Luna,
+            "gpt-6-luna",
         );
         assert_eq!(
             file,

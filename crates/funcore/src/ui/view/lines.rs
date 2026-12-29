@@ -25,6 +25,7 @@ pub(crate) enum List {
     Networks,
     Known,
     Cost,
+    Models,
     Spending,
     Share,
     Power,
@@ -50,10 +51,11 @@ pub(crate) enum List {
 }
 
 impl List {
-    pub(in crate::ui) const SCREENS: [List; 24] = [
+    pub(in crate::ui) const SCREENS: [List; 25] = [
         List::Networks,
         List::Known,
         List::Cost,
+        List::Models,
         List::Spending,
         List::Share,
         List::Power,
@@ -82,6 +84,7 @@ impl List {
             Screen::Networks => List::Networks,
             Screen::Known => List::Known,
             Screen::Cost => List::Cost,
+            Screen::Models => List::Models,
             Screen::Spending => List::Spending,
             Screen::Share => List::Share,
             Screen::Power => List::Power,
@@ -142,6 +145,7 @@ impl Ui {
             List::Networks => &self.networks.list,
             List::Known => &self.networks.page,
             List::Cost => &self.cost.grid,
+            List::Models => &self.models.grid,
             List::Spending => &self.cost.spending,
             List::Share => &self.cost.share,
             List::Power => &self.power.grid,
@@ -172,6 +176,7 @@ impl Ui {
             List::Networks => &mut self.networks.list,
             List::Known => &mut self.networks.page,
             List::Cost => &mut self.cost.grid,
+            List::Models => &mut self.models.grid,
             List::Spending => &mut self.cost.spending,
             List::Share => &mut self.cost.share,
             List::Power => &mut self.power.grid,
@@ -202,6 +207,7 @@ impl Ui {
             List::Networks => self.network_item(index),
             List::Known => self.known_item(index),
             List::Cost => self.cost_item(index),
+            List::Models => self.models_item(index),
             List::Spending => self.spending_item(index),
             List::Share => self.share_item(index),
             List::Power => self.power_item_at(index),
@@ -260,6 +266,7 @@ impl Ui {
             List::Cost => self.cost_node(index),
             List::Networks
             | List::Known
+            | List::Models
             | List::Spending
             | List::Share
             | List::Power

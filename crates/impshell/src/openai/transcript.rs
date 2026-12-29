@@ -5,6 +5,7 @@ use r1_funcore::codec::form;
 use r1_funcore::codec::http::POST;
 use r1_funcore::openai::fault::Fault;
 use r1_funcore::openai::models::transcriber;
+use r1_funcore::openai::provider::KeyKind;
 use r1_funcore::openai::request::{finished_stream, parse_target};
 use r1_funcore::openai::transcript::{self, Stream, Subject};
 use std::io;
@@ -12,7 +13,7 @@ use std::time::Instant;
 
 /// Makes the connection a recording's words go over ahead, in the stay `down` ends, for an account that may pay for them: the words then wait for no handshake.
 pub fn prepare(account: &Account, down: &NetworkDown) {
-    let ready = account.paying().and_then(|_| {
+    let ready = account.paying_to(KeyKind::OpenAi).and_then(|_| {
         let target = parse_target(transcriber::ADDRESS)?;
         Ok(account.prepare_connection(&target, down)?)
     });
@@ -29,7 +30,8 @@ pub fn transcribe(
     (subject, prompt, keywords): (Subject, &str, &[String]),
     on_words: Option<&mut dyn FnMut(&str)>,
 ) -> Result<String, Fault> {
-    let (key, target, start) = (account.paying()?, parse_target(transcriber::ADDRESS)?, Instant::now());
+    let (key, target, start) =
+        (account.paying_to(KeyKind::OpenAi)?, parse_target(transcriber::ADDRESS)?, Instant::now());
     let boundary = boundary()?;
     let kind = form::content_type(&boundary);
     let body = transcript::request_form(&boundary, recording, (prompt, keywords), on_words.is_some());

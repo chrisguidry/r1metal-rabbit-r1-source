@@ -23,9 +23,11 @@ use crate::hw::power::battery;
 use crate::hw::power::battery::usage::{self, Usage};
 use crate::logs::{self, Crashes, Logging, lines};
 use crate::openai::chat::request::Location;
+use crate::openai::deepinfra::choices::{self, Choices, Slot};
 use crate::openai::key;
 use crate::openai::ledger::{self, Ledger};
-use crate::openai::models::{Model, interpreter};
+use crate::openai::models::{Task, interpreter};
+use crate::openai::provider::KeyKind;
 use crate::signal::device::{self, Device};
 use crate::storage::safe;
 use crate::wifi::known::Known;
@@ -175,7 +177,7 @@ fn journal_round_trip() {
 fn notes_round_trip() {
     let speech = "One sentence said aloud. Another one said after it.";
     let words = text("notes/words.md");
-    assert_eq!(sheet::to_words_file(STEM, 75, speech), words);
+    assert_eq!(sheet::to_words_file(STEM, 75, speech, "gpt-transcribe"), words);
     assert_eq!(sheet::body(&words), speech);
     let turns = [
         Turn { source: "Wo ist der Bahnhof?".into(), translation: "Where is the station?".into() },
@@ -189,9 +191,9 @@ fn notes_round_trip() {
         "the earlier firmware's file, by the model that hears now"
     );
     let summary = text("notes/note_summary.md");
-    assert_eq!(sheet::to_summary_file(Subject::Note(STEM, 75), GIST, Model::Luna), summary);
+    assert_eq!(sheet::to_summary_file(Subject::Note(STEM, 75), GIST, "gpt-6-luna"), summary);
     assert_eq!(sheet::body(&summary), GIST.trim());
-    assert_eq!(sheet::to_summary_file(Subject::Talk(STEM), GIST, Model::Luna), text("notes/talk_summary.md"));
+    assert_eq!(sheet::to_summary_file(Subject::Talk(STEM), GIST, "gpt-6-luna"), text("notes/talk_summary.md"));
     let file = pages::to_pages(Subject::Note(STEM, 75), GIST, Some((NOW, 120)), &Roles::at(STANDARD));
     assert!(file == bytes("notes/note_summary.pdf"), "the pages are the old pages");
 }
@@ -199,9 +201,9 @@ fn notes_round_trip() {
 #[test]
 fn news_round_trip() {
     let news = Subject::Rundown(DAY, "news", SOURCES);
-    assert_eq!(sheet::to_summary_file(news, GIST, Model::Luna), text("news/rundown.md"));
+    assert_eq!(sheet::to_summary_file(news, GIST, "gpt-6-luna"), text("news/rundown.md"));
     let finance = Subject::Rundown(DAY, "finance", SOURCES);
-    assert_eq!(sheet::to_summary_file(finance, GIST, Model::Luna), text("news/finance.md"));
+    assert_eq!(sheet::to_summary_file(finance, GIST, "gpt-6-luna"), text("news/finance.md"));
     assert!(pages::to_pages(news, GIST, None, &Roles::at(STANDARD)) == bytes("news/rundown.pdf"));
     let file = text("news/pending");
     let rundowns = Rundowns::parse(&file);
@@ -231,6 +233,28 @@ fn ledger_and_key_round_trip() {
     let file = text("openai/key");
     assert_eq!(key::parse_file(&file), Some("sk-proj-Fake0Key_-9"));
     assert_eq!(key::to_file_text("sk-proj-Fake0Key_-9"), file);
+}
+
+#[test]
+fn key_of_each_kind_round_trip() {
+    for (kind, name, kept) in [
+        (KeyKind::OpenAi, "openai/key", "sk-proj-Fake0Key_-9"),
+        (KeyKind::DeepInfra, "openai/deepinfra_key", "Fake0DeepInfraKey_-9"),
+        (KeyKind::Brave, "openai/brave_key", "Fake0BraveKey_-9"),
+    ] {
+        let file = text(name);
+        assert_eq!(key::parse_kept(kind, &file), Some(kept), "{name}");
+        assert_eq!(key::to_file_text(kept), file, "{name}");
+    }
+}
+
+#[test]
+fn choices_round_trip() {
+    let file = text("deepinfra_models");
+    let kept = Choices::parse(&file);
+    assert_eq!(kept.to_text(), file);
+    assert_eq!(kept.chosen(Slot::Use(Task::Chat)).name, "example/Small-1");
+    assert_eq!(kept.withdrawn(Slot::Voice), Some("example/Gone-1"));
 }
 
 #[test]
@@ -304,6 +328,7 @@ fn file_paths_stable() {
         (INTERFACE, bell::FILE, ".r1metal/interface/bell"),
         (INTERFACE, news::topics::FILE, ".r1metal/interface/rundowns"),
         (INTERFACE, signal::spellings::FILE, ".r1metal/interface/spellings"),
+        (INTERFACE, choices::FILE, ".r1metal/interface/deepinfra_models"),
         (battery::DIRECTORY, battery::FILE, ".r1metal/battery/gauge"),
         (battery::DIRECTORY, usage::FILE, ".r1metal/battery/usage"),
         (wifi::DIRECTORY, known::NETWORK_FILE, ".r1metal/wifi/networks"),
@@ -311,7 +336,9 @@ fn file_paths_stable() {
         (wifi::DIRECTORY, places::PLACE_FILE, ".r1metal/wifi/place"),
         (place::DIRECTORY, place::OFFSET_FILE, ".r1metal/clock/place"),
         (place::DIRECTORY, place::LOCATION_FILE, ".r1metal/clock/where"),
-        (OPENAI, key::FILE, ".r1metal/openai/key"),
+        (OPENAI, KeyKind::OpenAi.file(), ".r1metal/openai/key"),
+        (OPENAI, KeyKind::DeepInfra.file(), ".r1metal/openai/deepinfra_key"),
+        (OPENAI, KeyKind::Brave.file(), ".r1metal/openai/brave_key"),
         (OPENAI, ledger::FILE, ".r1metal/openai/ledger"),
         (CHAT_PRIVATE, chat::STATE_FILE, ".r1metal/chat/state"),
         (CHAT_PRIVATE, chat::THREAD_FILE, ".r1metal/chat/thread"),

@@ -4,7 +4,7 @@ use super::memory::{ALWAYS, Memory, join_day, list_items, split_day, to_bullets}
 use crate::base::text::has_words;
 use crate::base::time::Moment;
 use crate::domain::paper::sheet::HEAD_END;
-use crate::openai::background;
+use crate::openai::background::{self, Request};
 use crate::openai::models::Thinking;
 use alloc::format;
 use alloc::string::String;
@@ -45,7 +45,7 @@ pub fn to_input(memory: &Memory, moment: &Moment, words: &str) -> String {
 }
 
 /// The request that has a day settled from that input.
-pub fn to_request(thinking: Thinking, input: &str) -> String {
+pub fn to_request(thinking: Thinking, input: &str) -> Request {
     background::request(thinking, PROMPT, input)
 }
 

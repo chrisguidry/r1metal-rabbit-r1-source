@@ -175,6 +175,7 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::openai::provider::KeyKind;
 
     #[test]
     fn radio_grant() {
@@ -197,9 +198,12 @@ mod tests {
     fn latest_cause() {
         let mut state = State::default();
         state.end(&EditionResult { kept_count: 1, cause: Some(Cause::Refused), ..EditionResult::default() }, None);
-        state.end(&EditionResult { kept_count: 2, cause: Some(Cause::NoKey), ..EditionResult::default() }, None);
+        state.end(
+            &EditionResult { kept_count: 2, cause: Some(Cause::NoKey(KeyKind::OpenAi)), ..EditionResult::default() },
+            None,
+        );
         state.end(&EditionResult::default(), None);
-        assert_eq!((state.report.kept_count, state.report.cause), (3, Some(Cause::NoKey)));
+        assert_eq!((state.report.kept_count, state.report.cause), (3, Some(Cause::NoKey(KeyKind::OpenAi))));
     }
 
     #[test]

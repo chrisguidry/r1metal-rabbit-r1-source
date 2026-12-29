@@ -4,6 +4,7 @@ mod picture;
 mod read;
 mod recollect;
 mod turn;
+mod web;
 
 use crate::media::still;
 use crate::openai::Account;

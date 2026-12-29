@@ -114,6 +114,7 @@ impl State {
 mod tests {
     use super::*;
     use crate::domain::backlog::Status;
+    use crate::openai::provider::KeyKind;
     use crate::openai::refusal::Refusal;
     use alloc::vec;
     use alloc::vec::Vec;
@@ -185,10 +186,13 @@ mod tests {
         state.backlog.is_stalled = false;
         state.backlog.add_new((SummaryKind::Talk, "f".into()));
         assert_eq!(state.backlog.take_next(Model::Writing), Some(((SummaryKind::Talk, "f".into()), true)));
-        state.take_outcome(&(SummaryKind::Talk, "f".into()), &Err(Fault::NoKey), true);
-        assert_eq!((state.report.cause, state.backlog.is_stalled), (Some(Cause::NoKey), true));
+        state.take_outcome(&(SummaryKind::Talk, "f".into()), &Err(Fault::NoKey(KeyKind::OpenAi)), true);
+        assert_eq!((state.report.cause, state.backlog.is_stalled), (Some(Cause::NoKey(KeyKind::OpenAi)), true));
         let report = state.take_report();
-        assert_eq!((report.kept_count, report.has_changed, report.cause), (1, true, Some(Cause::NoKey)));
+        assert_eq!(
+            (report.kept_count, report.has_changed, report.cause),
+            (1, true, Some(Cause::NoKey(KeyKind::OpenAi)))
+        );
         assert_eq!(state.take_report(), Report::default());
     }
 }

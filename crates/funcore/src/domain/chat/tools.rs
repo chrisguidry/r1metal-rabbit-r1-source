@@ -225,6 +225,8 @@ pub enum Menu {
     Pokedex,
     MobileData,
     UsbDrive,
+    // Whose models do the work; no action of the robot's opens it.
+    Ai,
 }
 
 impl Menu {
@@ -245,6 +247,7 @@ impl Menu {
             Menu::Pokedex => scene::POKEDEX,
             Menu::MobileData => scene::MOBILE_DATA,
             Menu::UsbDrive => scene::USB_DRIVE,
+            Menu::Ai => scene::AI,
         }
     }
 }

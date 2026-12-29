@@ -3,7 +3,9 @@
 pub mod account;
 pub mod aloud;
 pub mod background;
+pub mod brave;
 pub mod chat;
+pub mod deepinfra;
 pub mod fault;
 pub mod image;
 pub mod key;
@@ -12,6 +14,7 @@ pub mod live;
 pub mod models;
 pub(crate) mod money;
 pub(crate) mod output;
+pub mod provider;
 pub mod refusal;
 pub mod request;
 mod sse;

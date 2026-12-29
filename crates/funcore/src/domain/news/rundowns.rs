@@ -435,7 +435,7 @@ mod tests {
 
     #[test]
     fn look_outcomes() {
-        let text = Text { text: "A rundown.".into(), usage: Default::default() };
+        let text = Text { text: "A rundown.".into(), usage: Default::default(), writer: "gpt-6-luna".into() };
         let (mut remaining, entry) = (Rundowns::default(), to_rundown("news", "resp_1", 1000));
         assert_eq!(remaining.take_look(entry.clone(), Poll::Done(text.clone()), 1120), Seen::Written(text));
         let refused = || Fault::Refused("gone".into());
@@ -480,7 +480,7 @@ mod tests {
 
     #[test]
     fn settle_outcomes() {
-        let text = Text { text: "A rundown.".into(), usage: Default::default() };
+        let text = Text { text: "A rundown.".into(), usage: Default::default(), writer: "gpt-6-luna".into() };
         let mut rundown = to_rundown("news", "resp_1", 1000);
         assert_eq!(settle_look(&mut rundown, Poll::Done(text.clone()), 1120), (Poll::Done(text), false));
         let failed = || Poll::Failed(Fault::Refused("gone".into()));

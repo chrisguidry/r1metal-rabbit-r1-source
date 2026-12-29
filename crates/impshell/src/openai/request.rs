@@ -8,10 +8,13 @@ use crate::wifi::radio::NetworkDown;
 use r1_funcore::codec::http::{GET, POST, READ_BYTES, Target, should_retry};
 use r1_funcore::net::tls::Purpose;
 use r1_funcore::openai::fault::Fault;
-use r1_funcore::openai::key;
+use r1_funcore::openai::key::{is_stored_unknown, to_credential};
 use r1_funcore::openai::models::TIMEOUT;
+use r1_funcore::openai::provider::KeyKind;
 use r1_funcore::openai::refusal::{Refusal, parse_refusal};
-use r1_funcore::openai::request::{Body, EVENTS, JSON, Step, check_length, compress_body, headers, session_headers};
+use r1_funcore::openai::request::{
+    Body, EVENTS, JSON, Step, check_length, compress_body, headers_under, session_headers,
+};
 use std::io::{self, Read};
 use std::time::Duration;
 
@@ -60,14 +63,14 @@ impl Account {
 
     fn exchange(
         &self,
-        (bearer, is_stored_key): (&str, bool),
+        (key, credential, is_stored): (KeyKind, &str, bool),
         request: Request<'_>,
         mut on_step: impl FnMut(Step),
         mut read_body: impl FnMut(&mut Answer<'_>) -> io::Result<Vec<u8>>,
     ) -> io::Result<(u16, Vec<u8>)> {
         let Request { target, down, method, accept, kind, body } = request;
         let packed_body = compress_body(target, method, kind, body);
-        let headers = headers(bearer, accept, kind, packed_body.is_some());
+        let headers = headers_under(key, credential, accept, kind, packed_body.is_some());
         let body = packed_body.as_deref().unwrap_or(body);
         let (mut stream, mut is_reused) = self.connection(target, down)?;
         loop {
@@ -89,8 +92,8 @@ impl Account {
                             } else {
                                 stream.close();
                             }
-                            let is_unknown = key::is_stored_unknown(is_stored_key, status, result.as_deref().ok());
-                            lock(&self.0.state).note_refused(is_unknown);
+                            let is_unknown = is_stored_unknown(key, is_stored, status, result.as_deref().ok());
+                            lock(&self.0.state).note_refused(key, is_unknown);
                             return result.map(|body| (status, body));
                         }
                     }
@@ -104,16 +107,23 @@ impl Account {
         }
     }
 
-    pub(super) fn check(&self, target: &Target, key: &str, down: &NetworkDown) -> io::Result<(u16, Vec<u8>)> {
-        let bearer = key::to_bearer(key);
+    pub(super) fn check(
+        &self,
+        target: &Target,
+        (kind, key): (KeyKind, &str),
+        down: &NetworkDown,
+    ) -> io::Result<(u16, Vec<u8>)> {
+        let credential = to_credential(kind, key);
         let request = Request { target, down, method: GET, accept: JSON, kind: None, body: &[] };
-        self.exchange((&bearer, false), request, |_| {}, read_whole)
+        self.exchange((kind, &credential, false), request, |_| {}, read_whole)
     }
 }
 
+// A stored key of that kind, as its service's header takes it.
 #[derive(Clone)]
 pub(super) struct Key {
-    pub(super) bearer: String,
+    pub(super) kind: KeyKind,
+    pub(super) credential: String,
     pub(super) account: Account,
 }
 
@@ -128,7 +138,7 @@ impl Key {
         on_step: impl FnMut(Step),
     ) -> io::Result<(u16, Vec<u8>)> {
         let request = Request { target, down, method, accept: JSON, kind, body };
-        self.account.exchange((&self.bearer, true), request, on_step, read_whole)
+        self.account.exchange((self.kind, &self.credential, true), request, on_step, read_whole)
     }
 
     pub(super) fn ask_stream(
@@ -140,7 +150,7 @@ impl Key {
     ) -> io::Result<(u16, Vec<u8>)> {
         let request = Request { target, down, method: POST, accept: EVENTS, kind: Some(kind), body };
         self.account.exchange(
-            (&self.bearer, true),
+            (self.kind, &self.credential, true),
             request,
             |_| {},
             |answer| {
@@ -158,12 +168,24 @@ impl Key {
         )
     }
 
+    // Asks with a body of JSON and hands each event of the answer's stream to `take`; an answer that is no stream comes back whole.
+    #[allow(dead_code, reason = "the jobs DeepInfra does are not built")]
+    pub(super) fn ask_events(
+        &self,
+        target: &Target,
+        body: &[u8],
+        down: &NetworkDown,
+        take: impl FnMut(&str),
+    ) -> io::Result<(u16, Vec<u8>)> {
+        self.ask_stream((target, down), JSON, body, take)
+    }
+
     // Opens a session with the key; a refused opening is told to the account and comes back as the service's refusal.
     pub(super) fn open(&self, target: &Target, timeout: Duration, down: &NetworkDown) -> Result<Socket, Fault> {
-        let result = Socket::reach(target, Purpose::Http, &session_headers(&self.bearer), timeout, down);
+        let result = Socket::reach(target, Purpose::Http, &session_headers(&self.credential), timeout, down);
         result.map_err(|e| match open_refusal(&e) {
             Some((status, refusal)) => {
-                self.account.note_refusal(Some(status), &refusal);
+                self.account.note_refusal(self.kind, Some(status), &refusal);
                 Fault::from_refusal(Some(status), &refusal)
             }
             None => e.into(),
@@ -186,7 +208,7 @@ mod tests {
     const FAKE: &str = "sk-proj-Fake0Key_-9";
 
     fn key_of(account: &Account) -> Key {
-        Key { bearer: format!("Bearer {FAKE}"), account: account.clone() }
+        Key { kind: KeyKind::OpenAi, credential: format!("Bearer {FAKE}"), account: account.clone() }
     }
 
     #[test]
@@ -229,7 +251,7 @@ mod tests {
             [0, 1],
             "a stream its server closes leaves nothing open"
         );
-        assert!(!account.take_refused(), "a service too busy knows the key");
+        assert_eq!(account.take_refused(), None, "a service too busy knows the key");
     }
 
     #[test]
@@ -264,12 +286,12 @@ mod tests {
         };
         let (unknown, scope) = (refusal("invalid_api_key"), refusal("missing_scope"));
         let (target, receiver) = serve_answers("/v1/responses", vec![unknown.clone(), scope.clone(), unknown.clone()]);
-        assert_eq!(account.check(&target, FAKE, &down).unwrap().0, 401);
-        assert!(!account.take_refused(), "a key checked is none of the account's");
+        assert_eq!(account.check(&target, (KeyKind::OpenAi, FAKE), &down).unwrap().0, 401);
+        assert_eq!(account.take_refused(), None, "a key checked is none of the account's");
         assert_eq!(key.ask((&target, &down), POST, Some(JSON), b"{}", |_| {}).unwrap().0, 401);
-        assert!(!account.take_refused(), "a key without the scope for a request is one the service knows");
+        assert_eq!(account.take_refused(), None, "a key without the scope for a request is one the service knows");
         assert_eq!(key.ask((&target, &down), POST, Some(JSON), b"{}", |_| {}).unwrap().0, 401);
-        assert!(account.take_refused(), "a request made with the kept key tells the account");
+        assert_eq!(account.take_refused(), Some(KeyKind::OpenAi), "a request made with the kept key tells the account");
         let requests = receiver.recv().unwrap();
         assert!(
             requests[0].1.contains(&format!("\r\nAuthorization: Bearer {FAKE}\r\n")),
@@ -280,7 +302,7 @@ mod tests {
         let scope_fault = key.open(&target, TIMEOUT, &down).map(|_| ()).unwrap_err();
         assert_eq!(
             (scope_fault, account.take_refused()),
-            (Fault::Refused("status 401, missing_scope, its words left out".into()), false),
+            (Fault::Refused("status 401, missing_scope, its words left out".into()), None),
             "a session the service opens none of says why"
         );
         let key_fault = key.open(&target, TIMEOUT, &down).map(|_| ()).unwrap_err();
@@ -290,7 +312,7 @@ mod tests {
                 && requests[0].1.contains(&format!("\r\nAuthorization: Bearer {FAKE}\r\n"))
         );
         assert!(
-            matches!(key_fault, Fault::Refused(_)) && account.take_refused(),
+            matches!(key_fault, Fault::Refused(_)) && account.take_refused() == Some(KeyKind::OpenAi),
             "and one refused for the key tells the account"
         );
         assert!(open_refusal(&io::Error::other("gone")).is_none(), "any other error refuses nothing");
@@ -318,6 +340,22 @@ mod tests {
             "a body told by its kind: {}",
             requests[1].1
         );
+    }
+
+    #[test]
+    fn search_token_in_its_own_header() {
+        let (down, account) = (up(), unusable());
+        let token = Key { kind: KeyKind::Brave, credential: "Fake0BraveKey_-9".into(), account: account.clone() };
+        let refusal = "{\"error\":{\"code\":\"SUBSCRIPTION_TOKEN_INVALID\",\"detail\":\"x\"}}";
+        let answer = format!("HTTP/1.1 422 X\r\nContent-Length: {}\r\n\r\n{refusal}", refusal.len());
+        let (target, receiver) = serve_answers("/res/v1/web/search", vec![answer.into_bytes()]);
+        assert_eq!(token.ask((&target, &down), GET, None, &[], |_| {}).unwrap().0, 422);
+        let head = &receiver.recv().unwrap()[0].1;
+        assert!(
+            head.contains("\r\nX-Subscription-Token: Fake0BraveKey_-9\r\n") && !head.contains("Authorization"),
+            "{head}"
+        );
+        assert_eq!(account.take_refused(), Some(KeyKind::Brave), "and its refusal is told of it alone");
     }
 
     #[test]

@@ -6,9 +6,11 @@ use super::news::topics::Topics;
 use super::settings::Settings;
 use super::signal::spellings::Spellings;
 use crate::base::handoff::{Asks, Orders, Step};
+use crate::openai::deepinfra::choices::Choices;
 use crate::wifi::known::{Change, Entry, Known};
 use crate::wifi::places::{Place, Places};
 use crate::wifi::station::SECRET_BYTES;
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
@@ -60,6 +62,7 @@ pub enum Order {
     Bell(Bell),
     Rundowns(Topics),
     Spellings(Spellings),
+    Choices(Box<Choices>),
     Networks(Change, Option<Place>),
     Place(Place),
     Use(&'static str, u64),
@@ -75,6 +78,7 @@ pub struct StoredSettings {
     pub bell: Bell,
     pub topics: Topics,
     pub spellings: Spellings,
+    pub choices: Choices,
 }
 
 /// What the settings thread, the readers of what it stores and the main loop share.
@@ -176,6 +180,7 @@ mod tests {
             bell: Bell::default(),
             topics: Topics::default(),
             spellings: Spellings::default(),
+            choices: Choices::default(),
         }
     }
 

@@ -1,5 +1,7 @@
 //! A text read aloud passage by passage.
 
+mod spoken;
+
 use super::Script;
 use super::pace::{LEAD_FACTOR, Pace};
 use crate::base::json::{text_at, unescape};
@@ -597,6 +599,7 @@ impl SessionStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::openai::provider::KeyKind;
     use alloc::vec;
 
     fn ms(count: u64) -> Duration {
@@ -769,7 +772,10 @@ mod tests {
         reading.mark_connected(ms(100));
         assert_eq!(reading.next_due(ms(0), ms(0)).wait, ms(0));
         assert_eq!(reading.fail_connecting(fault(), ms(0), ms(0)), Some(Ending::Failed(fault())));
-        assert_eq!(reading.fail_connecting(Fault::NoKey, ms(1000), ms(0)), Some(Ending::Failed(Fault::NoKey)));
+        assert_eq!(
+            reading.fail_connecting(Fault::NoKey(KeyKind::OpenAi), ms(1000), ms(0)),
+            Some(Ending::Failed(Fault::NoKey(KeyKind::OpenAi)))
+        );
     }
 
     #[test]

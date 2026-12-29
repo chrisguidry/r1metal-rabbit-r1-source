@@ -9,7 +9,7 @@ use crate::domain::paper::pages::to_pages;
 use crate::domain::paper::sheet::{self, Subject};
 use crate::domain::shelf::Shelf;
 use crate::gfx::palette::Roles;
-use crate::openai::background::{self, Text};
+use crate::openai::background::{self, Request, Text};
 use crate::openai::fault::Fault;
 use crate::openai::ledger::SummaryKind;
 use crate::openai::models::Thinking;
@@ -59,6 +59,8 @@ pub trait Desk {
         first: usize,
         count: usize,
     ) -> Result<String, Fault>;
+    // The model that writes the words down.
+    fn transcriber(&self) -> String;
     // Books a note whose transcript is stored.
     fn book_note(&mut self);
     fn note_written(&mut self);
@@ -170,8 +172,9 @@ pub fn write_entry<F: Files, D: Desk>(mut files: F, desk: &mut D, entry: &Entry)
     let stay = desk.hold()?;
     let words = match (need, stored_words, &sound) {
         (Need::Words, _, Some((sound, extent))) => {
+            let writer = desk.transcriber();
             let transcript = transcribe(desk, sound, &stay, *extent)?;
-            let file = sheet::to_words_file(stem, seconds, &transcript);
+            let file = sheet::to_words_file(stem, seconds, &transcript, &writer);
             if !files.has(&place, &source)? || !files.put_into(&place, &words_name, file.as_bytes())? {
                 return Ok(false);
             }
@@ -188,7 +191,7 @@ pub fn write_entry<F: Files, D: Desk>(mut files: F, desk: &mut D, entry: &Entry)
     }
     desk.set_model(Model::Summing);
     let summary = desk.summarize(kind, &words)?;
-    let file = sheet::to_summary_file(subject, &summary.text, summary.usage.model);
+    let file = sheet::to_summary_file(subject, &summary.text, &summary.writer);
     if !files.has(&place, &source)? || !files.put_into(&place, &summary_name, file.as_bytes())? {
         return Ok(false);
     }
@@ -209,7 +212,7 @@ const fn summary_task(kind: SummaryKind) -> &'static str {
 }
 
 /// The request that has the words of an entry of that kind summarized.
-pub fn to_request(kind: SummaryKind, thinking: Thinking, words: &str) -> String {
+pub fn to_request(kind: SummaryKind, thinking: Thinking, words: &str) -> Request {
     background::request(thinking, summary_task(kind), words)
 }
 
@@ -268,6 +271,10 @@ mod tests {
             Ok("Words.".into())
         }
 
+        fn transcriber(&self) -> String {
+            "gpt-transcribe".into()
+        }
+
         fn book_note(&mut self) {
             self.effects.push("book".into());
         }
@@ -282,7 +289,11 @@ mod tests {
 
         fn summarize(&mut self, _: SummaryKind, words: &str) -> Result<Text, Fault> {
             self.effects.push(format!("summarize {words}"));
-            Ok(Text { text: "Summed.".into(), usage: crate::openai::tokens::Usage::default() })
+            Ok(Text {
+                text: "Summed.".into(),
+                usage: crate::openai::tokens::Usage::default(),
+                writer: "gpt-6-luna".into(),
+            })
         }
 
         fn to_page_marks(&mut self) -> ((u64, i16), Roles) {
@@ -306,8 +317,8 @@ mod tests {
         assert!(summary_task(SummaryKind::Note).contains("concise summary"));
         assert!(summary_task(SummaryKind::Talk).contains("once in each of the two languages"));
         assert_eq!(
-            to_request(SummaryKind::Talk, Thinking::STANDARD, "- Hi"),
-            background::request(Thinking::STANDARD, TALK_TASK, "- Hi"),
+            to_request(SummaryKind::Talk, Thinking::STANDARD, "- Hi").to_body(),
+            background::request(Thinking::STANDARD, TALK_TASK, "- Hi").to_body(),
             "the words of a conversation under a conversation's task"
         );
     }

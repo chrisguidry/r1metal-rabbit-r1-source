@@ -1,17 +1,18 @@
 //! The device's answers to a ping, a key and a recording.
 
 use crate::base::time::NANOS_PER_MICRO;
+use crate::openai::provider::Kept;
 use alloc::format;
 use alloc::string::{String, ToString};
 
 const PONG: &str = "pong";
-/// The answer to `key` where an OpenAI key is stored.
+/// The answer to `key` where a provider's key is stored.
 pub const KEY_STORED: &str = "kept";
 const NO_KEY: &str = "none";
 
-/// The answer to `key`, by the keeper's last word on a stored key; none before it.
-pub fn key_answer(has_key: Option<bool>) -> &'static str {
-    if has_key == Some(true) { KEY_STORED } else { NO_KEY }
+/// The answer to `key`, by the keeper's last word on the stored keys; none before it.
+pub fn key_answer(kept: Option<Kept>) -> &'static str {
+    if kept.is_some_and(Kept::has_ai) { KEY_STORED } else { NO_KEY }
 }
 
 pub(super) fn keep_refusal(reason: &str) -> String {
@@ -41,6 +42,7 @@ pub fn parse_record_answer(answer: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::openai::provider::KeyKind;
 
     #[test]
     fn ping_key_and_record_answers() {
@@ -56,7 +58,12 @@ mod tests {
             (Some(7), None),
             "and read back by the host"
         );
-        assert_eq!([key_answer(Some(true)), key_answer(Some(false)), key_answer(None)], [KEY_STORED, NO_KEY, NO_KEY]);
+        let kept = |kind| key_answer(Some(Kept::default().with(kind, true)));
+        assert_eq!(
+            [kept(KeyKind::OpenAi), kept(KeyKind::DeepInfra), kept(KeyKind::Brave), key_answer(None)],
+            [KEY_STORED, KEY_STORED, NO_KEY, NO_KEY],
+            "a provider's key is one to work with, and a search's alone is not"
+        );
     }
 
     #[test]

@@ -26,6 +26,7 @@ use crate::memos::scribe::Scribe;
 use crate::news::Editor;
 use crate::news::request::Curator;
 use crate::openai::Account;
+use crate::openai::catalog::Models;
 use crate::openai::keys::Keys;
 use crate::pokedex::Pokedex;
 use crate::power::alarm::Alarm;
@@ -80,8 +81,8 @@ macro_rules! sources {
 }
 
 sources! {
-    Console, Uevent, Battery, Storage, Camera, Tilt, Gallery, Settings, Radio, Magic, Cost, Time, Logs, Suspend, Memos,
-    Scribe, Talk, Editor, Aloud, Rundown, #[cfg(feature = "debug-shell")] Shell, About, Frames, Chat, Keys,
+    Console, Uevent, Battery, Storage, Camera, Tilt, Gallery, Settings, Radio, Magic, Cost, Models, Time, Logs, Suspend,
+    Memos, Scribe, Talk, Editor, Aloud, Rundown, #[cfg(feature = "debug-shell")] Shell, About, Frames, Chat, Keys,
     Pokedex, Signal, Drafts, Bell, Cell, Microphone, Web, Setter, Curator, Router, Calls,
 }
 
@@ -158,6 +159,7 @@ struct Parts {
     drafts: Drafts,
     calls: Calls,
     cost: Cost,
+    models: Models,
     about: About,
     timing: Arc<Timing>,
     online: Online,

@@ -539,6 +539,7 @@ mod tests {
     use super::*;
     use crate::domain::cause::Cause;
     use crate::domain::voice::Pickup;
+    use crate::openai::provider::KeyKind;
 
     const TASK: &str = "Say it.";
 
@@ -644,7 +645,7 @@ mod tests {
         assert!(state.take_look_back() && !state.take_look_back());
         assert_eq!(report(&mut state).milestones, [Milestone::Wake]);
         assert!(!state.set_thinking());
-        state.phase = Phase::Failed(Cause::NoKey);
+        state.phase = Phase::Failed(Cause::NoKey(KeyKind::OpenAi));
         assert!(!state.set_idle());
     }
 

@@ -16,6 +16,7 @@ use r1_funcore::hw::sound::to_lost_line;
 use r1_funcore::openai::fault::{Ending, Fault};
 use r1_funcore::openai::ledger::SummaryKind;
 use r1_funcore::openai::models::interpreter;
+use r1_funcore::openai::provider::KeyKind;
 use r1_funcore::storage::TALKS;
 use std::io;
 use std::ops::ControlFlow;
@@ -210,10 +211,11 @@ fn run_session(shared: &Shared, round: u32) -> (Ending, Option<u64>) {
         log!("translator: {line}");
         (Ending::Failed(fault), None)
     };
-    let hold = match shared.account.check_paying().and_then(|()| shared.account.hold()) {
-        Ok(hold) => hold,
-        Err(fault) => return to_failure(fault.to_string(), fault),
-    };
+    let hold =
+        match shared.account.check_paying_to(KeyKind::OpenAi).and_then(|()| shared.account.hold_for(KeyKind::OpenAi)) {
+            Ok(hold) => hold,
+            Err(fault) => return to_failure(fault.to_string(), fault),
+        };
     // The network may take long to come up: a screen left meanwhile has no session opened, which is paid by its seconds.
     if !shared.mailbox.board.lock().is_wanted(round) {
         return (Ending::Done, None);

@@ -61,6 +61,8 @@ impl App {
                     self.parts.editor.set_topics(self.ui.kept_rundowns().clone());
                     self.cycle.note_change(self.ui.recall_spellings(stored.spellings));
                     self.parts.drafts.set_spellings(self.ui.kept_spellings().clone());
+                    self.parts.account.set_choices(stored.choices.clone());
+                    self.cycle.note_change(self.ui.recall_choices(stored.choices));
                     self.parts.keys.begin(stored.key);
                 }
             }
@@ -148,6 +150,11 @@ impl App {
             Source::Cost => {
                 if let Some((number, figures)) = self.parts.cost.latest() {
                     self.cycle.note_change(self.ui.set_cost(number, figures));
+                }
+            }
+            Source::Models => {
+                if let Some((number, fetched)) = self.parts.models.latest() {
+                    self.cycle.note_change(self.ui.set_models(number, fetched));
                 }
             }
             Source::About => {

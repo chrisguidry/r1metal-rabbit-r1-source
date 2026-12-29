@@ -338,6 +338,7 @@ mod tests {
     use crate::wifi::radio::tests::up;
     use r1_funcore::domain::cause::Cause;
     use r1_funcore::domain::pokedex::state::Lookup;
+    use r1_funcore::openai::provider::KeyKind;
     use std::sync::Mutex;
     use std::sync::mpsc::{self, Receiver};
     use std::time::{Duration, Instant};
@@ -389,7 +390,7 @@ mod tests {
                 return Err(Fault::Offline("no network".into()));
             }
             if needs_key && self.is_keyless {
-                return Err(Fault::NoKey);
+                return Err(Fault::NoKey(KeyKind::OpenAi));
             }
             let down = up();
             lock(&self.downs).push(down.clone());

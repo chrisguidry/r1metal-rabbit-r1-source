@@ -3,7 +3,7 @@ use alloc::string::String;
 use core::fmt::Write;
 
 const ACRONYMS: [&str; 10] = ["UTC", "MB", "MAH", "MA", "MV", "GIB", "CPU", "RAM", "IMEI", "PDF"];
-const RESPELLINGS: [(&str, &str); 2] = [("WIFI", "WiFi"), ("OPENAI", "OpenAI")];
+const RESPELLINGS: [(&str, &str); 3] = [("WIFI", "WiFi"), ("OPENAI", "OpenAI"), ("DEEPINFRA", "DeepInfra")];
 const ELLIPSIS: char = '\u{2026}';
 const PARTICLES: [&str; 6] = ["UP", "OFF", "ON", "OUT", "IN", "DOWN"];
 
@@ -124,6 +124,7 @@ mod tests {
             ("WIFI OFF", "WiFi off.".into(), "a name keeps its own spelling"),
             ("12 MB", "12 MB.".into(), "a number and a unit stay as they are"),
             ("NO OPENAI KEY", "No OpenAI key.".into(), "a name inside a sentence"),
+            ("NO DEEPINFRA KEY", "No DeepInfra key.".into(), "and DeepInfra's"),
             ("DONE. NEXT ONE", "Done. Next one.".into(), "each sentence begins with a capital"),
             ("READY?", "Ready?".into(), "what ends in a mark gets no other"),
             ("A", "A.".into(), "a single letter stays a capital"),

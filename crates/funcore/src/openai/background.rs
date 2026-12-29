@@ -92,26 +92,43 @@ pub fn to_asked_line(topic: &str, report: &str, ms: u128, status: &WorkStatus) -
     )
 }
 
-// A request's body: the model and its effort, the verbosity, the `task`, and the `input`; stored by the service only while it works.
-pub(crate) fn request(thinking: Thinking, task: &str, input: &str) -> String {
-    body(thinking, &with_modules(task), input, "")
+/// A piece of background work as its use asks for it, whoever does it: the model and effort at OpenAI, the instructions, the input, and whether the web may be searched, from the device's location where that is known.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Request {
+    pub(super) thinking: Thinking,
+    pub(super) instructions: String,
+    pub(super) input: String,
+    pub(super) search: Option<Option<Location>>,
 }
 
-// A request's body as `request` writes it, the model free to search the web from the device's `location`.
-pub(crate) fn search_request(thinking: Thinking, task: &str, input: &str, location: Option<&Location>) -> String {
-    let tools = format!(",\"tools\":{}", build_tools(location, true, ""));
-    body(thinking, &with_modules(task), input, &tools)
+impl Request {
+    /// The body OpenAI takes: the model and its effort, the verbosity, the instructions, the input and the search; stored by the service only while it works.
+    pub fn to_body(&self) -> String {
+        let search = self.search.as_ref().map(|location| build_tools(location.as_ref(), true, ""));
+        let tools = search.map_or_else(String::new, |tools| format!(",\"tools\":{tools}"));
+        format!(
+            "{{\"model\":\"{}\",\"reasoning\":{{\"effort\":\"{}\"}},\"text\":{{\"verbosity\":\"{VERBOSITY}\"}},\"instructions\":\"{}\",\"input\":\"{}\"{tools},\"background\":true,\"store\":false}}",
+            self.thinking.model().to_word(),
+            self.thinking.effort().to_word(),
+            escape(&self.instructions),
+            escape(&self.input)
+        )
+    }
 }
 
-// A background request's body under those instructions, with `tools` as the member that follows its input, or none.
-pub(crate) fn body(thinking: Thinking, instructions: &str, input: &str, tools: &str) -> String {
-    format!(
-        "{{\"model\":\"{}\",\"reasoning\":{{\"effort\":\"{}\"}},\"text\":{{\"verbosity\":\"{VERBOSITY}\"}},\"instructions\":\"{}\",\"input\":\"{}\"{tools},\"background\":true,\"store\":false}}",
-        thinking.model().to_word(),
-        thinking.effort().to_word(),
-        escape(instructions),
-        escape(input)
-    )
+// A request for the `task` with the reasoning modules behind it.
+pub(crate) fn request(thinking: Thinking, task: &str, input: &str) -> Request {
+    body(thinking, &with_modules(task), input)
+}
+
+// A request as `request` makes it, the model free to search the web from the device's `location`.
+pub(crate) fn search_request(thinking: Thinking, task: &str, input: &str, location: Option<&Location>) -> Request {
+    Request { search: Some(location.cloned()), ..request(thinking, task, input) }
+}
+
+// A request under those instructions alone.
+pub(crate) fn body(thinking: Thinking, instructions: &str, input: &str) -> Request {
+    Request { thinking, instructions: instructions.into(), input: input.into(), search: None }
 }
 
 pub(crate) fn poll_address(id: &str) -> Option<String> {
@@ -119,11 +136,12 @@ pub(crate) fn poll_address(id: &str) -> Option<String> {
     is_plain.then(|| format!("{ADDRESS}/{id}"))
 }
 
-/// What the work wrote, as Markdown, with its usage.
+/// What the work wrote, as Markdown, with its usage and the name of the model that wrote it.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Text {
     pub text: String,
     pub usage: Usage,
+    pub writer: String,
 }
 
 impl Text {
@@ -235,7 +253,8 @@ pub fn parse_status(status: u16, body: &[u8]) -> Result<WorkStatus, Fault> {
     if text.is_empty() {
         return Err(no_text());
     }
-    Ok(WorkStatus::Done(Text { text, usage: Usage::parse(document) }))
+    let usage = Usage::parse(document);
+    Ok(WorkStatus::Done(Text { text, usage, writer: usage.model.to_word().into() }))
 }
 
 /// The outcome of a poll of the work.
@@ -253,7 +272,7 @@ impl Poll {
     /// The poll that could not be asked for that fault: without a key it fails, else it is made again later.
     pub fn from_fault(fault: &Fault) -> Poll {
         match fault {
-            Fault::NoKey => Poll::Failed(Fault::NoKey),
+            Fault::NoKey(kind) => Poll::Failed(Fault::NoKey(*kind)),
             fault => Poll::Retry(Fault::Temporary(fault.to_string())),
         }
     }
@@ -402,17 +421,19 @@ mod tests {
     use super::*;
     use crate::base::json::unescape;
     use crate::openai::models::{Effort, Model};
+    use crate::openai::provider::KeyKind;
     use alloc::vec;
 
     #[test]
     fn request_body() {
         let task = "Sum it up.";
-        let body = request(Thinking::STANDARD, task, "He said \"yes\".\nThen: no\\maybe.");
+        let body = request(Thinking::STANDARD, task, "He said \"yes\".\nThen: no\\maybe.").to_body();
         assert!(body.starts_with(
             "{\"model\":\"gpt-6.1-terra\",\"reasoning\":{\"effort\":\"high\"},\"text\":{\"verbosity\":\"low\"},\"instructions\":\"Sum it up."
         ));
         assert!(
             request(Thinking::new(Model::Sol, Effort::None), task, "x")
+                .to_body()
                 .starts_with("{\"model\":\"gpt-6.2-sol\",\"reasoning\":{\"effort\":\"low\"}"),
             "the use's model, at an effort it takes"
         );
@@ -429,7 +450,7 @@ mod tests {
             "the task, with the reasoning modules"
         );
         assert!(!body.contains('\n'), "nothing in the body breaks out of its line");
-        let searching = search_request(Thinking::new(Model::Luna, Effort::Low), task, "the guardian", None);
+        let searching = search_request(Thinking::new(Model::Luna, Effort::Low), task, "the guardian", None).to_body();
         assert!(
             searching.starts_with("{\"model\":\"gpt-6-luna\",\"reasoning\":{\"effort\":\"low\"}")
                 && searching.ends_with(
@@ -474,7 +495,8 @@ mod tests {
             status_of(done),
             Ok(WorkStatus::Done(Text {
                 text: "A plan for **Friday**.\n\n## Decided\n\n- \"Go\" ahead\n- Kse".into(),
-                usage: Usage { input: 1450, output: 2439, ..Usage::default() }
+                usage: Usage { input: 1450, output: 2439, ..Usage::default() },
+                writer: "gpt-6-luna".into()
             })),
             "the text of the message, not the model's thought before it, with lines that end as ours do, and what was counted for it"
         );
@@ -534,7 +556,8 @@ mod tests {
                     cache_writes: 103_680,
                     cache_writes_12h: 0,
                     output: 17_314,
-                    model: Model::Luna
+                    model: Model::Luna,
+                    listed: None
                 },
                 ..
             })
@@ -572,17 +595,20 @@ mod tests {
             matches!(poll_target("a/b"), Err(Fault::Temporary(_))),
             "a name that could lead elsewhere leads nowhere"
         );
-        let done = WorkStatus::Done(Text { text: "x".into(), usage: Usage::default() });
+        let done = WorkStatus::Done(Text { text: "x".into(), usage: Usage::default(), writer: "gpt-6-luna".into() });
         assert_eq!(
             (done.to_log_line(), WorkStatus::Pending("resp_9".into(), Standing::Queued).to_log_line()),
             ("the answer was there at once", "the model works on it")
         );
-        assert!(matches!(Poll::from_fault(&Fault::NoKey), Poll::Failed(Fault::NoKey)), "without a key, never");
+        assert!(
+            matches!(Poll::from_fault(&Fault::NoKey(KeyKind::OpenAi)), Poll::Failed(Fault::NoKey(KeyKind::OpenAi))),
+            "without a key, never"
+        );
         assert!(matches!(
             Poll::from_fault(&Fault::Offline("asleep".into())),
             Poll::Retry(Fault::Temporary(reason)) if reason == "not in a network: asleep"
         ));
-        let text = Text { text: "x".into(), usage: Usage::default() };
+        let text = Text { text: "x".into(), usage: Usage::default(), writer: "gpt-6-luna".into() };
         let incomplete =
             br#"{"id": "resp_9", "status": "incomplete", "usage": {"input_tokens": 1450, "output_tokens": 16000}}"#;
         let usage = Usage { input: 1450, output: 16000, ..Usage::default() };
@@ -694,7 +720,7 @@ mod tests {
 
     #[test]
     fn log_lines() {
-        let written = Text { text: "Gr\u{FC}\u{DF}e".into(), usage: Usage::default() };
+        let written = Text { text: "Gr\u{FC}\u{DF}e".into(), usage: Usage::default(), writer: "gpt-6-luna".into() };
         let usage = Usage::default().to_log_line();
         assert_eq!(
             written.to_written_line(&Work::Recollection.to_name(""), 900, 3),
@@ -731,7 +757,7 @@ mod tests {
 
     #[test]
     fn poll_schedule() {
-        let text = Text { text: "A rundown.".into(), usage: Usage::default() };
+        let text = Text { text: "A rundown.".into(), usage: Usage::default(), writer: "gpt-6-luna".into() };
         let mut watch = Watch::new(1000);
         assert!(watch.note_poll(Poll::Retry(Fault::Temporary("broken".into())), 1000).is_none(), "asked again");
         assert!(watch.note_poll(Poll::Retry(Fault::Temporary("status 429".into())), 2000).is_none());

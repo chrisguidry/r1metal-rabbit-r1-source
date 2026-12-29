@@ -2,6 +2,8 @@
 
 use super::gallery::Kind;
 use super::shelf::Shelf;
+use crate::openai::deepinfra::choices::Slot;
+use crate::openai::models::Task;
 use alloc::format;
 use alloc::string::String;
 
@@ -42,6 +44,7 @@ pub(crate) const POWER: &str = "POWER";
 pub(crate) const ABOUT: &str = "ABOUT";
 pub(crate) const DEBUG: &str = "DEBUG";
 pub(super) const ROBOT: &str = "ROBOT";
+pub(super) const AI: &str = "AI";
 pub(crate) const EVERYTHING: &str = "EVERYTHING";
 pub(super) const FEATURES: &str = "FEATURES";
 pub(super) const TOOLS: &str = "TOOLS";
@@ -74,6 +77,11 @@ pub(crate) const SPELLINGS: &str = "SPELLINGS";
 pub(crate) const REQUEST_MODEL: &str = "REQUEST MODEL";
 pub(crate) const REQUEST_REASONING: &str = "REQUEST REASONING";
 pub(crate) const MODEL: &str = "MODEL";
+pub(crate) const MODELS: &str = "MODELS";
+pub const AI_SERVICE: &str = "AI SERVICE";
+pub(crate) const TRANSCRIPTION_MODEL: &str = "TRANSCRIPTION MODEL";
+pub(crate) const PICTURE_MODEL: &str = "PICTURE MODEL";
+pub(crate) const VOICE_MODEL: &str = "VOICE MODEL";
 pub(crate) const REASONING: &str = "REASONING";
 pub(crate) const LIMIT: &str = "LIMIT";
 pub(crate) const LANGUAGE: &str = "LANGUAGE";
@@ -160,6 +168,7 @@ pub enum Scene {
     Networks,
     Known,
     Cost,
+    Models,
     Spending(&'static str),
     Share(&'static str),
     Power,
@@ -217,6 +226,23 @@ pub(crate) const fn shelf_names(shelf: Shelf) -> (&'static str, &'static str) {
     }
 }
 
+// The name of the line a slot's model is set on, with the name of its menu where the line says no more than model.
+pub(crate) const fn model_name(slot: Slot) -> &'static str {
+    match slot {
+        Slot::Use(Task::Chat) => CHAT_MODEL,
+        Slot::Use(Task::Recollect) => RECOLLECTION_MODEL,
+        Slot::Use(Task::Summary) => SUMMARIZE_MODEL,
+        Slot::Use(Task::News) => "NEWS MODEL",
+        Slot::Use(Task::Auto) => AUTO_MODEL,
+        Slot::Use(Task::Web) => "WEB MODEL",
+        Slot::Use(Task::Bell) => "BELL MODEL",
+        Slot::Use(Task::Rundowns) => REQUEST_MODEL,
+        Slot::Transcription => TRANSCRIPTION_MODEL,
+        Slot::Picture => PICTURE_MODEL,
+        Slot::Voice => VOICE_MODEL,
+    }
+}
+
 const fn keys_word(is_typing: bool) -> &'static str {
     if is_typing { KEYS } else { "" }
 }
@@ -239,6 +265,7 @@ impl Scene {
             Scene::Networks => ("NETWORKS", ""),
             Scene::Known => ("KNOWN NETWORK", ""),
             Scene::Cost => (COST, ""),
+            Scene::Models => (MODELS, ""),
             Scene::Spending(name) => ("SPENDING", name),
             Scene::Share(name) => ("SHARE", name),
             Scene::Power => (POWER, ""),
@@ -302,6 +329,7 @@ mod tests {
             (Scene::Networks, ("NETWORKS", "")),
             (Scene::Known, ("KNOWN NETWORK", "")),
             (Scene::Cost, ("COST", "")),
+            (Scene::Models, ("MODELS", "")),
             (Scene::Spending(NEWS), ("SPENDING", "NEWS")),
             (Scene::Share(NEWS), ("SHARE", "NEWS")),
             (Scene::Power, ("POWER", "")),

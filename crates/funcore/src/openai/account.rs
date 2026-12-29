@@ -1,22 +1,28 @@
 //! The state every thread that asks a service shares.
 
 use super::background::Jobs;
+use super::brave::Pace;
+use super::deepinfra::choices::{Choices, Slot};
 use super::fault::Fault;
 use super::ledger::Ledger;
-use super::models::{Task, Thinking};
+use super::models::{Task, Thinking, transcriber};
 use super::money::MICROS_PER_DOLLAR;
+use super::provider::{Job, KeyKind, Provider, provider_of};
 use crate::base::handoff::Loan;
+use alloc::string::String;
+use alloc::vec::Vec;
 
-/// What the owner has set for asking the services: the model and effort of each use, and the most a month may cost, in dollars.
+/// What the owner has set for asking the services: the provider, the model and effort of each use, and the most a month may cost, in dollars.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Terms {
+    pub provider: Provider,
     pub models: [Thinking; Task::ALL.len()],
     pub limit: Option<u16>,
 }
 
 impl Default for Terms {
     fn default() -> Terms {
-        Terms { models: [Thinking::STANDARD; Task::ALL.len()], limit: None }
+        Terms { provider: Provider::OpenAi, models: [Thinking::STANDARD; Task::ALL.len()], limit: None }
     }
 }
 
@@ -40,31 +46,56 @@ impl Terms {
     }
 }
 
-/// The pending background jobs, the ledger, whether a service refused the stored key, and the owner's terms.
+/// The pending background jobs, the ledger, the stored keys a service refused, the owner's terms and models at DeepInfra, and the pace of the searches.
 #[derive(Default)]
 pub struct State {
     pub jobs: Jobs,
     /// None where the file is unread; out while a thread changes and writes it.
     pub ledger: Loan<Option<Ledger>>,
-    is_refused: bool,
+    is_refused: [bool; KeyKind::ALL.len()],
     pub terms: Terms,
+    pub choices: Choices,
+    pub search: Pace,
+    withdrawn: Vec<(Slot, String)>,
 }
 
 impl State {
-    /// Notes whether a service said it does not know the stored key.
-    pub const fn note_refused(&mut self, is_unknown: bool) {
-        self.is_refused |= is_unknown;
+    /// Notes whether a service said it does not know the stored key of that kind.
+    pub const fn note_refused(&mut self, kind: KeyKind, is_unknown: bool) {
+        self.is_refused[kind as usize] |= is_unknown;
     }
 
-    /// True once after a service said so.
-    pub const fn take_refused(&mut self) -> bool {
-        core::mem::replace(&mut self.is_refused, false)
+    /// The kind of a stored key a service said so of, each told once.
+    pub fn take_refused(&mut self) -> Option<KeyKind> {
+        KeyKind::ALL.into_iter().find(|kind| core::mem::take(&mut self.is_refused[*kind as usize]))
+    }
+
+    /// Lets a model go that the service has no more, where the slot still has it, so that the next question takes the default.
+    pub fn withdraw(&mut self, slot: Slot, name: &str) {
+        if self.choices.chosen(slot).name == name {
+            self.choices.withdraw(slot, None);
+            self.withdrawn.push((slot, String::from(name)));
+        }
+    }
+
+    /// A model let go and its slot, each told once.
+    pub fn take_withdrawn(&mut self) -> Option<(Slot, String)> {
+        self.withdrawn.pop()
+    }
+
+    /// The model that transcribes what is recorded.
+    pub fn transcriber(&self) -> String {
+        match provider_of(self.terms.provider, Job::Transcription) {
+            Provider::OpenAi => String::from(transcriber::MODEL),
+            Provider::DeepInfra => self.choices.chosen(Slot::Transcription).name,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::openai::deepinfra::choices::Chosen;
     use crate::openai::ledger::{Entry, Kind};
     use crate::openai::models::{Effort, Model};
 
@@ -91,6 +122,44 @@ mod tests {
             "two dollars spent: no limit and three let work through, one and two do not"
         );
         assert_eq!(terms(Some(1)).check_limit(&ledger, 2026, 11), Ok(()), "a new month begins at nothing");
+    }
+
+    #[test]
+    fn refusal_names_its_key() {
+        let mut state = State::default();
+        state.note_refused(KeyKind::OpenAi, false);
+        assert_eq!(state.take_refused(), None, "a service that knows the key refuses none");
+        state.note_refused(KeyKind::Brave, true);
+        state.note_refused(KeyKind::DeepInfra, true);
+        state.note_refused(KeyKind::DeepInfra, false);
+        assert_eq!(
+            [state.take_refused(), state.take_refused(), state.take_refused()],
+            [Some(KeyKind::DeepInfra), Some(KeyKind::Brave), None],
+            "each once"
+        );
+    }
+
+    #[test]
+    fn model_withdrawn_once() {
+        let mut state = State::default();
+        let name = state.choices.chosen(Slot::Voice).name;
+        state.withdraw(Slot::Voice, "example/Other-1");
+        assert_eq!(state.take_withdrawn(), None, "a model the slot no longer has is let go already");
+        let gone = Chosen { name: "example/Gone-1".into(), ..Chosen::standard(Slot::Voice) };
+        state.choices.choose(Slot::Voice, gone);
+        state.withdraw(Slot::Voice, "example/Gone-1");
+        state.withdraw(Slot::Voice, "example/Gone-1");
+        assert_eq!(state.choices.chosen(Slot::Voice).name, name, "the default takes its place at once");
+        assert_eq!(state.take_withdrawn(), Some((Slot::Voice, "example/Gone-1".into())));
+        assert_eq!(state.take_withdrawn(), None);
+    }
+
+    #[test]
+    fn transcriber_of_the_provider() {
+        let mut state = State::default();
+        assert_eq!(state.transcriber(), transcriber::MODEL);
+        state.terms.provider = Provider::DeepInfra;
+        assert_eq!(state.transcriber(), "Qwen/Qwen3-ASR-0.6B");
     }
 
     #[test]

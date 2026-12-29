@@ -225,4 +225,22 @@ mod tests {
         let refusal = Reply::default().err("no such file").bytes().to_vec();
         assert_eq!(refusal, format!("{ERR_PREFIX}no such file\r\n").as_bytes());
     }
+    #[test]
+    fn keys_hidden_in_debug() {
+        use crate::domain::console::command::Command;
+        use crate::domain::flash::Flash;
+        use crate::logs::Logging;
+        use crate::openai::key::to_scan;
+        use crate::openai::provider::KeyKind;
+        for kind in KeyKind::ALL {
+            let key = "Fake0Fake0Fake0Fake0Fake0Fake0Fa";
+            let scan = to_scan(kind, key);
+            let told = [
+                format!("{:?}", Command::Key(Some(scan.clone()))),
+                format!("{:?}", Line::Command(format!("key {scan}"))),
+                format!("{:?}", Flash { stamp: 7, logging: Logging::On, key: Some(scan) }),
+            ];
+            assert!(told.iter().all(|told| !told.contains(key)), "{kind:?}: a log tells of a key and not the key");
+        }
+    }
 }

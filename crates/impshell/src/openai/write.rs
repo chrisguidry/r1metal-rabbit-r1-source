@@ -4,12 +4,13 @@ use crate::wifi::radio::{Hold, NetworkDown, Online};
 use crate::{crypto, log};
 use r1_funcore::codec::http::{GET, POST, Target};
 use r1_funcore::openai::background::{
-    Cost, End, Job, Poll, RESUMED_LINE, RUNDOWN, Text, UNFINISHED, Watch, Work, WorkStatus, cancel_target, parse_poll,
-    parse_status, poll_target, status_cost, to_asked_line,
+    Cost, End, Job, Poll, RESUMED_LINE, RUNDOWN, Request, Text, UNFINISHED, Watch, Work, WorkStatus, cancel_target,
+    parse_poll, parse_status, poll_target, status_cost, to_asked_line,
 };
 use r1_funcore::openai::fault::Fault;
 use r1_funcore::openai::ledger::Entry;
 use r1_funcore::openai::models::{Thinking, writer};
+use r1_funcore::openai::provider::KeyKind;
 use r1_funcore::openai::request::{JSON, parse_target};
 use std::time::{Duration, Instant};
 
@@ -53,7 +54,8 @@ fn cancel(poller: &WorkPoller, name: &str, down: &NetworkDown) {
 }
 
 fn ask_work(account: &Account, slot: &mut Option<Hold>, request: &str, entry: Entry) -> Result<(Text, u32), Fault> {
-    let (key, target, request_digest) = (account.key()?, parse_target(writer::ADDRESS)?, digest(request));
+    let (key, target, request_digest) =
+        (account.key_of(KeyKind::OpenAi)?, parse_target(writer::ADDRESS)?, digest(request));
     let poller = WorkPoller { key, entry };
     let online = &account.0.online;
     let down = online.keep(slot)?;
@@ -96,9 +98,9 @@ pub fn write_text(
     slot: &mut Option<Hold>,
     work: Work,
     input: &str,
-    to_request: impl FnOnce(Thinking, &str) -> String,
+    to_request: impl FnOnce(Thinking, &str) -> Request,
 ) -> Result<Text, Fault> {
-    let (start, request) = (Instant::now(), to_request(account.thinking(work.task()), input));
+    let (start, request) = (Instant::now(), to_request(account.thinking(work.task()), input).to_body());
     let (text, polls) = ask_work(account, slot, &request, work.entry())?;
     log!("{}", text.to_written_line(&work.to_name(input), start.elapsed().as_millis(), polls));
     Ok(text)
@@ -109,11 +111,11 @@ pub fn ask_rundown(
     account: &Account,
     down: &NetworkDown,
     (topic, report): (&str, &str),
-    to_request: impl FnOnce(Thinking) -> String,
+    to_request: impl FnOnce(Thinking) -> Request,
 ) -> Result<WorkStatus, Fault> {
-    let (key, target, start) = (account.paying()?, parse_target(writer::ADDRESS)?, Instant::now());
+    let (key, target, start) = (account.paying_to(KeyKind::OpenAi)?, parse_target(writer::ADDRESS)?, Instant::now());
     let (model_use, entry) = RUNDOWN;
-    let request = to_request(account.thinking(model_use));
+    let request = to_request(account.thinking(model_use)).to_body();
     let work_status = ask_writer(&key, (&target, down), &request, entry)?;
     log!("{}", to_asked_line(topic, report, start.elapsed().as_millis(), &work_status));
     Ok(work_status)
@@ -128,7 +130,7 @@ pub struct WorkPoller {
 impl WorkPoller {
     /// Polls rundowns with the account's key, read before any network is held for it.
     pub fn new(account: &Account) -> Result<WorkPoller, Fault> {
-        Ok(WorkPoller { key: account.key()?, entry: RUNDOWN.1 })
+        Ok(WorkPoller { key: account.key_of(KeyKind::OpenAi)?, entry: RUNDOWN.1 })
     }
 
     /// Polls once for the work of that name in the stay `down`, over a connection the stay left open where there is one; books what the poll found.
@@ -186,6 +188,7 @@ mod tests {
     use crate::clock;
     use crate::wifi::radio::tests::{up, without_networks};
     use r1_funcore::base::time::Moment;
+    use r1_funcore::domain::chat::recollect;
     use r1_funcore::openai::ledger::Ledger;
 
     #[test]
@@ -251,13 +254,13 @@ mod tests {
         let (account, down, mut slot) = (crate::openai::tests::unusable(), up(), None);
         assert!(
             matches!(
-                write_text(&account, &mut slot, Work::Recollection, "words", |_, input| input.into()),
+                write_text(&account, &mut slot, Work::Recollection, "words", recollect::to_request),
                 Err(Fault::Temporary(_))
             ),
             "a partition that cannot be read"
         );
         assert!(matches!(
-            ask_rundown(&account, &down, ("news", "stories"), |_| "stories".into()),
+            ask_rundown(&account, &down, ("news", "stories"), |thinking| recollect::to_request(thinking, "stories")),
             Err(Fault::Temporary(_))
         ));
         assert!(matches!(WorkPoller::new(&account), Err(Fault::Temporary(_))), "nor is anything asked after");

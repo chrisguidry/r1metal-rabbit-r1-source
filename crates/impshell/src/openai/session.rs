@@ -3,6 +3,7 @@ use crate::net::websocket::{Incoming, Socket};
 use crate::wifi::radio::NetworkDown;
 use r1_funcore::net::websocket::{Kind, Message};
 use r1_funcore::openai::fault::Fault;
+use r1_funcore::openai::provider::KeyKind;
 use r1_funcore::openai::refusal::{NO_SESSION, session_status};
 use r1_funcore::openai::request::parse_target;
 use std::io;
@@ -23,7 +24,7 @@ impl<S> Session<S> {
         timeout: Duration,
         context: S,
     ) -> Result<Session<S>, Fault> {
-        let (key, target) = (account.paying()?, parse_target(address)?);
+        let (key, target) = (account.paying_to(KeyKind::OpenAi)?, parse_target(address)?);
         Ok(Session { socket: key.open(&target, timeout, down)?, context })
     }
 

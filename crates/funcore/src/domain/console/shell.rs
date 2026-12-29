@@ -7,7 +7,7 @@ use crate::cell::{self, sim};
 use crate::domain::{hue, router};
 use crate::hw::uevent::holds_partition;
 use crate::net::wireguard::config::{Config, Flaw};
-use crate::openai::key;
+use crate::openai::provider::KeyKind;
 use crate::signal::device;
 use crate::storage::paths::{new_name, staging};
 use crate::storage::safe::{ATTEMPTS, KEY_FILES, Refusal};
@@ -223,8 +223,8 @@ fn is_denied(path: &str, is_unlocked: bool) -> bool {
     let is_file = |file: &str| is_under(file) || is_under(&new_name(file));
     // A key file holds the safe's key sealed under the passphrase, which whoever reads it may try passphrases on.
     let is_key_file = KEY_FILES.iter().any(|file| is_file(file));
-    // The credentials kept in plain text: the key to OpenAI's services, the known networks' passwords with the secret their addresses come from, the SIM's PIN and the Hue bridge's key.
-    let is_credential = is_file(&format!("{OPENAI}/{}", key::FILE))
+    // The credentials kept in plain text: the keys to the services, the known networks' passwords with the secret their addresses come from, the SIM's PIN and the Hue bridge's key.
+    let is_credential = KeyKind::ALL.iter().any(|kind| is_file(&format!("{OPENAI}/{}", kind.file())))
         || is_under(wifi::DIRECTORY)
         || is_file(&format!("{}/{}", cell::DIRECTORY, sim::FILE))
         || is_under(hue::DIRECTORY);
@@ -575,5 +575,22 @@ mod tests {
         ] {
             assert!(!is_denied(open, false), "{open}");
         }
+    }
+
+    #[test]
+    fn every_key_denied() {
+        for kind in KeyKind::ALL {
+            let file = format!("/data/.r1metal/openai/{}", kind.file());
+            for path in [file.clone(), format!("{file}.new")] {
+                assert!(
+                    is_denied(&path, false) && !is_denied(&path, true),
+                    "{path}: open to nobody before the gate is"
+                );
+            }
+        }
+        assert!(
+            !is_denied("/data/.r1metal/interface/deepinfra_models", false),
+            "what is chosen of the models is no secret"
+        );
     }
 }

@@ -5,8 +5,11 @@ use crate::codec::http::POST;
 use crate::codec::http::Target;
 use crate::codec::http::USER_AGENT;
 use crate::codec::zstd;
+use crate::openai::brave;
+use crate::openai::deepinfra;
 use crate::openai::fault::Fault;
 use crate::openai::models::image::SIDE;
+use crate::openai::provider::KeyKind;
 use crate::openai::sse::EventStream;
 use alloc::format;
 use alloc::string::String;
@@ -89,13 +92,27 @@ pub fn headers<'a>(
     headers
 }
 
+/// The headers of a request under a key of that kind, whose `credential` is as `key::to_credential` makes it.
+pub fn headers_under<'a>(
+    key: KeyKind,
+    credential: &'a str,
+    accept: &'a str,
+    kind: Option<&'a str>,
+    is_compressed: bool,
+) -> Vec<(&'static str, &'a str)> {
+    match key {
+        KeyKind::OpenAi | KeyKind::DeepInfra => headers(credential, accept, kind, is_compressed),
+        KeyKind::Brave => brave::headers(credential),
+    }
+}
+
 pub fn session_headers(bearer: &str) -> [(&'static str, &str); 2] {
     [("User-Agent", USER_AGENT), ("Authorization", bearer)]
 }
 
-/// The body compressed with zstd where it goes to the one address OpenAI takes it at and that makes it smaller, within `MAX_RATIO`.
+/// The body compressed with zstd where it goes to the one address OpenAI takes it at and that makes it smaller, within `MAX_RATIO`; DeepInfra has the same path, and is not known to take it.
 pub fn compress_body(target: &Target, method: &str, kind: Option<&str>, body: &[u8]) -> Option<Vec<u8>> {
-    if method != POST || kind != Some(JSON) || target.path != COMPRESSED_PATH {
+    if method != POST || kind != Some(JSON) || target.path != COMPRESSED_PATH || target.host == deepinfra::HOST {
         return None;
     }
     let output = zstd::compress(body);
@@ -180,6 +197,16 @@ mod tests {
         }
         assert_eq!(modules[0], "1. How could I devise an experiment to help solve that problem?");
         assert!(MODULES.lines().next().is_some_and(|lead| lead.ends_with("(SELF-DISCOVER, arXiv 2402.03620):")));
+    }
+
+    #[test]
+    fn openai_body_packed_elsewhere_not() {
+        let body = "{\"role\":\"user\"},".repeat(20);
+        let packed = |address: &str| {
+            compress_body(&Target::parse(address).unwrap(), POST, Some(JSON), body.as_bytes()).is_some()
+        };
+        assert!(packed("https://api.openai.com/v1/responses"));
+        assert!(!packed(deepinfra::ADDRESS_RESPONSES), "the same path at a service that may not read it");
     }
 
     #[test]

@@ -183,7 +183,7 @@ fn to_page_input(address: &str) -> String {
 }
 
 /// The request that has the model take its step on that input, free to search the web from `location`.
-pub fn to_request(thinking: Thinking, input: &str, location: Option<&Location>) -> String {
+pub fn to_request(thinking: Thinking, input: &str, location: Option<&Location>) -> background::Request {
     background::search_request(thinking, TASK, input, location)
 }
 

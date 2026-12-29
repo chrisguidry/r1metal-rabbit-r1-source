@@ -155,6 +155,13 @@ impl App {
             self.parts.drafts.set_spellings(kept.clone());
             self.parts.keeper.keep_spellings(kept);
         }
+        while let Some((slot, name)) = self.parts.account.take_withdrawn() {
+            self.cycle.note_change(self.ui.withdraw_model(slot, &name));
+        }
+        if let Some(kept) = self.ui.take_changed_choices() {
+            self.parts.account.set_choices(kept.clone());
+            self.parts.keeper.keep_choices(kept);
+        }
         let uses = self.ui.take_uses();
         uses.iter().for_each(|entry| self.parts.keeper.add_use(entry.to_word(), sys::realtime_seconds()));
     }
@@ -166,8 +173,8 @@ impl App {
     }
 
     fn steer_keys(&mut self) {
-        if self.parts.account.take_refused() {
-            self.parts.keys.recheck();
+        while let Some(kind) = self.parts.account.take_refused() {
+            self.parts.keys.recheck(kind);
         }
         self.parts.keys.check(self.ui.key_check());
         if let Some(key) = self.host.requests.key.take() {
@@ -288,6 +295,7 @@ impl App {
 
     fn steer_gatherings(&mut self) {
         self.parts.cost.want(self.ui.cost_request());
+        self.parts.models.want(self.ui.models_request());
         self.parts.about.want(self.ui.is_about_wanted().then_some(()));
         self.parts.rundown.want(self.ui.is_rundown_on());
     }

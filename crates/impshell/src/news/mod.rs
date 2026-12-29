@@ -173,7 +173,7 @@ impl Shared {
     fn write_rundown(&self, day: &str, topic: &str, sources: &str, text: &Text, offset: i16) -> Result<(), Fault> {
         let subject = Subject::Rundown(day, topic, sources);
         let (place, created) = (names::edition_folder(day), Some((to_local(sys::realtime_seconds(), offset), offset)));
-        let file = sheet::to_summary_file(subject, &text.text, text.usage.model);
+        let file = sheet::to_summary_file(subject, &text.text, &text.writer);
         // The Markdown first, as soon as the answer is read: it is what was paid for, and what says the rundown is made.
         self.data.put(&place, &names::rundown_file(day, topic), file.as_bytes())?;
         self.note_written();

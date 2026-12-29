@@ -33,7 +33,7 @@ fn task() -> String {
 }
 
 /// The request that has a request for the rundowns read, from the input `Standing::to_input` writes, the model free to search the web from `location` for a new one's feeds.
-pub fn to_request(thinking: Thinking, input: &str, location: Option<&Location>) -> String {
+pub fn to_request(thinking: Thinking, input: &str, location: Option<&Location>) -> background::Request {
     background::search_request(thinking, &task(), input, location)
 }
 

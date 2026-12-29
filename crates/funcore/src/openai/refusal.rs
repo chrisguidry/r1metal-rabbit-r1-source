@@ -10,6 +10,8 @@ use core::fmt;
 
 const UNKNOWN_KEY: &str = "the service does not know the key";
 const UNKNOWN_KEY_CODE: &str = "invalid_api_key";
+// What a good answer holds one of: a written answer's items, a picture, a recording's words.
+const ANSWER_MEMBERS: [&str; 3] = ["output", "data", "text"];
 pub const NO_SESSION: &str = "the service closed before the session stood";
 
 pub(super) const fn is_temporary(status: u16) -> bool {
@@ -55,13 +57,22 @@ impl Refusal {
 
 /// The refusal of an answer, if it is one: an object with its code and words, or words alone, as the refusal of a key that lacks a permission comes.
 pub fn parse_refusal(document: &str) -> Option<Refusal> {
-    let error = value_at(document, &["error"])?;
+    let Some(error) = value_at(document, &["error"]) else {
+        return parse_detail(document);
+    };
     if error.starts_with('"') {
         let message = text_at(document, &["error"]).map(unescape).unwrap_or_default();
         return Some(Refusal { code: String::new(), message });
     }
     let field = |name: &str| text_at(document, &["error", name]).map(unescape).unwrap_or_default();
     error.starts_with('{').then(|| Refusal { code: field("code"), message: field("message") })
+}
+
+// The refusal of a service that tells it in a detail alone, as DeepInfra does a failure of its own; none for a good answer, which may have a detail beside what was asked for.
+fn parse_detail(document: &str) -> Option<Refusal> {
+    let message = text_at(document, &["detail"]).map(unescape)?;
+    let is_answer = ANSWER_MEMBERS.iter().any(|name| value_at(document, &[name]).is_some());
+    (!is_answer).then_some(Refusal { code: String::new(), message })
 }
 
 /// The status a message gives a session: standing, as a message of the kind `ready` says, refused, or none yet.
@@ -84,6 +95,7 @@ pub(super) fn parse_document(body: &[u8]) -> Result<&str, Option<Refusal>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::openai::fault::Fault;
     use crate::openai::{aloud, live};
 
     #[test]
@@ -127,6 +139,28 @@ mod tests {
             [false, false, false, false, true, true, true],
             "too many askings and a fault of the service's own pass"
         );
+    }
+
+    #[test]
+    fn inference_error_is_temporary() {
+        let refusal = parse_refusal(r#"{"detail":"inference error"}"#).unwrap();
+        assert_eq!(refusal, Refusal { code: String::new(), message: "inference error".into() });
+        assert!(
+            matches!(Fault::from_refusal(Some(500), &refusal), Fault::Temporary(reason) if reason.contains("inference error"))
+        );
+    }
+
+    #[test]
+    fn good_answer_with_a_detail_is_no_refusal() {
+        for answer in [
+            r#"{"status":"completed","output":[],"detail":"x"}"#,
+            r#"{"data":[{"b64_json":"x"}],"detail":"x"}"#,
+            r#"{"text":"","detail":"x"}"#,
+            r#"{"status":"completed","error":null,"detail":"x"}"#,
+            r#"{"detail":[{"loc":["body"],"msg":"x"}]}"#,
+        ] {
+            assert_eq!(parse_refusal(answer), None, "{answer}");
+        }
     }
 
     #[test]

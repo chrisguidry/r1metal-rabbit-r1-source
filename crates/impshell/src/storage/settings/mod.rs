@@ -14,6 +14,7 @@ use r1_funcore::domain::news::topics::{self, Topics};
 use r1_funcore::domain::settings::{self, Settings};
 use r1_funcore::domain::signal::spellings::{self, Spellings};
 use r1_funcore::domain::uses;
+use r1_funcore::openai::deepinfra::choices::{self, Choices};
 use r1_funcore::storage::INTERFACE;
 use r1_funcore::wifi::known::{Change, Known};
 use r1_funcore::wifi::places::{Place, Places};
@@ -109,6 +110,19 @@ fn read_spellings(partition: Option<&Data>) -> Spellings {
     kept
 }
 
+fn write_choices(data: &Data, kept: &Choices) {
+    write_file(data, choices::FILE, &kept.to_text(), (&kept.to_kept_line(), "deepinfra: keeping the models chosen"));
+}
+
+fn read_choices(partition: Option<&Data>) -> Choices {
+    let Some((_, kept)) = read_file(partition, choices::FILE, "deepinfra: reading the models that were chosen") else {
+        return Choices::default();
+    };
+    let kept = Choices::parse(kept.as_deref().unwrap_or_default());
+    log!("{}", kept.to_read_line());
+    kept
+}
+
 fn apply_flash(
     partition: Option<&Data>,
     settings: Settings,
@@ -159,9 +173,10 @@ fn work(data: &Data, board: &Board<State>, flash: Option<Flash>) {
     let bell = read_bell(partition, text.as_deref());
     let topics = read_topics(partition, text.as_deref());
     let spellings = read_spellings(partition);
+    let choices = read_choices(partition);
     let known = networks::read_known(partition);
     let (secret, places) = (networks::read_secret(partition), networks::read_places(partition, &known));
-    let stored = StoredSettings { settings, known: known.entries(), key, bell, topics, spellings };
+    let stored = StoredSettings { settings, known: known.entries(), key, bell, topics, spellings, choices };
     board.lock().begin_serving((known, secret, places), stored);
     board.raise();
     while let Step::Serve(order) = board.wait(State::next_step) {
@@ -173,6 +188,7 @@ fn work(data: &Data, board: &Board<State>, flash: Option<Flash>) {
             Order::Bell(bell) => write_bell(data, &bell),
             Order::Rundowns(kept) => write_topics(data, &kept),
             Order::Spellings(kept) => write_spellings(data, &kept),
+            Order::Choices(kept) => write_choices(data, &kept),
             Order::Networks(change, place) => {
                 let line = change.to_log_line();
                 let known = board.lock().change_known(change);
@@ -295,6 +311,11 @@ impl Keeper {
         add_order(&self.board, Order::Spellings(kept));
     }
 
+    /// Queues the models chosen of DeepInfra's for storing.
+    pub fn keep_choices(&self, kept: Choices) {
+        add_order(&self.board, Order::Choices(Box::new(kept)));
+    }
+
     /// Queues a use of `event` at `at_s`, in UTC seconds, for storing.
     pub fn add_use(&self, event: &'static str, at_s: u64) {
         add_order(&self.board, Order::Use(event, at_s));
@@ -388,6 +409,7 @@ mod tests {
         let stored = keeper.take_stored().unwrap();
         assert_eq!(stored.topics, Topics::default(), "the two rundowns a new device has");
         assert_eq!(stored.spellings, Spellings::default(), "and no spelling");
+        assert_eq!(stored.choices, Choices::default(), "nor a model chosen of DeepInfra's");
         assert_eq!(
             (stored.settings, stored.known, stored.key, keeper.take_stored().is_none()),
             (Settings { logging: Logging::Off, ..Settings::default() }, Vec::new(), None, true),
@@ -395,6 +417,7 @@ mod tests {
         );
         keeper.keep_rundowns(Topics::parse("rundown finance off\n"));
         keeper.keep_spellings(Spellings::parse("Jörg\n"));
+        keeper.keep_choices(Choices::default());
         keeper.keep(Settings { brightness: 80, volume: 60, offset: 120, logging: Logging::Off, ..Settings::default() });
         let place =
             Place { network: Entry { name: "home".into(), is_locked: true }, frequency: 2437, other_band: None };

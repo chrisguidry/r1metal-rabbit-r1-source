@@ -6,7 +6,7 @@ use crate::base::language::Language;
 use crate::base::lines::values;
 use crate::base::text::{parse_switch, switch_word, to_one_line};
 use crate::domain::paper::names::is_name;
-use crate::openai::background;
+use crate::openai::background::{self, Request};
 use crate::openai::models::Thinking;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -200,7 +200,7 @@ impl Topic {
     }
 
     /// The request that has it written of the report of its stories, on that day, written `yyyy-mm-dd`.
-    pub fn to_request(&self, thinking: Thinking, day: &str, report: &str) -> String {
+    pub fn to_request(&self, thinking: Thinking, day: &str, report: &str) -> Request {
         background::request(thinking, &self.task(), &to_input(day, report))
     }
 

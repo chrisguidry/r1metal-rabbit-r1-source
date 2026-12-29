@@ -1,5 +1,6 @@
 // The token counts of the language model and the image model, and their price.
 
+use super::deepinfra::price::TokenPrice;
 use super::models::Model;
 use super::money::dollars;
 use crate::base::json::{number_at, text_at};
@@ -8,6 +9,7 @@ use alloc::string::String;
 
 const LONG_CONTEXT_TOKENS: u64 = 272_000;
 const RATE_UNIT: u64 = 1000;
+const LISTED: &str = "the listed price";
 // Millionths of a dollar a token of the image model's.
 const TEXT_IN: u64 = 5;
 const IMAGE_IN: u64 = 8;
@@ -36,7 +38,7 @@ struct Rates {
     output: u64,
 }
 
-/// The tokens of an answer: all input, those read from the cache, those written into it, of which those stored 12 hours, and the output, thought included; and the model that answered, which prices them.
+/// The tokens of an answer: all input, those read from the cache, those written into it, of which those stored 12 hours, and the output, thought included; and the model that answered, which prices them where no price is `listed`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Usage {
     pub input: u64,
@@ -44,7 +46,8 @@ pub struct Usage {
     pub cache_writes: u64,
     pub cache_writes_12h: u64,
     pub(super) output: u64,
-    pub model: Model,
+    pub(super) model: Model,
+    pub(super) listed: Option<TokenPrice>,
 }
 
 impl Usage {
@@ -57,15 +60,24 @@ impl Usage {
             cache_writes_12h: count(&["usage", "input_tokens_details", "cache_write_tokens_details", "ttl_12h_tokens"]),
             output: count(&["usage", "output_tokens"]),
             model: text_at(response, &["model"]).map_or_else(Model::default, Model::named),
+            listed: None,
         }
     }
 
+    /// The same tokens at the listed price of the model asked for, whatever model's name the answer gives.
+    pub fn priced(self, price: TokenPrice) -> Usage {
+        Usage { listed: Some(price), ..self }
+    }
+
     pub(super) fn is_counted(&self) -> bool {
-        Usage { model: Model::default(), ..*self } != Usage::default()
+        Usage { model: Model::default(), listed: None, ..*self } != Usage::default()
     }
 
     // The cost in millionths of a dollar, to the nearest; a count no answer could hold costs the most there is.
     pub(super) const fn micros(&self) -> u64 {
+        if let Some(price) = self.listed {
+            return price.micros(self.input, self.cache_reads, self.output);
+        }
         let rates = rates(self.model, self.input > LONG_CONTEXT_TOKENS);
         let plain = self.input.saturating_sub(self.cache_reads).saturating_sub(self.cache_writes);
         let long_writes =
@@ -81,14 +93,15 @@ impl Usage {
 
     /// The log text of the usage and its cost.
     pub fn to_log_line(self) -> String {
+        // The answer's model is one of OpenAI's by its name alone: at a listed price it is not named.
+        let payee = if self.listed.is_some() { LISTED } else { self.model.to_word() };
         format!(
-            "{} tokens in, {} of them read from the cache and {} written into it, {} out, {} millionths of a dollar by {}",
+            "{} tokens in, {} of them read from the cache and {} written into it, {} out, {} millionths of a dollar by {payee}",
             self.input,
             self.cache_reads,
             self.cache_writes,
             self.output,
-            self.micros(),
-            self.model.to_word()
+            self.micros()
         )
     }
 }
@@ -174,7 +187,8 @@ pub(super) mod tests {
                 cache_writes: 1_000,
                 cache_writes_12h: 0,
                 output: 2_100,
-                model: Model::Luna
+                model: Model::Luna,
+                listed: None
             }
         );
         assert_eq!(
@@ -209,7 +223,8 @@ pub(super) mod tests {
                 cache_writes: 4_000,
                 cache_writes_12h: 3_000,
                 output: 0,
-                model: Model::Luna
+                model: Model::Luna,
+                listed: None
             }
         );
         assert_eq!(
@@ -269,6 +284,23 @@ pub(super) mod tests {
         );
         let long = Usage { input: 300_000, output: 1_000, model: Model::Sol, ..Usage::default() };
         assert_eq!(long.micros(), 1_215_000, "past 272,000 tokens in, the model's long rates");
+    }
+
+    const LISTED_PRICE: TokenPrice = TokenPrice { input: 98_000, cached: 2_940, output: 294_000 };
+
+    #[test]
+    fn listed_price_beats_the_name() {
+        let answer = r#"{"model": "gpt-6.2-astra", "usage": {"input_tokens": 100000, "input_tokens_details": {"cached_tokens": 50000}, "output_tokens": 10000}}"#;
+        let usage = Usage::parse(answer).priced(LISTED_PRICE);
+        assert_eq!(usage.micros(), 4_900 + 147 + 2_940, "in, read from the cache, and out");
+        assert!(usage.to_log_line().ends_with("7987 millionths of a dollar by the listed price"));
+        assert!(usage.is_counted() && !Usage::default().priced(LISTED_PRICE).is_counted(), "a price counts nothing");
+    }
+
+    #[test]
+    fn no_long_rates_on_a_listed_price() {
+        let long = Usage { input: 1_000_000, output: 1_000, ..Usage::default() }.priced(LISTED_PRICE);
+        assert_eq!(long.micros(), 98_000 + 294);
     }
 
     #[test]

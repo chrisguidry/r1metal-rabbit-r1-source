@@ -6,6 +6,7 @@ use r1_funcore::openai::chat::answer::{Answer, End, Event, parse_event};
 use r1_funcore::openai::chat::turn::{Retry, SocketThread, decide_retry};
 use r1_funcore::openai::fault::Fault;
 use r1_funcore::openai::models::{TIMEOUT, Task, chat};
+use r1_funcore::openai::provider::KeyKind;
 use std::collections::VecDeque;
 use std::io;
 use std::time::Instant;
@@ -152,7 +153,7 @@ impl TurnSocket {
             };
             let answer = match end {
                 End::Refused(refusal, status) => {
-                    account.note_refusal(status, &refusal);
+                    account.note_refusal(KeyKind::OpenAi, status, &refusal);
                     match decide_retry(&refusal, status, is_continued) {
                         Retry::FullThread => {
                             is_full_thread = true;
@@ -379,7 +380,7 @@ mod tests {
                 && !socket.is_spent,
             "{result:?}"
         );
-        assert!(account.take_refused(), "the account has the key checked anew");
+        assert_eq!(account.take_refused(), Some(KeyKind::OpenAi), "the account has the key checked anew");
         let result = socket.turn(&account, ("x", &thread, TOOLS), true, |_| {});
         assert!(
             matches!(result, Err(Fault::Temporary(_))) && socket.is_spent,
@@ -400,7 +401,7 @@ mod tests {
         let secret = std::env::var("OPENAI_API_KEY").expect("a key in OPENAI_API_KEY");
         let (account, down) = (account(), crate::wifi::radio::tests::up());
         let open = || {
-            let key = Key { bearer: key::to_bearer(&secret), account: account.clone() };
+            let key = Key { kind: KeyKind::OpenAi, credential: key::to_bearer(&secret), account: account.clone() };
             let socket = key.open(&parse_target(chat::ADDRESS).unwrap(), TIMEOUT, &down).unwrap();
             TurnSocket::new(Session { socket, context: () })
         };

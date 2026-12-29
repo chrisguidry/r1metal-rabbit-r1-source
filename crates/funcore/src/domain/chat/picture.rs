@@ -140,7 +140,7 @@ fn to_fault_answer(fault: &Fault) -> String {
     match fault {
         Fault::Limit => String::from("The month's spending limit is reached, so nothing is drawn: say so."),
         Fault::Refused(_) => String::from("The image model refuses to draw that: say so, or ask for another picture."),
-        Fault::NoKey | Fault::Offline(_) | Fault::Temporary(_) => {
+        Fault::NoKey(_) | Fault::Offline(_) | Fault::Temporary(_) => {
             format!("The picture could not be drawn this time: {fault}.")
         }
     }

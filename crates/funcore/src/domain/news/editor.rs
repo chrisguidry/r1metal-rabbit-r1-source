@@ -141,6 +141,7 @@ pub fn note_anew(text: Option<&str>, day: &str, topic: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::openai::provider::KeyKind;
     use crate::openai::refusal::Refusal;
 
     #[test]
@@ -228,7 +229,7 @@ mod tests {
         result.add(&Ok(Outcome::Kept));
         result.add(&Err(Fault::Offline("asleep".into())));
         result.add(&Ok(Outcome::Pending));
-        result.add(&Err(Fault::NoKey));
+        result.add(&Err(Fault::NoKey(KeyKind::OpenAi)));
         result.add_fault(&Fault::Temporary("gone".into()));
         assert_eq!(result, EditionResult { kept_count: 1, waiting_count: 1, cause: Some(Cause::NoNetwork) });
         let refusal = Refusal { code: "server_error".into(), message: "Later.".into() };

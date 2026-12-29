@@ -208,7 +208,7 @@ pub fn to_failure_line(photo: &str, fault: &Fault, timings: &Timings) -> String 
     let times = timings.to_log_text();
     match fault {
         Fault::Refused(reason) => format!("magic: {photo}: not redrawn and not asked for again, {reason}; {times}"),
-        Fault::NoKey | Fault::Limit => format!("magic: {photo}: {fault}"),
+        Fault::NoKey(_) | Fault::Limit => format!("magic: {photo}: {fault}"),
         Fault::Offline(_) | Fault::Temporary(_) => format!("magic: {photo}: not redrawn this time: {fault}; {times}"),
     }
 }
@@ -404,6 +404,7 @@ mod tests {
     use crate::domain::backlog::Status;
     use crate::openai::models::TIMEOUT;
     use crate::openai::models::image::SIDE;
+    use crate::openai::provider::KeyKind;
     use crate::storage::tests::{Disk, Refused};
     use alloc::vec;
 
@@ -470,10 +471,10 @@ mod tests {
         );
         state.backlog.is_stalled = false;
         assert_eq!(take_next(&mut state, SECOND).as_deref(), Some("f"));
-        state.take_outcome("f", &Err(Fault::NoKey));
+        state.take_outcome("f", &Err(Fault::NoKey(KeyKind::OpenAi)));
         assert_eq!(
             (state.report.cause, state.backlog.is_stalled),
-            (Some(Cause::NoKey), true),
+            (Some(Cause::NoKey(KeyKind::OpenAi)), true),
             "nor is anything tried without a key"
         );
     }
@@ -609,7 +610,12 @@ mod tests {
         );
         assert!(has_room(1000, 1000) && !has_room(999, 1000));
         let reasons = || {
-            [Fault::NoKey, Fault::Offline("asleep".into()), Fault::Refused("no".into()), Fault::Temporary("x".into())]
+            [
+                Fault::NoKey(KeyKind::OpenAi),
+                Fault::Offline("asleep".into()),
+                Fault::Refused("no".into()),
+                Fault::Temporary("x".into()),
+            ]
         };
         let timings = Timings { bytes: 9, ..Timings::default() };
         let times = timings.to_log_text();
@@ -653,7 +659,7 @@ mod tests {
     fn failed_redrawing_ended() {
         let small = (DIRECTORY, "p.jpg");
         let mut disk = Disk::with_files(&[small]);
-        for fault in [Fault::NoKey, Fault::Offline("asleep".into()), Fault::Temporary("x".into())] {
+        for fault in [Fault::NoKey(KeyKind::OpenAi), Fault::Offline("asleep".into()), Fault::Temporary("x".into())] {
             assert_eq!(end_failed(&mut disk, "p", &fault), Ok(()));
         }
         assert!(disk.effects.is_empty() && disk.names() == ["p.jpg"], "a photo tried again keeps its small picture");

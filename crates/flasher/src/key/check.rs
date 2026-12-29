@@ -4,6 +4,7 @@ use r1_funcore::codec::http::{self, Framing, Head, READ_BYTES, Target};
 use r1_funcore::net::race::TIMEOUT;
 use r1_funcore::openai::key::{self, Verdict};
 use r1_funcore::openai::models;
+use r1_funcore::openai::provider::KeyKind;
 use r1_funcore::openai::request::{JSON, headers};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
@@ -83,7 +84,7 @@ pub(super) fn refused(given: &str) -> Option<String> {
         return Some("that is no OpenAI key: one begins with sk- and holds letters, digits, - and _ alone".into());
     };
     let (status, verdict) = match answer(key) {
-        Ok((status, body)) => (status, key::parse_verdict(status, &body)),
+        Ok((status, body)) => (status, key::parse_verdict(KeyKind::OpenAi, status, &body)),
         Err(e) => return Some(format!("OpenAI could not be asked: {e}")),
     };
     let told = match verdict {

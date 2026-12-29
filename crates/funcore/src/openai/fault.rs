@@ -1,6 +1,6 @@
 //! The failures of requests to a service, and the end of a session.
 
-use super::key;
+use super::provider::KeyKind;
 use super::refusal::{Refusal, is_temporary};
 use crate::storage::OPENAI;
 use alloc::string::{String, ToString};
@@ -9,7 +9,8 @@ use core::fmt;
 /// Why a request to a service failed.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Fault {
-    NoKey,
+    // No key of that kind is kept.
+    NoKey(KeyKind),
     // The month's cost has reached the spending limit.
     Limit,
     // With the radio's reason.
@@ -29,7 +30,7 @@ impl<E: core::error::Error> From<E> for Fault {
 impl fmt::Display for Fault {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Fault::NoKey => write!(formatter, "no key to the services in {OPENAI}/{}", key::FILE),
+            Fault::NoKey(kind) => write!(formatter, "no key to the services in {OPENAI}/{}", kind.file()),
             Fault::Limit => formatter.write_str("the month's spending limit is reached"),
             Fault::Offline(reason) => write!(formatter, "not in a network: {reason}"),
             Fault::Refused(reason) => write!(formatter, "refused: {reason}"),
@@ -50,11 +51,11 @@ impl Fault {
 
     // No more of such work is tried until a screen of it opens again.
     pub(crate) const fn is_stalling(&self) -> bool {
-        matches!(self, Fault::NoKey | Fault::Limit | Fault::Offline(_))
+        matches!(self, Fault::NoKey(_) | Fault::Limit | Fault::Offline(_))
     }
 
     pub(crate) const fn is_permanent(&self) -> bool {
-        matches!(self, Fault::NoKey | Fault::Limit | Fault::Refused(_))
+        matches!(self, Fault::NoKey(_) | Fault::Limit | Fault::Refused(_))
     }
 }
 
@@ -75,7 +76,8 @@ mod tests {
     #[test]
     fn fault_kinds() {
         let table = [
-            (Fault::NoKey, (true, true), "no key to the services in .r1metal/openai/key"),
+            (Fault::NoKey(KeyKind::OpenAi), (true, true), "no key to the services in .r1metal/openai/key"),
+            (Fault::NoKey(KeyKind::Brave), (true, true), "no key to the services in .r1metal/openai/brave_key"),
             (Fault::Limit, (true, true), "the month's spending limit is reached"),
             (Fault::Offline("asleep".into()), (true, false), "not in a network: asleep"),
             (Fault::Refused("no".into()), (false, true), "refused: no"),

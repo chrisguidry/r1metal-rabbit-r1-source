@@ -2,6 +2,7 @@ use crate::domain::camera::Outcome;
 use crate::domain::cause::Cause;
 use crate::gfx::palette;
 use crate::gfx::theme::Theme;
+use crate::openai::provider::KeyKind;
 use alloc::string::String;
 
 pub(super) const HOLD_TO_TALK: &str = "HOLD TO TALK";
@@ -43,7 +44,9 @@ pub(super) const CLOCK_RIGHT: &str = "CLOCK IS RIGHT";
 
 pub(super) const fn cause_word(cause: Cause) -> &'static str {
     match cause {
-        Cause::NoKey => "NO OPENAI KEY",
+        Cause::NoKey(KeyKind::OpenAi) => "NO OPENAI KEY",
+        Cause::NoKey(KeyKind::DeepInfra) => "NO DEEPINFRA KEY",
+        Cause::NoKey(KeyKind::Brave) => "NO BRAVE KEY",
         Cause::Limit => "LIMIT REACHED",
         Cause::NoNetwork => "NO NETWORK",
         Cause::NoAnswer => "NO ANSWER",
@@ -109,5 +112,18 @@ pub(super) const fn theme_summary(theme: Theme) -> &'static str {
         Theme::Companion => "THE ROBOT LEADS",
         Theme::Rail => "THE RAIL KEEPS YOUR PLACE",
         Theme::Pads => "A DISPLAY OVER NINE PADS",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_key_named() {
+        assert_eq!(
+            KeyKind::ALL.map(|kind| cause_word(Cause::NoKey(kind))),
+            ["NO OPENAI KEY", "NO DEEPINFRA KEY", "NO BRAVE KEY"]
+        );
     }
 }

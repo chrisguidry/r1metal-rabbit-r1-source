@@ -12,6 +12,7 @@ use crate::hw::sound::volume;
 use crate::logs::Logging;
 use crate::openai::account::Terms;
 use crate::openai::models::{Effort, Model, Task, Thinking};
+use crate::openai::provider::Provider;
 use alloc::format;
 use alloc::string::String;
 use core::fmt::Write;
@@ -46,6 +47,7 @@ const KEY_KEEP_PIN: &str = "keep_pin";
 const KEY_USB_DRIVE: &str = "usb_drive";
 const KEY_USB_MODEM: &str = "usb_modem";
 const KEY_VPN: &str = "vpn";
+const KEY_PROVIDER: &str = "ai_service";
 const NO_LIMIT: &str = "none";
 const SAID_AS_TEXT: &str = "text";
 const SAID_AS_VOICE: &str = "voice";
@@ -147,7 +149,7 @@ pub struct Settings {
     pub auto_replies: u8,
     pub auto_gap: u16,
     pub auto_hourly: u8,
-    /// The model and effort of each use of the language model, and the most a month may cost.
+    /// Whose models do the work, the model and effort of each use of the language model, and the most a month may cost.
     pub terms: Terms,
     pub tools: Tools,
     pub edition: Edition,
@@ -279,10 +281,11 @@ pub enum Setting {
     Drive,
     Modem,
     Tunnel,
+    Provider,
 }
 
 impl Setting {
-    // Every setting set where it stands, in the order the robot is told them.
+    // Every setting the robot may change, in the order it is told them. The provider is none of them: a change of it spends the owner's money elsewhere and sends their words to another company, so the robot is not told its name.
     pub(super) const ALL: [Setting; 39] = [
         Setting::Edition,
         Setting::SignalAloud,
@@ -371,6 +374,7 @@ impl Setting {
             Setting::Drive => "usb_drive",
             Setting::Modem => "usb_modem",
             Setting::Tunnel => "vpn",
+            Setting::Provider => KEY_PROVIDER,
         }
     }
 
@@ -401,6 +405,7 @@ impl Setting {
             Setting::AutoGap => Value::Step(Some(parse_allowed(word, &AUTO_GAPS)?)),
             Setting::AutoHourly => Value::Step(Some(small(&AUTO_HOURLIES)?)),
             Setting::PokedexLanguage => Value::Language(Language::parse(word)?),
+            Setting::Provider => Value::Provider(Provider::parse(word)?),
         })
     }
 }
@@ -430,6 +435,7 @@ pub enum Value {
     Model(Model),
     Effort(Effort),
     Language(Language),
+    Provider(Provider),
 }
 
 fn step_among<T: Copy + PartialEq>(steps: &[T], current: T, way: i32) -> Option<T> {
@@ -500,6 +506,7 @@ impl Settings {
             (Setting::Drive, Value::Switch(is_on)) => next.is_drive_shown = is_on,
             (Setting::Modem, Value::Switch(is_on)) => next.is_modem = is_on,
             (Setting::Tunnel, Value::Switch(is_on)) => next.uses_tunnel = is_on,
+            (Setting::Provider, Value::Provider(provider)) => next.terms.provider = provider,
             (
                 Setting::Tool(_)
                 | Setting::SignalAloud
@@ -518,7 +525,8 @@ impl Settings {
                 | Setting::KeepPin
                 | Setting::Drive
                 | Setting::Modem
-                | Setting::Tunnel,
+                | Setting::Tunnel
+                | Setting::Provider,
                 _,
             ) => {}
         }
@@ -545,6 +553,7 @@ impl Settings {
             Setting::Drive => Value::Switch(self.is_drive_shown),
             Setting::Modem => Value::Switch(self.is_modem),
             Setting::Tunnel => Value::Switch(self.uses_tunnel),
+            Setting::Provider => Value::Provider(self.terms.provider),
         }
     }
 
@@ -569,6 +578,8 @@ impl Settings {
             Setting::Modem => !next.is_modem || self.is_modem,
             // Without the tunnel that computer's packets leave in the open.
             Setting::Tunnel => next.uses_tunnel || !self.uses_tunnel,
+            // With another provider everything said and written goes to another company.
+            Setting::Provider => next.terms.provider == self.terms.provider,
             Setting::TextOnly
             | Setting::Edition
             | Setting::Limit
@@ -593,6 +604,7 @@ impl Settings {
             (_, Value::Model(model)) => String::from(model.to_word()),
             (_, Value::Effort(effort)) => String::from(effort.to_word()),
             (_, Value::Language(language)) => String::from(language.code()),
+            (_, Value::Provider(provider)) => String::from(provider.to_word()),
         }
     }
 
@@ -645,6 +657,7 @@ impl Settings {
             Setting::AutoGap => next.auto_gap = step_among(&AUTO_GAPS, self.auto_gap, way)?,
             Setting::AutoHourly => next.auto_hourly = step_among(&AUTO_HOURLIES, self.auto_hourly, way)?,
             Setting::PokedexLanguage => next.pokedex = step_among(&Language::ALL, self.pokedex, way)?,
+            Setting::Provider => next.terms.provider = step_among(&Provider::ALL, self.terms.provider, way)?,
             Setting::Edition => {
                 let at = self.edition.hour.map_or(0, |hour| usize::from(hour) + 1);
                 let next_at = step_index(at, usize::from(HOURS_IN_A_DAY) + 1, way)?;
@@ -676,6 +689,7 @@ impl Settings {
             auto_hourly: merge_field(self.auto_hourly, default.auto_hourly, stored.auto_hourly),
             // Each use's model, the limit and each tool by itself, as each palette: one set in the session leaves the others as kept.
             terms: Terms {
+                provider: merge_field(self.terms.provider, default.terms.provider, stored.terms.provider),
                 models: core::array::from_fn(|at| {
                     merge_field(self.terms.models[at], default.terms.models[at], stored.terms.models[at])
                 }),
@@ -708,6 +722,7 @@ impl Settings {
             terms.models[task as usize] = thinking;
         }
         terms.limit = last_value(text, KEY_LIMIT, parse_limit).unwrap_or(terms.limit);
+        terms.provider = last_value(text, KEY_PROVIDER, |word| Provider::parse(word.trim())).unwrap_or(terms.provider);
         let tools = values(text, KEY_TOOL)
             .filter_map(|line| parse_named_switch(line, Tool::parse))
             .fold(default.tools, |tools, (tool, is_on)| tools.with(tool, is_on));
@@ -788,6 +803,10 @@ impl Settings {
         line(KEY_USB_DRIVE, &switch_word(self.is_drive_shown));
         line(KEY_USB_MODEM, &switch_word(self.is_modem));
         line(KEY_VPN, &switch_word(self.uses_tunnel));
+        // OpenAI goes without a line, so that the file of a device that never had another provider stays as it is.
+        if self.terms.provider != Provider::default() {
+            line(KEY_PROVIDER, &self.terms.provider.to_word());
+        }
         text
     }
 
@@ -815,6 +834,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn provider_kept_across_a_restart() {
+        let chosen = Settings::default().with_value(Setting::Provider, Value::Provider(Provider::DeepInfra));
+        assert_eq!(chosen.terms.provider, Provider::DeepInfra);
+        assert_eq!(Settings::parse(&chosen.to_text()), chosen);
+        assert_eq!(Settings::default().merge_stored(chosen), chosen, "the kept one stands where none was set yet");
+        assert_eq!(chosen.stepped(Setting::Provider, -1), Some(Settings::default()), "and back");
+        assert_eq!(chosen.stepped(Setting::Provider, 1), None, "past the last there is none");
+        assert_eq!(Settings::parse("ai_service nobody\n"), Settings::default());
+    }
+
+    #[test]
+    fn openai_settings_file_unchanged() {
+        let text = Settings::default().to_text();
+        assert!(!text.contains("ai_service") && text.ends_with(DEFAULT_TAIL), "{text}");
+        assert_eq!(Settings::parse(&text).to_text(), text);
+    }
+
+    #[test]
+    fn robot_cannot_name_the_provider() {
+        use crate::domain::chat::tools::functions;
+        assert_eq!(Setting::parse_name("ai_service"), None);
+        let every_tool = Tool::ALL.into_iter().fold(Tools::default(), |tools, tool| tools.with(tool, true));
+        let told = functions(every_tool).to_lowercase() + &Settings::default().to_readout();
+        assert!(!told.contains("ai_service") && !told.contains("deepinfra"), "{told}");
+        let deepinfra = Settings::default().with_value(Setting::Provider, Value::Provider(Provider::DeepInfra));
+        assert!(!Settings::default().is_eased(Setting::Provider, &deepinfra), "nor would it be without a click");
+    }
+
+    #[test]
     fn text_round_trip() {
         for settings in [
             Settings::default(),
@@ -831,7 +879,11 @@ pub(crate) mod tests {
                 auto_replies: 5,
                 auto_gap: 300,
                 auto_hourly: 60,
-                terms: Terms { models: [Thinking::new(Model::Astra, Effort::Max); Task::ALL.len()], limit: None },
+                terms: Terms {
+                    provider: Provider::DeepInfra,
+                    models: [Thinking::new(Model::Astra, Effort::Max); Task::ALL.len()],
+                    limit: None,
+                },
                 tools: Tools::default().with(Tool::Web, false).with(Tool::Signal, true),
                 edition: Edition { hour: None },
                 is_said_voice: true,
@@ -1037,7 +1089,8 @@ pub(crate) mod tests {
         );
         assert_eq!(default.with_palette(0).merge_stored(stored).colours, [7, 0, 7, 7, 7, 7, 7]);
         let cheap = Thinking::new(Model::Sol, Effort::Low);
-        let kept = Settings { terms: Terms { models: [cheap; Task::ALL.len()], limit: Some(5) }, ..stored };
+        let kept =
+            Settings { terms: Terms { models: [cheap; Task::ALL.len()], limit: Some(5), ..stored.terms }, ..stored };
         let session = default
             .with_value(Setting::Tool(Tool::Web), Value::Switch(false))
             .with_value(Setting::Model(Task::Chat), Value::Model(Model::Astra));

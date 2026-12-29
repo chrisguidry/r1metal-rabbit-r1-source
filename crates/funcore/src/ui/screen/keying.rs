@@ -11,6 +11,7 @@ use crate::domain::uses::Use;
 use crate::gfx::Rect;
 use crate::net::wireguard::config::Flaw;
 use crate::openai::key::{self, CheckResult, Report, SCAN_COMMAND};
+use crate::openai::provider::{Kept, KeyKind};
 use crate::ui::Ui;
 use crate::ui::corner::WIFI_ICON;
 use crate::ui::grid::Grid;
@@ -122,7 +123,7 @@ impl Keying {
 
 fn write_speech(ui: &Ui, text: &mut String) {
     text.push_str(match (ui.keying.subject, &ui.keying.step) {
-        (Scan::Key, Step::Asking) if ui.is_keyed == Some(true) => "My OpenAI key works.",
+        (Scan::Key, Step::Asking) if ui.is_keyed() == Some(true) => "My OpenAI key works.",
         (Scan::Key, Step::Asking) => "I need an OpenAI key.",
         (Scan::Tunnel, Step::Asking) if ui.has_tunnel == Some(true) => "I keep a tunnel's config.",
         (Scan::Tunnel, Step::Asking) => "I keep no tunnel's config.",
@@ -135,16 +136,20 @@ fn write_speech(ui: &Ui, text: &mut String) {
 }
 
 impl Ui {
-    /// Whether an OpenAI key is stored.
-    pub const fn is_keyed(&self) -> Option<bool> {
-        self.is_keyed
+    /// The keys stored; none while that is unknown.
+    pub const fn kept_keys(&self) -> Option<Kept> {
+        self.kept_keys
+    }
+
+    fn is_keyed(&self) -> Option<bool> {
+        self.kept_keys.map(Kept::has_ai)
     }
 
     /// Takes the key keeper's report; true if the screen changed.
     #[must_use]
     pub fn take_key_report(&mut self, report: &Report, now_ns: u64) -> bool {
-        let is_keyed = report.has_key.is_some_and(|is_keyed| self.set_keyed(is_keyed));
-        let is_refused = report.is_refused && self.note_key_refused(now_ns);
+        let is_keyed = report.kept.is_some_and(|kept| self.set_keyed(kept));
+        let is_refused = report.refused.is_some_and(KeyKind::is_ai) && self.note_key_refused(now_ns);
         let is_checked = report.check.is_some_and(|(check, result)| self.note_key_checked(check, result, now_ns));
         is_keyed || is_refused || is_checked
     }
@@ -154,9 +159,9 @@ impl Ui {
         self.screen == Some(Screen::Key) && self.keying.subject == subject && !self.keying.window.is_closing
     }
 
-    fn set_keyed(&mut self, is_keyed: bool) -> bool {
-        let has_changed = self.is_keyed.replace(is_keyed) != Some(is_keyed);
-        if !is_keyed {
+    fn set_keyed(&mut self, kept: Kept) -> bool {
+        let has_changed = self.kept_keys.replace(kept) != Some(kept);
+        if !kept.has_ai() {
             return self.keep_asking();
         }
         if self.does_window_ask(Scan::Key) && !matches!(self.keying.step, Step::Done | Step::Checking(_)) {
@@ -192,7 +197,7 @@ impl Ui {
     }
 
     fn may_key_be_left(&self) -> bool {
-        self.is_keyed != Some(false)
+        self.is_keyed() != Some(false)
     }
 
     // True while the key's window is open and may not be left; the tunnel's may always.
@@ -251,7 +256,7 @@ impl Ui {
     }
 
     pub(super) fn set_key_item(&self) -> Item {
-        Item::lead(SET_KEY, if self.is_keyed == Some(true) { KEPT } else { NONE_YET }).with_icon(KEY_ICON)
+        Item::lead(SET_KEY, if self.is_keyed() == Some(true) { KEPT } else { NONE_YET }).with_icon(KEY_ICON)
     }
 
     // What the tunnel's line tells: whether a config is kept.
@@ -482,7 +487,7 @@ impl Ui {
 
     pub(super) fn view_key(&self) -> View<'_> {
         let is_kept = match self.keying.subject {
-            Scan::Key => self.is_keyed == Some(true),
+            Scan::Key => self.is_keyed() == Some(true),
             Scan::Tunnel => self.has_tunnel == Some(true),
         };
         let silent_status = match (&self.keying.step, self.keying.subject) {

@@ -1,12 +1,13 @@
 //! Why something shown to the owner came to nothing.
 
 use crate::openai::fault::{Ending, Fault};
+use crate::openai::provider::KeyKind;
 use crate::storage::SaveFault;
 
 /// A reason the screens tell in a word.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Cause {
-    NoKey,
+    NoKey(KeyKind),
     Limit,
     NoNetwork,
     NoAnswer,
@@ -31,7 +32,7 @@ pub enum Cause {
 impl Cause {
     pub(super) const fn from_fault(fault: &Fault, temporary: Cause) -> Cause {
         match fault {
-            Fault::NoKey => Cause::NoKey,
+            Fault::NoKey(kind) => Cause::NoKey(*kind),
             Fault::Limit => Cause::Limit,
             Fault::Offline(_) => Cause::NoNetwork,
             Fault::Refused(_) => Cause::Refused,
@@ -65,7 +66,7 @@ mod tests {
     #[test]
     fn fault_causes() {
         let table = [
-            (Fault::NoKey, Cause::NoKey),
+            (Fault::NoKey(KeyKind::DeepInfra), Cause::NoKey(KeyKind::DeepInfra)),
             (Fault::Limit, Cause::Limit),
             (Fault::Offline(String::new()), Cause::NoNetwork),
             (Fault::Refused(String::new()), Cause::Refused),
@@ -81,6 +82,9 @@ mod tests {
         assert_eq!(Cause::from_ending(&Ending::Done), None);
         assert_eq!(Cause::from_ending(&Ending::Timeout), Some(Cause::NoAnswer));
         assert_eq!(Cause::from_ending(&Ending::Failed(Fault::Temporary(String::new()))), Some(Cause::SessionFailed));
-        assert_eq!(Cause::from_ending(&Ending::Failed(Fault::NoKey)), Some(Cause::NoKey));
+        assert_eq!(
+            Cause::from_ending(&Ending::Failed(Fault::NoKey(KeyKind::OpenAi))),
+            Some(Cause::NoKey(KeyKind::OpenAi))
+        );
     }
 }

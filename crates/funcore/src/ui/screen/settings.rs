@@ -155,6 +155,7 @@ impl Ui {
             Setting::Drive => text.write_str(if settings.is_drive_shown { DRIVE_SHOWN } else { OFF }),
             Setting::Modem => text.write_str(if settings.is_modem { router_word(self.router) } else { OFF }),
             Setting::Tunnel => text.write_str(if settings.uses_tunnel { TUNNEL_ALONE } else { OFF }),
+            Setting::Provider => text.write_str(settings.terms.provider.key().name()),
         };
     }
 

@@ -4,6 +4,7 @@ use r1_funcore::codec::form;
 use r1_funcore::codec::http::POST;
 use r1_funcore::openai::fault::Fault;
 use r1_funcore::openai::image::{self, Subject};
+use r1_funcore::openai::provider::KeyKind;
 use r1_funcore::openai::request::{JSON, Step, parse_target};
 
 // Asks the image model for a picture of `subject` in the stay `down`, telling `on_step` how far the request has got, and books what the service counted; returns the JPEG picture and its cost for the log. Refused where asking again would come to the same at the same price.
@@ -14,7 +15,7 @@ fn ask(
     (kind, body): (&str, &[u8]),
     on_step: impl FnMut(Step),
 ) -> Result<(Vec<u8>, String), Fault> {
-    let (key, target) = (account.paying()?, parse_target(subject.address())?);
+    let (key, target) = (account.paying_to(KeyKind::OpenAi)?, parse_target(subject.address())?);
     let (status, answer) = key.ask((&target, down), POST, Some(kind), body, on_step)?;
     match image::parse_answer(&answer) {
         Ok(image) => {

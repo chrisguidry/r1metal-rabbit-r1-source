@@ -10,7 +10,7 @@ use crate::base::time::offset::{to_local, to_utc};
 use crate::base::time::stamp::parse_iso_day;
 use crate::base::time::{Moment, SECONDS_PER_MINUTE, next_of_day, parse_minute_of_day, to_duration_text};
 use crate::hw::sound::playback::{MemoryFile, Playback};
-use crate::openai::background;
+use crate::openai::background::{self, Request};
 use crate::openai::models::Thinking;
 use alloc::format;
 use alloc::string::String;
@@ -191,7 +191,7 @@ fn task() -> String {
 }
 
 /// The request that has a request to the bell read, from the input `Bell::to_input` writes.
-pub fn to_request(thinking: Thinking, input: &str) -> String {
+pub fn to_request(thinking: Thinking, input: &str) -> Request {
     background::request(thinking, &task(), input)
 }
 

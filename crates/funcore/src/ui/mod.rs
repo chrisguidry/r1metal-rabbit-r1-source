@@ -80,6 +80,7 @@ use crate::hw::power::doze::Doze;
 use crate::hw::sound::volume;
 use crate::input::pose::Pose;
 use crate::logs::Logging;
+use crate::openai::provider::Kept;
 use crate::wifi::radio::Way;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -138,6 +139,7 @@ pub struct Ui {
     rolls: screen::roll::Rolls,
     painting: screen::finder::Painting,
     cost: screen::cost::Cost,
+    models: screen::models::Models,
     power: screen::power::Battery,
     about: screen::about::About,
     is_unlocked: bool,
@@ -145,7 +147,7 @@ pub struct Ui {
     debug: screen::debug::Debugging,
     themes: screen::themes::Themes,
     roles: Roles,
-    is_keyed: Option<bool>,
+    kept_keys: Option<Kept>,
     keying: screen::keying::Keying,
     safe: screen::safe::Safe,
     is_beneath: bool,
@@ -265,6 +267,7 @@ impl Ui {
             rolls: screen::roll::Rolls::new(Carousel::new(band * PHI), Stamps::new(stamp), &ids),
             painting: screen::finder::Painting::new(),
             cost: screen::cost::Cost::new(),
+            models: screen::models::Models::new(),
             power: screen::power::Battery::new(),
             about: screen::about::About::new(),
             is_unlocked: false,
@@ -272,7 +275,7 @@ impl Ui {
             debug: screen::debug::Debugging::new(facts),
             themes: screen::themes::Themes::new(),
             roles: Roles::at(Settings::default().palette()),
-            is_keyed: None,
+            kept_keys: None,
             keying: screen::keying::Keying::new(),
             safe: screen::safe::Safe::new(Keyboard::new(keys)),
             is_beneath: false,

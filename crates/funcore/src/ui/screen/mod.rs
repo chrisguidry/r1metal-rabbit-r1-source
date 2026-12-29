@@ -15,6 +15,7 @@ pub(super) mod input;
 pub(super) mod keying;
 pub(super) mod levels;
 pub(super) mod memos;
+pub(super) mod models;
 pub(super) mod networks;
 pub(super) mod pin;
 mod pokedex;
@@ -77,6 +78,8 @@ pub(super) enum Screen {
     Networks,
     Known,
     Cost,
+    // The list a model of DeepInfra's is chosen from.
+    Models,
     Spending,
     Share,
     Power,

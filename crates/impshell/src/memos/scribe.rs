@@ -70,6 +70,10 @@ impl Desk for EntryDesk<'_, '_> {
         transcript::transcribe(&self.shared.account, down, (&piece, seconds), (Subject::Note, "", &[]), None)
     }
 
+    fn transcriber(&self) -> String {
+        self.shared.account.transcriber()
+    }
+
     fn book_note(&mut self) {
         transcript::book_note(&self.shared.account);
     }
