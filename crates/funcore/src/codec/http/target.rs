@@ -59,7 +59,8 @@ impl Target {
         Some(Target { host: host.to_string(), port, path })
     }
 
-    pub(crate) fn is_same_server(&self, other: &Target) -> bool {
+    /// True where both are on one server, which one connection reaches.
+    pub fn is_same_server(&self, other: &Target) -> bool {
         (self.host.as_str(), self.port) == (other.host.as_str(), other.port)
     }
 

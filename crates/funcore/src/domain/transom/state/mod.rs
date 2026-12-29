@@ -131,6 +131,16 @@ struct Window {
     is_fetch_due: bool,
 }
 
+// How far the note is that a picture's file is about to be read.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Note {
+    #[default]
+    Unwritten,
+    Writing,
+    Written,
+    Failed,
+}
+
 /// A picture to fetch.
 pub struct PictureErrand {
     pub request: Request,
@@ -163,6 +173,7 @@ pub struct State {
     outbox: Outbox,
     notices: Notices,
     pictures: Pictures,
+    picture_note: Note,
     interval: Interval,
     is_forget_due: bool,
     // The files that say something else than the state, by their places in `FILES`.
@@ -207,6 +218,7 @@ impl Default for State {
             outbox: Outbox::default(),
             notices: Notices::default(),
             pictures: Pictures::default(),
+            picture_note: Note::default(),
             interval: Interval::default(),
             is_forget_due: false,
             dirty: [false; FILES.len()],
@@ -592,6 +604,9 @@ impl State {
             session.map(|_| self.pictures.to_text()),
         ];
         let dirty = core::mem::take(&mut self.dirty);
+        if dirty[PICTURES] && self.picture_note == Note::Unwritten {
+            self.picture_note = Note::Writing;
+        }
         let texts: Vec<(usize, String)> = texts
             .into_iter()
             .enumerate()
@@ -603,6 +618,9 @@ impl State {
 
     /// Notes which of the files just written were not, which are written again later; what waits for them is not sent.
     pub fn note_saved(&mut self, unsaved: &[usize], now: Now) {
+        if self.picture_note == Note::Writing {
+            self.picture_note = if unsaved.contains(&PICTURES) { Note::Failed } else { Note::Written };
+        }
         if unsaved.is_empty() {
             self.saving = Backoff::default();
             return;
@@ -1111,6 +1129,28 @@ impl State {
     /// Notes that the pictures' thread is gone: what it fetched is written.
     pub fn end_pictures(&mut self) {
         self.dirty[PICTURES] |= self.pictures.end();
+    }
+
+    /// Notes that a picture's file is about to be read. `can_read` tells when the note is written: should the app end over the file, the next start knows of it.
+    pub fn begin_reading(&mut self, errand: &PictureErrand) {
+        if errand.generation == self.generation {
+            let shown: Vec<String> = self.shown_pictures().into_iter().map(String::from).collect();
+            self.pictures.note_begun(&errand.address, &shown.iter().map(String::as_str).collect());
+            self.dirty[PICTURES] = true;
+            self.picture_note = Note::Unwritten;
+        }
+    }
+
+    /// Whether a picture's file may be read; none while the note of it is not written.
+    pub fn can_read(&self, errand: &PictureErrand) -> Option<bool> {
+        if errand.generation != self.generation || self.is_ended {
+            return Some(false);
+        }
+        match self.picture_note {
+            Note::Unwritten | Note::Writing => None,
+            Note::Written => Some(true),
+            Note::Failed => Some(false),
+        }
     }
 
     /// Takes what came of a picture; true where the screens show it. What fails as the device goes to sleep is no fault.

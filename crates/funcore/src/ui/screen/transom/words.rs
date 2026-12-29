@@ -8,6 +8,7 @@ use crate::domain::transom::exchange::{Answer, Choice, Exchange, Party, Reply, S
 use crate::domain::transom::pairing::Flaw;
 use crate::domain::transom::screens::{Farewell, Link, Loss, Part, Row, Status, Unused};
 use crate::domain::transom::settings::Interval;
+use crate::gfx::glyph::cells_of;
 use crate::ui::words::OFF;
 use alloc::format;
 use alloc::string::String;
@@ -123,12 +124,23 @@ fn when_of_row(at_ms: u64, now_ms: u64, offset: i16) -> String {
     }
 }
 
-// The letters that stand for someone without a picture: the first of the first two words of their name, or of their handle.
+// The letters that stand for someone without a picture: the first of each of the first two words of their name that have one, else of their handle.
 pub(super) fn initials_of(party: &Party) -> String {
-    let name = name_of(party).trim_start_matches('@');
-    let words = name.split([' ', '\t', '\n', '-', '.']).filter_map(|word| word.chars().next());
-    let letters: String = words.take(2).flat_map(char::to_uppercase).collect();
-    if letters.is_empty() { "?".into() } else { letters }
+    let first = |word: &str| {
+        let letter =
+            word.chars().find(|letter| letter.is_alphanumeric() && cells_of(letter.encode_utf8(&mut [0; 4])) > 0)?;
+        letter.to_uppercase().next()
+    };
+    let initials = |name: &str| {
+        let words = name.split(|letter: char| letter.is_whitespace() || "-.".contains(letter));
+        let mut letters: String = words.filter_map(first).take(2).collect();
+        // Of two that are wider than a face the first stands alone.
+        if cells_of(&letters) > 2 {
+            letters.pop();
+        }
+        Some(letters).filter(|letters| !letters.is_empty())
+    };
+    party.name.as_deref().and_then(initials).or_else(|| initials(&party.handle)).unwrap_or_else(|| "?".into())
 }
 
 // The time of day of a moment, behind its date where that is another day than `beside`.
@@ -377,7 +389,13 @@ mod tests {
             (None, "@mail-relay", "MR"),
             (None, "@sam.example.com", "SE"),
             (Some("the\tTravel Planner"), "@travel", "TT"),
-            (Some("\u{DF}eta"), "@b", "SS"),
+            (Some("\u{DF}en \u{DF}en"), "@b", "SS"),
+            (Some("\u{FB03} \u{FB03}"), "@b", "FF"),
+            (Some("\u{674E} \u{5C0F}\u{9F99}"), "@b", "\u{674E}"),
+            (Some("\u{1F1E9}\u{1F1EA} \u{1F1EB}\u{1F1F7}"), "@kay", "K"),
+            (Some("(ops) bot"), "@b", "OB"),
+            (Some("- -"), "@zed", "Z"),
+            (Some("\u{A0}Night Owl"), "@b", "NO"),
             (None, "@-", "?"),
         ] {
             let party = Party { handle: handle.into(), name: name.map(String::from), ..Party::default() };

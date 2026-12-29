@@ -10,7 +10,8 @@ use r1_funcore::domain::transom::drafts::Chore;
 use r1_funcore::domain::transom::exchange::Answer;
 use r1_funcore::domain::transom::pairing::Pairing;
 use r1_funcore::domain::transom::screens::{Link, Opened};
-use r1_funcore::domain::transom::state::{FeedStep, Following};
+use r1_funcore::domain::transom::service::Response;
+use r1_funcore::domain::transom::state::{FeedStep, Following, PictureErrand};
 use r1_funcore::domain::transom::{DIRECTORY, state};
 use r1_funcore::domain::voice::{Bid, Phase};
 use r1_funcore::net::fetch::to_wait;
@@ -50,6 +51,7 @@ fn answer_to(line: &str) -> Vec<u8> {
         line if line.starts_with("GET /@sam/exchanges?") => answer("200 OK", json, r#"{"exchanges":[]}"#),
         "GET /@drawn/picture?v=1" => answer_bytes("200 OK", "Content-Type: image/webp\r\n", PICTURE),
         "GET /@large/picture?v=1" => answer_bytes("200 OK", "", &vec![0; 300 << 10]),
+        "GET /@broken/picture?v=1" => answer_bytes("502 Bad Gateway", "", &vec![0; 300 << 10]),
         "GET /@gone/picture?v=1" => answer("404 Not Found", json, "{}"),
         _ => answer("200 OK", json, "{}"),
     }
@@ -116,7 +118,7 @@ fn paired(root: &Path, events: Receiver<String>) -> (Transom, Requests) {
 fn paired_through(root: &Path, online: Online, events: Receiver<String>) -> (Transom, Requests) {
     let (target, listener) = listen("/");
     let requests = serve(&listener, events);
-    let transom = Transom::start(Data::with_root(root), online).unwrap();
+    let transom = Transom::new(Data::with_root(root), online).unwrap();
     transom.want(&View::Inbox, true);
     wait_report(&transom, |report| report.status.link == Link::Unpaired(None));
     transom.ask(vec![pairing(&target)]);
@@ -158,16 +160,21 @@ fn pictures_are_fetched_once_and_kept() {
         let picture = format!("\"to\":\"@sam\",\"from_picture\":\"/@{whose}/picture?v=1\"");
         format!("event: exchange\ndata: {}\n\n", news.replace("\"to\":\"@sam\"", &picture))
     };
-    sender.send(news("n1", "large", 40) + &news("n2", "gone", 30) + &news("n3", "drawn", 20)).unwrap();
-    wait_until(|| file(&root, "pictures").lines().count() == 2);
+    sender
+        .send(news("n1", "large", 40) + &news("n2", "gone", 30) + &news("n5", "broken", 25) + &news("n3", "drawn", 20))
+        .unwrap();
+    wait_until(|| file(&root, "pictures").lines().any(|line| line.len() > 1000));
     let kept = file(&root, "pictures");
-    let (drawn, large) = kept.split_once('\n').unwrap();
-    assert!(drawn.starts_with("/@drawn/picture?v=1 ") && drawn.len() > 1000, "{kept}");
-    assert_eq!(large, "/@large/picture?v=1 \n", "one that is too large is not fetched again");
+    let addresses: Vec<&str> = kept.lines().skip(1).map(|line| line.split(' ').next().unwrap()).collect();
+    assert_eq!(
+        addresses,
+        ["/@drawn/picture?v=1", "/@large/picture?v=1"],
+        "what the server did not give is asked again"
+    );
     sender.send(news("n4", "drawn", 50)).unwrap();
     wait_report(&transom, |report| report.rows.iter().flatten().any(|row| row.id == "n4"));
     let asked = lock(&requests).iter().filter(|(line, _)| line.contains("/picture")).count();
-    assert_eq!(asked, 3);
+    assert_eq!(asked, 4);
     transom.ask(vec![Command::Unpair]);
     wait_until(|| !root.join(DIRECTORY).join("pictures").exists());
     clear(&root);
@@ -221,14 +228,18 @@ fn restart_keeps_the_sign_in() {
     let (first, _requests) = paired(&root, events);
     wait_until(|| file(&root, "session").contains("sam"));
     first.want(&View::Nothing, false);
-    let second = Transom::start(Data::with_root(&root), unanswered()).unwrap();
+    let second = Transom::new(Data::with_root(&root), unanswered()).unwrap();
+    second.note_storage();
     wait_report(&second, |report| matches!(report.status.link, Link::Paired(_)));
     clear(&root);
 }
 
 #[test]
 fn unusable_partition_is_told() {
-    let transom = Transom::start(Data::unusable(), unanswered()).unwrap();
+    let transom = Transom::new(Data::unusable(), unanswered()).unwrap();
+    transom.note_storage();
+    assert_eq!(transom.latest().status.link, Link::Reading, "nothing runs for a partition that is not there");
+    transom.want(&View::Inbox, true);
     wait_report(&transom, |report| report.status.link == Link::Unreadable);
     assert!(transom.is_off());
 }
@@ -240,7 +251,8 @@ fn sign_in_that_does_not_read_is_not_taken_for_none() {
         let root = scratch(&format!("transom-unread-{name}"));
         // A directory stands where the file should, which no read takes for a file that is missing.
         std::fs::create_dir_all(root.join(DIRECTORY).join(name)).unwrap();
-        let transom = Transom::start(Data::with_root(&root), unanswered()).unwrap();
+        let transom = Transom::new(Data::with_root(&root), unanswered()).unwrap();
+        transom.note_storage();
         wait_report(&transom, |report| report.status.link == link);
         clear(&root);
     }
@@ -249,12 +261,14 @@ fn sign_in_that_does_not_read_is_not_taken_for_none() {
 #[test]
 fn unpaired_device_does_nothing() {
     let (root, online) = (scratch("transom-none"), unanswered());
-    let transom = Transom::start(Data::with_root(&root), online.clone()).unwrap();
-    wait_report(&transom, |report| report.status.link == Link::Unpaired(None));
+    let transom = Transom::new(Data::with_root(&root), online.clone()).unwrap();
+    transom.note_storage();
+    assert_eq!(transom.latest().status.link, Link::Unpaired(None), "home tells that a device is to be paired");
     for is_awake in [true, false, true] {
         transom.want(&View::Nothing, is_awake);
         assert!(transom.is_off());
     }
+    assert!(transom.idle.borrow().is_some(), "no thread was started");
     assert!(!transom.want(&View::Nothing, true), "the main loop tells the threads nothing twice");
     assert_eq!(next_hold(&online), 1, "no network is asked for");
     assert!(!root.join(DIRECTORY).exists(), "nothing is written");
@@ -275,6 +289,31 @@ fn following(target: &Target) -> (Arc<Shared>, Following) {
     shared.board.lock().take_files(Some(sign_in(target)));
     let FeedStep::Open(following) = shared.board.lock().next_feed_step(now()) else { panic!("no feed to follow") };
     (shared, following)
+}
+
+// What a device paired with the server at `target` asks for a sender's picture by.
+fn picture_errand(target: &Target) -> PictureErrand {
+    let (shared, following) = following(target);
+    let news = NEWS.replace("\"to\"", "\"from_picture\":\"/@drawn/picture?v=1\",\"to\"");
+    let response = |text: String| Response::from_bytes(format!("HTTP/1.1 200 OK\r\n\r\n{text}").as_bytes()).unwrap();
+    let list = || response(format!(r#"{{"exchanges":[{news}]}}"#));
+    let mut state = shared.board.lock();
+    assert!(state.take_opening(following.generation, vec![response("{}".into()), list(), list(), list()], now()));
+    state.next_picture().unwrap()
+}
+
+#[test]
+fn connection_is_kept_for_its_own_server_alone() {
+    let mut kept = None;
+    let asked = [0, 1].map(|_| {
+        let (target, listener) = listen("/");
+        let requests = serve(&listener, mpsc::channel().1);
+        for _ in 0..2 {
+            requests::ask_picture(&picture_errand(&target).request, &mut kept, &up()).unwrap();
+        }
+        requests
+    });
+    assert_eq!(asked.map(|requests| lock(&requests).len()), [2, 2], "no server is shown the token of another's");
 }
 
 #[test]
@@ -320,8 +359,8 @@ fn session_that_ends_on_the_feed_is_forgotten() {
     refuse(listener);
     let data = Data::with_root(&root);
     data.put(DIRECTORY, "session", sign_in(&target)[0].as_ref().unwrap().as_bytes()).unwrap();
-    let transom = Transom::start(data, there(20)).unwrap();
-    transom.want(&View::Nothing, true);
+    let transom = Transom::new(data, there(20)).unwrap();
+    transom.note_storage();
     wait_report(&transom, |report| matches!(report.status.link, Link::Unpaired(Some(_))));
     wait_until(|| file(&root, "session").is_empty());
     clear(&root);
@@ -372,13 +411,15 @@ fn join_is_given_up_in_time() {
 
 #[test]
 fn answer_said_is_kept_as_it_is_not_written_down() {
-    let dictation = Dictation::start(unusable()).unwrap();
-    dictation.want_for(&View::Exchange("q1".into()), true);
-    let mut state = dictation.shared.board.lock();
+    let mut dictation = Dictation::new(unusable());
+    assert!(dictation.want_for(&View::Inbox, true).is_none() && dictation.is_off(), "nothing is said to the inbox");
+    assert!(dictation.want_for(&View::Exchange("q1".into()), true).is_some());
+    let shared = Arc::clone(&dictation.job.as_ref().unwrap().shared);
+    let mut state = shared.board.lock();
     state.hush();
     state.take_recording(Some((vec![1, 2], 3)));
     drop(state);
-    dictation.shared.wake_all();
+    shared.wake_all();
     wait_until(|| matches!(dictation.latest().phase, Phase::Failed(_)));
     assert_eq!(dictation.latest().kept.map(|kept| (kept.exchange, kept.seconds)), Some(("q1".into(), 3)));
     dictation.ask(vec![Bid::Job(Chore::LetGo)]);

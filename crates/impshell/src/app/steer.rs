@@ -234,8 +234,11 @@ impl App {
         self.parts.drafts.want(self.ui.are_drafts_wanted());
         self.parts.drafts.ask(self.ui.take_signal_bids());
         let view = self.ui.transom_view();
-        if self.parts.transom.want(&view, self.ui.is_awake()) {
-            self.parts.dictation.want_for(&view, self.ui.is_awake());
+        if self.parts.transom.want(&view, self.ui.is_awake())
+            && let Some(fd) = self.parts.dictation.want_for(&view, self.ui.is_awake())
+            && let Err(e) = self.epoll.add(fd, app::to_token(Source::Dictation as usize))
+        {
+            log!("transom: the answers written down are not watched for: {e}");
         }
         let bids = self.ui.take_transom_bids();
         if !bids.is_empty() {

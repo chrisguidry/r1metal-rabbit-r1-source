@@ -1005,7 +1005,7 @@ fn pictures_are_kept_until_the_sign_in_ends() {
     later.take_files(Some([Some(session().to_text()), None, None, None, Some(text.clone())]));
     assert_eq!(later.pictures.to_text(), *text);
     later.take_commands(vec![Command::Unpair]);
-    assert_eq!(later.pictures.to_text(), "");
+    assert_eq!(later.pictures.to_text(), Pictures::default().to_text());
 }
 
 #[test]
@@ -1025,5 +1025,31 @@ fn picture_of_an_earlier_sign_in_is_let_go_of() {
     let errand = state.next_picture().unwrap();
     state.take_commands(vec![Command::Unpair]);
     assert!(!state.take_picture(errand, Outcome::Read(Some(portrait()))));
-    assert_eq!(state.pictures.to_text(), "");
+    assert_eq!(state.pictures.to_text(), Pictures::default().to_text());
+}
+
+#[test]
+fn picture_is_read_once_the_disk_knows_of_it() {
+    let mut state = pictured(PICTURED);
+    let errand = state.next_picture().unwrap();
+    state.begin_reading(&errand);
+    assert_eq!(state.can_read(&errand), None);
+    let Step::Save(files) = state.next_step(at(0)) else { panic!("nothing is written") };
+    assert!(files[0].1.contains("/@alex/picture?v=1 1\n"), "{}", files[0].1);
+    assert_eq!(state.can_read(&errand), None, "not before the disk has it");
+    state.note_saved(&[], at(0));
+    assert_eq!(state.can_read(&errand), Some(true));
+}
+
+#[test]
+fn picture_the_disk_does_not_know_of_is_not_read() {
+    let mut state = pictured(PICTURED);
+    let errand = state.next_picture().unwrap();
+    state.begin_reading(&errand);
+    let Step::Save(_) = state.next_step(at(0)) else { panic!("nothing is written") };
+    state.note_saved(&[PICTURES], at(0));
+    assert_eq!(state.can_read(&errand), Some(false));
+    state.begin_reading(&errand);
+    state.take_commands(vec![Command::Unpair]);
+    assert_eq!(state.can_read(&errand), Some(false), "nor one of a sign-in that is over");
 }

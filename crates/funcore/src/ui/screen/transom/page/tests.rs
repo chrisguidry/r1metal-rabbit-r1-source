@@ -606,3 +606,13 @@ fn window_asks_again_where_a_pairing_is_not_finished() {
     owner.serve();
     assert!(matches!(&owner.asked[..], [Command::Pair(_)]));
 }
+
+#[test]
+fn faces_are_drawn_for_an_inbox_that_shows() {
+    let mut owner = Owner::new(Some(SESSION), None);
+    owner.follow(&[question("a", "")]);
+    owner.serve();
+    assert!(!owner.ui.transom.rows.is_empty() && owner.ui.transom.faces.is_empty());
+    owner.ui.open_transom();
+    assert_eq!(owner.ui.transom.faces.len(), 3, "the row's, and those of the lines under it");
+}

@@ -156,10 +156,9 @@ impl App {
         let signal = Signal::start(signal_scope, online.clone(), account.clone(), (keeper.uses(), format));
         let signal = require(&mut epoll, Epoll::add, Source::Signal, signal, Signal::fd);
         let drafts = require(&mut epoll, Epoll::add, Source::Drafts, Drafts::start(account.clone()), Drafts::fd);
-        let transom = Transom::start(storage.within(&[transom::DIRECTORY]), online.clone());
+        let transom = Transom::new(storage.within(&[transom::DIRECTORY]), online.clone());
         let transom = require(&mut epoll, Epoll::add, Source::Transom, transom, Transom::fd);
-        let dictation = Dictation::start(account.clone());
-        let dictation = require(&mut epoll, Epoll::add, Source::Dictation, dictation, Dictation::fd);
+        let dictation = Dictation::new(account.clone());
         let calls = require(&mut epoll, Epoll::add, Source::Calls, Calls::start(online.clone(), format), Calls::fd);
         let cost_account = account.clone();
         let cost = require(&mut epoll, Epoll::add, Source::Cost, Cost::new(move || cost_account.ledger()), Cost::fd);

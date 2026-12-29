@@ -1,11 +1,9 @@
-use super::pictures;
 use crate::log;
 use crate::net::http::{self, Answer};
 use crate::net::tls::Stream;
 use crate::net::web;
 use crate::wifi::radio::NetworkDown;
-use r1_funcore::codec::http::OK;
-use r1_funcore::domain::transom::pictures::Outcome;
+use r1_funcore::codec::http::{OK, Target};
 use r1_funcore::domain::transom::service::{Request, Response};
 use r1_funcore::net::tls::Purpose;
 use std::io;
@@ -29,31 +27,46 @@ pub(super) fn finish(answer: &mut Answer<'_>, request: &Request) -> io::Result<R
     Ok(response)
 }
 
-/// Asks for a picture, over the connection kept from the one before where there is one, and draws it.
-pub(super) fn ask_picture(request: &Request, kept: &mut Option<Stream>, down: &NetworkDown) -> io::Result<Outcome> {
+/// The connection kept from one request to the next, with the server it reaches: another's never sees a session's token.
+pub(super) type Kept = Option<(Target, Stream)>;
+
+/// What came of asking for a picture's file.
+pub(super) enum Fetched {
+    File(Vec<u8>),
+    TooLarge,
+    Refused,
+}
+
+/// Asks for a picture's file, over the connection kept where it reaches the same server.
+pub(super) fn ask_picture(request: &Request, kept: &mut Kept, down: &NetworkDown) -> io::Result<Fetched> {
     let start = Instant::now();
     let mut stream = match kept.take() {
-        Some(mut stream) => {
+        Some((target, mut stream)) if target.is_same_server(&request.target) => {
             stream.set_fetch_start(start);
             stream
         }
-        None => web::reach_in_time(&request.target, start, down)?,
+        other => {
+            other.into_iter().for_each(|(_, stream)| stream.close());
+            web::reach_in_time(&request.target, start, down)?
+        }
     };
     let mut answer = send(&mut stream, request)?;
     let is_there = answer.head.status == OK;
     let check = |bytes| request.check_size(bytes).map_err(|_| io::Error::from(io::ErrorKind::FileTooLarge));
-    let (outcome, is_reusable) = match answer.read_checked(check) {
-        Ok(file) if is_there => (Outcome::Read(pictures::draw(&file)), answer.is_reusable()),
-        Ok(_) => (Outcome::Refused, answer.is_reusable()),
-        Err(e) if e.kind() == io::ErrorKind::FileTooLarge => (Outcome::Read(None), false),
+    let (fetched, is_reusable) = match answer.read_checked(check) {
+        Ok(file) if is_there => (Fetched::File(file), answer.is_reusable()),
+        Ok(_) => (Fetched::Refused, answer.is_reusable()),
+        Err(e) if e.kind() == io::ErrorKind::FileTooLarge => {
+            (if is_there { Fetched::TooLarge } else { Fetched::Refused }, false)
+        }
         Err(e) => return Err(e),
     };
     if is_reusable {
-        *kept = Some(stream);
+        *kept = Some((request.target.clone(), stream));
     } else {
         stream.close();
     }
-    Ok(outcome)
+    Ok(fetched)
 }
 
 /// Asks the requests one behind the other, over one connection where the server keeps it, up to the first whose answer says that the others come to nothing. All of it, the connecting too, is given the time of one fetch from `start` on.

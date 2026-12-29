@@ -11,6 +11,12 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 
+// The form the file is in, its first line. A firmware that reads other files, or draws them otherwise, counts it on, and each picture is fetched anew.
+const FORM: &str = "pictures 1";
+// What stands in the file for a picture that is not drawn.
+const UNREAD: &str = "-";
+// How many times a picture's file is begun to be read where the app ends over it.
+const MAX_TRIES: u8 = 2;
 // The most pictures held.
 const MAX_HELD: usize = 64;
 // The longest side of a picture a server takes.
@@ -53,11 +59,45 @@ pub enum Outcome {
     Lost,
 }
 
+// What is known of a picture.
+#[derive(Clone)]
+enum Held {
+    Drawn(Arc<Portrait>),
+    // Its file is none the R1 draws.
+    Unread,
+    // Its file was begun to be read so many times, and what came of the last is not known: the app may have ended over it.
+    Begun(u8),
+}
+
+impl Held {
+    fn parse(text: &str) -> Option<Held> {
+        if text == UNREAD {
+            return Some(Held::Unread);
+        }
+        if let Ok(tries) = text.parse() {
+            return Some(Held::Begun(tries));
+        }
+        Portrait::from_bytes(&unbase64(text)?).map(|portrait| Held::Drawn(Arc::new(portrait)))
+    }
+
+    fn to_text(&self) -> String {
+        match self {
+            Held::Drawn(portrait) => base64(portrait.as_bytes()),
+            Held::Unread => UNREAD.into(),
+            Held::Begun(tries) => format!("{tries}"),
+        }
+    }
+
+    // True while its file is worth a try.
+    const fn is_open(&self) -> bool {
+        matches!(self, Held::Begun(tries) if *tries < MAX_TRIES)
+    }
+}
+
 /// The pictures held, by their addresses, each of which names one version of one picture.
 #[derive(Default)]
 pub(super) struct Pictures {
-    // None for a file the R1 does not draw.
-    held: BTreeMap<String, Option<Arc<Portrait>>>,
+    held: BTreeMap<String, Held>,
     // Those that did not come, which wait for the next live feed.
     missed: BTreeSet<String>,
     faults: usize,
@@ -70,16 +110,18 @@ pub(super) struct Pictures {
 impl Pictures {
     pub(super) fn parse(text: &str) -> Pictures {
         let to_held = |line: &str| {
-            let (address, bits) = line.split_once(' ').filter(|(address, _)| is_plain_word(address))?;
-            let portrait = if bits.is_empty() { None } else { Some(Portrait::from_bytes(&unbase64(bits)?)?) };
-            Some((address.into(), portrait.map(Arc::new)))
+            let (address, held) = line.split_once(' ').filter(|(address, _)| is_plain_word(address))?;
+            Some((address.into(), Held::parse(held)?))
         };
-        Pictures { held: text.lines().take(MAX_HELD).filter_map(to_held).collect(), ..Pictures::default() }
+        let mut lines = text.lines();
+        // Of another form nothing is known.
+        let lines = lines.next().filter(|form| *form == FORM).map(|_| lines.take(MAX_HELD));
+        Pictures { held: lines.into_iter().flatten().filter_map(to_held).collect(), ..Pictures::default() }
     }
 
     pub(super) fn to_text(&self) -> String {
-        let bits = |portrait: &Option<Arc<Portrait>>| portrait.as_ref().map(|it| base64(it.as_bytes()));
-        self.held.iter().map(|(address, held)| format!("{address} {}\n", bits(held).unwrap_or_default())).collect()
+        let lines = self.held.iter().map(|(address, held)| format!("{address} {}\n", held.to_text()));
+        core::iter::once(format!("{FORM}\n")).chain(lines).collect()
     }
 
     /// Those of another sign-in are let go of, while the thread that fetches them goes on.
@@ -88,7 +130,10 @@ impl Pictures {
     }
 
     pub(super) fn get(&self, address: &str) -> Option<Arc<Portrait>> {
-        self.held.get(address).cloned().flatten()
+        match self.held.get(address) {
+            Some(Held::Drawn(portrait)) => Some(Arc::clone(portrait)),
+            _ => None,
+        }
     }
 
     /// Asks again for those that did not come.
@@ -99,11 +144,14 @@ impl Pictures {
 
     /// The first of the `shown` ones to fetch; none where all are there, or where no room is left for more.
     pub(super) fn next<'a>(&self, shown: impl Iterator<Item = &'a str> + Clone) -> Option<&'a str> {
-        let is_known = |address: &str| self.held.contains_key(address) || self.missed.contains(address);
-        let is_full =
-            || shown.clone().filter(|it| self.held.contains_key(*it)).collect::<BTreeSet<_>>().len() >= MAX_HELD;
+        let is_known =
+            |address: &str| self.held.get(address).is_some_and(|held| !held.is_open()) || self.missed.contains(address);
+        let has_room = |wanted: &str| {
+            let is_held = |address: &&str| self.held.contains_key(*address);
+            is_held(&wanted) || shown.clone().filter(is_held).collect::<BTreeSet<_>>().len() < MAX_HELD
+        };
         let mut wanted = shown.clone().filter(|address| self.faults < MAX_FAULTS && !is_known(address));
-        wanted.next().filter(|_| !is_full())
+        wanted.next().filter(|address| has_room(address))
     }
 
     /// True where a thread is to be started for them, which there is one of at the most.
@@ -117,19 +165,31 @@ impl Pictures {
         core::mem::take(&mut self.is_unsaved)
     }
 
-    /// Takes what came of one; where there is no room, those not `shown` are let go of. True where it is drawn.
+    /// Notes that a picture's file is about to be read, which is to be on the disk before it is.
+    pub(super) fn note_begun(&mut self, address: &str, shown: &BTreeSet<&str>) {
+        let tries = if let Some(Held::Begun(tries)) = self.held.get(address) { *tries } else { 0 };
+        self.hold(address.into(), Held::Begun(tries.saturating_add(1)), shown);
+    }
+
+    // Where there is no room, those not `shown` are let go of.
+    fn hold(&mut self, address: String, held: Held, shown: &BTreeSet<&str>) {
+        if self.held.len() >= MAX_HELD {
+            self.held.retain(|address, _| shown.contains(address.as_str()));
+        }
+        self.held.insert(address, held);
+        self.is_unsaved = true;
+    }
+
+    /// Takes what came of one; true where it is drawn.
     pub(super) fn take(&mut self, address: String, outcome: Outcome, shown: &BTreeSet<&str>) -> bool {
         self.faults = if outcome == Outcome::Lost { self.faults + 1 } else { 0 };
         let Outcome::Read(portrait) = outcome else {
             self.missed.insert(address);
             return false;
         };
-        if self.held.len() >= MAX_HELD {
-            self.held.retain(|address, _| shown.contains(address.as_str()));
-        }
         let is_drawn = portrait.is_some();
-        self.held.insert(address, portrait.map(Arc::new));
-        self.is_unsaved = true;
+        let held = portrait.map_or(Held::Unread, |portrait| Held::Drawn(Arc::new(portrait)));
+        self.hold(address, held, shown);
         is_drawn
     }
 }
@@ -176,9 +236,25 @@ mod tests {
 
     #[test]
     fn damaged_text_is_fetched_anew() {
-        let pictures = Pictures::parse("/short QUJD\n/garbage !\nno-space\n\u{E9} \n");
-        assert_eq!(pictures.next(["/short"].into_iter()), Some("/short"));
-        assert_eq!(pictures.to_text(), "");
+        let kept = "/short QUJD\n/garbage !\nno-space\n\u{E9} -\n/unread -\n";
+        let pictures = Pictures::parse(&format!("{FORM}\n{kept}"));
+        assert_eq!(pictures.next(["/unread", "/short"].into_iter()), Some("/short"));
+        assert_eq!(pictures.to_text(), format!("{FORM}\n/unread -\n"));
+        for form in ["", "pictures 0\n"] {
+            let pictures = Pictures::parse(&format!("{form}{kept}"));
+            assert_eq!(pictures.next(["/unread"].into_iter()), Some("/unread"), "another firmware may read it");
+        }
+    }
+
+    #[test]
+    fn picture_the_app_ends_over_is_let_be() {
+        let (address, mut pictures) = ("/bad", Pictures::default());
+        for _ in 0..MAX_TRIES {
+            assert_eq!(pictures.next([address].into_iter()), Some(address));
+            pictures.note_begun(address, &BTreeSet::from([address]));
+            pictures = Pictures::parse(&pictures.to_text());
+        }
+        assert_eq!(pictures.next([address].into_iter()), None);
     }
 
     #[test]

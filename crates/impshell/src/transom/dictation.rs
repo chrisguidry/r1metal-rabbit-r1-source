@@ -3,30 +3,59 @@ use crate::openai::{Account, transcript};
 use crate::voiced::{ChoreRunner, Part, Shared, Worker};
 use crate::wifi::radio::{Hold, NetworkDown};
 use r1_funcore::domain::transom::DICTATION_THREADS;
-use r1_funcore::domain::transom::drafts::{self, Recording};
+use r1_funcore::domain::transom::drafts::{self, Chore, Recording, Report};
 use r1_funcore::domain::transom::screens::View;
-use r1_funcore::domain::voice::Phase;
+use r1_funcore::domain::voice::{Bid, Phase};
 use r1_funcore::openai::fault::Fault;
 use r1_funcore::openai::transcript::Subject;
 use std::ffi::CStr;
-use std::io;
+use std::os::fd::RawFd;
 
 /// The worker that writes an answer said down for a draft.
 pub struct Writer;
 
-/// The main loop's handle of the job that writes answers said down.
-pub type Dictation = Part<Writer>;
+type Job = Part<Writer>;
+
+/// The main loop's handle of the job that writes answers said down, whose threads begin with the first exchange that shows.
+pub struct Dictation {
+    account: Account,
+    pub(super) job: Option<Job>,
+}
 
 impl Dictation {
-    /// Starts the threads, idle until an exchange shows.
-    pub fn start(account: Account) -> io::Result<Dictation> {
-        Part::spawn(Writer, false, account)
+    /// The job on `account`; no thread runs before an exchange shows.
+    pub const fn new(account: Account) -> Dictation {
+        Dictation { account, job: None }
     }
 
-    /// Sets the transom screen that shows on a device that is awake or not: an answer is said to the exchange that shows.
-    pub fn want_for(&self, view: &View, is_awake: bool) {
-        let is_wanted = self.shared.board.lock().job.set_view(view, is_awake);
-        self.want(is_wanted);
+    /// Sets the transom screen that shows on a device that is awake or not: an answer is said to the exchange that shows. The first starts the threads and returns the descriptor to watch, readable while there is something new.
+    pub fn want_for(&mut self, view: &View, is_awake: bool) -> Option<RawFd> {
+        let is_first = self.job.is_none();
+        if is_first && matches!(view, View::Exchange(_)) {
+            let job = Part::spawn(Writer, false, self.account.clone());
+            self.job = job.inspect_err(|e| log!("transom: the threads that write answers down do not start: {e}")).ok();
+        }
+        let job = self.job.as_ref()?;
+        let is_wanted = job.shared.board.lock().job.set_view(view, is_awake);
+        job.want(is_wanted);
+        is_first.then(|| job.fd())
+    }
+
+    /// Hands on the bids the exchange's page made.
+    pub fn ask(&self, bids: Vec<Bid<Chore>>) {
+        if let Some(job) = &self.job {
+            job.ask(bids);
+        }
+    }
+
+    /// Takes the report for the screens.
+    pub fn latest(&self) -> Report {
+        self.job.as_ref().map(Part::latest).unwrap_or_default()
+    }
+
+    /// True while no thread has anything to do.
+    pub fn is_off(&self) -> bool {
+        self.job.as_ref().is_none_or(Part::is_off)
     }
 }
 

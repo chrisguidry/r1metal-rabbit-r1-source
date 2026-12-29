@@ -1,6 +1,6 @@
-use super::{Shared, requests};
+use super::Shared;
+use super::requests::{self, Fetched};
 use crate::media::still::{decode, inflate};
-use crate::net::tls::Stream;
 use crate::wifi::radio::Online;
 use crate::{log, sys};
 use r1_funcore::base::pixel::PixelFormat;
@@ -25,27 +25,39 @@ pub(super) fn begin(shared: &Arc<Shared>, online: &Online) {
 }
 
 fn fetch(shared: &Shared, online: &Online) {
-    let (hold, mut kept) = (online.hold(), None);
+    let (hold, mut kept) = (online.hold(), requests::Kept::None);
     loop {
         let Some(errand) = shared.board.lock().next_picture() else { break };
-        let outcome = match &hold {
-            Ok(hold) => requests::ask_picture(&errand.request, &mut kept, hold.down()).unwrap_or_else(|e| {
+        let fetched = hold.as_ref().map(|hold| requests::ask_picture(&errand.request, &mut kept, hold.down()));
+        let outcome = match fetched {
+            Ok(Ok(Fetched::File(file))) => {
+                // The sending thread writes first that the file is about to be read: one the app ends over is not read at every start.
+                shared.hand(|state| state.begin_reading(&errand));
+                if shared.board.wait(|state| state.can_read(&errand)) {
+                    Outcome::Read(draw(&file))
+                } else {
+                    Outcome::Lost
+                }
+            }
+            Ok(Ok(Fetched::TooLarge)) => Outcome::Read(None),
+            Ok(Ok(Fetched::Refused)) => Outcome::Refused,
+            Err(_) => Outcome::Lost,
+            Ok(Err(e)) => {
                 log!("transom: a picture: {e}");
                 Outcome::Lost
-            }),
-            Err(_) => Outcome::Lost,
+            }
         };
         if shared.board.lock().take_picture(errand, outcome) {
             shared.board.raise();
         }
     }
-    kept.into_iter().for_each(Stream::close);
+    kept.into_iter().for_each(|(_, stream)| stream.close());
     // The sending thread writes what was fetched.
     shared.nudge();
 }
 
 /// Draws a picture's file in one ink; none where it is none the R1 draws.
-pub(super) fn draw(file: &[u8]) -> Option<Portrait> {
+fn draw(file: &[u8]) -> Option<Portrait> {
     let (pixels, width) = match kind_of(file)? {
         Kind::WebP(image) => (image.pixels, image.width),
         Kind::Png(png) => (png.pixels(inflate(&png).ok()?).ok()?, png.width),

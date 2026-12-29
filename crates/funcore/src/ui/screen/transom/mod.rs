@@ -271,9 +271,9 @@ impl Ui {
         let open = &self.transom.open.id;
         self.transom.drafts.retain(|draft| draft.id == *open || rows.iter().any(|row| row.id == draft.id));
         self.transom.rows = rows;
-        self.draw_faces();
         let inbox = Some(Screen::Transom(TransomPage::Inbox));
         if self.screen == inbox || self.is_pairing_shown() && self.keying.window.beneath == inbox {
+            self.draw_faces();
             let count = self.inbox_count();
             if self.transom.grid.items == Some(count) {
                 self.transom.grid.choose(place);
