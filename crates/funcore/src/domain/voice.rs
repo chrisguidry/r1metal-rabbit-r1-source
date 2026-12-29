@@ -277,7 +277,6 @@ impl<J: Job> Voice<J> {
         self.is_recording = true;
         self.recording_since_ns = now_ns;
         self.is_claimed = is_claimed;
-        self.has_live_words = false;
     }
 
     /// Has the job `show` the words said so far of the recording that runs, until its transcript is there; false where none may show: its button is let go, or a turn shows words of its own.
@@ -374,7 +373,11 @@ impl<J: Job> Voice<J> {
         };
         match self.pick_up(now_ns) {
             Pickup::Work(..) if hold == Hold::Refused => Step::Fail,
-            Pickup::Work(inputs, needs_key) => Step::Work { inputs, needs_key, is_stay_kept: serves(needs_key) },
+            Pickup::Work(inputs, needs_key) => {
+                // The turn's own words take the place of those that show; where it fails, they are still to go.
+                self.has_live_words = false;
+                Step::Work { inputs, needs_key, is_stay_kept: serves(needs_key) }
+            }
             Pickup::End => Step::End,
             Pickup::Recording(Some(_)) if has_stay && !serves(is_keyed) => Step::Renew(is_keyed),
             Pickup::Recording(Some(remaining_ns)) => Step::Wait(Duration::from_nanos(remaining_ns)),
@@ -613,6 +616,19 @@ mod tests {
         assert_eq!(voice.take_report(), Phase::Thinking);
         assert!(voice.begin_search());
         assert_eq!(voice.take_report(), Phase::Searching);
+    }
+
+    #[test]
+    fn live_words_of_a_failed_recording_go() {
+        let show: ShowWords<Seconds> = |job, words| job.shown = words.map_or(0, str::len);
+        let mut voice = Voice::<Seconds>::new(true);
+        voice.begin_recording(true, 7);
+        assert!(voice.show_live_words("My cat", show));
+        voice.take_recording(Some((vec![1], 20)));
+        voice.begin_recording(true, 8);
+        assert_eq!(voice.next_step(9, Hold::Refused), Step::Fail);
+        voice.drop_live_words(Some(show));
+        assert_eq!(voice.job.shown, 0, "though another recording runs");
     }
 
     #[test]

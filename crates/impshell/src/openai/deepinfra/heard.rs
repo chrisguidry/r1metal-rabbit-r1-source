@@ -11,6 +11,8 @@ use r1_funcore::openai::fault::Fault;
 use r1_funcore::openai::provider::KeyKind;
 use r1_funcore::openai::request::parse_target;
 use r1_funcore::openai::transcript::Subject;
+use std::io;
+use std::os::fd::RawFd;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -21,6 +23,8 @@ pub type Ear = Box<dyn FnMut(&[i16]) + Send>;
 const PER_SECOND: usize = 10;
 const WAITING: usize = 100;
 const TICK: Duration = Duration::from_millis(100);
+// The messages read between two blocks of sound.
+const MOST_READ: usize = 32;
 
 /// An ear for a recording of samples at `rate`, whose words `show` is told as they are said, all of them so far each time, while `is_on` says that the recording is meant for them; none where the owner's provider is not DeepInfra or the live words are off. Whatever goes wrong with them, there are none, and the log tells why.
 pub fn listen(
@@ -110,6 +114,14 @@ fn hear(
     Ok(())
 }
 
+// The bytes sent on the socket that the other end has not taken yet.
+fn unsent(socket: RawFd) -> io::Result<usize> {
+    let mut count: libc::c_int = 0;
+    // Safety: the request writes one int.
+    unsafe { sys::ioctl(socket, libc::TIOCOUTQ as u32, &raw mut count) }?;
+    Ok(count.max(0) as usize)
+}
+
 // Sends the recording's sound and shows its words until it is over, or the service ends the session, whose reason is returned.
 fn converse(
     socket: &mut Socket,
@@ -127,9 +139,16 @@ fn converse(
             Err(RecvTimeoutError::Disconnected) => return Ok(None),
         }
         while let Some(message) = uplink.next(open.elapsed()) {
+            if Uplink::is_held_up(unsent(socket.fd())?) {
+                // What waits is let go with the socket, and holds up nothing more.
+                let at_once = libc::linger { l_onoff: 1, l_linger: 0 };
+                sys::set_option(&socket.fd(), libc::SOL_SOCKET, libc::SO_LINGER, &at_once)?;
+                return Err(Fault::Temporary("the network is too slow for them".into()));
+            }
             socket.send(Kind::Text, message.as_bytes())?;
         }
-        loop {
+        // A service that never pauses is left in time for the recording's end.
+        for _ in 0..MOST_READ {
             let message = match socket.next_message(false, Message::text)? {
                 Incoming::Message(message) => message,
                 Incoming::Nothing => break,
@@ -155,6 +174,7 @@ mod tests {
     use r1_funcore::base::json::text_at;
     use r1_funcore::openai::account::Terms;
     use r1_funcore::openai::provider::Provider;
+    use std::io::{Read, Write};
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -266,7 +286,9 @@ mod tests {
             peer.write_text("{\"type\":\"error\",\"error\":{\"code\":\"audio_backlog\"}}");
             while peer.read_text().is_some() {}
         });
-        for target in [target, listen_on(PATH).0] {
+        // Hung up on, not left waiting: the opening ends at once.
+        let (refusing, refused) = serve(PATH, drop);
+        for target in [target, refusing] {
             let (sender, words) = shown();
             let is_over = Arc::new(AtomicBool::new(false));
             let over = Arc::clone(&is_over);
@@ -278,9 +300,56 @@ mod tests {
                 end
             });
             speak(&mut ear, || is_over.load(Ordering::Relaxed));
-            assert!(watch.join().unwrap().is_err(), "the thread is over, and showed nothing");
+            assert_eq!(
+                watch.join().unwrap(),
+                Err(RecvTimeoutError::Disconnected),
+                "the thread is over, and showed nothing"
+            );
             // The microphone goes on, and waits for nobody.
             (0..500).for_each(|_| ear(&[500; 960]));
+        }
+        server.join().unwrap();
+        refused.join().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn network_too_slow_ends_the_session() {
+        let (account, root) = account("heard_slow", 1);
+        let (release, released) = mpsc::channel::<()>();
+        let (target, server) = serve(PATH, move |connection| {
+            let mut peer = Peer(connection);
+            peer.greet();
+            // Nothing is taken off the socket.
+            released.recv().unwrap();
+            peer.0.read_to_end(&mut Vec::new())
+        });
+        let (sender, words) = shown();
+        let mut ear =
+            listen_at(&account, target, TOLD, || true, move |text| sender.send(text.into()).unwrap()).unwrap();
+        speak(&mut ear, || words.try_recv() == Err(TryRecvError::Disconnected));
+        release.send(()).unwrap();
+        assert_eq!(server.join().unwrap().unwrap_err().kind(), io::ErrorKind::ConnectionReset, "what waited is let go");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn service_that_never_pauses_ends_with_the_recording() {
+        let (account, root) = account("heard_flood", 1);
+        let (target, server) = serve(PATH, |connection| {
+            let mut peer = Peer(connection);
+            peer.greet();
+            let text = partial("My cat");
+            let frames = [&[0x81, text.len() as u8], text.as_bytes()].concat().repeat(200);
+            while peer.0.write_all(&frames).is_ok() {}
+        });
+        let (sender, words) = shown();
+        let mut ear = listen_at(&account, target, TOLD, || true, move |text| drop(sender.send(text.into()))).unwrap();
+        speak(&mut ear, || words.try_recv().is_ok());
+        drop(ear);
+        let end = Instant::now();
+        while words.recv_timeout(PATIENCE) != Err(RecvTimeoutError::Disconnected) {
+            assert!(end.elapsed() < PATIENCE, "the session goes on after its recording");
         }
         server.join().unwrap();
         std::fs::remove_dir_all(root).unwrap();

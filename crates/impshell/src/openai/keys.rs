@@ -3,8 +3,8 @@ use crate::log;
 use crate::sync::Board;
 use r1_funcore::base::handoff::Step;
 use r1_funcore::openai::key::{
-    CheckResult, NOT_A_KEY, Order, Report, SCANNED_KEY, STORED_KEY, Source, State, Verdict, check_target, parse_scan,
-    parse_verdict, to_checked_line, to_refused_line,
+    CheckResult, NOT_A_KEY, Order, Report, SCANNED_KEY, STORED_KEY, Source, State, Verdict, check_target, is_of_others,
+    parse_scan, parse_verdict, to_checked_line, to_refused_line,
 };
 use r1_funcore::openai::provider::{Kept, KeyKind};
 use std::io;
@@ -79,12 +79,20 @@ fn recheck_key(account: &Account, kind: KeyKind) -> bool {
 }
 
 // The kinds a key is kept of; none where the partition cannot tell.
-fn read_kept(account: &Account) -> Option<Kept> {
-    account.kept().inspect_err(|e| log!("openai: reading whether a key is kept: {e}")).ok()
+fn read_kept(account: &Account, is_whole: bool) -> Option<Kept> {
+    account.kept(is_whole).inspect_err(|e| log!("openai: reading whether a key is kept: {e}")).ok()
 }
 
 fn work(account: &Account, board: &Board<State>) {
+    // Beside OpenAI's key the others are looked for only once they matter.
+    let mut is_whole = false;
     while let Step::Serve(order) = board.wait(|state| state.orders.next_step()) {
+        is_whole |= match &order {
+            Order::Begin(key) => key.as_deref().is_some_and(is_of_others),
+            Order::Check(_, key) | Order::Keep(key) => is_of_others(key),
+            Order::Recheck(kind) => *kind != KeyKind::OpenAi,
+            Order::Look => true,
+        };
         let report = match order {
             Order::Begin(flash_key) => {
                 // The flash's stamp is kept only once its key is, which the main loop tells the settings' keeper.
@@ -93,18 +101,21 @@ fn work(account: &Account, board: &Board<State>) {
                         .inspect_err(|e| log!("openai: keeping the key the flash gave: {e}"))
                         .is_ok()
                 });
-                Report::with_start(read_kept(account), is_flashed)
+                Report::with_start(read_kept(account, is_whole), is_flashed)
             }
-            Order::Check(number, key) => Report::from_check(number, check_key(account, &key), read_kept(account)),
+            Order::Check(number, key) => {
+                Report::from_check(number, check_key(account, &key), read_kept(account, is_whole))
+            }
             Order::Keep(key) => {
                 let result = keep(account, &key, Source::Console)
                     .inspect_err(|e| log!("openai: keeping a key the console handed over: {e}"));
-                Report::from_handover(result.map_err(|e| e.to_string()), read_kept(account))
+                Report::from_handover(result.map_err(|e| e.to_string()), read_kept(account, is_whole))
             }
             Order::Recheck(kind) => {
                 let is_refused = recheck_key(account, kind);
-                Report::from_recheck(kind, is_refused, read_kept(account).unwrap_or_default())
+                Report::from_recheck(kind, is_refused, read_kept(account, is_whole).unwrap_or_default())
             }
+            Order::Look => Report::from_look(read_kept(account, is_whole)),
         };
         board.lock().add_report(report);
         board.raise();
@@ -155,6 +166,11 @@ impl Keys {
     /// Checks the stored key of that kind again, which its service refused.
     pub fn recheck(&self, kind: KeyKind) {
         self.order(Order::Recheck(kind));
+    }
+
+    /// Has the thread look which keys are stored beside OpenAI's.
+    pub fn look(&self) {
+        self.order(Order::Look);
     }
 
     /// Takes the thread's report; an ended check is handed again while the window waits for it.
@@ -217,6 +233,23 @@ mod tests {
     }
 
     #[test]
+    fn others_looked_for_when_asked() {
+        let root = crate::storage::scratch("keys-look");
+        let account = Account::new(Data::with_root(&root), without_networks().online());
+        account.write_key(KeyKind::OpenAi, KEY).unwrap();
+        account.write_key(KeyKind::Brave, "Fake0BraveKey_-9").unwrap();
+        let keys = Keys::start(account).unwrap();
+        let mut epoll = Epoll::with_fd(keys.fd());
+        keys.begin(None);
+        assert_eq!(next_report(&keys, &mut epoll).kept, Some(Kept::OPENAI), "a start reads OpenAI's key alone");
+        keys.look();
+        let kept = Kept::default().with(KeyKind::OpenAi, true).with(KeyKind::Brave, true);
+        assert_eq!(next_report(&keys, &mut epoll).kept, Some(kept));
+        drop(keys);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn unreadable_key_hides_no_other_and_stays() {
         let root = crate::storage::scratch("keys-unreadable");
         let account = Account::new(Data::with_root(&root), without_networks().online());
@@ -225,6 +258,8 @@ mod tests {
         let keys = Keys::start(account).unwrap();
         let mut epoll = Epoll::with_fd(keys.fd());
         keys.begin(None);
+        assert_eq!(next_report(&keys, &mut epoll).kept, Some(Kept::OPENAI));
+        keys.look();
         let kept = Kept::default().with(KeyKind::OpenAi, true);
         assert_eq!(next_report(&keys, &mut epoll).kept, Some(kept), "with which the window lets the owner go");
         keys.recheck(KeyKind::Brave);

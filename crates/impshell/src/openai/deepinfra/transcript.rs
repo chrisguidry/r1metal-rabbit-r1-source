@@ -178,7 +178,7 @@ mod tests {
             matches!(write(&account, &target), Err(Fault::Temporary(_))),
             "nor is an answer cut short an empty one"
         );
-        assert_eq!(account.ledger().unwrap(), Default::default());
+        assert_eq!(account.ledger().unwrap(), ledger(|_, _, _| {}));
         account.set_terms(Terms { limit: Some(0), ..Terms::default() });
         assert_eq!(write(&account, &target), Err(Fault::Limit), "at the month's limit nothing is asked");
         std::fs::remove_dir_all(root).unwrap();

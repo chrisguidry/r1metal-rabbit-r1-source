@@ -1,13 +1,12 @@
 //! A turn over the WebSocket: the thread state the socket holds, and its retry.
 
-use super::answer::{Answer, is_thought_encrypted};
+use super::answer::Answer;
 use super::request::response_create;
 use crate::base::checksum::crc32_from;
 use crate::openai::fault::Fault;
 use crate::openai::models::Thinking;
 use crate::openai::refusal::Refusal;
 use alloc::string::String;
-use alloc::vec::Vec;
 
 pub(super) const PREVIOUS_NOT_FOUND: &str = "previous_response_not_found";
 const CONNECTION_LIMIT: &str = "websocket_connection_limit_reached";
@@ -56,11 +55,6 @@ pub fn decide_retry(refusal: &Refusal, status: Option<u16>, is_continued: bool) 
     } else {
         Retry::Fail(Fault::from_refusal(status, refusal))
     }
-}
-
-/// The items of a thread that OpenAI reads: all but the thoughts of another service's models, which are not encrypted as its own are.
-pub fn readable<'a>(items: &[&'a str]) -> Vec<&'a str> {
-    items.iter().copied().filter(|item| is_thought_encrypted(item) != Some(false)).collect()
 }
 
 /// Where a request stands among those of a turn.
@@ -163,20 +157,6 @@ mod tests {
             !next_turn(&mut thread, &[a, b, c], false).1,
             "the turn after, whose thread keeps that message without its photo, goes whole"
         );
-    }
-
-    #[test]
-    fn openai_turn_unchanged() {
-        let own = [
-            r#"{"type":"message","role":"user","content":[]}"#,
-            r#"{"type":"reasoning","encrypted_content":"gAAA","summary":[]}"#,
-            r#"{"type":"web_search_call","action":{"type":"search","query":"x"}}"#,
-            r#"{"type":"function_call","name":"x","call_id":"1","arguments":"{}"}"#,
-            r#"{"type":"compaction","encrypted_content":"gAAA"}"#,
-        ];
-        assert_eq!(readable(&own), own, "a thread OpenAI's models alone wrote goes as it is");
-        let foreign = r#"{"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"Hm."}]}"#;
-        assert_eq!(readable(&[own[0], foreign, own[3]]), [own[0], own[3]]);
     }
 
     #[test]

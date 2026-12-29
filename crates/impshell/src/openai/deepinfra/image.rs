@@ -120,7 +120,7 @@ mod tests {
         let (result, requests) = draw(&account, Subject::Photo, vec![no_model(), no_model()]);
         assert!(matches!(result, Err(Fault::Temporary(_))), "both are gone, and the photo waits");
         assert_eq!(models_asked(&requests), ["example/Brush-1", standard.as_str()]);
-        assert_eq!(account.ledger().unwrap(), Default::default());
+        assert_eq!(account.ledger().unwrap(), ledger(|_, _, _| {}));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

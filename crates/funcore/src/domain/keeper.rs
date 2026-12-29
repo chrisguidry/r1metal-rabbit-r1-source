@@ -63,6 +63,8 @@ pub enum Order {
     Rundowns(Topics),
     Spellings(Spellings),
     Choices(Box<Choices>),
+    // Reads the models chosen of DeepInfra's, which only an owner of that needs.
+    ReadChoices,
     Networks(Change, Option<Place>),
     Place(Place),
     Use(&'static str, u64),
@@ -78,13 +80,14 @@ pub struct StoredSettings {
     pub bell: Bell,
     pub topics: Topics,
     pub spellings: Spellings,
-    pub choices: Choices,
 }
 
 /// What the settings thread, the readers of what it stores and the main loop share.
 #[derive(Default)]
 pub struct State {
     pub report: Option<StoredSettings>,
+    /// The models chosen of DeepInfra's, once they are read.
+    pub choices: Option<Choices>,
     pub known: Known,
     pub secret: Option<[u8; SECRET_BYTES]>,
     pub places: Places,
@@ -180,7 +183,6 @@ mod tests {
             bell: Bell::default(),
             topics: Topics::default(),
             spellings: Spellings::default(),
-            choices: Choices::default(),
         }
     }
 

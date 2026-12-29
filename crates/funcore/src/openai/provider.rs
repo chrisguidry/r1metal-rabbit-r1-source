@@ -106,13 +106,36 @@ impl KeyKind {
     }
 }
 
+const NONE: Kept = Kept { kinds: [false; KeyKind::ALL.len()], is_partial: false };
+
 /// The keys kept.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct Kept([bool; KeyKind::ALL.len()]);
+pub struct Kept {
+    kinds: [bool; KeyKind::ALL.len()],
+    is_partial: bool,
+}
 
 impl Kept {
+    /// OpenAI's key, the others not looked for.
+    pub const OPENAI: Kept = Kept { is_partial: true, ..NONE.with(KeyKind::OpenAi, true) };
+
     pub const fn has(self, kind: KeyKind) -> bool {
-        self.0[kind as usize]
+        self.kinds[kind as usize]
+    }
+
+    // True where nobody looked yet whether another company's key is kept.
+    pub(crate) const fn is_partial(self) -> bool {
+        self.is_partial
+    }
+
+    // True where that key is known not to be kept.
+    pub(crate) const fn lacks(self, kind: KeyKind) -> bool {
+        !self.is_partial && !self.has(kind)
+    }
+
+    // True where a key is known of another company's than OpenAI.
+    pub(crate) fn has_others(self) -> bool {
+        KeyKind::ALL.into_iter().any(|kind| kind != KeyKind::OpenAi && self.has(kind))
     }
 
     // True where a provider's key is kept, with which the first window may be left.
@@ -122,7 +145,7 @@ impl Kept {
 
     /// These keys but for that kind's, which is kept or not as told.
     pub const fn with(mut self, kind: KeyKind, is_kept: bool) -> Kept {
-        self.0[kind as usize] = is_kept;
+        self.kinds[kind as usize] = is_kept;
         self
     }
 }

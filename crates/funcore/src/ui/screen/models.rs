@@ -131,10 +131,20 @@ impl Ui {
         self.tell_models()
     }
 
+    /// The choices as they stand.
+    pub const fn kept_choices(&self) -> &Choices {
+        &self.models.choices
+    }
+
     /// The choices to keep, where they changed since they were last taken, once what an earlier run kept is read.
     pub fn take_changed_choices(&mut self) -> Option<Choices> {
         let is_settled = self.are_settled();
         take_changed(&self.models.choices, &mut self.models.is_changed, is_settled)
+    }
+
+    /// True where a model may be told as gone, for which the account is asked at every pass: none of OpenAI's goes.
+    pub const fn may_lose_models(&self) -> bool {
+        self.is_on_deepinfra()
     }
 
     /// Lets the model of that name go, which the service has no more, where the slot still has it; the default stays, as nothing takes its place; true if the screen changed.

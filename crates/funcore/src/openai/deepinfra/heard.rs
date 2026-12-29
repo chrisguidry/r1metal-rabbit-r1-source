@@ -21,6 +21,8 @@ const PACKET: Duration = Duration::from_millis(100);
 const PACKET_SAMPLES: usize = RATE as usize / 10;
 const HEAD_START: usize = 5;
 const HASTE: u32 = 2;
+// The bytes of the sound that may wait to go out: less than a second of it.
+const MOST_UNSENT: usize = 32 * 1_024;
 // The bytes of the words shown at most, the newest of them.
 const MOST_BYTES: usize = 4_000;
 const MOST_CODE: usize = 40;
@@ -72,6 +74,11 @@ impl Uplink {
         base64_onto(&self.bytes, &mut self.message);
         self.message.push_str(SOUND_TAIL);
         Some(&self.message)
+    }
+
+    /// True where the network takes the sound more slowly than it is said, so many bytes of it still waiting to go out: the recording itself, sent once the button is let go, would wait behind them.
+    pub const fn is_held_up(unsent: usize) -> bool {
+        unsent > MOST_UNSENT
     }
 
     /// The seconds a session open for `open` is paid for: those it stood, or those of the sound it was sent where that is more.

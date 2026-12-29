@@ -61,9 +61,11 @@ impl App {
                     self.parts.editor.set_topics(self.ui.kept_rundowns().clone());
                     self.cycle.note_change(self.ui.recall_spellings(stored.spellings));
                     self.parts.drafts.set_spellings(self.ui.kept_spellings().clone());
-                    self.parts.account.set_choices(stored.choices.clone());
-                    self.cycle.note_change(self.ui.recall_choices(stored.choices));
                     self.parts.keys.begin(stored.key);
+                }
+                if let Some(choices) = self.parts.keeper.take_choices() {
+                    self.cycle.note_change(self.ui.recall_choices(choices));
+                    self.parts.account.set_choices(self.ui.kept_choices().clone());
                 }
             }
             Source::Keys => self.serve_keys(now, pass),

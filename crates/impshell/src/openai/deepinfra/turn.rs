@@ -84,12 +84,11 @@ impl Conversation {
 
 #[cfg(test)]
 mod tests {
+    use super::super::failure::tests::ledger;
     use super::*;
-    use crate::clock;
     use crate::net::served::{Connection, head, listen, serve_answers};
     use crate::storage::{Data, scratch};
     use crate::wifi::radio::tests::{up, without_networks};
-    use r1_funcore::base::time::Moment;
     use r1_funcore::openai::account::Terms;
     use r1_funcore::openai::chat::request::user_message;
     use r1_funcore::openai::deepinfra::choices::{Choices, Chosen, Traits};
@@ -121,9 +120,7 @@ mod tests {
 
     // The ledger of a month in which one turn was paid for.
     fn one_turn(micros: u64) -> Ledger {
-        let (now, mut ledger) = (Moment::from_seconds(clock::local()), Ledger::default());
-        ledger.add(now.year, now.month, Entry::one(Kind::Chat), micros);
-        ledger
+        ledger(|ledger, year, month| ledger.add(year, month, Entry::one(Kind::Chat), micros))
     }
 
     #[test]
@@ -157,7 +154,7 @@ mod tests {
             let result = conversation.turn(("x", &[], "[]"), FIRST, |_| {});
             assert!(matches!(result, Err(Fault::Temporary(_))), "{result:?}");
         }
-        assert_eq!(account.ledger().unwrap(), Ledger::default(), "nothing the service counted, nothing booked");
+        assert_eq!(account.ledger().unwrap(), ledger(|_, _, _| {}), "nothing the service counted, nothing booked");
         std::fs::remove_dir_all(root).unwrap();
     }
 

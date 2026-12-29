@@ -177,7 +177,9 @@ mod tests {
     }
 
     fn thread(days: usize) -> Thread {
-        Thread { items: (0..days).flat_map(turn).collect(), ..Thread::default() }
+        let mut thread = Thread::default();
+        (0..days).flat_map(turn).for_each(|item| drop(thread.add(item)));
+        thread
     }
 
     fn size(days: usize) -> usize {

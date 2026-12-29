@@ -18,7 +18,7 @@ use r1_funcore::domain::voice::{Query, ShowWords};
 use r1_funcore::openai::chat::answer::{Answer, Call};
 use r1_funcore::openai::chat::request::{Location, user_message};
 use r1_funcore::openai::fault::Fault;
-use r1_funcore::openai::provider::{Job, provider_of};
+use r1_funcore::openai::provider::{Job, Provider, provider_of};
 use r1_funcore::openai::transcript::Subject;
 use std::ffi::CStr;
 
@@ -47,7 +47,11 @@ impl Worker for Robot {
 
     fn turn(&self, shared: &Shared<Robot>, stay: &mut Option<(Conversation, Hold)>, inputs: Vec<Input>) {
         let Some((conversation, hold)) = stay else { return };
-        let mut instructions = shared.board.wait(|state| state.job.instructions.take());
+        let (mut instructions, provider) = shared.board.wait(|state| {
+            let provider = provider_of(state.job.settings.terms.provider, Job::Chat);
+            state.job.instructions.take().map(|instructions| (instructions, provider))
+        });
+        conversation.provider = provider;
         shared.run_turn(&mut instructions, inputs, (conversation, hold.down()));
         let mut state = shared.board.lock();
         state.job.give_instructions(instructions);
@@ -93,7 +97,10 @@ impl Shared<Robot> {
     }
 
     // Lets the thread's oldest turns go where the provider, which folds none, would be sent too much; the instructions then hold the newest recollections in their place. Before a turn's own items alone: a message with a photo is known by its place.
-    fn trim_thread(&self, instructions: &mut Option<Instructions>) {
+    fn trim_thread(&self, instructions: &mut Option<Instructions>, provider: Provider) {
+        if provider == Provider::OpenAi {
+            return;
+        }
         let Some(most) = self.account.thread_bytes() else { return };
         let change = self.change_store(|store| {
             let change = store.thread.trim(most);
@@ -183,7 +190,7 @@ impl Shared<Robot> {
             self.set_idle();
             return;
         }
-        self.trim_thread(instructions);
+        self.trim_thread(instructions, conversation.provider);
         let mut shown = Vec::new();
         for (item, sent) in items {
             match sent {
@@ -252,9 +259,11 @@ impl Shared<Robot> {
             let tools = tools::request_tools(settings.tools, &search, place);
             let (text, thread) = self.read_context(instructions, (settings.tools, &search));
             self.set_thinking();
-            let provider = provider_of(settings.terms.provider, Job::Chat);
-            reply.begin_round(Moment::from_seconds(clock::local()).to_time_text(), provider);
-            let items = thread.to_sent(shown);
+            reply.begin_round(Moment::from_seconds(clock::local()).to_time_text(), conversation.provider);
+            let mut items = thread.to_sent(shown);
+            if conversation.provider == Provider::OpenAi {
+                items = thread.to_openai(items);
+            }
             let round = reply.round();
             let result = conversation.turn((&text, &items, &tools), round, |event| {
                 let update = reply.take_event(event);
@@ -518,6 +527,20 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn provider_read_once_a_turn() {
+        let (shared, root) = deepinfra("chat-provider");
+        let (target, requests) = serve_answers("/deepinfra", vec![answer(&[message("Yes.")])]);
+        let mut stay = Some((at(&shared, &target), hold(&unanswered())));
+        stay.as_mut().unwrap().0.provider = Provider::OpenAi;
+        // The turn goes by the settings it began under, and asks the account no more.
+        shared.account.set_terms(Terms::default());
+        let input = Input::Message { query: Query::Text("Well?".into()), cut_reply: None, photo: None };
+        shared.job.turn(&shared, &mut stay, vec![input]);
+        assert_eq!(requests.recv().unwrap().len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn tool_loop_with_a_photo() {
         let (shared, root) = deepinfra("chat-loop");
         let thought =
@@ -772,7 +795,7 @@ pub(super) mod tests {
         let (shared, root) = shared("chat-uncut", Provider::OpenAi);
         fill(&shared);
         let kept = thread_of(&shared);
-        shared.trim_thread(&mut None);
+        shared.trim_thread(&mut None, Provider::OpenAi);
         assert_eq!(thread_of(&shared), kept, "OpenAI folds the thread itself");
         std::fs::remove_dir_all(root).unwrap();
     }

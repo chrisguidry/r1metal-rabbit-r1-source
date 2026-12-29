@@ -135,7 +135,7 @@ Costs use the service's own counts: `input_tokens` (of which `cached_tokens` and
 
 ## Ledger
 
-`.r1metal/openai/ledger` (`Ledger` in `r1_funcore::openai::ledger`) records every cost: a text file, one line per month, newest first.
+`.r1metal/openai/ledger` (`Ledger` in `r1_funcore::openai::ledger`) records every cost: a text file, one line per month, newest first, and behind them the line `others` once work was booked with DeepInfra selected, by which the cost screen names its total.
 
 ```
 2026-10 15 6390 15360 6585 663180 3 240 352380 18000 3 2100 2 70000 1 50000 2 30000 12 40000 5 50000 4 900 1 800 1 6000 1 5000 2 400 3 3000 2 4000 6 1500 1 900 4 1200 2 27000

@@ -134,6 +134,13 @@ impl Name<'_> {
         distance(&self.sound, sound) <= if whole < SHORT { 0 } else { whole / LEEWAY }
     }
 
+    // True where the span is as near to the name without the word at one of its ends: that word was said beside it.
+    fn has_neighbor(&self, text: &str, span: &[Range<usize>]) -> bool {
+        let far =
+            |span: &[Range<usize>]| distance(&self.sound, &to_sound(&text[span[0].start..span[span.len() - 1].end]));
+        span.len() > 1 && far(&span[1..]).min(far(&span[..span.len() - 1])) <= far(span)
+    }
+
     // The spans of a text from its word `first` on that this name may have been misheard as.
     fn spans_at(&self, text: &str, words: &[Range<usize>], first: usize) -> Vec<Range<usize>> {
         let most = (self.word_count + MORE_WORDS).min(MOST_WORDS);
@@ -149,7 +156,11 @@ impl Name<'_> {
             let is_small =
                 |word: &Range<usize>| SMALL_WORDS.contains(&format!(" {} ", text[word.clone()].to_lowercase()));
             let is_said = !words[first..=last].iter().all(is_small);
-            if is_said && &text[span.clone()] != self.text && self.is_near(&to_sound(&text[span.clone()])) {
+            if is_said
+                && &text[span.clone()] != self.text
+                && self.is_near(&to_sound(&text[span.clone()]))
+                && !self.has_neighbor(text, &words[first..=last])
+            {
                 spans.push(span);
             }
         }
@@ -331,6 +342,23 @@ mod tests {
             is_faithful("J\u{f6}rk k\u{e4}me.", "J\u{f6}rg k\u{e4}me.", &["J\u{f6}rg"]),
             "in letters of any length"
         );
+    }
+
+    #[test]
+    fn words_beside_a_name_stay() {
+        for (transcript, answer, is_faithful_answer) in [
+            ("Tell Shivan I owe you ten.", "Tell Siobhan I owe you ten.", true),
+            ("Tell Shivan I owe you ten.", "Tell Siobhan you ten.", false),
+            ("I am a Hannah fan.", "I am Anna fan.", false),
+            ("Is Shivan away?", "Is Siobhan?", false),
+            ("Tell Shivan why.", "Tell Siobhan.", false),
+            ("I owe Hannah.", "Anna.", false),
+            ("Order two wormwood.", "Order Wyrmwood.", false),
+            ("Take it to quill feather last.", "Take it to Quillfeather last.", true),
+            ("Call each an about it.", "Call Eachann about it.", true),
+        ] {
+            assert_eq!(is_faithful(transcript, answer, &NAMES), is_faithful_answer, "{transcript} {answer}");
+        }
     }
 
     #[test]

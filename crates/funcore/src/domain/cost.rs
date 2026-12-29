@@ -10,6 +10,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::iter;
 
+const OPENAI: &str = "OPENAI";
+// The total's name where another service is paid too.
 const SERVICES: &str = "AI SERVICES";
 const UNKNOWN: &str = "UNKNOWN";
 pub(crate) const MONTH: &str = "MONTH";
@@ -71,7 +73,7 @@ impl Figure {
 
     /// The first line alone, for a ledger that cannot be read.
     pub fn unknown() -> Figure {
-        Figure::new(SERVICES, UNKNOWN)
+        Figure::new(OPENAI, UNKNOWN)
     }
 
     // The total's value in two: the amount it begins with, and the words after it.
@@ -136,7 +138,8 @@ fn add_up(ledger: &Ledger) -> ([Paid; KINDS], u64) {
 /// Every line of the cost out of a ledger, as told at `local_s`, in seconds of the clock on screen.
 pub fn to_figures(ledger: &Ledger, local_s: u64) -> Vec<Figure> {
     let now = Moment::from_seconds(local_s);
-    let total = Figure::new(SERVICES, to_summary(ledger, now.year, now.month));
+    let name = if ledger.has_others { SERVICES } else { OPENAI };
+    let total = Figure::new(name, to_summary(ledger, now.year, now.month));
     let (paid, seconds) = add_up(ledger);
     let apps: Vec<&App> = APPS.iter().filter(|app| is_listed(app, &paid)).collect();
     let app_figures = apps.iter().map(|app| app_figure(app, &paid, seconds));
@@ -149,6 +152,7 @@ mod tests {
     use super::*;
     use crate::base::time::SECONDS_PER_DAY;
     use crate::openai::ledger::Entry;
+    use crate::openai::provider::Provider;
     use alloc::vec;
 
     // A day of October 2026.
@@ -173,12 +177,25 @@ mod tests {
     }
 
     #[test]
+    fn total_named_for_who_is_paid() {
+        let named = |ledger: &Ledger| to_figures(ledger, NOW)[0].name.clone();
+        let mut book = ledger();
+        assert_eq!(named(&book), "OPENAI", "an owner of OpenAI's key alone reads upstream's word");
+        book.note_provider(Provider::OpenAi);
+        assert_eq!((named(&book), book.to_text()), ("OPENAI".into(), ledger().to_text()), "and keeps upstream's file");
+        book.note_provider(Provider::DeepInfra);
+        assert_eq!(named(&book), "AI SERVICES");
+        book.note_provider(Provider::OpenAi);
+        assert_eq!(named(&Ledger::parse(&book.to_text())), "AI SERVICES", "what was paid there stays in the sum");
+    }
+
+    #[test]
     fn lines_in_order() {
         let figures = to_figures(&ledger(), NOW);
         assert_eq!(
             figures.iter().map(|figure| figure.name.as_str()).collect::<Vec<_>>(),
             [
-                SERVICES, CHAT, SIGNAL, CAMERA, AUDIO_NOTE, TRANSLATOR, NEWS, WEB, BELL, POKEDEX, "2026-10", "2026-09",
+                OPENAI, CHAT, SIGNAL, CAMERA, AUDIO_NOTE, TRANSLATOR, NEWS, WEB, BELL, POKEDEX, "2026-10", "2026-09",
                 "2026-08"
             ],
             "the total, every app in the tree's order, the Pokedex once something was paid for it, then the months, the newest first"
@@ -206,7 +223,7 @@ mod tests {
             !is_listed(&pokedex, &[Paid::default(); KINDS]) && is_listed(&pokedex, &add_up(&ledger()).0),
             "without the extras the Pokedex is listed once something was paid for it, and not before"
         );
-        assert_eq!(Figure::unknown(), Figure { name: SERVICES.into(), value: UNKNOWN.into(), page: None });
+        assert_eq!(Figure::unknown(), Figure { name: OPENAI.into(), value: UNKNOWN.into(), page: None });
     }
 
     #[test]

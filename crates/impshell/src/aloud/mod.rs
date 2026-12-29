@@ -75,15 +75,17 @@ fn share_lane() -> io::Result<(Arc<PiMutex<Lane>>, Arc<Wake>)> {
     Ok((Arc::new(lane), Arc::new(speaker_end)))
 }
 
-// What the speaker of that reading plays, block after block; false once it is to go off. It looks for itself whether the voice is still to be heard, since the reader may be busy connecting, and waits for no lock the main loop holds.
+// What the speaker of that reading plays, block after block; false once it is to go off. It looks for itself whether the voice is still to be heard, since the reader may be busy connecting, and waits for no lock the main loop holds. With OpenAI, whose reader never connects while it plays, it looks at nothing.
 fn feed(
     shared: &Arc<Shared>,
+    provider: Provider,
     target: (u32, ReadingSource),
     lane: &Arc<PiMutex<Lane>>,
 ) -> impl FnMut(&mut [i16]) -> bool + Send + 'static {
-    let (shared, lane) = (Arc::clone(shared), Arc::clone(lane));
+    let (shared, lane) = ((provider != Provider::OpenAi).then(|| Arc::clone(shared)), Arc::clone(lane));
     move |block| {
-        let should_sound = shared.mailbox.board.try_lock().is_none_or(|state| state.should_sound(target));
+        let state = shared.as_ref().and_then(|shared| shared.mailbox.board.try_lock());
+        let should_sound = state.is_none_or(|state| state.should_sound(target));
         should_sound && lane.lock().fill_block(block)
     }
 }
@@ -234,7 +236,7 @@ impl ReadingRun<'_> {
     }
 
     fn speak(&self) -> io::Result<SoundStream> {
-        let mut next = feed(self.shared, (self.round, self.source), &self.lane);
+        let mut next = feed(self.shared, self.reading.provider(), (self.round, self.source), &self.lane);
         let speaker_end = Arc::clone(&self.speaker_end);
         sound::play_live("aloud", move |block, _| next(block), move || speaker_end.raise())
     }
@@ -721,7 +723,7 @@ mod tests {
     // The test's speaker, which plays what has come at once: all it played, once it went off.
     fn listen(run: &ReadingRun<'_>) -> JoinHandle<Vec<i16>> {
         let (lane, speaker_end) = (Arc::clone(&run.lane), Arc::clone(&run.speaker_end));
-        let mut next = feed(run.shared, REPLY, &lane);
+        let mut next = feed(run.shared, run.reading.provider(), REPLY, &lane);
         thread::spawn(move || {
             let mut played = Vec::new();
             loop {
@@ -795,7 +797,7 @@ mod tests {
         let shared = shared_of(crate::openai::tests::unusable());
         let run = run_of(&shared, passages());
         run.lane.lock().add_voice(&[7; 8]);
-        let (mut next, mut block) = (feed(&shared, REPLY, &run.lane), [0; 2]);
+        let (mut next, mut block) = (feed(&shared, Provider::DeepInfra, REPLY, &run.lane), [0; 2]);
         assert!(next(&mut block) && block == [7; 2]);
         let held = ReadingRequest { round: REPLY.0, source: REPLY.1, is_held: true, words: None };
         shared.mailbox.tell(|state| state.set_wanted(Some(held)));
@@ -807,7 +809,8 @@ mod tests {
         drop(guard);
         want(&shared, false);
         assert!(!next(&mut block), "let go of");
-        assert_eq!(run.lane.lock().pending_samples(), 2);
+        assert!(feed(&shared, Provider::OpenAi, REPLY, &run.lane)(&mut block), "with OpenAI no block looks for that");
+        assert_eq!(run.lane.lock().pending_samples(), 0);
     }
 
     #[test]

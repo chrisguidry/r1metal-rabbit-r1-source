@@ -199,6 +199,16 @@ impl Report {
         Report { kept: Some(kept.unwrap_or_default()), is_flashed, ..Report::default() }
     }
 
+    /// The report of a look for every key; nothing where the partition cannot tell.
+    pub fn from_look(kept: Option<Kept>) -> Report {
+        Report { kept, ..Report::default() }
+    }
+
+    // True where nothing came to pass with a key.
+    pub(crate) const fn is_look(&self) -> bool {
+        self.check.is_none() && self.store.is_none() && self.refused.is_none()
+    }
+
     /// The report of a check, after which `kept` is stored: only a check that stored a key brings news of that.
     pub fn from_check(number: u32, result: CheckResult, kept: Option<Kept>) -> Report {
         Report {
@@ -239,6 +249,8 @@ pub enum Order {
     Check(u32, String),
     Keep(String),
     Recheck(KeyKind),
+    // Looks which other keys are kept than OpenAI's.
+    Look,
 }
 
 /// The state the keys' keeper and the main loop share.
@@ -311,6 +323,11 @@ pub fn is_of_another(kind: KeyKind, key: &str) -> bool {
 // True for what may be a key of DeepInfra's or Brave's.
 fn is_token(kind: KeyKind, key: &str) -> bool {
     !is_of_another(kind, key) && LENGTHS.contains(&key.len()) && key.bytes().all(is_key_byte)
+}
+
+/// True for a scanned text that holds another company's key than OpenAI's.
+pub fn is_of_others(text: &str) -> bool {
+    parse_scan(text).is_some_and(|(kind, _)| kind != KeyKind::OpenAi)
 }
 
 /// The trimmed key of a text, if it looks like one of OpenAI's: the prefix, but not DeepInfra's, then letters, digits, hyphens and underscores alone.
