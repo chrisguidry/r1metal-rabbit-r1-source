@@ -32,6 +32,14 @@ impl Downlink {
         is_sound
     }
 
+    // Takes samples that came bare.
+    pub(crate) fn take_samples(&mut self, samples: impl Iterator<Item = i16>) {
+        self.at_model_rate.clear();
+        self.at_model_rate.extend(samples);
+        self.at_card_rate.clear();
+        self.doubler.double(&self.at_model_rate, &mut self.at_card_rate);
+    }
+
     pub(crate) const fn model_samples(&self) -> u64 {
         self.at_model_rate.len() as u64
     }

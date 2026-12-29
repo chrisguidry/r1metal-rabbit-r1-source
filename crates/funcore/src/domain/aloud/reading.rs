@@ -197,6 +197,7 @@ pub enum MessageOutcome {
     // The passage is done and counted.
     Done,
     Refused(String),
+    Failed(Fault),
     // The service has ended the session.
     Closed,
 }
@@ -206,6 +207,7 @@ impl MessageOutcome {
     pub fn into_ending(self) -> Option<Ending> {
         match self {
             MessageOutcome::Refused(reason) => Some(Ending::Failed(Fault::Refused(reason))),
+            MessageOutcome::Failed(fault) => Some(Ending::Failed(fault)),
             MessageOutcome::Closed => {
                 Some(Ending::Failed(Fault::Temporary(String::from("the service ended the session"))))
             }
@@ -219,6 +221,10 @@ struct InFlight {
     asked_at: Duration,
     has_begun: bool,
     response: Option<String>,
+    // What it costs where that is known as it is asked for; none where the service tells it at the end.
+    micros: Option<u64>,
+    // The first byte of a sample whose second has not come.
+    half: Option<u8>,
 }
 
 /// How a reading stands.
@@ -227,6 +233,9 @@ pub struct Reading {
     passages: Vec<String>,
     is_growing: bool,
     next_index: usize,
+    // Where in the next passage the part of it to ask for begins, and whether that was asked for before in vain.
+    part_start: usize,
+    is_repeated: bool,
     in_flight: Option<InFlight>,
     last_word_at: Duration,
     first_voice_delay: Duration,
@@ -353,6 +362,11 @@ impl Reading {
         self.last_word_at = now;
     }
 
+    // What is on its way is paid for where its price was known.
+    fn price_in_flight(&self) -> u64 {
+        self.in_flight.as_ref().and_then(|flight| flight.micros).unwrap_or_default()
+    }
+
     fn response(&self) -> Option<&str> {
         self.in_flight.as_ref()?.response.as_deref()
     }
@@ -378,7 +392,7 @@ impl Reading {
 
     /// True where what the service made of the passage on its way is waited for as the reading ends.
     pub fn should_settle(&self) -> bool {
-        !self.is_session_lost && self.is_in_flight()
+        !self.is_session_lost && self.in_flight.as_ref().is_some_and(|flight| flight.micros.is_none())
     }
 
     fn stall_left(&self, now: Duration) -> Option<Duration> {
@@ -509,15 +523,20 @@ impl Reading {
         if !self.downlink.take(piece) {
             return (MessageOutcome::Nothing, None);
         }
+        (self.count_voice(now), None)
+    }
+
+    // Counts the voice just brought to the card's rate; whether it is the passage's first.
+    fn count_voice(&mut self, now: Duration) -> MessageOutcome {
         self.voiced_samples += self.downlink.model_samples();
         self.queued_samples += self.downlink.voice().len() as u64;
         let Some(flight) = self.in_flight.as_mut().filter(|flight| !flight.has_begun) else {
-            return (MessageOutcome::Nothing, None);
+            return MessageOutcome::Nothing;
         };
         flight.has_begun = true;
         self.first_voice_delay = now.saturating_sub(flight.asked_at);
         self.pace.add_first_voice(self.first_voice_delay);
-        (MessageOutcome::Began, None)
+        MessageOutcome::Began
     }
 
     fn take_done(&mut self, message: &str) -> (MessageOutcome, Option<String>) {
@@ -526,23 +545,28 @@ impl Reading {
         };
         let (micros, usage, failure) = aloud::parse_done(message);
         self.micros = self.micros.saturating_add(micros);
-        let characters = self.passages[self.next_index].chars().count();
-        let first_voice = if flight.has_begun {
-            format!("its voice began after {} ms", self.first_voice_delay.as_millis())
-        } else {
-            String::from("none of its voice was played")
-        };
-        let line = format!(
-            "aloud: passage {} of {}: {characters} characters, {first_voice}, {usage}",
-            self.next_index + 1,
-            self.passages.len()
-        );
+        let line = self.to_passage_line(&flight, &self.passages[self.next_index], &usage);
         if let Some(reason) = failure {
             return (MessageOutcome::Refused(reason), Some(line));
         }
         self.next_index += 1;
         self.passage_ends.push(self.queued_samples);
         (MessageOutcome::Done, Some(line))
+    }
+
+    // The log line of what was asked for of the next passage.
+    fn to_passage_line(&self, flight: &InFlight, asked: &str, usage: &str) -> String {
+        let first_voice = if flight.has_begun {
+            format!("its voice began after {} ms", self.first_voice_delay.as_millis())
+        } else {
+            String::from("none of its voice was played")
+        };
+        format!(
+            "aloud: passage {} of {}: {} characters, {first_voice}, {usage}",
+            self.next_index + 1,
+            self.passages.len(),
+            asked.chars().count()
+        )
     }
 
     /// The voice the last message brought, at the card's rate.
@@ -558,6 +582,7 @@ impl Reading {
         (padded, missing): (u64, u64),
         sessions: &SessionStats,
     ) -> (String, Option<u64>) {
+        let micros = self.micros.saturating_add(self.price_in_flight());
         let line = format!(
             "aloud: reading {round} over after {} s: {} of {} passages paid for, {} said otherwise than written, {} s of voice came for {}, {padded} blocks, {} ms, of padded silence where the lane had no voice, the network held {} s in {} stays",
             duration.as_secs(),
@@ -565,12 +590,12 @@ impl Reading {
             self.passages.len(),
             self.misread_passages,
             span_of(self.voiced_samples, reader::RATE).as_secs(),
-            dollars(self.micros),
+            dollars(micros),
             span_of(missing, sound::card::RATE).as_millis(),
             sessions.total.as_secs(),
             sessions.count
         );
-        (line, (self.next_index > 0 || self.micros > 0).then_some(self.micros))
+        (line, (self.next_index > 0 || micros > 0).then_some(micros))
     }
 }
 

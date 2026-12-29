@@ -57,6 +57,14 @@ pub struct SoundStream {
     stop: Arc<Wake>,
 }
 
+#[cfg(test)]
+impl SoundStream {
+    // A speaker whose card is the test itself.
+    pub(crate) fn unplayed() -> SoundStream {
+        SoundStream { stop: Arc::new(Wake::new().unwrap()) }
+    }
+}
+
 impl Drop for SoundStream {
     fn drop(&mut self) {
         self.stop.raise();

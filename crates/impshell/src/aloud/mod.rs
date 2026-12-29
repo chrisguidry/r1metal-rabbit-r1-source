@@ -1,5 +1,5 @@
 use crate::log;
-use crate::openai::aloud::ReadingSession;
+use crate::openai::aloud::{ReadingSession, Voice};
 use crate::openai::{self, Account};
 use crate::sound::{self, SoundStream};
 use crate::sync::Mailbox;
@@ -11,6 +11,7 @@ use r1_funcore::domain::aloud::reading::{
 };
 use r1_funcore::domain::aloud::state::{ReadingRequest, Report, State};
 use r1_funcore::domain::aloud::{ReadingSource, Script};
+use r1_funcore::openai::deepinfra::speech::Piece;
 use r1_funcore::openai::fault::{self, Fault};
 use std::io;
 use std::mem;
@@ -35,7 +36,7 @@ impl Shared {
 }
 
 struct Connection {
-    session: ReadingSession,
+    voice: Voice,
     hold: Hold,
     start: Instant,
 }
@@ -43,7 +44,7 @@ struct Connection {
 impl Connection {
     fn end(self, sessions: &mut SessionStats) {
         sessions.note_ended(self.start.elapsed());
-        self.session.close();
+        self.voice.close();
     }
 }
 
@@ -51,10 +52,10 @@ fn connect(shared: &Shared, is_repeat: bool, task: &str) -> Result<Connection, F
     let start = Instant::now();
     let result = if is_repeat { shared.account.hold_quietly() } else { shared.account.hold() };
     let hold = result.inspect_err(|fault| log!("aloud: {fault}"))?;
-    let session = ReadingSession::open(&shared.account, hold.down(), task)
+    let voice = Voice::open(&shared.account, hold.down(), task)
         .inspect_err(|fault| log!("{}", reading::to_no_session_line(start.elapsed().as_millis(), fault)))?;
     log!("{}", reading::to_session_line(start.elapsed().as_millis()));
-    Ok(Connection { session, hold, start })
+    Ok(Connection { voice, hold, start })
 }
 
 // What a reading shares with its speaker's thread: the voice on its way, under a lock that lends its holder that thread's priority, as this thread has the lowest; and the flag the speaker raises as it goes off.
@@ -73,6 +74,17 @@ fn take_message(reading: &mut Reading, message: Option<&str>, lane: Option<&PiMu
     let (outcome, line) = reading.take_message(message, sys::monotonic(), lane.is_some());
     // The lane is taken only for a message that brought voice: the speaker's thread waits on it.
     if let Some(lane) = lane.filter(|_| !reading.voice().is_empty()) {
+        lane.lock().add_voice(reading.voice());
+    }
+    if let Some(line) = line {
+        log!("{line}");
+    }
+    outcome
+}
+
+fn take_piece(reading: &mut Reading, piece: Piece, lane: &PiMutex<Lane>) -> MessageOutcome {
+    let (outcome, line) = reading.take_piece(piece, sys::monotonic());
+    if !reading.voice().is_empty() {
         lane.lock().add_voice(reading.voice());
     }
     if let Some(line) = line {
@@ -115,15 +127,32 @@ fn settle(reading: &mut Reading, session: &mut ReadingSession, down: &NetworkDow
 }
 
 // Asks for the reading's next passage over its session.
-fn ask(shared: &Shared, reading: &mut Reading, connection: &mut Connection) -> ControlFlow<fault::Ending> {
-    // Owed from before the asking, so that a sleep that comes between the two does not take the network from under it.
-    shared.set_owing(true);
-    let (number, words) = reading.next_passage();
-    if let Err(e) = connection.session.ask(number, words) {
-        log!("{}", reading.fail_asking(&e));
-        return ControlFlow::Break(fault::Ending::Failed(e.into()));
+fn ask(
+    shared: &Shared,
+    reading: &mut Reading,
+    lane: &PiMutex<Lane>,
+    connection: &mut Connection,
+) -> ControlFlow<fault::Ending> {
+    match &mut connection.voice {
+        Voice::OpenAi(session) => {
+            let (number, words) = reading.next_passage();
+            // Owed from before the asking, so that a sleep that comes between the two does not take the network from under it.
+            shared.set_owing(true);
+            if let Err(e) = session.ask(number, words) {
+                log!("{}", reading.fail_asking(&e));
+                return ControlFlow::Break(fault::Ending::Failed(e.into()));
+            }
+            reading.mark_asked(sys::monotonic());
+        }
+        Voice::DeepInfra(stream) => match stream.ask(reading.next_part()) {
+            Ok(micros) => reading.mark_paid(sys::monotonic(), micros),
+            Err(e) => {
+                if let Some(ending) = take_piece(reading, Piece::Broken(e.into()), lane).into_ending() {
+                    return ControlFlow::Break(ending);
+                }
+            }
+        },
     }
-    reading.mark_asked(sys::monotonic());
     ControlFlow::Continue(())
 }
 
@@ -161,9 +190,7 @@ impl ReadingRun<'_> {
                     }
                 },
                 Step::Close(line) => {
-                    if let Some(connection) = self.connection.take() {
-                        connection.end(&mut self.sessions);
-                    }
+                    self.end_connection();
                     if let Some(line) = line {
                         log!("{line}");
                     }
@@ -175,15 +202,10 @@ impl ReadingRun<'_> {
                         return ControlFlow::Break(ending);
                     }
                 }
-                Step::Ask => {
-                    // A passage is asked for only over a session that stands, which `has_link` told.
-                    if let Some(connection) = self.connection.as_mut() {
-                        ask(self.shared, &mut self.reading, connection)?;
-                    }
-                }
+                Step::Ask => self.ask()?,
                 Step::Wait(limit) => self.wait(limit)?,
                 Step::Read => {
-                    if let Some(ending) = self.read_messages() {
+                    if let Some(ending) = self.read() {
                         return ControlFlow::Break(ending);
                     }
                 }
@@ -206,11 +228,38 @@ impl ReadingRun<'_> {
         Ok(())
     }
 
+    // A passage is asked for only over a session that stands, which `has_link` told.
+    fn ask(&mut self) -> ControlFlow<fault::Ending> {
+        let Some(connection) = self.connection.as_mut() else {
+            return ControlFlow::Continue(());
+        };
+        match connection.voice.renew() {
+            // It was let go of while the connection was made, before the passage is paid for.
+            Ok(true) if !self.shared.is_wanted((self.round, self.source)) => ControlFlow::Continue(()),
+            Ok(_) => ask(self.shared, &mut self.reading, &self.lane, connection),
+            Err(e) => {
+                // The next pass connects anew, as for a first passage, and tries again while voice is left.
+                log!("aloud: no connection for the next passage: {e}");
+                self.end_connection();
+                ControlFlow::Continue(())
+            }
+        }
+    }
+
+    fn end_connection(&mut self) {
+        if let Some(connection) = self.connection.take() {
+            connection.end(&mut self.sessions);
+        }
+    }
+
     fn wait(&mut self, limit: Option<Duration>) -> ControlFlow<fault::Ending> {
+        // What waits outside the socket wakes nobody.
+        let is_pending = self.connection.as_mut().is_some_and(|connection| connection.voice.is_pending());
+        let limit = if is_pending { Some(Duration::ZERO) } else { limit };
         let mut fds = [
             sys::readable(self.shared.mailbox.nudge_fd()),
             sys::readable(self.speaker_end.fd()),
-            sys::readable(self.connection.as_ref().map_or(-1, |connection| connection.session.fd())),
+            sys::readable(self.connection.as_ref().map_or(-1, |connection| connection.voice.fd())),
             sys::readable(self.connection.as_ref().map_or(-1, |connection| connection.hold.down().fd())),
         ];
         // Nothing wakes the wait when the voice runs short, or when the service falls silent over a passage: those moments are waited for by the clock.
@@ -234,11 +283,39 @@ impl ReadingRun<'_> {
         ControlFlow::Continue(())
     }
 
+    fn read(&mut self) -> Option<fault::Ending> {
+        let ending = match &mut self.connection.as_mut()?.voice {
+            Voice::OpenAi(_) => self.read_messages(),
+            Voice::DeepInfra(_) => self.read_piece(),
+        };
+        if ending.is_some() {
+            return ending;
+        }
+        let (ending, line) = self.reading.check_stall(sys::monotonic())?;
+        log!("{line}");
+        Some(ending)
+    }
+
+    // Reads one piece of a passage's sound, so that a reading stopped or held is so before the next.
+    fn read_piece(&mut self) -> Option<fault::Ending> {
+        let Voice::DeepInfra(stream) = &mut self.connection.as_mut()?.voice else {
+            return None;
+        };
+        let piece = stream.read()?;
+        let outcome = take_piece(&mut self.reading, piece, &self.lane);
+        if outcome == MessageOutcome::Began {
+            self.shared.mailbox.board.tell(|state| state.note_voice((self.round, self.source)));
+        }
+        outcome.into_ending()
+    }
+
     fn read_messages(&mut self) -> Option<fault::Ending> {
-        let connection = self.connection.as_mut()?;
+        let Voice::OpenAi(session) = &mut self.connection.as_mut()?.voice else {
+            return None;
+        };
         let (reading, lane) = (&mut self.reading, &self.lane);
         loop {
-            let outcome = match connection.session.read_message(|message| take_message(reading, message, Some(lane))) {
+            let outcome = match session.read_message(|message| take_message(reading, message, Some(lane))) {
                 Ok(Some(outcome)) => outcome,
                 Ok(None) => break,
                 Err(e) => {
@@ -253,15 +330,13 @@ impl ReadingRun<'_> {
                 }
                 MessageOutcome::Done => self.shared.set_owing(false),
                 MessageOutcome::Closed => log!("{SESSION_ENDED_LINE}"),
-                MessageOutcome::Refused(_) | MessageOutcome::Nothing => {}
+                MessageOutcome::Refused(_) | MessageOutcome::Failed(_) | MessageOutcome::Nothing => {}
             }
             if let Some(ending) = outcome.into_ending() {
                 return Some(ending);
             }
         }
-        let (ending, line) = reading.check_stall(sys::monotonic())?;
-        log!("{line}");
-        Some(ending)
+        None
     }
 
     fn finish(mut self, ending: fault::Ending) -> (fault::Ending, Option<u64>) {
@@ -269,8 +344,10 @@ impl ReadingRun<'_> {
         drop(self.speaker.take());
         self.post_heard();
         if let Some(mut connection) = self.connection.take() {
-            if self.reading.should_settle() {
-                settle(&mut self.reading, &mut connection.session, connection.hold.down(), SETTLE_TIMEOUT);
+            if self.reading.should_settle()
+                && let Voice::OpenAi(session) = &mut connection.voice
+            {
+                settle(&mut self.reading, session, connection.hold.down(), SETTLE_TIMEOUT);
             }
             connection.end(&mut self.sessions);
         }
@@ -377,16 +454,21 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::net::served::{Peer, peer};
+    use crate::net::served::{self, Peer, peer, serve_answers};
     use crate::storage::Data;
     use crate::sync::tests::wait_until;
     use crate::sys::Epoll;
-    use crate::wifi::radio::tests::{up, without_networks};
+    use crate::wifi::radio::tests::{hold, up, without_networks};
     use r1_funcore::domain::aloud::Words;
     use r1_funcore::domain::cause::Cause;
     use r1_funcore::domain::shelf::Shelf;
     use r1_funcore::domain::voice::Phase;
     use r1_funcore::openai::aloud::TASK;
+    use r1_funcore::openai::deepinfra::ADDRESS_SPEECH;
+    use r1_funcore::openai::deepinfra::choices::{Choices, Chosen, Slot};
+    use r1_funcore::openai::provider::KeyKind;
+    use r1_funcore::openai::request::parse_target;
+    use std::io::{Read, Write};
     use std::thread::{self, JoinHandle};
 
     const CREATED: &str = r#"{"type":"response.created","response":{"id":"resp_9","status":"in_progress"}}"#;
@@ -553,5 +635,299 @@ mod tests {
             Vec::<u64>::new(),
             "and nothing more is told of what is not owed"
         );
+    }
+
+    const SOUND_HEAD: &str =
+        "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+    const FAKE_KEY: &str = "Fake0Fake0Fake0Fake0Fake0Fake0Fa";
+    const REPLY: (u32, ReadingSource) = (4, ReadingSource::Reply);
+
+    fn shared_of(account: Account) -> Shared {
+        let shared = Shared { mailbox: Mailbox::new(State::default()).unwrap(), account };
+        want(&shared, true);
+        shared
+    }
+
+    fn want(shared: &Shared, is_wanted: bool) {
+        let request = ReadingRequest { round: REPLY.0, source: REPLY.1, is_held: false, words: None };
+        shared.mailbox.tell(|state| state.set_wanted(is_wanted.then_some(request)));
+    }
+
+    // A reading whose speaker is the test.
+    fn run_of(shared: &Shared, passages: Vec<String>) -> ReadingRun<'_> {
+        let (lane, speaker_end) = share_lane().unwrap();
+        ReadingRun {
+            shared,
+            round: REPLY.0,
+            source: REPLY.1,
+            task: TASK.into(),
+            lane,
+            speaker_end,
+            reading: Reading::new(passages, false, sys::monotonic()),
+            connection: None,
+            speaker: Some(SoundStream::unplayed()),
+            sessions: SessionStats::default(),
+            start: Instant::now(),
+        }
+    }
+
+    fn connect_to(run: &mut ReadingRun<'_>, voice: Voice) {
+        let hold = hold(&without_networks().online());
+        run.connection = Some(Connection { voice, hold, start: Instant::now() });
+        run.sessions.note_opened();
+    }
+
+    // The test's speaker, which plays what has come at once: all it played, once it went off.
+    fn listen(run: &ReadingRun<'_>) -> JoinHandle<Vec<i16>> {
+        let (lane, speaker_end) = (Arc::clone(&run.lane), Arc::clone(&run.speaker_end));
+        thread::spawn(move || {
+            let mut played = Vec::new();
+            loop {
+                let mut lane = lane.lock();
+                let mut block = vec![0; lane.pending_samples()];
+                if !lane.fill_block(&mut block) {
+                    break;
+                }
+                drop(lane);
+                played.extend(block);
+                thread::sleep(Duration::from_millis(1));
+            }
+            speaker_end.raise();
+            played
+        })
+    }
+
+    fn play(run: &mut ReadingRun<'_>) -> fault::Ending {
+        loop {
+            if let ControlFlow::Break(ending) = run.step() {
+                return ending;
+            }
+        }
+    }
+
+    // Steps until the first voice has come.
+    fn play_first(run: &mut ReadingRun<'_>) {
+        while run.shared.mailbox.board.lock().report.reply.is_none() {
+            assert_eq!(run.step(), ControlFlow::Continue(()));
+        }
+    }
+
+    #[test]
+    fn speech_read_as_it_comes() {
+        let (target, listener) = served::listen("/v1/audio/speech");
+        let (sender, receiver) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let mut first = served::Connection::accept(&listener);
+            let (head, body) = served::head(&mut first).unwrap();
+            first.write_all(format!("{SOUND_HEAD}3\r\n\x01\x00\x02\r\n").as_bytes()).unwrap();
+            receiver.recv().unwrap();
+            first.write_all(b"5\r\n\x00\x03\x00\x04\x00\r\n0\r\n\r\n").unwrap();
+            drop(first);
+            let mut second = served::Connection::accept(&listener);
+            let (_, second_body) = served::head(&mut second).unwrap();
+            second.write_all(format!("{SOUND_HEAD}2\r\n\x05\x00\r\n0\r\n\r\n").as_bytes()).unwrap();
+            (head, [body, second_body].map(|body| String::from_utf8(body).unwrap()))
+        });
+        let (shared, down) = (shared_of(crate::openai::tests::unusable()), up());
+        let mut run = run_of(&shared, passages());
+        let speaker = listen(&run);
+        connect_to(&mut run, Voice::to_server(&shared.account, &target, FAKE_KEY, &down));
+        play_first(&mut run);
+        assert_eq!(shared.mailbox.board.lock().report.reply, Some((REPLY.0, REPLY.1, Phase::Speaking)));
+        assert!(!shared.mailbox.board.lock().is_owing, "its cost is known, and the network free to go");
+        sender.send(()).unwrap();
+        let ending = play(&mut run);
+        assert_eq!(speaker.join().unwrap().len(), 10, "each of the five samples twice, none lost between two reads");
+        assert_eq!(run.finish(ending), (fault::Ending::Done, Some(13)), "both passages, by their characters");
+        let (head, bodies) = server.join().unwrap();
+        assert!(
+            head.contains("\r\nAuthorization: Bearer Fake0") && head.contains("\r\nAccept: audio/pcm\r\n"),
+            "{head}"
+        );
+        assert!(
+            bodies[0].contains("\"input\":\"First.\"") && bodies[1].contains("\"input\":\"Second.\""),
+            "{bodies:?}"
+        );
+    }
+
+    #[test]
+    fn stop_closes_the_stream() {
+        let (target, listener) = served::listen("/v1/audio/speech");
+        let server = thread::spawn(move || {
+            let mut connection = served::Connection::accept(&listener);
+            served::head(&mut connection).unwrap();
+            connection.write_all(format!("{SOUND_HEAD}2\r\n\x01\x00\r\n").as_bytes()).unwrap();
+            connection.read(&mut [0u8]).unwrap_or(0)
+        });
+        let (shared, down) = (shared_of(crate::openai::tests::unusable()), up());
+        let mut run = run_of(&shared, passages());
+        let voice = Voice::to_server(&shared.account, &target, FAKE_KEY, &down);
+        connect_to(&mut run, voice);
+        play_first(&mut run);
+        want(&shared, false);
+        let start = Instant::now();
+        assert_eq!(run.step(), ControlFlow::Break(fault::Ending::Done));
+        let lane = Arc::clone(&run.lane);
+        assert_eq!(run.finish(fault::Ending::Done).1, Some(6), "the passage on its way is paid for");
+        assert!(!lane.lock().fill_block(&mut [0; 2]), "nothing more of it is played");
+        assert_eq!(server.join().unwrap(), 0, "the service sees the connection close");
+        assert!(start.elapsed() < Duration::from_secs(5), "nothing is waited for");
+    }
+
+    #[test]
+    fn broken_sound_ends_the_reading() {
+        let short =
+            "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nContent-Length: 9\r\nConnection: close\r\n\r\n\x01\x00";
+        let empty = "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let refusal = "HTTP/1.1 401 X\r\nContent-Length: 40\r\nConnection: close\r\n\r\n{\"error\":{\"code\":\"invalid_api_key\"}}     ";
+        for (answer, cost) in [(short, Some(6)), (empty, Some(6)), (refusal, None)] {
+            let (target, _requests) = serve_answers("/v1/audio/speech", vec![answer.into()]);
+            let (shared, down) = (shared_of(crate::openai::tests::unusable()), up());
+            let mut run = run_of(&shared, passages());
+            let voice = Voice::to_server(&shared.account, &target, FAKE_KEY, &down);
+            connect_to(&mut run, voice);
+            let ending = play(&mut run);
+            assert!(matches!(ending, fault::Ending::Failed(_)), "{answer}: {ending:?}");
+            assert_eq!(run.finish(ending).1, cost, "{answer}");
+            assert_eq!(shared.account.take_refused(), cost.is_none().then_some(KeyKind::DeepInfra));
+        }
+    }
+
+    #[test]
+    fn gone_model_gives_way_to_the_default() {
+        let refusal = "HTTP/1.1 404 X\r\nContent-Length: 36\r\nConnection: close\r\n\r\n{\"error\":{\"code\":\"model_not_found\"}}";
+        let sound =
+            "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nContent-Length: 2\r\nConnection: close\r\n\r\n\x01\x00";
+        let (target, requests) = serve_answers("/v1/audio/speech", vec![refusal.into(), sound.into(), refusal.into()]);
+        let (shared, down) = (shared_of(crate::openai::tests::unusable()), up());
+        let mut choices = Choices::default();
+        let standard = choices.chosen(Slot::Voice);
+        choices.choose(Slot::Voice, Chosen { name: "example/Voice-1".into(), ..standard.clone() });
+        shared.account.set_choices(choices);
+        let mut run = run_of(&shared, passages());
+        connect_to(&mut run, Voice::to_server(&shared.account, &target, FAKE_KEY, &down));
+        let ending = play(&mut run);
+        assert!(matches!(ending, fault::Ending::Failed(Fault::Refused(_))), "a default that is gone too ends it");
+        let bodies: Vec<String> =
+            requests.recv().unwrap().into_iter().map(|(.., body)| String::from_utf8(body).unwrap()).collect();
+        assert!(bodies[0].contains("\"example/Voice-1\"") && bodies[0].contains("First."), "{bodies:?}");
+        assert!(bodies[1].contains(&standard.name) && bodies[1].contains("First."), "{bodies:?}");
+        assert!(bodies[2].contains(&standard.name) && bodies[2].contains("Second."), "{bodies:?}");
+    }
+
+    #[test]
+    fn failed_passage_asked_once_more() {
+        let (target, listener) = served::listen("/v1/audio/speech");
+        let unwell =
+            "HTTP/1.1 500 X\r\nContent-Length: 28\r\nConnection: close\r\n\r\n{\"detail\":\"inference error\"}";
+        let sound = format!("{SOUND_HEAD}2\r\n\x01\x00\r\n0\r\n\r\n");
+        let answers = [unwell.into(), sound.clone(), String::new(), sound];
+        let server = thread::spawn(move || {
+            answers.map(|answer| {
+                let mut connection = served::Connection::accept(&listener);
+                let (_, body) = served::head(&mut connection).unwrap();
+                connection.write_all(answer.as_bytes()).unwrap();
+                String::from_utf8(body).unwrap()
+            })
+        });
+        let (shared, down) = (shared_of(crate::openai::tests::unusable()), up());
+        let mut run = run_of(&shared, passages());
+        let speaker = listen(&run);
+        connect_to(&mut run, Voice::to_server(&shared.account, &target, FAKE_KEY, &down));
+        let ending = play(&mut run);
+        assert_eq!(run.finish(ending), (fault::Ending::Done, Some(20)), "the refusal cost nothing, the break may have");
+        assert_eq!(speaker.join().unwrap().len(), 4, "each is heard once");
+        let said = server.join().unwrap().map(|body| body.contains("First."));
+        assert_eq!(said, [true, true, false, false]);
+    }
+
+    #[test]
+    fn long_passage_asked_for_in_parts() {
+        let sound = format!("{SOUND_HEAD}2\r\n\x01\x00\r\n0\r\n\r\n");
+        let (target, requests) = serve_answers("/v1/audio/speech", vec![sound.clone().into(), sound.into()]);
+        let (shared, down) = (shared_of(crate::openai::tests::unusable()), up());
+        let mut run = run_of(&shared, vec![format!("{}. The end.", "a".repeat(999))]);
+        let speaker = listen(&run);
+        connect_to(&mut run, Voice::to_server(&shared.account, &target, FAKE_KEY, &down));
+        assert_eq!(play(&mut run), fault::Ending::Done);
+        assert_eq!((speaker.join().unwrap().len(), run.reading.heard_count(4)), (4, 1));
+        let bodies = requests.recv().unwrap().into_iter().map(|(.., body)| String::from_utf8(body).unwrap());
+        let is_end: Vec<bool> = bodies.map(|body| body.contains("\"input\":\"The end.\"")).collect();
+        assert_eq!(is_end, [false, true]);
+    }
+
+    #[test]
+    fn endless_sound_closes_the_stream() {
+        let (target, listener) = served::listen("/v1/audio/speech");
+        let server = thread::spawn(move || {
+            let mut connection = served::Connection::accept(&listener);
+            served::head(&mut connection).unwrap();
+            connection.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\n\r\n").unwrap();
+            (0..10_000).position(|_| connection.write_all(&[1; 4_800]).is_err())
+        });
+        let (shared, down) = (shared_of(crate::openai::tests::unusable()), up());
+        let mut run = run_of(&shared, passages());
+        connect_to(&mut run, Voice::to_server(&shared.account, &target, FAKE_KEY, &down));
+        let ending = play(&mut run);
+        assert!(matches!(ending, fault::Ending::Failed(Fault::Refused(_))), "{ending:?}");
+        assert!(server.join().unwrap().is_some(), "the service sees the connection close");
+        assert_eq!(run.lane.lock().pending_samples(), 30 * 48_000, "no more than half a minute of it was kept");
+    }
+
+    #[test]
+    fn idle_connection_closed_is_let_go() {
+        let (target, listener) = served::listen("/v1/audio/speech");
+        let server = thread::spawn(move || drop(served::Connection::accept(&listener)));
+        let (shared, down) = (shared_of(crate::openai::tests::unusable()), up());
+        let mut run = run_of(&shared, Vec::new());
+        run.reading = Reading::new(Vec::new(), true, sys::monotonic());
+        let voice = Voice::to_server(&shared.account, &target, FAKE_KEY, &down);
+        connect_to(&mut run, voice);
+        server.join().unwrap();
+        while run.connection.as_ref().is_some_and(|connection| connection.voice.fd() >= 0) {
+            assert_eq!(run.step(), ControlFlow::Continue(()), "a reply not yet written goes on");
+        }
+        assert!(run.connection.is_some_and(|mut connection| !connection.voice.is_pending()), "and nothing wakes it");
+    }
+
+    #[test]
+    fn lost_way_to_the_next_passage_ends_the_reading() {
+        let (target, listener) = served::listen("/v1/audio/speech");
+        let server = thread::spawn(move || {
+            let mut connection = served::Connection::accept(&listener);
+            served::head(&mut connection).unwrap();
+            drop(listener);
+            connection.write_all(format!("{SOUND_HEAD}2\r\n\x01\x00\r\n0\r\n\r\n").as_bytes()).unwrap();
+        });
+        let (shared, down) = (shared_of(crate::openai::tests::unusable()), up());
+        let mut run = run_of(&shared, passages());
+        let speaker = listen(&run);
+        connect_to(&mut run, Voice::to_server(&shared.account, &target, FAKE_KEY, &down));
+        let ending = play(&mut run);
+        server.join().unwrap();
+        assert!(matches!(ending, fault::Ending::Failed(_)), "{ending:?}");
+        assert_eq!(run.finish(ending).1, Some(6), "the first passage alone");
+        assert_eq!(speaker.join().unwrap().len(), 2);
+    }
+
+    // DeepInfra's own service, with the key in the environment: run by hand.
+    #[test]
+    #[ignore = "asks the live service, which is paid for"]
+    fn live_deepinfra_reads_two_passages() {
+        let key = std::env::var("DEEPINFRA_API_KEY").expect("a key in DEEPINFRA_API_KEY");
+        let target = parse_target(ADDRESS_SPEECH).unwrap();
+        let (shared, down) = (shared_of(crate::openai::tests::unusable()), up());
+        let texts = ["The morning train leaves at seven fifteen.", "Bring a warm coat, for the wind is cold."];
+        let mut run = run_of(&shared, texts.map(String::from).into());
+        let speaker = listen(&run);
+        connect_to(&mut run, Voice::to_server(&shared.account, &target, &key, &down));
+        let ending = play(&mut run);
+        let played = speaker.join().unwrap();
+        let heard = run.reading.heard_count(played.len() as u64);
+        let cost = run.finish(ending.clone()).1;
+        let seconds = played.len() / 48_000;
+        println!("{ending:?}, {heard} passages heard, {seconds} s of voice for {cost:?} millionths of a dollar");
+        assert_eq!((ending, heard, cost), (fault::Ending::Done, 2, Some(82)));
+        assert!((3..12).contains(&seconds) && played.iter().any(|sample| sample.unsigned_abs() > 2_000));
     }
 }
