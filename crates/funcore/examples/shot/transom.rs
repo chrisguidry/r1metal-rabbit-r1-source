@@ -1,0 +1,161 @@
+//! A transom server of made-up exchanges for the renders: the state the device's threads keep, fed with what a server would answer, and nothing the owner does ever sent.
+
+use super::{SAMPLE_TIME, Ui};
+use r1_funcore::domain::cause::Cause;
+use r1_funcore::domain::transom::drafts::{Draft, Kept, Report as DraftReport};
+use r1_funcore::domain::transom::feed::Feed;
+use r1_funcore::domain::transom::service::Response;
+use r1_funcore::domain::transom::state::{FeedStep, Now, State, Step};
+use r1_funcore::domain::voice::Phase;
+
+const SESSION: &str = r#"{"server":"https://transom.example.com","token":"transom_t0ken","device":"r1-1","name":"sam","registered":true}"#;
+/// The code of the page that pairs a device, and that of the page for a phone's browser.
+pub const CODE: &str = "transom-pair:1?server=https%3A%2F%2Ftransom.example.com&code=c0de&verifier=ver1-f_ier";
+pub const PHONE_CODE: &str = "https://transom.example.com/login/app?code=c0de";
+
+const DEPLOY: &str = r#""id":"deploy","from":"@deployer","from_name":"Deploy Agent","to":"@sam","state":"open","question":true,"replyable":true,"waiting":true,"read":true,"updated":"2026-10-08T22:38:00Z","expires":"2026-10-08T23:30:00Z","message":{"urgency":"high","summary":"Deploy version 4.2 of the website now?","body":"The build **passed**, and two migrations wait:\n\n- `orders` gets an index\n- `carts` loses a column nobody reads\n\nThe deploy takes about four minutes.","prompt":"Shall I go on?","choices":[{"id":"yes","label":"Deploy now","description":"Readers see the new pages at once"},{"id":"later","label":"Wait until morning"},{"id":"no","label":"Do not deploy"}],"link":[{"href":"https://ci.example.com/7","title":"Build 7"}]}"#;
+const DEPLOY_ANEW: &str = r#""id":"deploy","from":"@deployer","from_name":"Deploy Agent","to":"@sam","state":"open","question":true,"replyable":true,"waiting":true,"read":true,"revision":2,"updated":"2026-10-08T22:40:00Z","expires":"2026-10-08T23:30:00Z","message":{"urgency":"high","summary":"Deploy version 4.3 of the website now?","body":"A fix went in since I asked: this is **4.3**.","prompt":"Shall I go on?","choices":[{"id":"yes","label":"Deploy now"},{"id":"no","label":"Do not deploy"}]}"#;
+const DEPLOY_ANSWERED: &str = r#""id":"deploy","from":"@deployer","from_name":"Deploy Agent","to":"@ops","to_group":true,"state":"replied","question":true,"replyable":false,"waiting":false,"read":true,"revision":1,"updated":"2026-10-08T22:38:00Z","reply":{"by":"@alex","by_name":"Alex","at":"2026-10-08T22:39:00Z","choice":"no","text":"The till is still open."},"message":{"summary":"Deploy version 4.2 of the website now?","body":"The build **passed**.","choices":[{"id":"yes","label":"Deploy now","description":"Readers see the new pages at once"},{"id":"no","label":"Do not deploy"}]}"#;
+const LONG: &str = r#""id":"long","from":"@travel","from_name":"The Travel Planning Agent of the Whole Family","to":"@sam","state":"open","question":true,"replyable":true,"waiting":true,"read":false,"updated":"2026-10-08T21:15:00Z","message":{"urgency":"urgent","summary":"Which of the connections to the conference in Gothenburg shall I book before the fares go up at midnight?","body":"All of them arrive before the first talk.","choices":[{"id":"a","label":"Night train by way of Hamburg and Copenhagen","description":"Leaves at 19:04 and arrives at 11:40 the next day. A bed in a compartment for three, breakfast included, one change in Copenhagen with forty minutes to spare. 142.00, refundable until the evening before."},{"id":"b","label":"Morning flight","description":"Leaves at 06:20, which means a taxi at four. 98.00 with one bag, not refundable."},{"id":"c","label":"Afternoon flight","description":"Leaves at 14:55 and arrives after the welcome dinner has begun. 121.00."},{"id":"d","label":"Ferry and rental car"},{"id":"e","label":"Bus"},{"id":"f","label":"Do not book, I shall do it myself"}]}"#;
+const OUTAGE: &str = r#""id":"outage","from":"@monitor","from_name":"Monitor","to":"@ops","to_group":true,"state":"open","ongoing":true,"replyable":true,"read":false,"started":"2026-10-08T20:05:00Z","updated":"2026-10-08T22:20:00Z","until":"2026-10-09T01:00:00Z","message":{"urgency":"urgent","summary":"The mail server does not answer","body":"No mail has come in for two hours. The provider is on it."}"#;
+const NOTE: &str = r#""id":"note","from":"@backup","from_name":"Backup","to":"@sam","state":"open","replyable":false,"read":true,"updated":"2026-10-08T06:00:00Z","message":{"summary":"The nightly backup is done","body":"Everything was copied in 41 minutes.\n\n## What was new\n\n| Folder | Files |\n|---|---|\n| Photos | 212 |\n| Papers | 9 |\n\n## What was left out\n\n1. The cache of the browser, which is made anew\n2. Two films that are held elsewhere\n\n> The disk is filled to 71 percent.\n\nThe next copy to the second disk is due on Sunday. Leave it plugged in over night, and look whether its light is green in the morning.","attachments":[{"name":"log.txt"}]}"#;
+const SENT: &str = r#""id":"sent","from":"@sam","from_name":"Sam","to":"@alex","to_name":"Alex","state":"open","question":true,"replyable":false,"updated":"2026-10-07T18:30:00Z","message":{"summary":"Can you take the bins out?","choices":[{"id":"yes","label":"Yes"},{"id":"no","label":"No"}]}"#;
+
+const LOST: &str = r#"{"session":"https://transom.example.com r1-1","unused":[{"loss":"refused","id":"old","kind":"text","text":"Yes, the blue one, and please in the larger size.","revision":0}],"items":[]}"#;
+const ANSWERED_FIRST: &str = r#"{"error":"answered","reply":{"by":"@alex","by_name":"Alex","at":"2026-10-08T22:39:00Z","choice":"no","text":"The till is still open."}}"#;
+
+/// What of transom the device holds from its start.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Stock {
+    Unpaired,
+    Empty,
+    Paired,
+    // An answer to an exchange the device holds no more was not taken.
+    Lost,
+}
+
+/// What comes of transom to the screen that shows, or is done on it.
+#[derive(Clone, Copy)]
+pub enum Move {
+    Scan(&'static str),
+    // The pairing stands.
+    Pair,
+    // The server ends the session.
+    End,
+    // The question was put anew, or answered by another.
+    Change,
+    Answered,
+    // The exchange is gone from the server.
+    Gone,
+    Listen,
+    Draft(&'static str),
+    // What was said could not be written down.
+    Kept,
+    // Nor what was said to another exchange.
+    KeptElsewhere,
+    Offline,
+}
+
+pub struct FakeTransom {
+    state: State,
+    generation: u64,
+}
+
+const fn now() -> Now {
+    Now { up_ms: 0, utc_ms: SAMPLE_TIME * 1000 }
+}
+
+fn response(status: &str, headers: &str, body: &str) -> Response {
+    Response::from_bytes(format!("HTTP/1.1 {status}\r\n{headers}\r\n{body}").as_bytes()).unwrap()
+}
+
+fn list(exchanges: &[&str]) -> Response {
+    let exchanges: Vec<String> = exchanges.iter().map(|fields| format!("{{{fields}}}")).collect();
+    response("200 OK", "", &format!(r#"{{"exchanges":[{}]}}"#, exchanges.join(",")))
+}
+
+fn paired(outbox: Option<&str>, exchanges: &[&str]) -> FakeTransom {
+    let mut state = State::default();
+    state.take_files(Some([Some(SESSION.into()), outbox.map(String::from), None, None]));
+    let FeedStep::Open(following) = state.next_feed_step(now()) else { panic!("no feed is followed") };
+    let opening = vec![response("201 Created", "", "{}"), list(exchanges), list(&[]), list(&[])];
+    state.take_opening(following.generation, opening, now());
+    FakeTransom { state, generation: following.generation }
+}
+
+impl FakeTransom {
+    pub fn new(stock: Stock) -> FakeTransom {
+        match stock {
+            Stock::Unpaired => {
+                let mut state = State::default();
+                state.take_files(Some([None, None, None, None]));
+                FakeTransom { state, generation: 0 }
+            }
+            Stock::Empty => paired(None, &[]),
+            Stock::Lost => paired(Some(LOST), &[NOTE]),
+            Stock::Paired => paired(None, &[DEPLOY, LONG, OUTAGE, NOTE, SENT]),
+        }
+    }
+
+    // Shows the screens what the state has for them, and gives it what they ask.
+    pub fn serve(&mut self, ui: &mut Ui, now_ns: u64) {
+        self.state.set_wanted(ui.transom_view(), true, now());
+        self.state.take_commands(ui.take_transom_commands());
+        ui.take_transom_bids();
+        ui.take_transom_report(self.state.take_report(), now_ns);
+    }
+
+    fn tell(&mut self, name: &str, data: &str) {
+        let events = Feed::default().take(format!("event: {name}\ndata: {{{data}}}\n\n").as_bytes()).unwrap();
+        self.state.take_events(self.generation, events, now());
+    }
+
+    // Has the server answer what the owner just sent.
+    fn answer(&mut self, ui: &mut Ui, response: Response) {
+        self.state.take_commands(ui.take_transom_commands());
+        loop {
+            match self.state.next_step(now()) {
+                Step::Save(_) => self.state.note_saved(&[], now()),
+                Step::Ask(errand) => return self.state.take_answers(errand, Ok(vec![response]), now()),
+                _ => panic!("nothing is sent"),
+            }
+        }
+    }
+
+    pub fn take(&mut self, change: Move, ui: &mut Ui, now_ns: u64) {
+        let exchange = "deploy".to_owned();
+        match change {
+            Move::Scan(code) => drop(ui.take_scan(code.as_bytes(), now_ns)),
+            Move::Pair => *self = FakeTransom::new(Stock::Paired),
+            Move::End => {
+                let over = "WWW-Authenticate: Bearer realm=\"transom\", error=\"invalid_token\"\r\n";
+                self.state.take_feed_answer(self.generation, &response("401 Unauthorized", over, "{}"));
+            }
+            Move::Change => self.tell("exchange", DEPLOY_ANEW),
+            // Someone was before the owner, which the server tells as it gets their answer.
+            Move::Answered => {
+                self.answer(ui, response("409 Conflict", "", ANSWERED_FIRST));
+                self.tell("exchange", DEPLOY_ANSWERED);
+            }
+            Move::Gone => self.tell("gone", r#""id":"deploy""#),
+            Move::Listen => {
+                ui.take_transom_draft(DraftReport { phase: Phase::Listening, draft: None, kept: None }, now_ns);
+            }
+            Move::Draft(words) => {
+                let draft = Some(Draft { exchange, words: words.into() });
+                ui.take_transom_draft(DraftReport { phase: Phase::Idle, draft, kept: None }, now_ns);
+            }
+            Move::Kept | Move::KeptElsewhere => {
+                let is_here = matches!(change, Move::Kept);
+                let kept = Some(Kept { exchange: if is_here { exchange } else { "long".into() }, seconds: 6 });
+                let phase = Phase::Failed(Cause::NoNetwork);
+                ui.take_transom_draft(DraftReport { phase, draft: None, kept }, now_ns);
+            }
+            Move::Offline => {
+                for _ in 0..2 {
+                    self.state.note_feed_end(self.generation, None, now());
+                }
+            }
+        }
+    }
+}

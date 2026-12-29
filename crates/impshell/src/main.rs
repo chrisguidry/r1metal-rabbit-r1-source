@@ -38,6 +38,7 @@ mod sync;
 mod sys;
 mod timekeeper;
 mod translator;
+mod transom;
 mod usb;
 mod voiced;
 mod web;

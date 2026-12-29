@@ -142,6 +142,14 @@ impl App {
                 self.cycle.note_change(self.ui.set_signal_draft(report.phase, report.draft, now));
                 self.cycle.note_change(self.ui.set_signal_note(report.note, now));
             }
+            Source::Transom => {
+                let report = self.parts.transom.latest();
+                self.cycle.note_change(self.ui.take_transom_report(report, now));
+            }
+            Source::Dictation => {
+                let report = self.parts.dictation.latest();
+                self.cycle.note_change(self.ui.take_transom_draft(report, now));
+            }
             Source::Rundown => {
                 if let Some(status) = self.parts.rundown.latest().status {
                     self.cycle.note_change(self.ui.set_rundown(status));

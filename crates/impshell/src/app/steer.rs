@@ -227,6 +227,15 @@ impl App {
         self.parts.signal.set_calling(self.ui.are_calls_wanted(self.parts.calls.is_standing()));
         self.parts.drafts.want(self.ui.are_drafts_wanted());
         self.parts.drafts.ask(self.ui.take_signal_bids());
+        let view = self.ui.transom_view();
+        if self.parts.transom.want(&view, self.ui.is_awake()) {
+            self.parts.dictation.want_for(&view, self.ui.is_awake());
+        }
+        let bids = self.ui.take_transom_bids();
+        if !bids.is_empty() {
+            self.parts.dictation.ask(bids);
+        }
+        self.parts.transom.ask(self.ui.take_transom_commands());
     }
 
     fn steer_bell(&mut self) {
@@ -320,6 +329,7 @@ impl App {
             reader: parts.reader.is_owing(),
             chat: parts.chat.is_owing(),
             signal: !parts.signal.is_off(),
+            transom: !parts.transom.is_off(),
             router: parts.router.is_routing(),
         };
         if let Some(grant) = parts.radio.set_resting(debts.is_resting(self.ui.is_awake())) {
@@ -327,6 +337,7 @@ impl App {
                 match grantee {
                     app::Grantee::Editor => parts.editor.grant_radio(&grant),
                     app::Grantee::Signal => parts.signal.grant_radio(&grant),
+                    app::Grantee::Transom => parts.transom.grant_radio(&grant),
                 }
             }
         }

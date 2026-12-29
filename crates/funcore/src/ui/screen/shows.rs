@@ -1,4 +1,5 @@
 use super::input::PoseScreen;
+use super::transom::TransomPage;
 use super::voice::PageId;
 use super::{Screen, View};
 use crate::domain::gallery::{self, Kind};
@@ -49,6 +50,9 @@ impl Ui {
             Screen::Link => Scene::Link,
             Screen::Signal => Scene::Signal,
             Screen::Conversation => Scene::Conversation { is_typing: self.signal.is_typing },
+            Screen::Transom(TransomPage::Inbox) => Scene::Transom,
+            Screen::Transom(TransomPage::Settings) => Scene::TransomSettings,
+            Screen::Transom(TransomPage::Exchange) => Scene::Exchange { is_typing: self.transom.is_typing },
             Screen::Calls => Scene::Calls,
             Screen::CallChoice => Scene::CallChoice,
             Screen::CallSearch => Scene::CallSearch,
@@ -136,6 +140,8 @@ impl Ui {
             Screen::Link => self.view_link(),
             Screen::Signal => self.view_signal(),
             Screen::Conversation => self.view_conversation(word, now_ns),
+            Screen::Transom(TransomPage::Exchange) => self.view_exchange(word, now_ns),
+            Screen::Transom(_) => self.view_transom(),
             Screen::Calls => self.view_calls(word),
             Screen::CallChoice => self.view_call_choice(),
             Screen::CallSearch => self.view_call_search(),

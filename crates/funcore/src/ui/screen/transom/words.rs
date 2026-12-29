@@ -1,0 +1,386 @@
+//! What transom's screens say of the inbox, of an exchange and of a code scanned.
+
+use crate::base::text::to_one_line;
+use crate::base::time::offset::to_local;
+use crate::base::time::{MILLIS_PER_SECOND, Moment};
+use crate::domain::paper::rows::wrap_lines;
+use crate::domain::transom::exchange::{Answer, Choice, Exchange, Party, Reply, Standing, Urgency};
+use crate::domain::transom::pairing::Flaw;
+use crate::domain::transom::screens::{Farewell, Link, Loss, Part, Row, Status, Unused};
+use crate::domain::transom::settings::Interval;
+use crate::ui::words::{NEW_MARK, OFF};
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+const PAIR_A_DEVICE: &str = "PAIR A DEVICE";
+const PAIRING: &str = "PAIRING";
+const SESSION_ENDED: &str = "SESSION ENDED";
+const UNPAIRED: &str = "UNPAIRED";
+const NONE_WAITING: &str = "NONE WAITING";
+const WAITING: &str = "WAITING";
+const WEB_STARTS: [&str; 2] = ["https://", "http://"];
+// The parts a line is told in.
+const BETWEEN: &str = ", ";
+
+// What the page at an address shows for a phone's browser is no code for the R1: the server's page has another for it.
+pub(super) fn flaw_word(code: &str, flaw: Flaw) -> &'static str {
+    let is_web = WEB_STARTS
+        .iter()
+        .any(|start| code.trim().get(..start.len()).is_some_and(|head| head.eq_ignore_ascii_case(start)));
+    match flaw {
+        Flaw::Other if is_web => "USE PAIR A DEVICE",
+        Flaw::Other | Flaw::TooLong | Flaw::Malformed => "NOT A PAIRING CODE",
+        Flaw::Version => "R1 NEEDS AN UPDATE",
+        Flaw::Server => "NO HTTPS SERVER",
+    }
+}
+
+fn count_of(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+// How many of the owner's answers a sign-in took with it as it ended.
+pub(super) fn dropped_words(dropped: usize) -> String {
+    match dropped {
+        0 => "NO ANSWER LOST".into(),
+        _ => count_of(dropped, "ANSWER LOST", "ANSWERS LOST"),
+    }
+}
+
+// The answers that were not taken to exchanges the R1 holds no more.
+pub(super) fn lost_words(lost: usize) -> String {
+    count_of(lost, "LOST ANSWER", "LOST ANSWERS")
+}
+
+pub(super) const fn farewell_word(farewell: Farewell) -> &'static str {
+    if farewell.is_over { SESSION_ENDED } else { UNPAIRED }
+}
+
+// What the line that opens transom tells: how many exchanges wait on the owner, or that a device is to be paired.
+pub(super) fn home_word(status: &Status) -> String {
+    match (&status.link, status.waiting) {
+        (Link::Reading, _) => String::new(),
+        (Link::Unpaired(Some(Farewell { is_over: true, .. })), _) => SESSION_ENDED.into(),
+        (Link::Unreadable, _) => "SIGN-IN NOT READ".into(),
+        (Link::Unpaired(_) | Link::Failed(_), _) => PAIR_A_DEVICE.into(),
+        (Link::Pairing, _) => PAIRING.into(),
+        (Link::Paired(_), 0) => NONE_WAITING.into(),
+        (Link::Paired(_), waiting) => format!("{waiting} {WAITING}"),
+    }
+}
+
+pub(super) fn interval_word(interval: Interval) -> String {
+    interval.minutes().map_or_else(|| OFF.into(), |minutes| format!("EVERY {minutes} MIN"))
+}
+
+// The name someone goes by, or their handle where they set none.
+pub(super) fn name_of(party: &Party) -> &str {
+    party.name.as_deref().filter(|name| !name.trim().is_empty()).unwrap_or(&party.handle)
+}
+
+// A summary that shows nothing is told to.
+pub(super) const fn summary_of(summary: &str) -> &str {
+    if summary.is_empty() { "a message without words" } else { summary }
+}
+
+// What a row of the inbox tells of its exchange: how it stands with the owner, then what it says.
+pub(super) fn row_word(row: &Row) -> String {
+    let marks = [
+        (row.is_unused, "NOT TAKEN"),
+        (row.is_unsent, "NOT SENT YET"),
+        (row.part == Part::Waiting, "WAITS"),
+        (row.part == Part::Ongoing, "ONGOING"),
+        (row.is_sent, "SENT"),
+    ];
+    // An answer on its way tells of the exchange all there is to do.
+    let mark = marks.iter().find(|mark| mark.0).map(|mark| mark.1);
+    let new = if row.is_unread { NEW_MARK } else { "" };
+    let summary = summary_of(&row.summary);
+    match mark {
+        Some(mark) if row.is_unread => format!("{mark}{BETWEEN}{new}{summary}"),
+        Some(mark) => format!("{mark}: {summary}"),
+        None => format!("{new}{summary}"),
+    }
+}
+
+// The time of day of a moment, behind its date where that is another day than `beside`.
+fn when(at_ms: u64, beside_ms: u64, offset: i16) -> String {
+    let moment = |ms: u64| Moment::from_seconds(to_local(ms / MILLIS_PER_SECOND, offset));
+    let (at, beside) = (moment(at_ms), moment(beside_ms));
+    if at.to_compact_date() == beside.to_compact_date() {
+        return at.to_time_text();
+    }
+    format!("{} {}", at.to_date_words(false, false), at.to_time_text())
+}
+
+// The day an exchange's page begins with, as `yyyymmdd`: that of the message as it stands.
+pub(super) fn day_of(exchange: &Exchange, offset: i16) -> String {
+    Moment::from_seconds(to_local(exchange.updated_ms / MILLIS_PER_SECOND, offset)).to_compact_date()
+}
+
+// The line over a message: whom it is from or went to, when, and how much it presses.
+pub(super) fn head_line(exchange: &Exchange, is_own: bool, offset: i16) -> String {
+    let at = |ms: u64| when(ms, exchange.updated_ms, offset);
+    let mut parts: Vec<String> = Vec::new();
+    if is_own {
+        parts.push(format!("to {}", exchange.to.handle));
+    } else {
+        parts.push(exchange.from.handle.clone());
+        parts.extend(exchange.is_to_group.then(|| format!("to {}", exchange.to.handle)));
+    }
+    parts.push(at(exchange.updated_ms));
+    match exchange.urgency {
+        Urgency::Urgent => parts.push("urgent".into()),
+        Urgency::High => parts.push("pressing".into()),
+        Urgency::VeryLow | Urgency::Low | Urgency::Normal => {}
+    }
+    if exchange.is_ongoing && exchange.standing == Standing::Open {
+        let since = exchange.started_ms.unwrap_or(exchange.created_ms);
+        parts.push(format!("ongoing since {}", at(since)));
+        parts.extend(exchange.until_ms.map(|until| format!("until {}", at(until))));
+    }
+    if exchange.is_question && exchange.standing == Standing::Open {
+        parts.extend(exchange.expires_ms.map(|expires| format!("answer by {}", at(expires))));
+    }
+    parts.join(BETWEEN)
+}
+
+// The pages a message points to, by their titles, and the files it came with; none where it has neither.
+pub(super) fn links_line(exchange: &Exchange) -> Option<String> {
+    let titles: Vec<&str> = exchange.links.iter().map(|link| link.title.as_deref().unwrap_or(&link.address)).collect();
+    let mut parts = Vec::new();
+    if !titles.is_empty() {
+        let name = if titles.len() == 1 { "link" } else { "links" };
+        parts.push(format!("{name}: {}", titles.join(BETWEEN)));
+    }
+    if exchange.attachments > 0 {
+        parts.push(format!("{}, not shown here", count_of(exchange.attachments, "file", "files")));
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
+// An answer in words: a choice by its label, or by its key where the message that had it is gone.
+pub(super) fn answer_words(choices: &[Choice], answer: &Answer) -> String {
+    match answer {
+        Answer::Text(words) => words.clone(),
+        Answer::Choice(key) => choice_label(choices, key),
+    }
+}
+
+fn choice_label(choices: &[Choice], key: &str) -> String {
+    choices.iter().find(|choice| choice.key == key).map_or_else(|| key.into(), |choice| choice.label.clone())
+}
+
+// What an exchange's reply says: the choice it made, the words it holds, or both.
+pub(super) fn reply_words(exchange: &Exchange) -> Option<String> {
+    let reply = exchange.reply.as_ref()?;
+    let label = reply.choice.as_deref().map(|key| choice_label(&exchange.choices, key));
+    let parts: Vec<String> = label.into_iter().chain(reply.text.clone()).collect();
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+// Who replied, where it was not the owner, and when.
+pub(super) fn reply_line(exchange: &Exchange, me: &str, offset: i16) -> Option<String> {
+    let reply = exchange.reply.as_ref()?;
+    let who = if reply.by.handle == me { "you" } else { name_of(&reply.by) };
+    let at = reply.at_ms.map(|at| format!("{BETWEEN}{}", when(at, exchange.updated_ms, offset)));
+    Some(format!("{who} answered{}", at.unwrap_or_default()))
+}
+
+// How an exchange ended where no reply tells it; none of one that is open.
+pub(super) fn end_line(exchange: &Exchange, me: &str, offset: i16) -> Option<String> {
+    let line = match exchange.standing {
+        Standing::Open | Standing::Replied => return None,
+        Standing::Expired => "expired without an answer".into(),
+        Standing::Withdrawn => "taken back by its sender".into(),
+        Standing::Declined => "declined".into(),
+        Standing::Replaced => "a later message took its place".into(),
+        Standing::Closed => "closed".into(),
+        Standing::Ended => {
+            let at = exchange.ended_ms.map(|at| format!(" {}", when(at, exchange.updated_ms, offset)));
+            let by = match exchange.ended_by.as_deref() {
+                None => String::new(),
+                Some("deadline") => ", as its time was over".into(),
+                Some("sender") => format!(" by {}", name_of(&exchange.from)),
+                Some(who) if who == me => " by you".into(),
+                Some(who) => format!(" by {who}"),
+            };
+            format!("ended{}{by}", at.unwrap_or_default())
+        }
+    };
+    Some(line)
+}
+
+// Why an answer or an end was not taken.
+pub(super) fn loss_line(reply: Option<&Reply>, unused: &Unused) -> String {
+    let what = if unused.answer.is_some() { "your answer was" } else { "your end was" };
+    let why: String = match (unused.loss, reply) {
+        (Loss::AnsweredFirst, Some(reply)) => format!("{} answered first", name_of(&reply.by)),
+        (Loss::AnsweredFirst, None) => "someone else answered first".into(),
+        (Loss::Changed, _) => "the message changed before it arrived".into(),
+        (Loss::Closed, _) => "it was over before".into(),
+        (Loss::Refused, _) => "the server refused it".into(),
+    };
+    format!("{what} not taken: {why}")
+}
+
+// The word on the bar for an exchange nothing more can be done about, none of one that only tells.
+pub(super) const fn standing_word(exchange: &Exchange) -> Option<&'static str> {
+    match exchange.standing {
+        Standing::Open => None,
+        Standing::Replied => Some("ANSWERED"),
+        Standing::Expired => Some("EXPIRED"),
+        Standing::Withdrawn => Some("TAKEN BACK"),
+        Standing::Declined => Some("DECLINED"),
+        Standing::Replaced => Some("REPLACED"),
+        Standing::Ended => Some("ENDED"),
+        Standing::Closed => Some("CLOSED"),
+    }
+}
+
+// The first line of a text in a room of `cells`.
+pub(super) fn first_line(text: &str, cells: usize) -> String {
+    wrap_lines(&to_one_line(text), cells, 0).into_iter().next().unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::transom::feed::{Event, Feed};
+    use crate::domain::transom::screens::Account;
+
+    // An exchange as the feed tells of it.
+    fn exchange(fields: &str) -> Exchange {
+        let event = format!(
+            "event: exchange\ndata: {{\"id\":\"a\",\"from\":\"@deployer\",\"from_name\":\"Deploy Agent\",\"to\":\"@sam\",\"updated\":\"2026-10-16T14:02:00Z\",{fields}}}\n\n"
+        );
+        let Some(Event::Changed(exchange)) = Feed::default().take(event.as_bytes()).unwrap().pop() else {
+            panic!("no exchange")
+        };
+        *exchange
+    }
+
+    #[test]
+    fn scanned_codes_that_pair_nothing() {
+        for (code, word) in [
+            ("https://transom.example.com/login/app?code=c0de", "USE PAIR A DEVICE"),
+            (" HTTP://transom.example.com", "USE PAIR A DEVICE"),
+            ("sk-made-up", "NOT A PAIRING CODE"),
+            ("h\u{e9}", "NOT A PAIRING CODE"),
+        ] {
+            assert_eq!(flaw_word(code, Flaw::Other), word, "{code}");
+        }
+        assert_eq!(flaw_word("transom-pair:2?", Flaw::Version), "R1 NEEDS AN UPDATE");
+        assert_eq!(flaw_word("transom-pair:1?server=http%3A%2F%2F10.0.0.2", Flaw::Server), "NO HTTPS SERVER");
+    }
+
+    #[test]
+    fn home_tells_how_transom_stands() {
+        let paired = || Link::Paired(Account { host: "transom.example.com".into(), handle: "@sam".into() });
+        for (link, waiting, word) in [
+            (Link::Reading, 0, ""),
+            (Link::Unpaired(None), 0, "PAIR A DEVICE"),
+            (Link::Unpaired(Some(Farewell { is_over: false, dropped: 1 })), 0, "PAIR A DEVICE"),
+            (Link::Unpaired(Some(Farewell { is_over: true, dropped: 0 })), 0, "SESSION ENDED"),
+            (Link::Unreadable, 0, "SIGN-IN NOT READ"),
+            (paired(), 0, "NONE WAITING"),
+            (paired(), 2, "2 WAITING"),
+        ] {
+            assert_eq!(home_word(&Status { link, waiting, ..Status::default() }), word);
+        }
+    }
+
+    #[test]
+    fn rows_tell_what_is_to_do_first() {
+        let row = |part, is_unread| Row {
+            id: "a".into(),
+            part,
+            party: exchange("\"to_name\":\"Sam\"").from,
+            is_sent: false,
+            summary: "Deploy?".into(),
+            urgency: Urgency::Normal,
+            at_ms: 0,
+            is_unread,
+            is_unsent: false,
+            is_unused: false,
+        };
+        for (row, word) in [
+            (row(Part::Waiting, false), "WAITS: Deploy?"),
+            (row(Part::Waiting, true), "WAITS, NEW: Deploy?"),
+            (Row { is_unsent: true, ..row(Part::Waiting, false) }, "NOT SENT YET: Deploy?"),
+            (Row { is_unused: true, is_unsent: true, ..row(Part::Recent, false) }, "NOT TAKEN: Deploy?"),
+            (row(Part::Ongoing, false), "ONGOING: Deploy?"),
+            (row(Part::Recent, false), "Deploy?"),
+            (Row { summary: String::new(), ..row(Part::Recent, true) }, "NEW: a message without words"),
+        ] {
+            assert_eq!(row_word(&row), word);
+        }
+    }
+
+    #[test]
+    fn head_tells_whom_when_and_how_urgent() {
+        for (fields, is_own, line) in [
+            ("\"read\":false", false, "@deployer, 14:02"),
+            ("\"to_group\":true,\"message\":{\"urgency\":\"urgent\"}", false, "@deployer, to @sam, 14:02, urgent"),
+            ("\"read\":false", true, "to @sam, 14:02"),
+            (
+                "\"state\":\"open\",\"question\":true,\"expires\":\"2026-10-16T15:02:00Z\"",
+                false,
+                "@deployer, 14:02, answer by 15:02",
+            ),
+            (
+                "\"state\":\"open\",\"ongoing\":true,\"started\":\"2026-10-15T09:00:00Z\"",
+                false,
+                "@deployer, 14:02, ongoing since 15 october 2026 09:00",
+            ),
+        ] {
+            assert_eq!(head_line(&exchange(fields), is_own, 0), line);
+        }
+        assert_eq!(head_line(&exchange("\"read\":false"), false, 120), "@deployer, 16:02", "on the clock's zone");
+    }
+
+    #[test]
+    fn answers_not_taken_say_why() {
+        let answered = exchange("\"reply\":{\"by\":\"@alex\",\"by_name\":\"Alex\",\"choice\":\"no\"}");
+        let unused = |loss, answer| Unused { loss, answer };
+        let words = || Some(Answer::Text("At noon".into()));
+        for (reply, unused, line) in [
+            (true, unused(Loss::AnsweredFirst, words()), "your answer was not taken: Alex answered first"),
+            (false, unused(Loss::AnsweredFirst, words()), "your answer was not taken: someone else answered first"),
+            (false, unused(Loss::Changed, words()), "your answer was not taken: the message changed before it arrived"),
+            (false, unused(Loss::Closed, None), "your end was not taken: it was over before"),
+            (false, unused(Loss::Refused, words()), "your answer was not taken: the server refused it"),
+        ] {
+            assert_eq!(loss_line(answered.reply.as_ref().filter(|_| reply), &unused), line);
+        }
+    }
+
+    #[test]
+    fn exchange_over_tells_how_it_ended() {
+        for (fields, line) in [
+            ("\"state\":\"open\"", None),
+            ("\"state\":\"replied\"", None),
+            ("\"state\":\"expired\"", Some("expired without an answer")),
+            ("\"state\":\"withdrawn\"", Some("taken back by its sender")),
+            ("\"state\":\"replaced\"", Some("a later message took its place")),
+            (
+                "\"state\":\"ended\",\"ended\":\"2026-10-16T14:02:00Z\",\"ended_by\":\"@sam\"",
+                Some("ended 14:02 by you"),
+            ),
+            ("\"state\":\"ended\",\"ended_by\":\"deadline\"", Some("ended, as its time was over")),
+        ] {
+            assert_eq!(end_line(&exchange(fields), "@sam", 0).as_deref(), line, "{fields}");
+        }
+    }
+
+    #[test]
+    fn links_and_files_are_named() {
+        let message = |fields: &str| exchange(&format!("\"message\":{{{fields}}}"));
+        assert_eq!(links_line(&message("\"summary\":\"Deploy?\"")), None);
+        let line = links_line(&message(
+            r#""link":[{"href":"https://ci.example.com/7","title":"Build 7"},{"href":"https://ci.example.com/8"}],"attachments":[{"name":"log.txt"}]"#,
+        ));
+        assert_eq!(line.as_deref(), Some("links: Build 7, https://ci.example.com/8; 1 file, not shown here"));
+    }
+}

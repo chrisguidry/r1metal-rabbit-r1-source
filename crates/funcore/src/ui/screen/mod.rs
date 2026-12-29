@@ -33,6 +33,7 @@ pub(super) mod spellings;
 pub(super) mod talk;
 mod tally;
 pub(super) mod themes;
+pub(super) mod transom;
 pub(super) mod tree;
 pub(super) mod typing;
 pub(super) mod voice;
@@ -52,15 +53,17 @@ use crate::domain::voice::Phase;
 use crate::gfx::store::Store;
 use alloc::string::String;
 use bar::BarWords;
+use transom::TransomPage;
 use typing::KeyboardId;
 
-pub(super) const ICONS: [&[&str]; 13] = [
+pub(super) const ICONS: [&[&str]; 14] = [
     &cost::ICONS,
     &power::ICONS,
     &memos::ICONS,
     &networks::ICONS,
     &keying::ICONS,
     &signal::ICONS,
+    &transom::ICONS,
     &calls::ICONS,
     &BELL_ICONS,
     &bell::ICONS,
@@ -94,6 +97,7 @@ pub(super) enum Screen {
     Link,
     Signal,
     Conversation,
+    Transom(TransomPage),
     Calls,
     CallChoice,
     // The keys a search of whom a call may go to is typed on.
@@ -134,6 +138,7 @@ impl Screen {
             Screen::Keyboard | Screen::Known => Screen::Networks,
             Screen::Memo | Screen::Talk => Screen::Memos,
             Screen::Conversation => Screen::Signal,
+            Screen::Transom(TransomPage::Exchange | TransomPage::Settings) => Screen::Transom(TransomPage::Inbox),
             Screen::CallChoice | Screen::CallSearch => Screen::Calls,
             _ => return None,
         })

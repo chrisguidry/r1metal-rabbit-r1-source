@@ -12,19 +12,21 @@ pub(crate) enum KeyboardId {
     Chat,
     Pokedex,
     Signal,
+    Transom,
     Web,
     Spelling,
     CallSearch,
 }
 
 impl KeyboardId {
-    pub(super) const ALL: [KeyboardId; 9] = [
+    pub(super) const ALL: [KeyboardId; 10] = [
         KeyboardId::Password,
         KeyboardId::Pin,
         KeyboardId::Passphrase,
         KeyboardId::Chat,
         KeyboardId::Pokedex,
         KeyboardId::Signal,
+        KeyboardId::Transom,
         KeyboardId::Web,
         KeyboardId::Spelling,
         KeyboardId::CallSearch,
@@ -40,6 +42,7 @@ impl Ui {
             KeyboardId::Chat => &self.chat.keys,
             KeyboardId::Pokedex => &self.pokedex.keys,
             KeyboardId::Signal => &self.signal.keys,
+            KeyboardId::Transom => &self.transom.keys,
             KeyboardId::Web => &self.web.keys,
             KeyboardId::Spelling => &self.spellings.keys,
             KeyboardId::CallSearch => &self.calls.keys,
@@ -54,6 +57,7 @@ impl Ui {
             KeyboardId::Chat => &mut self.chat.keys,
             KeyboardId::Pokedex => &mut self.pokedex.keys,
             KeyboardId::Signal => &mut self.signal.keys,
+            KeyboardId::Transom => &mut self.transom.keys,
             KeyboardId::Web => &mut self.web.keys,
             KeyboardId::Spelling => &mut self.spellings.keys,
             KeyboardId::CallSearch => &mut self.calls.keys,
@@ -65,7 +69,7 @@ impl Ui {
         match id {
             KeyboardId::Password | KeyboardId::Pin => secret_cells(&self.ruler, self.ruler.under_bar().x),
             KeyboardId::Passphrase => MAX_LENGTH,
-            KeyboardId::Chat | KeyboardId::Pokedex | KeyboardId::Signal | KeyboardId::Web => {
+            KeyboardId::Chat | KeyboardId::Pokedex | KeyboardId::Signal | KeyboardId::Transom | KeyboardId::Web => {
                 self.ruler.text_cells().0.0
             }
             KeyboardId::Spelling | KeyboardId::CallSearch => self.ruler.text_cells().0.1,
@@ -86,6 +90,7 @@ impl Ui {
             Some(Screen::Chat) if self.chat.is_muted => Some(KeyboardId::Chat),
             Some(Screen::Pokedex) if self.pokedex.is_typing => Some(KeyboardId::Pokedex),
             Some(Screen::Conversation) if self.signal.is_typing => Some(KeyboardId::Signal),
+            Some(Screen::Transom(_)) if self.transom.is_typing => Some(KeyboardId::Transom),
             Some(Screen::Web) if self.web.is_typing => Some(KeyboardId::Web),
             _ => None,
         }
@@ -96,7 +101,12 @@ impl Ui {
     }
 
     pub(in crate::ui) fn is_typing_text(&self) -> bool {
-        matches!(self.keys_up(), Some(KeyboardId::Chat | KeyboardId::Pokedex | KeyboardId::Signal | KeyboardId::Web))
+        self.keys_up().is_some_and(|id| {
+            matches!(
+                id,
+                KeyboardId::Chat | KeyboardId::Pokedex | KeyboardId::Signal | KeyboardId::Transom | KeyboardId::Web
+            )
+        })
     }
 
     pub(in crate::ui) fn on_keys(&self, y: i32) -> Option<KeyboardId> {
@@ -111,6 +121,7 @@ impl Ui {
             KeyboardId::Chat => self.send_chat(),
             KeyboardId::Pokedex => self.send_pokedex(now_ns),
             KeyboardId::Signal => self.send_conversation(),
+            KeyboardId::Transom => self.send_typed_answer(now_ns),
             KeyboardId::Web => self.send_web(now_ns),
             KeyboardId::Spelling => self.enter_spelling(now_ns),
             KeyboardId::CallSearch => self.enter_call_search(),

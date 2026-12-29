@@ -42,6 +42,7 @@ use crate::sys::uevent::Monitor;
 use crate::sys::{self, Epoll, klog};
 use crate::timekeeper::Timing;
 use crate::translator::Translator;
+use crate::transom::{Dictation, Transom};
 use crate::usb::drive::Drive;
 use crate::web::Web;
 use crate::wifi::radio::{Online, Radio};
@@ -84,6 +85,7 @@ sources! {
     Console, Uevent, Battery, Storage, Camera, Tilt, Gallery, Settings, Radio, Magic, Cost, Models, Time, Logs, Suspend,
     Memos, Scribe, Talk, Editor, Aloud, Rundown, #[cfg(feature = "debug-shell")] Shell, About, Frames, Chat, Keys,
     Pokedex, Signal, Drafts, Bell, Cell, Microphone, Web, Setter, Curator, Router, Calls,
+    Transom, Dictation,
 }
 
 fn mark_slot(cmdline: &str) -> bool {
@@ -157,6 +159,8 @@ struct Parts {
     curator: Curator,
     signal: Signal,
     drafts: Drafts,
+    transom: Transom,
+    dictation: Dictation,
     calls: Calls,
     cost: Cost,
     models: Models,
@@ -187,6 +191,8 @@ impl Parts {
             self.curator.is_off(),
             self.signal.is_off(),
             self.drafts.is_off(),
+            self.transom.is_off(),
+            self.dictation.is_off(),
             self.calls.is_off(),
             self.editor.is_off(),
             sound::is_off(),

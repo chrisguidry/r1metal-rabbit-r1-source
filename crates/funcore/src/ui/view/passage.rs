@@ -134,6 +134,7 @@ impl Ui {
             (_, Some(TextRoomId::Chat)) => self.land_chat(),
             (_, Some(TextRoomId::Page(paged))) => self.land_paged(paged),
             (_, Some(TextRoomId::Conversation)) => self.land_conversation(),
+            (_, Some(TextRoomId::Exchange)) => self.land_exchange(),
             (_, None) => {}
         }
     }

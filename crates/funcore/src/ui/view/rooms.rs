@@ -9,6 +9,7 @@ use crate::ui::field::draw_field;
 use crate::ui::robot::Seat;
 use crate::ui::screen::Screen;
 use crate::ui::screen::bar::BarWords;
+use crate::ui::screen::transom::TransomPage;
 use crate::ui::screen::typing::KeyboardId;
 use crate::ui::screen::voice::PageId;
 use crate::ui::textroom::talk::{Line, LineKind, TalkForm, TalkStyle};
@@ -21,16 +22,18 @@ pub(in crate::ui) enum TextRoomId {
     Chat,
     Page(PageId),
     Conversation,
+    Exchange,
     Talk,
 }
 
 impl TextRoomId {
-    const ALL: [TextRoomId; 6] = [
+    const ALL: [TextRoomId; 7] = [
         TextRoomId::Reader,
         TextRoomId::Chat,
         TextRoomId::Page(PageId::Pokedex),
         TextRoomId::Page(PageId::Web),
         TextRoomId::Conversation,
+        TextRoomId::Exchange,
         TextRoomId::Talk,
     ];
 
@@ -41,6 +44,7 @@ impl TextRoomId {
             Screen::Pokedex => TextRoomId::Page(PageId::Pokedex),
             Screen::Web => TextRoomId::Page(PageId::Web),
             Screen::Conversation => TextRoomId::Conversation,
+            Screen::Transom(TransomPage::Exchange) => TextRoomId::Exchange,
             Screen::Talk => TextRoomId::Talk,
             _ => return None,
         })
@@ -173,7 +177,7 @@ impl Ui {
         self.talk_disc().map(|disc| disc.y - self.ruler.gap)
     }
 
-    fn voice_foot(&self) -> i32 {
+    pub(in crate::ui) fn voice_foot(&self) -> i32 {
         self.disc_foot().unwrap_or_else(|| self.ruler.under_bar().bottom())
     }
 
@@ -319,6 +323,7 @@ impl Ui {
             TextRoomId::Chat => &self.chat.room.plate,
             TextRoomId::Page(paged) => &self.paging(paged).room.plate,
             TextRoomId::Conversation => &self.signal.room.plate,
+            TextRoomId::Exchange => &self.transom.room.plate,
             TextRoomId::Talk => &self.translator.room.plate,
         }
     }
@@ -329,6 +334,7 @@ impl Ui {
             TextRoomId::Chat => &mut self.chat.room.plate,
             TextRoomId::Page(paged) => &mut self.paged_room_mut(paged).plate,
             TextRoomId::Conversation => &mut self.signal.room.plate,
+            TextRoomId::Exchange => &mut self.transom.room.plate,
             TextRoomId::Talk => &mut self.translator.room.plate,
         }
     }
@@ -339,6 +345,7 @@ impl Ui {
             TextRoomId::Chat => self.chat.room.scroll_parts(),
             TextRoomId::Page(paged) => self.paged_room_mut(paged).scroll_parts(),
             TextRoomId::Conversation => self.signal.room.scroll_parts(),
+            TextRoomId::Exchange => self.transom.room.scroll_parts(),
             TextRoomId::Talk => self.translator.room.scroll_parts(),
         }
     }
@@ -349,6 +356,7 @@ impl Ui {
             Some(TextRoomId::Chat) => self.ready_chat(),
             Some(TextRoomId::Page(paged)) => self.ready_paged(paged),
             Some(TextRoomId::Conversation) => self.ready_conversation(),
+            Some(TextRoomId::Exchange) => self.ready_exchange(),
             Some(TextRoomId::Talk) => self.ready_talk(),
             None => {}
         }
@@ -467,6 +475,7 @@ impl Ui {
             TextRoomId::Chat => self.chat_room(),
             TextRoomId::Page(paged) => self.paged_room(paged),
             TextRoomId::Conversation => self.conversation_room(),
+            TextRoomId::Exchange => self.exchange_room(),
             TextRoomId::Talk => self.talk_room(),
         })
     }
@@ -505,6 +514,7 @@ impl Ui {
                 let top = line_top(self.conversation_rows().0)? - round(self.signal.room.scroll.at);
                 (self.conversation_rest_room(), top)
             }
+            TextRoomId::Exchange => return self.exchange_meter(),
             TextRoomId::Page(paged) => {
                 let room = (self.paged_meter_height(paged) > 0).then(|| self.paged_rest_room(paged))?;
                 (room, room.y - self.paged_offset(paged))

@@ -1,5 +1,6 @@
 use super::action::Action;
 use super::bar::BarWords;
+use super::transom::TransomPage;
 use super::tree::Content;
 use super::{BACKWARD, View, WindowContent};
 use crate::domain::camera::Viewfinder;
@@ -8,6 +9,7 @@ use crate::domain::chat::tools::Destination;
 use crate::domain::gallery::Kind;
 use crate::domain::router::{self, Asker, Order};
 use crate::domain::scene::{self, CHECKING, KEEPING, KeyStep, SCANNING, Scan, Scene};
+use crate::domain::transom::screens::Link;
 use crate::domain::uses::Use;
 use crate::gfx::Rect;
 use crate::net::wireguard::config::Flaw;
@@ -44,6 +46,8 @@ const NONE_KNOWN: &str = "NONE KNOWN";
 const SCAN_CODE: &str = "SCAN QR CODE";
 // Whose keys the scan takes.
 const COMPANIES: &str = "OPENAI, DEEPINFRA OR BRAVE";
+// Where transom's own pages show the code.
+const PAIRING_PATH: &str = "DEVICES > PAIR A DEVICE";
 // The window's lines while it asks: the scan's, then the one that opens the networks or forgets the config.
 const SCAN_LINE: usize = 0;
 const OTHER_LINE: usize = 1;
@@ -99,7 +103,7 @@ enum Step {
     Done,
 }
 
-// The window that takes by a scanned code what the device keeps: a key to one of the services, or a tunnel's config.
+// The window that takes by a scanned code what the device keeps: a key to one of the services, a tunnel's config, or the pairing with a transom server.
 pub(crate) struct Keying {
     subject: Scan,
     step: Step,
@@ -142,6 +146,7 @@ impl Keying {
         match self.subject {
             Scan::Key => Scene::Key(step),
             Scan::Tunnel => Scene::Tunnel(step),
+            Scan::Pairing => Scene::Pairing(step),
         }
     }
 }
@@ -152,15 +157,18 @@ fn write_speech(ui: &Ui, text: &mut String) {
         (Scan::Key, Step::Asking) => "I need an AI key.",
         (Scan::Tunnel, Step::Asking) if ui.has_tunnel == Some(true) => "I keep a tunnel's config.",
         (Scan::Tunnel, Step::Asking) => "I keep no tunnel's config.",
+        (Scan::Pairing, Step::Asking) => "Pair me with your transom.",
         (_, Step::Scanning) => "Show me the code.",
         (_, Step::Checking(text)) => match scanned_kind(text) {
             Some(KeyKind::DeepInfra) => "I ask DeepInfra.",
             Some(KeyKind::Brave) => "I ask Brave.",
             Some(KeyKind::OpenAi) | None => "I ask OpenAI.",
         },
+        (Scan::Pairing, Step::Keeping) => "I ask the server.",
         (_, Step::Keeping) => "I keep it.",
         (Scan::Key, Step::Done) => "The key works.",
         (Scan::Tunnel, Step::Done) => "The config is kept.",
+        (Scan::Pairing, Step::Done) => "We are paired.",
     });
 }
 
@@ -274,6 +282,46 @@ impl Ui {
         self.open_keying(Scan::Tunnel, scene::TUNNEL, None);
     }
 
+    pub(super) fn open_pairing(&mut self) {
+        self.open_keying(Scan::Pairing, scene::TRANSOM, None);
+        if *self.transom_link() == Link::Pairing {
+            self.keying.step = Step::Keeping;
+        }
+    }
+
+    // True while the window that pairs with a transom server is open.
+    pub(super) fn is_pairing_shown(&self) -> bool {
+        self.keying.window.is_open && self.keying.subject == Scan::Pairing
+    }
+
+    // Follows a pairing: it stands and the inbox lies under the window, or it came to nothing and the window asks again. True if the screen changed.
+    pub(super) fn follow_pairing(&mut self, was_paired: bool, now_ns: u64) -> bool {
+        if !self.does_window_ask(Scan::Pairing) {
+            return false;
+        }
+        match self.transom_link() {
+            Link::Paired(_) => {
+                self.keying.window.beneath = Some(Screen::Transom(TransomPage::Inbox));
+                self.lay_paired_inbox();
+                self.finish_key();
+                self.react(Reaction::Cheer, now_ns);
+            }
+            Link::Failed(cause) => {
+                (self.keying.told, self.keying.last_scan) = (Some(cause_word(*cause)), None);
+                self.ask_key();
+                self.react(Reaction::Slump, now_ns);
+            }
+            Link::Unpaired(_) | Link::Unreadable if was_paired => {
+                self.keying.window.beneath = None;
+                self.ask_key();
+            }
+            Link::Unpaired(_) | Link::Unreadable if self.keying.step == Step::Asking => self.lay_key(),
+            Link::Pairing if self.keying.step == Step::Asking => self.keying.step = Step::Keeping,
+            Link::Unpaired(_) | Link::Unreadable | Link::Pairing | Link::Reading => return false,
+        }
+        true
+    }
+
     fn ask_key(&mut self) {
         self.keying.step = Step::Asking;
         self.lay_key();
@@ -295,7 +343,13 @@ impl Ui {
                 Some(Item::new("DONE", self.kept_word().unwrap_or_default()).with_icon(DONE_ICON))
             }
             (Scan::Tunnel, Step::Done, 0) => Some(Item::new("DONE", "THE CONFIG IS KEPT").with_icon(DONE_ICON)),
+            (Scan::Pairing, Step::Done, index) => self.paired_item(index),
             (_, Step::Done, _) => None,
+            // Where the server shows the code.
+            (Scan::Pairing, _, SCAN_LINE) => {
+                Some(Item { role: Role::Named, ..Item::lead(SCAN_CODE, PAIRING_PATH) }.with_icon(SCAN_ICON))
+            }
+            (Scan::Pairing, _, OTHER_LINE) => self.farewell_item(),
             // The names need a line of their own in the narrowest theme.
             (Scan::Key, _, SCAN_LINE) => {
                 Some(Item { role: Role::Named, ..Item::lead(SCAN_CODE, COMPANIES) }.with_icon(SCAN_ICON))
@@ -373,6 +427,7 @@ impl Ui {
         self.keying.window.is_closing = false;
         match self.screen {
             Some(Screen::Cost) => self.deal_cost(),
+            Some(Screen::Transom(_)) => self.lay_paired_inbox(),
             None => self.deal_menu(),
             _ => {}
         }
@@ -389,6 +444,7 @@ impl Ui {
             (Step::Asking, _) if self.keying.grid.selection == SCAN_LINE => self.scan_key(),
             (Step::Asking, Scan::Key) => return self.run_action(Use::Open(Destination::Wifi), now_ns),
             (Step::Asking, Scan::Tunnel) => self.keying.order = Some(Order::Forget),
+            (Step::Asking, Scan::Pairing) => self.swing_line(),
             (Step::Scanning, _) => self.ask_key(),
             (Step::Checking(_) | Step::Keeping, _) => {}
             (Step::Done, _) => self.close_key(),
@@ -486,6 +542,10 @@ impl Ui {
         match self.keying.subject {
             Scan::Key => self.take_key_scan(code, now_ns),
             Scan::Tunnel => self.take_tunnel_scan(code, now_ns),
+            Scan::Pairing => match self.pair_by(code, now_ns) {
+                Ok(()) => (self.keying.step, self.keying.told) = (Step::Keeping, None),
+                Err(told) => self.keying.told = Some(told),
+            },
         }
         Some(self.keying.subject)
     }
@@ -565,15 +625,19 @@ impl Ui {
         let is_kept = match self.keying.subject {
             Scan::Key => self.is_keyed() == Some(true),
             Scan::Tunnel => self.has_tunnel == Some(true),
+            Scan::Pairing => false,
         };
         let silent_status = match (&self.keying.step, self.keying.subject) {
             (Step::Asking, _) if is_kept => KEPT,
+            (Step::Asking, Scan::Pairing) => "NOT PAIRED",
             (Step::Asking, _) => NONE_YET,
             (Step::Scanning, _) => SCANNING,
             (Step::Checking(_), _) => CHECKING,
+            (Step::Keeping, Scan::Pairing) => "PAIRING",
             (Step::Keeping, _) => KEEPING,
             (Step::Done, Scan::Key) => KEY_SET,
             (Step::Done, Scan::Tunnel) => CONFIG_SET,
+            (Step::Done, Scan::Pairing) => "PAIRED",
         };
         let words = BarWords {
             status: self.keying.told,

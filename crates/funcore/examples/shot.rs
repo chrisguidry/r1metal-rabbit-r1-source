@@ -2,6 +2,9 @@
 // Screens are set up by the interface's setters for what they set, whether or not each says the screen changed.
 #![allow(unused_must_use)]
 
+#[path = "shot/transom.rs"]
+mod transom;
+
 use r1_funcore::base::pixel::PixelFormat;
 use r1_funcore::base::time::{NANOS_PER_MS, NANOS_PER_SECOND};
 use r1_funcore::cell::modem::Status as ModemStatus;
@@ -66,9 +69,11 @@ use r1_funcore::ui::{Robot, Ui};
 use r1_funcore::wifi::known;
 use r1_funcore::wifi::radio::Way;
 use r1_funcore::wifi::scan::{Network, Security};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::BufWriter;
+use transom::{FakeTransom, Move};
 
 const WIDTH: usize = 480;
 const HEIGHT: usize = 640;
@@ -207,6 +212,7 @@ enum Stock {
     Keyed,
     // No key is kept, as at the first start.
     Keyless,
+    Transom(transom::Stock),
 }
 
 // What comes to the screen the walk led to, or is done on it.
@@ -225,6 +231,11 @@ enum Act {
     Deletion,
     // The alarm and the timer are due, and ring in their window.
     Ring,
+    // That many detents of the wheel onward through a text.
+    Turn(usize),
+    // A finger touches the panel there.
+    Touch((i32, i32)),
+    Transom(Move),
 }
 
 // Whose microphone is heard.
@@ -304,7 +315,14 @@ const TO_AI: [Step; 2] = [Open("SETTINGS"), Open("AI")];
 // Entries of DeepInfra's list.
 const MODELS: &str = include_str!("../assets/openai/deepinfra-list.json");
 
-const SCREENS: [Shot; 118] = [
+// Transom's inbox with its made-up exchanges, the detents to a question's first choice, and what is said to it.
+const PAIRED: Stock = Stock::Transom(transom::Stock::Paired);
+const TO_CHOICE: usize = 5;
+const SAID: &str = "Go on, but leave the carts alone until I have looked at them.";
+// Where the robot stands on the page of an exchange.
+const ROBOT: (i32, i32) = (420, 50);
+
+const SCREENS: [Shot; 151] = [
     shot("home", &[]),
     shot("home alarm", &[]).with(Stock::Alarm(Some(Way::Wifi))),
     shot("home alarm offline", &[]).with(Stock::Alarm(None)),
@@ -424,6 +442,52 @@ const SCREENS: [Shot; 118] = [
     shot("pictures chosen", &[Open("CAMERA"), Stand("PICTURES")]),
     shot("notes chosen", &[Open("MIC"), Stand("AUDIO NOTE")]),
     shot("translations chosen", &[Open("MIC"), Stand("TRANSLATOR")]),
+    shot("transom", &[Open("TRANSOM")]).with(PAIRED),
+    shot("transom chosen", &[Stand("TRANSOM")]).with(PAIRED),
+    shot("transom empty", &[Open("TRANSOM")]).with(Stock::Transom(transom::Stock::Empty)),
+    shot("transom offline", &[Open("TRANSOM")]).with(PAIRED).then(&[Act::Transom(Move::Offline)]),
+    shot("transom pairing", &[Open("TRANSOM")]),
+    shot("transom pairing scan", &[Open("TRANSOM"), Lines(0)]),
+    shot("transom pairing hint", &[Open("TRANSOM"), Lines(0)]).then(&[Act::Transom(Move::Scan(transom::PHONE_CODE))]),
+    shot("transom pairing read", &[Open("TRANSOM"), Lines(0)]).then(&[Act::Transom(Move::Scan(transom::CODE))]),
+    shot("transom pairing done", &[Open("TRANSOM"), Lines(0)])
+        .then(&[Act::Transom(Move::Scan(transom::CODE)), Act::Transom(Move::Pair)]),
+    shot("transom ended", &[Open("TRANSOM"), Lines(0)]).with(PAIRED).then(&[
+        Act::Turn(TO_CHOICE),
+        Act::Click,
+        Act::Transom(Move::End),
+    ]),
+    shot("transom settings", &[Open("TRANSOM"), Lines(5)]).with(PAIRED),
+    shot("transom unpair", &[Open("TRANSOM"), Lines(5), Lines(3)]).with(PAIRED),
+    shot("transom exchange", &[Open("TRANSOM"), Lines(0)]).with(PAIRED),
+    shot("transom choice", &[Open("TRANSOM"), Lines(0)]).with(PAIRED).then(&[Act::Turn(TO_CHOICE)]),
+    shot("transom sent", &[Open("TRANSOM"), Lines(0)]).with(PAIRED).then(&[Act::Turn(TO_CHOICE), Act::Click]),
+    shot("transom changed", &[Open("TRANSOM"), Lines(0)]).with(PAIRED).then(&[
+        Act::Turn(TO_CHOICE),
+        Act::Transom(Move::Draft(SAID)),
+        Act::Transom(Move::Change),
+    ]),
+    shot("transom answered", &[Open("TRANSOM"), Lines(0)]).with(PAIRED).then(&[
+        Act::Turn(TO_CHOICE),
+        Act::Click,
+        Act::Transom(Move::Answered),
+    ]),
+    shot("transom lost", &[Open("TRANSOM"), Lines(1)]).with(Stock::Transom(transom::Stock::Lost)),
+    shot("transom lost line", &[Open("TRANSOM")]).with(Stock::Transom(transom::Stock::Lost)),
+    shot("transom other kept", &[Open("TRANSOM"), Lines(0)]).with(PAIRED).then(&[Act::Transom(Move::KeptElsewhere)]),
+    shot("transom gone", &[Open("TRANSOM"), Lines(0)]).with(PAIRED).then(&[Act::Transom(Move::Gone)]),
+    shot("transom listening", &[Open("TRANSOM"), Lines(0)]).with(PAIRED).then(&[Act::Transom(Move::Listen)]),
+    shot("transom draft", &[Open("TRANSOM"), Lines(0)]).with(PAIRED).then(&[Act::Transom(Move::Draft(SAID))]),
+    shot("transom kept", &[Open("TRANSOM"), Lines(0)]).with(PAIRED).then(&[Act::Transom(Move::Kept)]),
+    shot("transom keys", &[Open("TRANSOM"), Lines(0)]).with(PAIRED).then(&[Act::Touch(ROBOT), Act::Type("yup")]),
+    shot("transom long", &[Open("TRANSOM"), Lines(1)]).with(PAIRED),
+    shot("transom long choices", &[Open("TRANSOM"), Lines(1)]).with(PAIRED).then(&[Act::Turn(3)]),
+    shot("transom long end", &[Open("TRANSOM"), Lines(1)]).with(PAIRED).then(&[Act::Turn(30)]),
+    shot("transom ongoing", &[Open("TRANSOM"), Lines(2)]).with(PAIRED),
+    shot("transom end armed", &[Open("TRANSOM"), Lines(2)]).with(PAIRED).then(&[Act::Turn(30), Act::Click]),
+    shot("transom note", &[Open("TRANSOM"), Lines(3)]).with(PAIRED),
+    shot("transom note end", &[Open("TRANSOM"), Lines(3)]).with(PAIRED).then(&[Act::Turn(30)]),
+    shot("transom asked", &[Open("TRANSOM"), Lines(4)]).with(PAIRED),
     shot("signal chosen", &[Stand("SIGNAL")]),
     call("calls chosen", &[Stand("CALLS")], &[]),
     shot("news chosen", &[Stand("NEWS")]),
@@ -531,7 +595,7 @@ const COST_DELAY_NS: u64 = 150_000_000;
 const LEDGER: &str = "2026-10 15 6390 15360 6585 632580 3 240 352380 18000 3 2100 2 70000 1 50000 2 30000 12 40000 5 50000 4 900 1 800 1 6000 1 5000 2 400 3 3000 2 4000\n2026-09 39 16614 39936 17121 916188 0 0 916188 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n";
 
 const PIXEL_BLOCK: usize = 8;
-const USAGE: &str = "usage: shot debug OUT.png | shot themes FOLDER | shot turned FOLDER DEGREES | shot motion FOLDER STEP_MS FRAMES | shot icons OUT.png FILE.svg... | shot strip OUT.png FROM_MS STEP_MS FRAMES [MS:EVENT]... | shot roll OUT.png pictures|videos COUNT FROM_MS STEP_MS FRAMES [MS:EVENT]... | shot finder OUT.png FROM_MS STEP_MS FRAMES [MS:EVENT]... | shot wifi OUT.png COUNT FROM_MS STEP_MS FRAMES [MS:EVENT]... | shot cost OUT.png FROM_MS STEP_MS FRAMES [MS:EVENT]... | shot clock OUT.png FROM_MS STEP_MS FRAMES [MS:EVENT]... | shot notes OUT.png FROM_MS STEP_MS FRAMES [MS:EVENT]... | shot news OUT.png FILE.md FROM_MS STEP_MS FRAMES [MS:EVENT]... | shot talk OUT.png FROM_MS STEP_MS FRAMES [MS:EVENT]... | shot robot OUT.png FROM_MS SECONDS | shot gesture OUT.png NUMBER EVERY [mirrored] | shot budget FROM_MS SECONDS STIR_S | shot summary OUT.pdf FILE.md NAME [SECONDS]\n\
+const USAGE: &str = "usage: shot debug OUT.png | shot themes FOLDER [SUBJECT] | shot turned FOLDER DEGREES | shot motion FOLDER STEP_MS FRAMES | shot icons OUT.png FILE.svg... | shot strip OUT.png FROM_MS STEP_MS FRAMES [MS:EVENT]... | shot roll OUT.png pictures|videos COUNT FROM_MS STEP_MS FRAMES [MS:EVENT]... | shot finder OUT.png FROM_MS STEP_MS FRAMES [MS:EVENT]... | shot wifi OUT.png COUNT FROM_MS STEP_MS FRAMES [MS:EVENT]... | shot cost OUT.png FROM_MS STEP_MS FRAMES [MS:EVENT]... | shot clock OUT.png FROM_MS STEP_MS FRAMES [MS:EVENT]... | shot notes OUT.png FROM_MS STEP_MS FRAMES [MS:EVENT]... | shot news OUT.png FILE.md FROM_MS STEP_MS FRAMES [MS:EVENT]... | shot talk OUT.png FROM_MS STEP_MS FRAMES [MS:EVENT]... | shot robot OUT.png FROM_MS SECONDS | shot gesture OUT.png NUMBER EVERY [mirrored] | shot budget FROM_MS SECONDS STIR_S | shot summary OUT.pdf FILE.md NAME [SECONDS]\n\
                      events: up, down (wheel), press, release (button), touch:X:Y, lift, plug, unplug, low (battery), wake, pickup and tilt:DEGREES (the accelerometer's), of the pixel cam joined, reached, sent, answered, kept, refused, of the camera taken, merging, finishing, developed and art, and of the asking for the time set, notime; the times of a roll, of the photo viewfinder, of the list of networks, of the cost, of the clock's screen, of the notes, of the news and of the translator count from when it has opened; a summary with SECONDS is a note's, one without a conversation's; what is filmed from FROM_MS stands in the theme SHOT_THEME names, stage, dial, deck, terminal, companion, rail or pads, Stage where it names none, each frame shrunk by SHOT_SHRINK, 2 where it names none";
 
 struct Canvas {
@@ -1506,12 +1570,20 @@ impl Stock {
                 ui.take_key_report(&KeyReport::with_start(Some(kept), false), 0);
             }
             Stock::Keyless => drop(ui.take_key_report(&KeyReport::with_start(Some(Kept::default()), false), 0)),
+            // Its server tells them, from the first frame.
+            Stock::Transom(_) => {}
         }
     }
 }
 
 impl Act {
-    fn run(self, ui: &mut Ui, now: &mut u64, settle: &mut impl FnMut(&mut Ui, &mut u64)) {
+    fn run(
+        self,
+        ui: &mut Ui,
+        now: &mut u64,
+        transom: &RefCell<FakeTransom>,
+        settle: &mut impl FnMut(&mut Ui, &mut u64),
+    ) {
         match self {
             Act::Click => click(ui, *now),
             Act::Type(letters) => type_keys(ui, letters, *now),
@@ -1529,27 +1601,45 @@ impl Act {
                 ui.take_rundowns_report(RundownsReport { phase: Phase::Idle, changes }, *now);
             }
             Act::Ring => drop(ui.ring(SAMPLE_ALARM, *now)),
+            Act::Turn(detents) => {
+                for _ in 0..detents {
+                    ui.handle(Event::Wheel(-1), *now);
+                    settle(ui, now);
+                }
+            }
+            Act::Touch((x, y)) => {
+                ui.handle(Event::TouchAt { x, y }, *now);
+                ui.handle(Event::TouchUp, *now);
+            }
+            Act::Transom(change) => transom.borrow_mut().take(change, ui, *now),
         }
         settle(ui, now);
     }
 }
 
-fn themes(folder: &str) {
+fn themes(folder: &str, subject: &str) {
     std::fs::create_dir_all(folder).unwrap_or_else(|e| panic!("{folder}: {e}"));
     for theme in THEMES {
         let word = theme.to_word().replace(' ', "_");
         let mut shots = Vec::new();
         // The Pokédex stands in the tree of a build with the extras alone.
         let is_shown = |shot: &Shot| cfg!(feature = "extras") || !matches!(shot.walk.first(), Some(Open(POKEDEX)));
-        for Shot { name, walk, stock, acts } in SCREENS.into_iter().filter(is_shown) {
+        for Shot { name, walk, stock, acts } in
+            SCREENS.into_iter().filter(is_shown).filter(|shot| shot.name.starts_with(subject))
+        {
             let mut ui = full_ui(theme);
             stock.put(&mut ui);
             let mut now = 0;
             let mut gallery = FakeGallery::new(Kind::Photo, TALLY.rolls.photos);
+            let transom = RefCell::new(FakeTransom::new(match stock {
+                Stock::Transom(stock) => stock,
+                _ => transom::Stock::Unpaired,
+            }));
             let mut settle = |ui: &mut Ui, now: &mut u64| {
                 for _ in 0..SETTLE_FRAMES {
                     *now += FRAME_NS;
                     serve_all(ui, *now);
+                    transom.borrow_mut().serve(ui, *now);
                     gallery.serve(ui, *now);
                     ui.tick(*now);
                 }
@@ -1584,7 +1674,7 @@ fn themes(folder: &str) {
                 settle(&mut ui, &mut now);
             }
             for act in acts {
-                act.run(&mut ui, &mut now, &mut settle);
+                act.run(&mut ui, &mut now, &transom, &mut settle);
             }
             let mut picture = Canvas::new(WIDTH, HEIGHT);
             ui.render_over(&mut picture.surface(), now, None);
@@ -1721,7 +1811,8 @@ fn main() {
     let timing = |from_ms, step_ms, frames| (number(from_ms), number(step_ms), number(frames) as usize);
     match words[..] {
         ["debug", out] => debug(out),
-        ["themes", folder] => themes(folder),
+        ["themes", folder] => themes(folder, ""),
+        ["themes", folder, subject] => themes(folder, subject),
         ["turned", folder, degrees] => {
             home_turns(folder, degrees.parse().unwrap_or_else(|_| panic!("{degrees:?} is not a number\n{USAGE}")))
         }

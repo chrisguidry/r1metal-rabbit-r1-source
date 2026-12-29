@@ -6,6 +6,7 @@ pub enum Reason {
     // The daily news, and the model's rundowns fetched in the looks that follow.
     DailyNews,
     SignalMessages,
+    TransomMessages,
     // Every alarm, reminder and timer the bell holds.
     Bell,
     // The end of the attach the modem keeps after a stay.
@@ -14,13 +15,15 @@ pub enum Reason {
 
 impl Reason {
     #[cfg(test)]
-    const ALL: [Reason; 4] = [Reason::DailyNews, Reason::SignalMessages, Reason::Bell, Reason::KeptAttach];
+    const ALL: [Reason; 5] =
+        [Reason::DailyNews, Reason::SignalMessages, Reason::TransomMessages, Reason::Bell, Reason::KeptAttach];
 
     /// The use as the log and the page of sleep name it.
     pub const fn name(self) -> &'static str {
         match self {
             Reason::DailyNews => "the daily news",
             Reason::SignalMessages => "Signal's messages",
+            Reason::TransomMessages => "transom's messages",
             Reason::Bell => "the bell's rings",
             Reason::KeptAttach => "the modem's kept attach",
         }
@@ -38,7 +41,13 @@ mod tests {
     fn reasons_on_page() {
         assert_eq!(
             Reason::ALL.map(Reason::name),
-            ["the daily news", "Signal's messages", "the bell's rings", "the modem's kept attach"],
+            [
+                "the daily news",
+                "Signal's messages",
+                "transom's messages",
+                "the bell's rings",
+                "the modem's kept attach"
+            ],
             "a use more is an exception more to a sleep that shuts everything down"
         );
         let page = PAGE.to_ascii_lowercase();

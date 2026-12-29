@@ -9,6 +9,7 @@ use alloc::string::String;
 
 pub(crate) const CHAT: &str = "CHAT";
 pub(crate) const SIGNAL: &str = "SIGNAL";
+pub(crate) const TRANSOM: &str = "TRANSOM";
 pub(crate) const CALLS: &str = "CALLS";
 pub(crate) const CAMERA: &str = "CAMERA";
 pub(crate) const PHOTO: &str = "PHOTO";
@@ -94,11 +95,12 @@ pub(crate) const CHECKING: &str = "CHECKING";
 pub(crate) const KEEPING: &str = "KEEPING";
 pub(crate) const OPEN: &str = "OPEN";
 
-/// What the window that scans a code takes by it: the key to OpenAI's services, or a tunnel's config.
+/// What the window that scans a code takes by it: the key to OpenAI's services, a tunnel's config, or the pairing with a transom server.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Scan {
     Key,
     Tunnel,
+    Pairing,
 }
 
 impl Scan {
@@ -107,6 +109,7 @@ impl Scan {
         let tag = match self {
             Scan::Key => "key",
             Scan::Tunnel => "router",
+            Scan::Pairing => "transom",
         };
         format!("{tag}: the window's viewfinder read a code of {bytes} bytes")
     }
@@ -185,6 +188,9 @@ pub enum Scene {
     Link,
     Signal,
     Conversation { is_typing: bool },
+    Transom,
+    TransomSettings,
+    Exchange { is_typing: bool },
     Calls,
     CallChoice,
     CallSearch,
@@ -207,6 +213,7 @@ pub enum Scene {
     Spelling,
     Key(KeyStep),
     Tunnel(KeyStep),
+    Pairing(KeyStep),
     Safe(SafeStep),
 }
 
@@ -282,6 +289,9 @@ impl Scene {
             Scene::Link => (SIGNAL, "LINK"),
             Scene::Signal => (SIGNAL, ""),
             Scene::Conversation { is_typing } => ("CONVERSATION", keys_word(is_typing)),
+            Scene::Transom => (TRANSOM, ""),
+            Scene::TransomSettings => (TRANSOM, SETTINGS),
+            Scene::Exchange { is_typing } => ("EXCHANGE", keys_word(is_typing)),
             Scene::Calls => (CALLS, ""),
             Scene::CallChoice => (CALLS, "CHOICE"),
             Scene::CallSearch => ("KEYBOARD", "CALL SEARCH"),
@@ -304,6 +314,7 @@ impl Scene {
             Scene::Spelling => ("KEYBOARD", "SPELLING"),
             Scene::Key(step) => ("KEY", step.to_word()),
             Scene::Tunnel(step) => (TUNNEL, step.to_word()),
+            Scene::Pairing(step) => ("PAIRING", step.to_word()),
             Scene::Safe(step) => ("SAFE", step.to_word()),
         }
     }
@@ -354,6 +365,9 @@ mod tests {
             (Scene::Web { is_typing: false }, ("WEB", "")),
             (Scene::Link, ("SIGNAL", "LINK")),
             (Scene::Signal, ("SIGNAL", "")),
+            (Scene::TransomSettings, ("TRANSOM", "SETTINGS")),
+            (Scene::Exchange { is_typing: true }, ("EXCHANGE", "KEYS")),
+            (Scene::Pairing(KeyStep::Asking), ("PAIRING", "ASKING")),
             (Scene::Conversation { is_typing: true }, ("CONVERSATION", "KEYS")),
             (Scene::Calls, ("CALLS", "")),
             (Scene::CallChoice, ("CALLS", "CHOICE")),

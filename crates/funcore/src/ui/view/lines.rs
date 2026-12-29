@@ -15,6 +15,7 @@ use crate::ui::list::{LinePicture, Lines, ListForm, Mark, Page, Primary, RowsSty
 use crate::ui::picture::drum;
 use crate::ui::screen::Screen;
 use crate::ui::screen::bar::BarWords;
+use crate::ui::screen::transom::TransomPage;
 use crate::ui::screen::tree::{HOME, Node};
 use alloc::borrow::Cow;
 use alloc::string::String;
@@ -35,6 +36,7 @@ pub(crate) enum List {
     Memos,
     Memo,
     Signal,
+    Transom,
     Calls,
     CallChoice,
     Call,
@@ -51,7 +53,7 @@ pub(crate) enum List {
 }
 
 impl List {
-    pub(in crate::ui) const SCREENS: [List; 25] = [
+    pub(in crate::ui) const SCREENS: [List; 26] = [
         List::Networks,
         List::Known,
         List::Cost,
@@ -65,6 +67,7 @@ impl List {
         List::Memos,
         List::Memo,
         List::Signal,
+        List::Transom,
         List::Calls,
         List::CallChoice,
         List::Call,
@@ -94,6 +97,7 @@ impl List {
             Screen::Memos => List::Memos,
             Screen::Memo => List::Memo,
             Screen::Signal => List::Signal,
+            Screen::Transom(TransomPage::Inbox | TransomPage::Settings) => List::Transom,
             Screen::Calls => List::Calls,
             Screen::CallChoice => List::CallChoice,
             Screen::Bell => List::Bell,
@@ -155,6 +159,7 @@ impl Ui {
             List::Memos => &self.memos.grid,
             List::Memo => &self.memos.sheet,
             List::Signal => &self.signal.grid,
+            List::Transom => &self.transom.grid,
             List::Calls => &self.calls.grid,
             List::CallChoice => &self.calls.choice,
             List::Call => &self.calls.lines,
@@ -186,6 +191,7 @@ impl Ui {
             List::Memos => &mut self.memos.grid,
             List::Memo => &mut self.memos.sheet,
             List::Signal => &mut self.signal.grid,
+            List::Transom => &mut self.transom.grid,
             List::Calls => &mut self.calls.grid,
             List::CallChoice => &mut self.calls.choice,
             List::Call => &mut self.calls.lines,
@@ -217,6 +223,7 @@ impl Ui {
             List::Memos => self.memos_item(index),
             List::Memo => self.sheet_item(index),
             List::Signal => self.signal_item(index),
+            List::Transom => self.transom_item(index),
             List::Calls => self.calls_item(index),
             List::CallChoice => self.choice_item(index),
             List::Call => self.call_item(index),
@@ -276,6 +283,7 @@ impl Ui {
             | List::Memos
             | List::Memo
             | List::Signal
+            | List::Transom
             | List::Calls
             | List::CallChoice
             | List::Call

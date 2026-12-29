@@ -224,6 +224,8 @@ pub enum Destination {
     Spellings,
     Web,
     Signal,
+    // transom's inbox, which the model never opens.
+    Transom,
     // Signal's calls: the log, and whom a new call may go to.
     Calls,
     Pokedex,
@@ -645,6 +647,18 @@ mod tests {
             value_at(&declared, &[]).is_some_and(|value| value.len() == declared.len()),
             "the declarations are one JSON list"
         );
+    }
+
+    #[test]
+    fn transom_is_the_owners_alone() {
+        let place = place();
+        for provider in [Provider::OpenAi, Provider::DeepInfra] {
+            let settings = on(provider);
+            let search = Search::new(&settings, Some(&place), || true);
+            assert!(!request_tools(settings.tools, &search, Some(&place)).to_lowercase().contains("transom"));
+        }
+        let opens = |action: &Action| matches!(action, Action::Open(Destination::Transom));
+        assert!(!ACTIONS.iter().any(|(_, action)| opens(action)), "no action opens it for the model");
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use super::bar::BarWords;
+use super::transom::TransomPage;
 use super::typing::KeyboardId;
 use super::{Screen, Stopwatch, View, pokedex, seconds_since, web};
 use crate::base::time::write_duration;
@@ -266,14 +267,22 @@ pub(in crate::ui) enum VoiceId {
     Chat,
     Pokedex,
     Signal,
+    Transom,
     Web,
     Bell,
     Rundowns,
 }
 
 impl VoiceId {
-    const ALL: [VoiceId; 6] =
-        [VoiceId::Chat, VoiceId::Pokedex, VoiceId::Signal, VoiceId::Web, VoiceId::Bell, VoiceId::Rundowns];
+    const ALL: [VoiceId; 7] = [
+        VoiceId::Chat,
+        VoiceId::Pokedex,
+        VoiceId::Signal,
+        VoiceId::Transom,
+        VoiceId::Web,
+        VoiceId::Bell,
+        VoiceId::Rundowns,
+    ];
 
     // The voice of a screen that has one.
     const fn of(screen: Screen) -> Option<VoiceId> {
@@ -281,6 +290,7 @@ impl VoiceId {
             Screen::Chat => Some(VoiceId::Chat),
             Screen::Pokedex => Some(VoiceId::Pokedex),
             Screen::Conversation => Some(VoiceId::Signal),
+            Screen::Transom(TransomPage::Exchange) => Some(VoiceId::Transom),
             Screen::Web => Some(VoiceId::Web),
             Screen::Bell => Some(VoiceId::Bell),
             Screen::Rundowns => Some(VoiceId::Rundowns),
@@ -291,7 +301,7 @@ impl VoiceId {
     // A voice whose screen a press out of a sleep leaves to talk to the robot: a job's of its own, not the robot's or a list's.
     const fn is_left_waking(self) -> bool {
         match self {
-            VoiceId::Pokedex | VoiceId::Signal | VoiceId::Web => true,
+            VoiceId::Pokedex | VoiceId::Signal | VoiceId::Transom | VoiceId::Web => true,
             VoiceId::Chat | VoiceId::Bell | VoiceId::Rundowns => false,
         }
     }
@@ -303,6 +313,7 @@ impl Ui {
             VoiceId::Chat => &self.chat.voice,
             VoiceId::Pokedex => &self.pokedex.voice,
             VoiceId::Signal => &self.signal.voice,
+            VoiceId::Transom => &self.transom.voice,
             VoiceId::Web => &self.web.voice,
             VoiceId::Bell => &self.bells.request.voice,
             VoiceId::Rundowns => &self.rundowns.request.voice,
@@ -314,6 +325,7 @@ impl Ui {
             VoiceId::Chat => &mut self.chat.voice,
             VoiceId::Pokedex => &mut self.pokedex.voice,
             VoiceId::Signal => &mut self.signal.voice,
+            VoiceId::Transom => &mut self.transom.voice,
             VoiceId::Web => &mut self.web.voice,
             VoiceId::Bell => &mut self.bells.request.voice,
             VoiceId::Rundowns => &mut self.rundowns.request.voice,
@@ -326,13 +338,14 @@ impl Ui {
             VoiceId::Chat => self.does_chat_show(),
             VoiceId::Pokedex => self.does_paged_show(PageId::Pokedex),
             VoiceId::Signal => self.does_conversation_show(),
+            VoiceId::Transom => self.does_exchange_show(),
             VoiceId::Web => self.does_paged_show(PageId::Web),
             VoiceId::Bell => self.does_bell_list_show(),
             VoiceId::Rundowns => self.does_rundown_list_show(),
         }
     }
 
-    pub(crate) fn voices(&self) -> [(&Voice, bool); 6] {
+    pub(crate) fn voices(&self) -> [(&Voice, bool); 7] {
         VoiceId::ALL.map(|id| (self.voice(id), self.does_voice_show(id)))
     }
 
@@ -611,12 +624,13 @@ impl Ui {
         }
     }
 
-    // Whether that voice records: the robot's unmuted, the Pokédex's, the browser's and a Signal conversation's with their keys down, a list's always.
+    // Whether that voice records: the robot's unmuted, the Pokédex's, the browser's and a Signal conversation's with their keys down, a transom exchange's too where it takes an answer, a list's always.
     fn does_hear(&self, voice: VoiceId) -> bool {
         match voice {
             VoiceId::Chat => !self.chat.is_muted,
             VoiceId::Pokedex => !self.pokedex.is_typing,
             VoiceId::Signal => !self.signal.is_typing,
+            VoiceId::Transom => self.does_exchange_hear(),
             VoiceId::Web => !self.web.is_typing,
             VoiceId::Bell | VoiceId::Rundowns => true,
         }
@@ -631,6 +645,7 @@ impl Ui {
             VoiceId::Chat => self.chat.bids.push(Bid::Overhear),
             VoiceId::Pokedex => self.pokedex.bids.push(Bid::Overhear),
             VoiceId::Signal => self.signal.bids.push(Bid::Overhear),
+            VoiceId::Transom => self.transom.bids.push(Bid::Overhear),
             VoiceId::Web => self.web.bids.push(Bid::Overhear),
             VoiceId::Bell => self.overhear_request(RequestList::Bell),
             VoiceId::Rundowns => self.overhear_request(RequestList::Rundowns),
@@ -659,6 +674,12 @@ impl Ui {
             VoiceId::Signal => {
                 if is_heard {
                     self.press_conversation(press_ns);
+                }
+            }
+            // So does an exchange of transom's.
+            VoiceId::Transom => {
+                if is_heard {
+                    self.press_exchange(press_ns);
                 }
             }
             // The browser tells a hold from a click by the press's beginning too.
@@ -718,6 +739,7 @@ impl Ui {
             VoiceId::Chat => self.chat.bids.push(Bid::Drop),
             VoiceId::Pokedex => self.pokedex.bids.push(Bid::Drop),
             VoiceId::Signal => self.signal.bids.push(Bid::Drop),
+            VoiceId::Transom => self.transom.bids.push(Bid::Drop),
             VoiceId::Web => self.web.bids.push(Bid::Drop),
             VoiceId::Bell => self.drop_request_press(RequestList::Bell),
             VoiceId::Rundowns => self.drop_request_press(RequestList::Rundowns),

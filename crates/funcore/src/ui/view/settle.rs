@@ -34,6 +34,7 @@ struct Aims {
     is_pokedex: bool,
     is_web: bool,
     is_signal: bool,
+    is_exchange: bool,
     is_reader: bool,
     has_dial: bool,
     is_key: bool,
@@ -59,6 +60,8 @@ struct Aims {
     web_band: f32,
     signal_scroll: f32,
     signal_band: f32,
+    exchange_scroll: f32,
+    exchange_band: f32,
     dial: f32,
     key_rise: f32,
     safe_rise: f32,
@@ -112,6 +115,8 @@ impl Ui {
         run(&mut self.web.band, aims.web_band, SLIDING, REST_DISTANCE, aims.is_web, true);
         run(&mut self.signal.room.scroll, aims.signal_scroll, SCROLLING, REST_DISTANCE, aims.is_signal, true);
         run(&mut self.signal.band, aims.signal_band, SLIDING, REST_DISTANCE, aims.is_signal, true);
+        run(&mut self.transom.room.scroll, aims.exchange_scroll, SCROLLING, REST_DISTANCE, aims.is_exchange, true);
+        run(&mut self.transom.band, aims.exchange_band, SLIDING, REST_DISTANCE, aims.is_exchange, true);
         run(&mut self.dial.roll, aims.dial, SLIDING, GRAIN, aims.has_dial, true);
         run(&mut self.finder.shutter, aims.shutter, SLIDING, aims.block_grain, aims.is_finder, false);
         run(&mut self.slide, 0.0, SLIDING, aims.note_grain, aims.has_note, false);
@@ -181,6 +186,7 @@ impl Ui {
             is_pokedex,
             is_web,
             is_signal,
+            is_exchange: self.does_exchange_show(),
             is_reader,
             has_dial: dial_aim.is_some(),
             is_key: self.screen == Some(Screen::Key),
@@ -206,6 +212,8 @@ impl Ui {
             web_band: self.band_aim_of(KeyboardId::Web),
             signal_scroll: self.conversation_aim(),
             signal_band: self.band_aim_of(KeyboardId::Signal),
+            exchange_scroll: self.exchange_aim(),
+            exchange_band: self.band_aim_of(KeyboardId::Transom),
             dial: dial_aim.unwrap_or(self.dial.roll.at),
             key_rise: self.keying.window.aim(self.ruler.height),
             safe_rise: self.safe.window.aim(self.ruler.height),

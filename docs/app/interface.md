@@ -12,6 +12,7 @@ All themes present the same screen tree (`TREE` in `ui/screen/tree.rs`), walked 
 |---|---|
 | `CHAT`, the robot's place, home's first in every theme: Stage's slot, Deck's card, Rail's first cell, and where the robot stands apart from the lines, Dial's, Terminal's and Companion's square and Pads' display, the robot itself ([Home and the menus](#home-and-the-menus)); its icon is the robot's drawing in the mark colour ([Style guide](style-guide.md#9-the-robot)); no other level lists it | no stage; opens the conversation |
 | `SIGNAL` | no stage; opens Signal's conversations, or the link window while the R1 is not linked |
+| `TRANSOM` | no stage; opens transom's inbox, or the window that pairs while the R1 is not paired |
 | `CALLS` | no stage; opens Signal's calls; shown while the R1 is linked ([Calls](#calls)) |
 | `CAMERA` | `PHOTO`, `VIDEO`, `PICTURES`, `VIDEOS` |
 | `MIC` | `AUDIO NOTE`, `TRANSLATOR` |
@@ -37,6 +38,7 @@ In the other six themes each stage of the tree is a menu, a list of lines (`ui/s
 |---|---|
 | `CHAT` | `HOLD TO TALK` |
 | `SIGNAL` | `3 UNREAD` or `ALL READ`; `LINK A PHONE` while the R1 is not linked |
+| `TRANSOM` | `2 WAITING`, how many questions wait on the owner, or `NONE WAITING`; `PAIR A DEVICE` while the R1 is not paired, `SESSION ENDED` where the server ended the sign-in, `SIGN-IN NOT READ` where its files do not read |
 | `CALLS` | `2 MISSED` while calls not seen yet wait, else `NONE MISSED`, or `NO CALLS YET` |
 | `PICTURES` | `24, 3 TODAY`, or `24` with none taken today |
 | `VIDEOS` | `6` |
@@ -357,6 +359,29 @@ The robot looks at the newest row, at the bottom while new rows arrived below, o
 | swipe from the left | lets go of the draft and what it carries where there is one, else goes back to the conversations |
 
 A voice note ends at its end, on leaving the conversation and at sleep. With `TEXT ONLY` set nothing is fetched, decoded, drawn or played, a click with no draft swings the messages, and a draft with a photo or a voice note still goes. Opening a conversation reads its messages, and what arrives while it shows is read too. What arrives in a contact's conversation while it shows with the keys down is read aloud, but where auto mode answers it; nothing of a group's is ([Audio](audio.md#reading-aloud)). The robot looks at the newest message, or at the key under the finger. A recording or its writing down keeps the device awake.
+
+## transom
+
+`inbox`, after `SIGNAL` (`ui/screen/transom/`). The owner's exchanges on their transom server: protocol, power and files are in [transom](transom.md). While the R1 is not paired, its line at home is all there is of it.
+
+**Pairing.** The window that scans keys ([The AI keys](#the-ai-keys)) under the name `TRANSOM`, with `SCAN QR CODE` over `DEVICES > PAIR A DEVICE`, where the server's pages show the code. Under it stands a line where a sign-in ended: `SESSION ENDED` or `UNPAIRED` over how many answers went with it, or `SIGN-IN NOT READ` over `PAIRING DROPS WHAT WAITS`. Once paired it shows `PAIRED`, `SERVER` over the host and `YOUR NAME` over the owner's name there; a click opens the inbox.
+
+**Inbox** (`TransomPage::Inbox`, a list). A line per exchange: first what waits on the owner (`contact_support`), then what goes on (`autorenew`), then the last ones, received (`mail`) or sent (`send`), each part the newest first: who it is from, or went to, over how it stands (`WAITS`, `ONGOING`, `SENT`, `NOT SENT YET`, `NOT TAKEN`), `NEW` while unread, and its summary. After them `1 LOST ANSWER` where an answer was not taken to an exchange the R1 holds no more, and last `SETTINGS`. The line chosen stays the exchange it was as others come. The bar shows `TRANSOM` over the position, `CONNECTING` or the failure while the feed does not stand (`SERVER SILENT` where it does not answer), or `NO MESSAGES YET`.
+
+**Exchange** (`TransomPage::Exchange`), laid out as a conversation of Signal's in every theme: the day, a leaning line of whom it is from, when, how it presses (`urgent`, `pressing`) and until when, the summary, the text, its links by title, the question, then what became of it, and last what a click may be for, each in a frame of its own: the choices with their descriptions, `End it` of an ongoing one, a draft, `Try again` for a recording not written down, and what may be let go of. A page opens at its top with nothing chosen.
+
+| On an exchange | Effect |
+|---|---|
+| wheel | reads on, in the direction every page read from its top does; past the text, a detent each goes to the next frame, one taller than the room read to its end first; back over the first nothing is chosen |
+| click | does what the frame chosen as the button went down says: answers with the choice, sends the draft, tries the recording again, lets go; with nothing chosen the page swings and nothing is sent |
+| click on `End it` | arms it, `CLICK AGAIN TO END`; the next click ends it for everyone, any turn of the wheel takes the first back |
+| button held, keys down | records while held; on release the speech model writes it down as a draft, chosen as it comes unless the owner stands on another frame |
+| touch on the robot | the keyboard rises where an answer is taken; the done key sends what is typed |
+| left swipe | lets go of the draft, else of the recording kept, else goes back |
+
+An answer sent stands at the foot under `not sent yet` until the server has it, and nothing can be chosen meanwhile. Where the message changes under a choice, a draft or words being said, the choice is let go of, the draft stays, and the page and the bar say so (`MESSAGE CHANGED`); words being typed then become a draft at the done key instead of going out. Other messages that come change nothing on the page.
+
+**Settings**, the inbox's last line: `FETCH BY ITSELF`, how often the inbox is fetched asleep, which a click steps on; `SERVER`; `YOUR NAME`; and `UNPAIR`, which takes a second click and tells how many answers are not sent.
 
 ## Spellings
 

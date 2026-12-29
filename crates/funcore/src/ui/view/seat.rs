@@ -5,6 +5,7 @@ use crate::ui::Ui;
 use crate::ui::grid::Grid;
 use crate::ui::robot::{Activity, Scene, Seat};
 use crate::ui::screen::Screen;
+use crate::ui::screen::transom::TransomPage;
 use crate::ui::screen::voice::PageId;
 
 fn sight_of(area: Rect) -> (f32, f32) {
@@ -109,6 +110,7 @@ impl Ui {
             Some(Screen::Pokedex) => (Scene::Calm, Some(sight_of(self.paged_visible_room(PageId::Pokedex)))),
             Some(Screen::Web) => (rapt(self.is_voiced()), Some(sight_of(self.paged_visible_room(PageId::Web)))),
             Some(Screen::Conversation) => (Scene::Calm, Some(self.conversation_sight())),
+            Some(Screen::Transom(TransomPage::Exchange)) => (Scene::Calm, Some(sight_of(self.exchange_visible_room()))),
             Some(Screen::Talk) => (Scene::Calm, Some(self.talk_sight())),
             Some(Screen::Grid(_)) => (Scene::Calm, selection(&self.rolls.grid)),
             Some(screen) if let Some(id) = screen.keys() => {

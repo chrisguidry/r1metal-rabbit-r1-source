@@ -93,6 +93,11 @@ impl Ui {
             (name, 1) => add_if_fits(greeting, room, format_args!(" {name} wrote.")),
             (_, people) => add_if_fits(greeting, room, format_args!(" {people} people wrote.")),
         }
+        match self.transom_waiting() {
+            0 => {}
+            1 => add_if_fits(greeting, room, format_args!(" A question waits.")),
+            questions => add_if_fits(greeting, room, format_args!(" {questions} questions wait.")),
+        }
         if self.tally.shelves.has_edition {
             add_if_fits(greeting, room, format_args!(" Today's news is ready."));
         }

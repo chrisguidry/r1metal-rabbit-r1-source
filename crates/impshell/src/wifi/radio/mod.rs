@@ -670,6 +670,11 @@ pub(crate) mod tests {
         online
     }
 
+    // The number the next hold is asked for under, which this one is then.
+    pub(crate) fn next_hold(online: &Online) -> u64 {
+        online.0.shared.board.lock().ask_hold()
+    }
+
     // A way to the network no radio's thread answers on.
     pub(crate) fn unanswered() -> Online {
         let shared = Arc::new(Mailbox::new(State::default()).unwrap());

@@ -1,5 +1,6 @@
 use super::Screen;
 use super::action::Action;
+use super::transom::TransomPage;
 use super::typing::KeyboardId;
 use super::voice::RequestList;
 use crate::domain::gallery::{Kind, Stamp};
@@ -145,7 +146,7 @@ impl Ui {
             return false;
         };
         touch.is_spent = true;
-        let is_dropped = swipe == Swipe::Back && self.drop_draft();
+        let is_dropped = swipe == Swipe::Back && (self.drop_draft() || self.drop_answer());
         if !is_dropped {
             self.leave_screen();
         }
@@ -170,6 +171,7 @@ impl Ui {
         let (max_scroll, step, way) = match room {
             TextRoomId::Chat => (self.chat_max_scroll(), line_step, detents.signum()),
             TextRoomId::Conversation => (self.conversation_max_scroll(), line_step, detents.signum()),
+            TextRoomId::Exchange => return self.wheel_exchange(detents),
             TextRoomId::Talk => (self.talk_excess(), STEP_LINES, detents.signum()),
             TextRoomId::Reader => (self.read_max_scroll(), line_step, -detents.signum()),
             TextRoomId::Page(paged) => (self.paged_max_scroll(paged), line_step, -detents.signum()),
@@ -253,6 +255,7 @@ impl Ui {
                 | Screen::Pokedex
                 | Screen::Web
                 | Screen::Conversation
+                | Screen::Transom(TransomPage::Exchange)
                 | Screen::Safe
                 | Screen::Link
                 | Screen::Keyboard
@@ -261,6 +264,7 @@ impl Ui {
                 | Screen::CallSearch,
             ) => {}
             Some(Screen::Signal) => self.pick_signal(),
+            Some(Screen::Transom(_)) => self.pick_transom(),
             Some(Screen::Calls) => self.pick_call(),
             Some(Screen::CallChoice) => self.pick_call_choice(),
             Some(Screen::Call) => self.click_call(),
@@ -426,6 +430,14 @@ impl Ui {
             }
             (Event::PttUp, Some(Screen::Conversation)) => {
                 self.release_conversation(now_ns);
+                None
+            }
+            (Event::PttDown, Some(Screen::Transom(TransomPage::Exchange))) => {
+                self.press_exchange(now_ns);
+                None
+            }
+            (Event::PttUp, Some(Screen::Transom(TransomPage::Exchange))) => {
+                self.release_exchange(now_ns);
                 None
             }
             (Event::PttDown, _) => {
