@@ -441,6 +441,7 @@ pub(super) mod tests {
     use std::path::PathBuf;
     use std::sync::mpsc;
     use std::thread;
+    use std::time::Duration;
 
     const STREAM_HEAD: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
 
@@ -536,7 +537,7 @@ pub(super) mod tests {
         shared.account.set_terms(Terms::default());
         let input = Input::Message { query: Query::Text("Well?".into()), cut_reply: None, photo: None };
         shared.job.turn(&shared, &mut stay, vec![input]);
-        assert_eq!(requests.recv().unwrap().len(), 1);
+        assert_eq!(requests.recv_timeout(Duration::from_secs(10)).map(|requests| requests.len()), Ok(1));
         std::fs::remove_dir_all(root).unwrap();
     }
 
