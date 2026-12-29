@@ -42,6 +42,8 @@ pub enum Command {
     Mark { id: String, is_read: bool },
     // Ends an ongoing exchange for everyone it went to.
     End(String),
+    // Lets go of an answer to the exchange of that id, or an end of it, that was not taken.
+    LetGo(String),
     SetInterval(Interval),
 }
 
@@ -77,6 +79,8 @@ pub enum Link {
     Reading,
     // With how the last sign-in ended, where one did since the start.
     Unpaired(Option<Farewell>),
+    // The files could not be read: a sign-in, and answers of the owner's, may be in them, and a pairing takes their place.
+    Unreadable,
     // A code is being traded for a session, and the R1 registered under it: nothing is paired before both.
     Pairing,
     // A pairing came to nothing: its code is spent, and another is scanned for the next.
@@ -132,7 +136,7 @@ pub(crate) enum Loss {
 
 /// An answer that was not taken, none for an end, and why.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub(crate) struct Unused {
+pub struct Unused {
     pub(crate) loss: Loss,
     pub(crate) answer: Option<Answer>,
 }
@@ -154,8 +158,8 @@ pub struct Detail {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Opened {
     Here(Box<Detail>),
-    // The R1 holds the exchange no more.
-    Gone,
+    // The R1 holds the exchange no more, with the owner's answer to it that was not taken.
+    Gone(Option<Unused>),
 }
 
 /// transom's status for the screens.
@@ -170,6 +174,8 @@ pub struct Status {
     pub(crate) waiting: usize,
     /// How many answers and ends are not at the server yet.
     pub(crate) unsent: usize,
+    /// The exchanges the R1 holds no more whose answers were not taken: no row tells of them.
+    pub(crate) lost: Vec<String>,
     pub(crate) interval: Interval,
 }
 

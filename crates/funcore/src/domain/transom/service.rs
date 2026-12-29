@@ -29,6 +29,7 @@ const TOO_LARGE: &str = "an answer larger than one of transom's is";
 const DEVICE_NAME: &str = "rabbit r1";
 const MAX_WORD: usize = 512;
 const MAX_ID: usize = 64;
+const MAX_NAME: usize = 253;
 // The lists read when the feed opens and when the alarm fetches: what may wait on the owner, what goes on, and what came last.
 pub(super) const LISTS: [&str; 3] =
     ["question=true&state=open&limit=100", "ongoing=true&state=open&limit=100", "limit=50"];
@@ -38,9 +39,9 @@ pub(super) fn is_id(text: &str) -> bool {
     (1..=MAX_ID).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
 }
 
-// A person's name on the server, which goes into a path as well.
+// A person's name on the server, which goes into a path as well: a word, or a domain's name.
 pub(super) fn is_name(text: &str) -> bool {
-    is_id(text)
+    text.len() <= MAX_NAME && text.split('.').all(is_id)
 }
 
 // A code, a verifier or a token: one word of printable letters, which breaks out of no header.
@@ -160,14 +161,43 @@ impl Request {
     }
 }
 
-/// What a request came to.
+/// What a request came to. Its body is read as it comes, so that nothing waits on the state while a long list is.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Response {
     status: u16,
     is_over: bool,
     location: Option<String>,
     is_events: bool,
-    body: String,
+    body: Body,
+}
+
+// What the body of an answer holds of what the server's own ones do.
+#[derive(Clone, PartialEq, Eq, Default)]
+struct Body {
+    // True where it is the server's own, which a proxy's page is not.
+    is_document: bool,
+    // True where it says why the server did not do what was asked.
+    has_error: bool,
+    token: Option<String>,
+    list: Option<Vec<Exchange>>,
+    exchange: Option<Exchange>,
+    reply: Option<Reply>,
+}
+
+impl Body {
+    fn parse(body: &str) -> Body {
+        if !is_object(body) {
+            return Body::default();
+        }
+        Body {
+            is_document: true,
+            has_error: text_at(body, &["error"]).is_some(),
+            token: text_at(body, &["token"]).map(unescape).filter(|token| is_plain_word(token)),
+            list: parse_list(body),
+            exchange: Exchange::parse(body),
+            reply: value_at(body, &["reply"]).and_then(to_reply),
+        }
+    }
 }
 
 impl core::fmt::Debug for Response {
@@ -198,21 +228,27 @@ impl Response {
             is_over: head.status == UNAUTHORIZED && challenge,
             location: head.header("location").map(String::from),
             is_events: head.header("content-type").is_some_and(|kind| kind.starts_with(EVENTS)),
-            body: String::from_utf8_lossy(body).into_owned(),
+            body: Body::parse(&String::from_utf8_lossy(body)),
         }
+    }
+
+    /// Reads an answer that is there whole, its head and its body, as none came over a network.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Response> {
+        let (head, length) = Head::parse(bytes).ok()??;
+        Some(Response::new(&head, &bytes[length..]))
     }
 
     /// The server's word on what was asked. A refusal is the server's own only as it writes its refusals: a proxy before a server that is away says something else.
     pub(super) fn verdict(&self) -> Verdict {
-        let is_own = || is_object(&self.body) && text_at(&self.body, &["error"]).is_some();
+        let is_own = self.body.has_error;
         match self.status {
             status if SUCCESSFUL.contains(&status) => Verdict::Done,
             UNAUTHORIZED if self.is_over => Verdict::SessionOver,
             PERMANENT_REDIRECT => Verdict::Renamed,
             UNAUTHORIZED | REQUEST_TIMEOUT | TOO_MANY_REQUESTS => Verdict::Later,
-            FORBIDDEN if is_own() => Verdict::Renamed,
-            CONFLICT if is_own() => Verdict::Conflict,
-            status if CLIENT_ERRORS.contains(&status) && is_own() => Verdict::Refused,
+            FORBIDDEN if is_own => Verdict::Renamed,
+            CONFLICT if is_own => Verdict::Conflict,
+            status if CLIENT_ERRORS.contains(&status) && is_own => Verdict::Refused,
             _ => Verdict::Later,
         }
     }
@@ -234,8 +270,7 @@ impl Response {
 
     // The session's token.
     pub(super) fn token(&self) -> Option<String> {
-        let token = Some(&self.body).filter(|body| self.status == OK && is_object(body))?;
-        text_at(token, &["token"]).map(unescape).filter(|token| is_plain_word(token))
+        self.body.token.clone().filter(|_| self.status == OK)
     }
 
     // The owner's name, from the address the server sends the asker on to: the inbox's.
@@ -247,22 +282,21 @@ impl Response {
     }
 
     /// The exchanges of a list.
-    pub(super) fn list(&self) -> Option<Vec<Exchange>> {
-        parse_list(&self.body).filter(|_| self.status == OK)
+    pub(super) fn into_list(self) -> Option<Vec<Exchange>> {
+        self.body.list.filter(|_| self.status == OK)
     }
 
     pub(super) fn exchange(&self) -> Option<Exchange> {
-        Exchange::parse(&self.body).filter(|_| self.status == OK)
+        self.body.exchange.clone().filter(|_| self.status == OK)
     }
 
     // The reply that came before the one refused.
     pub(super) fn first_reply(&self) -> Option<Reply> {
-        Some(&self.body).filter(|body| is_object(body)).and_then(|body| value_at(body, &["reply"])).and_then(to_reply)
+        self.body.reply.clone()
     }
 
-    // True where the body is the server's own, which a proxy's page is not.
     pub(super) fn is_document(&self) -> bool {
-        is_object(&self.body)
+        self.body.is_document
     }
 }
 
@@ -272,9 +306,7 @@ pub(super) mod tests {
     use crate::domain::transom::session::tests::session;
 
     pub(in super::super) fn response(status: &str, headers: &str, body: &str) -> Response {
-        let head = format!("HTTP/1.1 {status}\r\n{headers}\r\n");
-        let (head, _) = Head::parse(head.as_bytes()).unwrap().unwrap();
-        Response::new(&head, body.as_bytes())
+        Response::from_bytes(format!("HTTP/1.1 {status}\r\n{headers}\r\n{body}").as_bytes()).unwrap()
     }
 
     fn text(request: &Request) -> (&'static str, String, &str) {
@@ -385,7 +417,7 @@ pub(super) mod tests {
         assert_eq!(named("https://transom.example.com/@sam/exchanges").as_deref(), Some("sam"));
         assert_eq!((named("/login"), named("/@/x"), named("/@a%2F/x")), (None, None, None));
         assert_eq!(response("200 OK", "Location: /@sam/exchanges\r\n", "").name(), None);
-        assert_eq!(response("200 OK", "", r#"{"exchanges":[{"id":"a"}]}"#).list().map(|list| list.len()), Some(1));
+        assert_eq!(response("200 OK", "", r#"{"exchanges":[{"id":"a"}]}"#).into_list().map(|list| list.len()), Some(1));
         let lost = response("409 Conflict", "", r#"{"error":"no","reply":{"by":"@alex","choice":"yes"}}"#);
         assert_eq!(lost.first_reply().map(|reply| reply.by.handle), Some("@alex".into()));
         assert_eq!(response("409 Conflict", "", r#"{"error":"no"}"#).first_reply(), None);

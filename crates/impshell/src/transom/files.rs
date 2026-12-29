@@ -1,17 +1,25 @@
 use crate::log;
 use crate::storage::Data;
 use r1_funcore::domain::transom::DIRECTORY;
-use r1_funcore::domain::transom::state::{FILES, FORGOTTEN};
+use r1_funcore::domain::transom::state::{FATAL, FILES, FORGOTTEN};
 use std::io;
 
-/// The files' texts, once the partition is there; none where one of them is not to be read, which is no reason to take the others for leftovers.
+/// The files' texts, once the partition is there; none where those that hold the sign-in or what the owner answered are not to be read. The others are begun anew.
 pub(super) fn read(data: &Data) -> Option<[Option<String>; FILES.len()]> {
     if !data.wait_decided() {
         return None;
     }
     let mut texts = [const { None }; FILES.len()];
     for (text, name) in texts.iter_mut().zip(FILES) {
-        *text = data.text(DIRECTORY, name).inspect_err(|e| log!("transom: the file {name}: {e}")).ok()?;
+        match data.text(DIRECTORY, name) {
+            Ok(read) => *text = read,
+            Err(e) => {
+                log!("transom: the file {name}: {e}");
+                if FATAL.contains(&name) {
+                    return None;
+                }
+            }
+        }
     }
     Some(texts)
 }

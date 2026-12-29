@@ -1,4 +1,5 @@
 use crate::log;
+use crate::net::dial;
 use crate::net::http::{Answer, ask};
 use crate::net::names;
 use crate::net::tls::Stream;
@@ -34,6 +35,15 @@ pub fn connect(
     let (tls, tls_ms) = (stream.to_log_text(), start.elapsed().as_millis());
     log!("{}", to_web_line(&target.host, name_time.as_millis(), &peer, connect_time.as_millis(), &tls, tls_ms));
     Ok(stream)
+}
+
+/// Reaches the target's host as `reach` does, for a document whose time began at `start`: the handshake, and every wait after it, end with that time.
+pub fn reach_in_time(target: &Target, start: Instant, down: &NetworkDown) -> io::Result<Stream> {
+    let addresses = names::resolve_all(&[&target.host], down).swap_remove(0)?;
+    let addresses: Vec<SocketAddr> = addresses.iter().map(|address| SocketAddr::new(*address, target.port)).collect();
+    let mut wire = dial::connect(&addresses, down)?;
+    wire.fetch_start = Some(start);
+    Stream::handshake(wire, &target.host, Purpose::Http)
 }
 
 /// Asks one request on a connection of its own, has `read` take its answer, and closes the connection whatever came of it.

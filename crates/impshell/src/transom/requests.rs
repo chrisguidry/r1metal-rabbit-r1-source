@@ -26,15 +26,14 @@ pub(super) fn finish(answer: &mut Answer<'_>, request: &Request) -> io::Result<R
     Ok(response)
 }
 
-/// Asks the requests one behind the other, over one connection where the server keeps it, up to the first whose answer says that the others come to nothing; a server that is slow is given up in the time of one fetch.
-pub(super) fn ask_all(requests: &[Request], down: &NetworkDown) -> io::Result<Vec<Response>> {
-    let (start, mut kept, mut responses) = (Instant::now(), None, Vec::new());
+/// Asks the requests one behind the other, over one connection where the server keeps it, up to the first whose answer says that the others come to nothing. All of it, the connecting too, is given the time of one fetch from `start` on.
+pub(super) fn ask_all(requests: &[Request], start: Instant, down: &NetworkDown) -> io::Result<Vec<Response>> {
+    let (mut kept, mut responses) = (None, Vec::new());
     for request in requests {
         let mut stream = match kept.take() {
             Some(stream) => stream,
-            None => reach(request, down)?,
+            None => web::reach_in_time(&request.target, start, down)?,
         };
-        stream.set_fetch_start(start);
         let mut answer = send(&mut stream, request)?;
         let response = finish(&mut answer, request)?;
         let (is_reusable, goes_on) = (answer.is_reusable(), response.goes_on());

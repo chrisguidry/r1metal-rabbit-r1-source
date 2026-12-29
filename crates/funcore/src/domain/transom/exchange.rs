@@ -4,6 +4,7 @@ use super::service::is_id;
 use super::time::parse_ms;
 use crate::base::json::{is_object, items, number_at, text_at, unescape, value_at, words_at};
 use crate::base::text::to_one_line;
+use crate::gfx::glyph::cells_of;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -179,12 +180,16 @@ fn clip(mut text: String, most: usize) -> String {
     if text.len() > most {
         let end = (0..=most).rev().find(|at| text.is_char_boundary(*at)).unwrap_or_default();
         text.truncate(end);
+        // What was cut off is not held on to.
+        text.shrink_to_fit();
     }
     text
 }
 
+// A line of characters that are all drawn as nothing is none.
 fn line_at(document: &str, path: &[&str]) -> Option<String> {
-    words_at(document, path).map(|text| clip(to_one_line(&text), MAX_LINE))
+    let line = words_at(document, path).map(|text| clip(to_one_line(&text), MAX_LINE))?;
+    line.split(' ').any(|word| cells_of(word) > 0).then_some(line)
 }
 
 fn is_true_at(document: &str, path: &[&str]) -> bool {
@@ -196,7 +201,11 @@ fn time_at(document: &str, path: &[&str]) -> Option<u64> {
 }
 
 fn to_choice(document: &str) -> Option<Choice> {
-    let label = line_at(document, &["label"])?;
+    // A choice whose label shows nothing is offered by its key.
+    let label = line_at(document, &["label"]).or_else(|| {
+        text_at(document, &["label"])?;
+        line_at(document, &["id"])
+    })?;
     // The key goes back as it came, so one too long to keep is no choice.
     let written = text_at(document, &["id"]).or_else(|| text_at(document, &["label"]))?;
     let key = Some(unescape(written)).filter(|key| !key.is_empty() && key.len() <= MAX_LINE)?;
@@ -397,5 +406,23 @@ pub(super) mod tests {
             format!("{:?} {:?} {:?}", question.reply, question.choices[0], Answer::Text("secret".into())),
             "Some(Reply { .. }) Choice { .. } Answer { .. }"
         );
+    }
+
+    #[test]
+    fn long_texts_are_let_go_of_whole() {
+        let long = "x".repeat(1_000_000);
+        let clipped = exchange("a", &format!(r#""message":{{"body":"{long}","summary":"{long}"}}"#));
+        assert!(clipped.body.capacity() <= MAX_TEXT && clipped.summary.capacity() <= MAX_LINE);
+    }
+
+    #[test]
+    fn lines_that_show_nothing_are_none() {
+        let hidden = exchange(
+            "a",
+            r#""from":"@sam","from_name":"\u200b \u202e","message":{"summary":"\u200b","choices":[{"id":"yes","label":"\u2060"},{"id":"nameless"}]}"#,
+        );
+        assert_eq!((hidden.from.name, hidden.summary.as_str()), (None, ""));
+        let labels: Vec<&str> = hidden.choices.iter().map(|choice| choice.label.as_str()).collect();
+        assert_eq!(labels, ["yes"], "a choice is offered by its key where its label shows nothing");
     }
 }

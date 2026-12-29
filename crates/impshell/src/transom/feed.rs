@@ -7,6 +7,7 @@ use r1_funcore::domain::transom::service::Response;
 use r1_funcore::domain::transom::state::{FeedStep, Following};
 use r1_funcore::openai::fault::Fault;
 use std::io::{self, Read};
+use std::time::{Duration, Instant};
 
 /// Follows the live feed of the sign-in there is while the device is awake, and opens it again as it ends.
 pub(super) fn follow(shared: &Shared, online: &Online) -> ! {
@@ -17,7 +18,7 @@ pub(super) fn follow(shared: &Shared, online: &Online) -> ! {
             FeedStep::Wait(Some(limit)) => drop(shared.board.sleep_within(state, limit)),
             FeedStep::Open(following) => {
                 drop(state);
-                let result = follow_one(shared, online, &following);
+                let result = follow_one(shared, online, &following, SILENCE);
                 if let Err(fault) = &result {
                     log!("transom: the live feed: {fault}");
                 }
@@ -29,11 +30,16 @@ pub(super) fn follow(shared: &Shared, online: &Online) -> ! {
     }
 }
 
-// Follows one feed to its end: the lists are read once it is open, so that no change is missed between the two.
-fn follow_one(shared: &Shared, online: &Online, following: &Following) -> Result<(), Fault> {
+// Follows one feed to its end, which a longer silence than `silence` is too: the lists are read once it is open, so that no change is missed between the two.
+pub(super) fn follow_one(
+    shared: &Shared,
+    online: &Online,
+    following: &Following,
+    silence: Duration,
+) -> Result<(), Fault> {
     let hold = online.hold()?;
     let mut stream = requests::reach(&following.request, hold.down())?;
-    stream.set_timeout(SILENCE);
+    stream.set_timeout(silence);
     let mut answer = requests::send(&mut stream, &following.request)?;
     let mut response = Response::new(&answer.head, &[]);
     if !response.is_feed() {
@@ -42,8 +48,8 @@ fn follow_one(shared: &Shared, online: &Online, following: &Following) -> Result
     if !shared.board.lock().take_feed_answer(following.generation, &response) {
         return Ok(());
     }
-    let responses = requests::ask_all(&following.opening, hold.down())?;
-    let is_open = shared.board.lock().take_opening(following.generation, &responses, now());
+    let responses = requests::ask_all(&following.opening, Instant::now(), hold.down())?;
+    let is_open = shared.board.lock().take_opening(following.generation, responses, now());
     shared.board.raise();
     shared.nudge();
     if !is_open {

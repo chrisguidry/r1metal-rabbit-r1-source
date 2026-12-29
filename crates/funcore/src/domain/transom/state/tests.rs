@@ -39,7 +39,7 @@ fn lists(exchanges: &[String]) -> Vec<Response> {
 fn open_feed(state: &mut State, exchanges: &[String]) -> u64 {
     let FeedStep::Open(following) = state.next_feed_step(at(0)) else { panic!("no feed is followed") };
     let opening = [vec![response("201 Created", "", "{}")], lists(exchanges)].concat();
-    assert!(state.take_opening(following.generation, &opening, at(0)));
+    assert!(state.take_opening(following.generation, opening, at(0)));
     following.generation
 }
 
@@ -74,6 +74,13 @@ fn peek(state: &mut State, now: Now) -> Step {
         panic!("a request goes out before it is looked for: {}", state.outbox.unsent());
     }
     step
+}
+
+// As `settle_files`, where a request waits behind the files.
+fn settle_files_before_asking(state: &mut State) {
+    while state.dirty.contains(&true) {
+        state.take_dirty();
+    }
 }
 
 fn errand(state: &mut State, now: Now) -> Errand {
@@ -306,6 +313,8 @@ fn stale_answer_survives_a_reread_that_fails() {
     serve(&mut state, at(0), ("409 Conflict", "", r#"{"error":"the exchange moved on"}"#));
     assert_eq!(serve(&mut state, at(0), ("503 Service Unavailable", "", "")), "/exchanges/a");
     assert_eq!(state.take_report().status.unsent, 1);
+    let again = ("409 Conflict", "", r#"{"error":"the exchange moved on"}"#);
+    assert_eq!(serve(&mut state, at(1), again), "/exchanges/a/reply", "it goes out again, after the others' turns");
     assert_eq!(serve(&mut state, at(1), ("404 Not Found", "", r#"{"error":"not found"}"#)), "/exchanges/a");
     assert_eq!(state.take_report().status.unsent, 0);
 }
@@ -336,6 +345,8 @@ fn session_that_is_over() {
     assert_eq!((report.rows, report.status.unsent), (Some(vec![]), 0));
     assert!(matches!(state.next_step(at(1)), Step::Forget));
     state.note_forgotten(true, at(1));
+    let Step::Save(texts) = state.next_step(at(1)) else { panic!("how many answers went with it is not kept") };
+    assert_eq!(texts, [(OUTBOX, String::from(r#"{"over":true,"dropped":1}"#))], "and nothing else of the sign-in");
     assert!(is_waiting(&state.next_step(at(1))) && matches!(state.next_feed_step(at(1)), FeedStep::Wait(None)));
 }
 
@@ -447,6 +458,7 @@ fn ongoing_exchange_ended() {
 
 #[test]
 fn end_that_is_not_taken() {
+    let closed = question("a", r#","ongoing":true"#).replace("\"open\"", "\"ended\"");
     for (status, loss) in [("409 Conflict", Loss::Closed), ("403 Forbidden", Loss::Refused)] {
         let mut state = started(&session(), &Outbox::default());
         open_feed(&mut state, &[question("a", r#","ongoing":true"#)]);
@@ -455,6 +467,9 @@ fn end_that_is_not_taken() {
         state.outbox = Outbox::default();
         state.take_commands(vec![Command::End("a".into())]);
         serve(&mut state, at(0), (status, "", r#"{"error":"no"}"#));
+        if loss == Loss::Closed {
+            assert_eq!(serve(&mut state, at(0), (OK, "", &closed)), "/exchanges/a", "only the exchange tells");
+        }
         let detail = opened(&mut state);
         assert_eq!(detail.unused.map(|unused| (unused.loss, unused.answer)), Some((loss, None)), "{status}");
         assert_eq!(state.take_report().status.unsent, 0);
@@ -504,7 +519,7 @@ fn feed_of_an_earlier_sign_in_tells_nothing() {
     let generation = state.generation;
     state.take_commands(vec![Command::Unpair]);
     let event = Event::Changed(exchange("b", "").into());
-    assert!(!state.take_events(generation, vec![event], at(0)) && !state.take_opening(generation, &[], at(0)));
+    assert!(!state.take_events(generation, vec![event], at(0)) && !state.take_opening(generation, Vec::new(), at(0)));
     assert_eq!(state.inbox.all().count(), 0);
 }
 
@@ -603,6 +618,291 @@ fn thread_that_ended_holds_no_sleep_off() {
 fn exchange_that_is_gone() {
     let mut state = paired();
     show(&mut state, "b");
-    assert_eq!(state.take_report().opened, Some(Opened::Gone));
+    assert_eq!(state.take_report().opened, Some(Opened::Gone(None)));
     assert_eq!(state.take_report().opened.map(|_| "again".to_string()), None);
+}
+
+#[test]
+fn end_that_other_changes_reached_first_is_sent_again() {
+    let ongoing = question("a", r#","ongoing":true"#);
+    let mut state = started(&session(), &Outbox::default());
+    open_feed(&mut state, core::slice::from_ref(&ongoing));
+    show(&mut state, "a");
+    state.outbox = Outbox::default();
+    state.take_commands(vec![Command::End("a".into())]);
+    serve(&mut state, at(0), ("409 Conflict", "", r#"{"error":"end it again"}"#));
+    assert_eq!(serve(&mut state, at(0), (OK, "", &ongoing)), "/exchanges/a");
+    let detail = opened(&mut state);
+    assert!(detail.is_ending && detail.unused.is_none(), "it goes on, and its end is still to come");
+    assert!(is_waiting(&state.next_step(at(0))), "after a wait");
+    assert_eq!(serve(&mut state, at(1), (OK, "", &ongoing.replace("\"open\"", "\"ended\""))), "/exchanges/a/end");
+}
+
+#[test]
+fn owner_named_by_a_domain() {
+    let nameless = Session { name: None, is_registered: false, ..session() };
+    let mut state = started(&nameless, &Outbox::default());
+    serve(&mut state, at(0), ("303 See Other", "Location: /@sam.example.com/exchanges\r\n", ""));
+    let registration = serve(&mut state, at(0), ("201 Created", "", "{}"));
+    assert!(registration.starts_with("/@sam.example.com/devices/"), "{registration}");
+}
+
+const REPLACED: (&str, &str, &str) = ("409 Conflict", "", r#"{"error":"the exchange is replaced"}"#);
+
+#[test]
+fn answer_not_taken_shows_whatever_became_of_its_exchange() {
+    let mut state = paired();
+    state.take_commands(vec![answer("a", 1)]);
+    serve(&mut state, at(0), REPLACED);
+    let replaced =
+        question("a", "").replace("\"open\"", "\"replaced\"").replace("\"replyable\":true", "\"replyable\":false");
+    serve(&mut state, at(0), (OK, "", &replaced));
+    assert!(state.take_report().rows.is_some_and(|rows| rows.len() == 1 && rows[0].is_unused), "replaced");
+
+    let mut state = paired();
+    state.take_commands(vec![answer("a", 1)]);
+    let generation = state.generation;
+    state.take_events(generation, vec![Event::Gone("a".into())], at(0));
+    show(&mut state, "a");
+    assert!(!opened(&mut state).can_answer, "gone, it takes nothing more");
+    serve(&mut state, at(0), ("410 Gone", "", r#"{"error":"exchange a was deleted"}"#));
+    assert!(state.take_report().rows.is_some_and(|rows| rows.len() == 1 && rows[0].is_unused), "gone");
+}
+
+#[test]
+fn answer_not_taken_is_kept_over_a_restart() {
+    let mut state = paired();
+    state.take_commands(vec![answer("a", 1)]);
+    serve(&mut state, at(0), ("410 Gone", "", r#"{"error":"exchange a was deleted"}"#));
+    let mut state = started(&session(), &state.outbox);
+    assert_eq!(state.take_report().status.lost, ["a"], "none of the exchanges held tells of it");
+    show(&mut state, "a");
+    let Some(Opened::Gone(Some(unused))) = state.take_report().opened else { panic!("its words are lost") };
+    assert!(unused.loss == Loss::Refused && unused.answer == Some(Answer::Choice("yes".into())));
+    open_feed(&mut state, &[question("a", "")]);
+    let report = state.take_report();
+    assert!(report.status.lost.is_empty() && report.rows.is_some_and(|rows| rows[0].is_unused), "its row does now");
+}
+
+#[test]
+fn answer_not_taken_is_let_go_of() {
+    let mut state = paired();
+    state.take_commands(vec![answer("a", 1)]);
+    serve(&mut state, at(0), ("410 Gone", "", r#"{"error":"exchange a was deleted"}"#));
+    settle_files(&mut state);
+    state.take_commands(vec![Command::LetGo("a".into())]);
+    assert!(state.take_report().rows.is_some_and(|rows| !rows[0].is_unused));
+    let Step::Save(texts) = state.next_step(at(0)) else { panic!("the file still tells of it") };
+    assert!(texts[0].1.ends_with(r#""unused":[],"items":[]}"#));
+}
+
+#[test]
+fn dropped_answers_are_told_after_a_restart() {
+    let mut state = State::default();
+    state.take_files(Some([None, Some(r#"{"over":true,"dropped":2}"#.into()), None, None]));
+    let farewell = Farewell { is_over: true, dropped: 2 };
+    assert_eq!(state.take_report().status.link, Link::Unpaired(Some(farewell)));
+    assert!(is_waiting(&state.next_step(at(0))), "it is no leftover to take away");
+    state.set_wanted(View::Pairing, true, at(0));
+    state.take_commands(vec![Command::Pair(pairing())]);
+    state.take_device(Some(DEVICE));
+    serve(&mut state, at(0), ("400 Bad Request", "", r#"{"error":"the code has expired"}"#));
+    state.set_wanted(View::Nothing, true, at(0));
+    assert_eq!(
+        state.take_report().status.link,
+        Link::Unpaired(Some(farewell)),
+        "a pairing that failed changes nothing"
+    );
+}
+
+#[test]
+fn files_not_read_are_not_taken_for_none() {
+    for texts in [None, Some([Some("no session".into()), Some("{}".into()), None, None])] {
+        let mut state = State::default();
+        state.take_files(texts);
+        assert_eq!(state.take_report().status.link, Link::Unreadable);
+        assert!(is_waiting(&state.next_step(at(0))), "what is there stays");
+        state.set_wanted(View::Pairing, true, at(0));
+        state.take_commands(vec![Command::Pair(pairing())]);
+        state.take_device(Some(DEVICE));
+        serve(&mut state, at(0), (OK, "", r#"{"token":"transom_new"}"#));
+        let Step::Save(texts) = state.next_step(at(0)) else { panic!("the sign-in is not kept") };
+        assert_eq!(texts.len(), 3, "a pairing begins anew over it");
+    }
+}
+
+const BROKEN: (&str, &str, &str) = ("500 Internal Server Error", "", r#"{"error":"broken"}"#);
+
+#[test]
+fn answer_that_fails_lets_the_others_by() {
+    let mut state = started(&session(), &Outbox::default());
+    open_feed(&mut state, &[question("a", ""), question("b", "")]);
+    state.take_commands(vec![answer("a", 1), answer("b", 1)]);
+    assert_eq!(serve(&mut state, at(0), BROKEN), "/exchanges/a/reply");
+    assert_eq!(serve(&mut state, at(1), BROKEN), "/exchanges/b/reply");
+    assert_eq!(serve(&mut state, at(3), (OK, "", "<html>")), "/exchanges/a/reply", "a page is no better");
+    assert_eq!(serve(&mut state, at(7), BROKEN), "/exchanges/b/reply");
+    assert_eq!(state.take_report().status.unsent, 2);
+}
+
+// Sends the device to sleep and lets the alarm ring, the radio granted.
+fn alarmed(state: &mut State) -> Now {
+    state.set_wanted(View::Nothing, false, at(0));
+    let now = at(900);
+    assert!(state.take_alarm(now) && state.grant_radio());
+    now
+}
+
+#[test]
+fn alarm_fetches_before_it_sends() {
+    let mut state = paired();
+    state.take_commands(vec![answer("a", 1)]);
+    settle_files_before_asking(&mut state);
+    let now = alarmed(&mut state);
+    let fetch = errand(&mut state, now);
+    assert_eq!(fetch.requests.len(), LISTS.len());
+    let (status, headers, body) = BROKEN;
+    state.take_answers(fetch, Ok(vec![response(status, headers, body)]), now);
+    assert!(!state.is_off(), "lists that fail keep no answer back");
+    let later = Now { up_ms: now.up_ms + MILLIS_PER_SECOND, ..now };
+    assert_eq!(serve(&mut state, later, BROKEN), "/exchanges/a/reply");
+    assert!(state.is_off(), "the next alarm tries again");
+}
+
+#[test]
+fn disk_that_takes_nothing_keeps_no_fetch_back() {
+    let mut state = paired();
+    state.dirty[NOTICES] = true;
+    let now = alarmed(&mut state);
+    let Step::Save(_) = state.next_step(now) else { panic!("nothing is written") };
+    state.note_saved(&[NOTICES], now);
+    assert!(matches!(state.next_step(now), Step::Ask(errand) if errand.requests.len() == LISTS.len()));
+}
+
+#[test]
+fn thread_that_ended_holds_no_later_sleep_off() {
+    let mut state = paired();
+    state.take_commands(vec![answer("a", 1)]);
+    state.end_thread();
+    state.set_wanted(View::Nothing, false, at(1));
+    assert!(state.is_off());
+}
+
+#[test]
+fn feed_that_closes_at_once_is_left_alone_longer() {
+    let mut state = started(&session(), &Outbox::default());
+    let wait = |state: &State, now: Now| match state.next_feed_step(now) {
+        FeedStep::Wait(wait) => wait.map(|wait| wait.as_secs()),
+        FeedStep::Open(_) => None,
+    };
+    let generation = open_feed(&mut state, &[]);
+    state.note_feed_end(generation, None, at(0));
+    assert_eq!(wait(&state, at(0)), Some(1));
+    state.take_opening(generation, vec![vec![response(OK, "", "{}")], lists(&[])].concat(), at(1));
+    state.note_feed_end(generation, None, at(1));
+    assert_eq!(wait(&state, at(1)), Some(2), "it stood for no time");
+    state.take_opening(generation, vec![vec![response(OK, "", "{}")], lists(&[])].concat(), at(3));
+    state.note_feed_end(generation, None, at(63));
+    assert_eq!(wait(&state, at(63)), Some(1), "this one stood for a minute");
+}
+
+#[test]
+fn new_name_is_asked_for_once_a_message_goes_to_it() {
+    let mut state = paired();
+    let generation = state.generation;
+    let to_other = question("b", "").replace("@sam", "@samuel");
+    let told = |text: &str| vec![Event::Changed(Exchange::parse(text).unwrap().into())];
+    state.take_events(generation, told(&to_other), at(0));
+    settle_files_before_asking(&mut state);
+    serve(&mut state, at(0), ("303 See Other", "Location: /@samuel/exchanges\r\n", ""));
+    assert_eq!(state.me(), "@samuel");
+    state.take_events(generation, told(&question("c", "")), at(0));
+    serve(&mut state, at(0), ("303 See Other", "Location: /@samuel/exchanges\r\n", ""));
+    state.take_events(generation, told(&question("d", "")), at(0));
+    settle_files(&mut state);
+    assert!(is_waiting(&peek(&mut state, at(0))), "the same name is not asked about twice");
+}
+
+#[test]
+fn answer_goes_to_the_revision_shown() {
+    let mut state = paired();
+    let generation = state.generation;
+    let revised = Event::Changed(Exchange::parse(&question("a", r#","revision":2"#)).unwrap().into());
+    state.take_events(generation, vec![revised], at(0));
+    state.take_commands(vec![answer("a", 1)]);
+    let sent = errand(&mut state, at(0)).requests.remove(0);
+    assert_eq!(sent.body, br#"{"choice":"yes","text":null,"revision":1}"#, "the one the owner read, not the latest");
+}
+
+#[test]
+fn answers_of_an_earlier_sign_in_are_not_taken() {
+    let mut state = paired();
+    state.take_commands(vec![answer("a", 1)]);
+    let earlier = errand(&mut state, at(0));
+    state.take_commands(vec![Command::Unpair, Command::Pair(pairing())]);
+    state.note_forgotten(true, at(0));
+    settle_files_before_asking(&mut state);
+    let _sign_out = errand(&mut state, at(0));
+    state.take_device(Some(DEVICE));
+    serve(&mut state, at(0), (OK, "", r#"{"token":"transom_new"}"#));
+    let (status, headers, body) = OVER;
+    state.take_answers(earlier, Ok(vec![response(status, headers, body)]), at(0));
+    assert_eq!(state.take_report().status.link, Link::Pairing, "the new sign-in is not over");
+}
+
+#[test]
+fn request_under_way_holds_the_sleep_off() {
+    let mut state = paired();
+    let now = alarmed(&mut state);
+    let fetch = errand(&mut state, now);
+    state.window = None;
+    assert!(!state.is_off());
+    state.take_answers(fetch, Ok(lists(&[])), now);
+    assert!(state.is_off());
+}
+
+#[test]
+fn page_settles_no_mark_and_no_end() {
+    let mut state = started(&session(), &Outbox::default());
+    open_feed(&mut state, &[question("a", r#","ongoing":true"#)]);
+    state.take_commands(vec![Command::End("a".into())]);
+    serve(&mut state, at(0), (OK, "", "<html>Sign in to the wifi</html>"));
+    assert!(state.outbox.is_ending("a"));
+    let mut state = paired();
+    show(&mut state, "a");
+    serve(&mut state, at(0), (OK, "", "<html>Sign in to the wifi</html>"));
+    assert_eq!(state.outbox.mark_of("a"), Some(true));
+}
+
+#[test]
+fn exchange_answered_is_read() {
+    let mut state = paired();
+    state.take_commands(vec![answer("a", 1)]);
+    serve(&mut state, at(0), (OK, "", &question("a", r#","revision":2"#)));
+    assert!(state.take_report().rows.is_some_and(|rows| !rows[0].is_unread), "though its copy says otherwise");
+}
+
+#[test]
+fn radio_is_granted_anew_for_each_sleep_and_alarm() {
+    let mut state = paired();
+    let now = alarmed(&mut state);
+    assert!(state.take_alarm(Now { utc_ms: now.utc_ms + 900 * MILLIS_PER_SECOND, ..now }));
+    assert!(matches!(state.next_step(now), Step::Wait { limit: Some(_), .. }), "the last alarm's grant is spent");
+    state.set_wanted(View::Nothing, true, now);
+    state.take_commands(vec![answer("a", 1)]);
+    settle_files_before_asking(&mut state);
+    state.set_wanted(View::Nothing, false, now);
+    assert!(matches!(state.next_step(now), Step::Wait { limit: Some(_), .. }), "so is that of the last sleep");
+}
+
+#[test]
+fn unpaired_device_has_nothing_to_do() {
+    let mut state = State::default();
+    state.take_files(Some([None, None, None, None]));
+    for is_awake in [true, false, true] {
+        state.set_wanted(View::Nothing, is_awake, at(0));
+        assert!(matches!(state.next_step(at(0)), Step::Wait { alarm_s: None, limit: None }), "no file and no time");
+        assert!(matches!(state.next_feed_step(at(0)), FeedStep::Wait(None)) && state.is_off(), "no network");
+        assert!(!state.take_alarm(at(90_000)));
+    }
 }

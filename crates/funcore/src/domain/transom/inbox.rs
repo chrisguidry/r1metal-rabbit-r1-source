@@ -84,15 +84,16 @@ impl Inbox {
         }
     }
 
-    /// The rows in their order: by their parts, the newest first, and of what goes on the urgent and the unread before it; `me` is the owner's handle, and `unused` holds the exchanges an answer to which was not taken.
-    pub(super) fn rows(&self, me: &str, outbox: &Outbox, is_unused: impl Fn(&str) -> bool) -> Vec<Row> {
+    /// The rows in their order: by their parts, the newest first, and of what goes on the urgent and the unread before it; `me` is the owner's handle, and an exchange an answer to which was not taken shows whatever became of it.
+    pub(super) fn rows(&self, me: &str, outbox: &Outbox) -> Vec<Row> {
         let replaced: BTreeSet<&String> =
             self.held.values().filter_map(|exchange| exchange.replaces.as_ref()).collect();
         let is_shown = |exchange: &&Exchange| {
             let is_settled = !exchange.is_open() || outbox.answer_to(&exchange.id).is_some();
-            exchange.standing != Standing::Replaced
-                && !replaced.contains(&exchange.id)
-                && !(exchange.from.handle == SERVER && is_settled)
+            let is_past = exchange.standing == Standing::Replaced
+                || replaced.contains(&exchange.id)
+                || exchange.from.handle == SERVER && is_settled;
+            !is_past || outbox.unused_of(&exchange.id).is_some()
         };
         let to_row = |exchange: &Exchange| {
             let is_sent = exchange.from.handle == me;
@@ -112,7 +113,7 @@ impl Inbox {
                 at_ms: exchange.updated_ms,
                 is_unread: is_unread(exchange, outbox),
                 is_unsent: outbox.has_word_of(&exchange.id),
-                is_unused: is_unused(&exchange.id),
+                is_unused: outbox.unused_of(&exchange.id).is_some(),
             }
         };
         let mut rows: Vec<Row> = self.held.values().filter(is_shown).map(to_row).collect();
@@ -131,6 +132,7 @@ mod tests {
     use crate::domain::transom::exchange::Answer;
     use crate::domain::transom::exchange::tests::exchange;
     use crate::domain::transom::outbox::{Deed, Item};
+    use crate::domain::transom::screens::{Loss, Unused};
     use alloc::format;
 
     const ME: &str = "@sam";
@@ -152,7 +154,7 @@ mod tests {
     }
 
     fn ids(inbox: &Inbox, outbox: &Outbox) -> Vec<(Part, String)> {
-        inbox.rows(ME, outbox, |_| false).into_iter().map(|row| (row.part, row.id)).collect()
+        inbox.rows(ME, outbox).into_iter().map(|row| (row.part, row.id)).collect()
     }
 
     #[test]
@@ -197,7 +199,9 @@ mod tests {
     #[test]
     fn row_of_a_sent_message() {
         let inbox = holding([exchange("a", r#""state":"replied","from_name":"x""#)]);
-        let rows = inbox.rows("@deployer", &answered("a"), |id| id == "a");
+        let mut outbox = answered("a");
+        outbox.note_unused("a".into(), Unused { loss: Loss::Changed, answer: None });
+        let rows = inbox.rows("@deployer", &outbox);
         assert_eq!((rows[0].party.handle.as_str(), rows[0].is_sent), ("@sam", true), "it names whom it went to");
         assert!(rows[0].is_unsent && rows[0].is_unused && !rows[0].is_unread);
         assert_eq!(format!("{:?}", rows[0]), "Row { part: Recent, is_unread: false, .. }");

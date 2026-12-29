@@ -18,7 +18,6 @@ use r1_funcore::domain::recording::to_asked_line;
 use r1_funcore::domain::router::{Asker, Order};
 use r1_funcore::domain::scribe;
 use r1_funcore::domain::signal::auto::Limits;
-use r1_funcore::domain::transom::screens::View;
 use r1_funcore::domain::voice::Bid;
 use r1_funcore::domain::{app, bell, scene};
 use r1_funcore::gfx::palette::Roles;
@@ -56,7 +55,7 @@ fn ring_sound() -> Option<sound::SoundStream> {
     sound::play_sound(fill).inspect_err(|e| log!("sound: the bell: {e}")).ok()
 }
 
-pub(super) fn notice_sound() -> Option<sound::SoundStream> {
+fn notice_sound() -> Option<sound::SoundStream> {
     let mut notice = r1_funcore::hw::sound::notice()?;
     sound::play_sound(move |block| notice.fill_block(block)).inspect_err(|e| log!("sound: the notice: {e}")).ok()
 }
@@ -228,10 +227,15 @@ impl App {
         self.parts.signal.set_calling(self.ui.are_calls_wanted(self.parts.calls.is_standing()));
         self.parts.drafts.want(self.ui.are_drafts_wanted());
         self.parts.drafts.ask(self.ui.take_signal_bids());
-        // No screen of transom's shows yet, and none asks anything: the live feed is followed on any.
-        self.parts.transom.want(View::Nothing, self.ui.is_awake());
-        self.parts.transom.ask(Vec::new());
-        self.parts.dictation.want_for(&View::Nothing, self.ui.is_awake());
+        let view = self.ui.transom_view();
+        if self.parts.transom.want(&view, self.ui.is_awake()) {
+            self.parts.dictation.want_for(&view, self.ui.is_awake());
+        }
+        let bids = self.ui.take_transom_bids();
+        if !bids.is_empty() {
+            self.parts.dictation.ask(bids);
+        }
+        self.parts.transom.ask(self.ui.take_transom_commands());
     }
 
     fn steer_bell(&mut self) {

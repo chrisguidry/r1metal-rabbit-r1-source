@@ -17,10 +17,11 @@ use r1_funcore::domain::transom::screens::{Command, Report, View};
 use r1_funcore::domain::transom::state::{Errand, FETCH_LINE, Now, State, Step};
 use r1_funcore::hw::power::alarm::Reason;
 use r1_funcore::openai::fault::Fault;
+use std::cell::RefCell;
 use std::io;
 use std::os::fd::RawFd;
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const NUDGE: u64 = 1;
 const ALARM: u64 = 2;
@@ -98,10 +99,12 @@ impl Sender {
     }
 
     fn go(&mut self, errand: Errand) {
+        // The errand's time runs from here: the network is joined, the server reached and its answers read within it.
+        let start = Instant::now();
         drop(self.hold.take_if(|hold| hold.down().is_raised()));
         let held = self.hold.take().map_or_else(|| join(&self.online, JOIN_LIMIT), Ok);
         let result = held.and_then(|hold| {
-            let responses = requests::ask_all(&errand.requests, hold.down());
+            let responses = requests::ask_all(&errand.requests, start, hold.down());
             self.hold = Some(hold);
             Ok(responses?)
         });
@@ -138,6 +141,8 @@ impl Sender {
 /// The main loop's handle of transom's threads.
 pub struct Transom {
     shared: Arc<Shared>,
+    // What the threads were last told of the screens: nothing is told twice.
+    wanted: RefCell<(View, bool)>,
 }
 
 impl Transom {
@@ -156,7 +161,7 @@ impl Transom {
             thread.board.raise();
         })?;
         sys::spawn_background(THREADS[1], move || feed::follow(&follower, &way))?;
-        Ok(Transom { shared })
+        Ok(Transom { shared, wanted: RefCell::new((View::Nothing, true)) })
     }
 
     /// Readable when there is something new for the screens.
@@ -172,12 +177,18 @@ impl Transom {
         }
     }
 
-    /// Sets the transom screen that shows and whether the device is awake.
-    pub fn want(&self, view: View, is_awake: bool) {
-        if self.shared.board.lock().set_wanted(view, is_awake, now()) {
+    /// Sets the transom screen that shows and whether the device is awake; true where that is news. Else nothing is locked for it, whose every pass of the main loop asks.
+    pub fn want(&self, view: &View, is_awake: bool) -> bool {
+        let is_known = |wanted: &(View, bool)| wanted.0 == *view && wanted.1 == is_awake;
+        if is_known(&self.wanted.borrow()) {
+            return false;
+        }
+        self.wanted.replace((view.clone(), is_awake));
+        if self.shared.board.lock().set_wanted(view.clone(), is_awake, now()) {
             self.shared.nudge();
             self.shared.board.raise();
         }
+        true
     }
 
     /// Hands the thread the radio's grant for what it does while the device sleeps.

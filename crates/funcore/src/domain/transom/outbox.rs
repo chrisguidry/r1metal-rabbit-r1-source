@@ -1,9 +1,11 @@
-//! What the owner did that the server has not taken yet: answers, ends and read marks, kept in a file until it has.
+//! What the owner did that the server has not taken yet: answers, ends and read marks, kept in a file until it has, and beside them the answers it did not take, until the owner lets go of them.
 
 use super::exchange::Answer;
+use super::screens::{Farewell, Loss, Unused};
 use super::service::{Request, is_id};
 use super::session::Session;
 use crate::base::json::{escape, is_object, items, number_at, text_at, unescape, value_at};
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -34,10 +36,48 @@ pub(super) enum Parcel {
     Reads(Vec<String>),
 }
 
-/// The things to tell the server, the oldest first.
+/// The things to tell the server, the oldest first, and what it did not take, by its exchange.
 #[derive(Clone, PartialEq, Eq, Default)]
 pub(super) struct Outbox {
     items: Vec<Item>,
+    unused: BTreeMap<String, Unused>,
+}
+
+// The words of the file for why an answer was not taken.
+const LOSSES: [(Loss, &str); 4] = [
+    (Loss::AnsweredFirst, "answered-first"),
+    (Loss::Changed, "changed"),
+    (Loss::Closed, "closed"),
+    (Loss::Refused, "refused"),
+];
+
+fn to_unused(document: &str) -> Option<(String, Unused)> {
+    let Item { id, deed } = Item::parse(document)?;
+    let word = text_at(document, &["loss"])?;
+    let (loss, _) = *LOSSES.iter().find(|(_, name)| *name == word)?;
+    let answer = match deed {
+        Deed::Answer { answer, .. } => Some(answer),
+        Deed::End | Deed::Mark(_) => None,
+    };
+    Some((id, Unused { loss, answer }))
+}
+
+fn unused_text((id, unused): (&String, &Unused)) -> String {
+    // The revision an answer was to is of no use any more.
+    let deed = unused.answer.clone().map_or(Deed::End, |answer| Deed::Answer { revision: 0, answer });
+    let item = Item { id: id.clone(), deed }.to_text();
+    let word = LOSSES.iter().find(|(loss, _)| *loss == unused.loss).map_or("", |(_, word)| word);
+    format!(r#"{{"loss":"{word}",{}"#, &item[1..])
+}
+
+/// The file's text once a sign-in ended with answers the server never took: how many, and nothing of what they said.
+pub(super) fn farewell_text(farewell: Farewell) -> String {
+    format!(r#"{{"over":{},"dropped":{}}}"#, farewell.is_over, farewell.dropped)
+}
+
+pub(super) fn parse_farewell(text: &str) -> Option<Farewell> {
+    let dropped = is_object(text).then(|| number_at::<usize>(text, &["dropped"])).flatten()?;
+    Some(Farewell { is_over: value_at(text, &["over"]) == Some("true"), dropped })
 }
 
 impl Item {
@@ -78,13 +118,20 @@ impl Outbox {
     /// Reads the outbox kept for `session`; one of another session's is none.
     pub(super) fn parse(text: &str, session: &Session) -> Outbox {
         let is_own = is_object(text) && text_at(text, &["session"]).map(unescape) == Some(binding(session));
-        let items = if is_own { items(text, &["items"]).filter_map(Item::parse).collect() } else { Vec::new() };
-        Outbox { items }
+        if !is_own {
+            return Outbox::default();
+        }
+        Outbox {
+            items: items(text, &["items"]).filter_map(Item::parse).collect(),
+            unused: items(text, &["unused"]).filter_map(to_unused).collect(),
+        }
     }
 
     pub(super) fn to_text(&self, session: &Session) -> String {
         let items: Vec<String> = self.items.iter().map(Item::to_text).collect();
-        format!(r#"{{"session":"{}","items":[{}]}}"#, escape(&binding(session)), items.join(","))
+        let unused: Vec<String> = self.unused.iter().map(unused_text).collect();
+        let session = escape(&binding(session));
+        format!(r#"{{"session":"{session}","unused":[{}],"items":[{}]}}"#, unused.join(","), items.join(","))
     }
 
     /// Adds what the owner did; false where nothing changes, as an answer stands until the server has settled it. A mark takes the place of an earlier one.
@@ -105,6 +152,34 @@ impl Outbox {
             Parcel::One(settled) => item != settled,
             Parcel::Reads(ids) => item.deed != Deed::Mark(true) || !ids.contains(&item.id),
         });
+    }
+
+    /// Has the exchanges of a parcel wait behind all others, which the server could not take now; what is of one exchange keeps its order.
+    pub(super) fn defer(&mut self, parcel: &Parcel) {
+        let is_of = |item: &Item| match parcel {
+            Parcel::One(late) => item.id == late.id,
+            Parcel::Reads(ids) => ids.contains(&item.id),
+        };
+        self.items.sort_by_key(is_of);
+    }
+
+    /// Notes that the server did not take what the owner did.
+    pub(super) fn note_unused(&mut self, id: String, unused: Unused) {
+        self.unused.insert(id, unused);
+    }
+
+    /// Lets go of an answer that was not taken; true where there was one.
+    pub(super) fn let_go(&mut self, id: &str) -> bool {
+        self.unused.remove(id).is_some()
+    }
+
+    pub(super) fn unused_of(&self, id: &str) -> Option<&Unused> {
+        self.unused.get(id)
+    }
+
+    /// The exchanges whose answers were not taken.
+    pub(super) fn all_unused(&self) -> impl Iterator<Item = &String> {
+        self.unused.keys()
     }
 
     /// The next to send: the oldest that is no read mark, else the read marks together.
@@ -200,6 +275,34 @@ mod tests {
         ]);
         assert!(Outbox::parse(&outbox.to_text(&session()), &session()) == outbox);
         assert!(Outbox::parse("", &session()) == Outbox::default() && Outbox::parse("{", &session()).next().is_none());
+    }
+
+    #[test]
+    fn unused_answers_read_back() {
+        let mut outbox = Outbox::default();
+        for ((loss, _), id) in LOSSES.into_iter().zip(["a", "b", "c", "d"]) {
+            outbox.note_unused(id.into(), Unused { loss, answer: Some(Answer::Text("At \"noon\"".into())) });
+        }
+        outbox.note_unused("e".into(), Unused { loss: Loss::Closed, answer: None });
+        outbox.note_unused("f".into(), Unused { loss: Loss::Closed, answer: Some(Answer::Choice("yes".into())) });
+        assert!(Outbox::parse(&outbox.to_text(&session()), &session()) == outbox);
+        assert!(outbox.let_go("a") && !outbox.let_go("a") && outbox.unused_of("a").is_none());
+        let farewell = Farewell { is_over: false, dropped: 3 };
+        assert_eq!(parse_farewell(&farewell_text(farewell)), Some(farewell));
+        assert_eq!(parse_farewell(&outbox.to_text(&session())), None);
+    }
+
+    #[test]
+    fn deferred_exchange_waits_behind_the_others() {
+        let mut outbox = filled([item("a", Deed::Mark(false)), choice("a", "yes"), choice("b", "no")]);
+        let first = outbox.next().unwrap();
+        outbox.defer(&first);
+        let mut ids = Vec::new();
+        while let Some(Parcel::One(item)) = outbox.next() {
+            ids.push(item.id.clone());
+            outbox.settle(&Parcel::One(item));
+        }
+        assert_eq!(ids, ["b", "a", "a"]);
     }
 
     #[test]

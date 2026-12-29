@@ -1,6 +1,6 @@
 # r1metal
 
-Your R1 runs r1metal: a robot you talk to, a camera, audio notes, a translator, a daily news edition, a web browser you talk to, a bell for alarms, reminders and timers, and Signal with its calls. What OpenAI or DeepInfra does for it is paid with your own key, and COST shows what was paid.
+Your R1 runs r1metal: a robot you talk to, a camera, audio notes, a translator, a daily news edition, a web browser you talk to, a bell for alarms, reminders and timers, Signal with its calls, and the inbox of your transom server. What OpenAI or DeepInfra does for it is paid with your own key, and COST shows what was paid.
 
 ## First start
 
@@ -97,6 +97,18 @@ Every day at 08:00 the device makes an edition, asleep too: on a new device a se
 - Auto mode: hold a finger 3 s on the robot over a contact's conversation and the language model answers for you, each reply marked. It stops after the replies the settings allow, when you write there, or at the same gesture.
 - To unlink, remove the R1 under Linked devices on the phone: everything of the account then leaves the R1.
 
+## transom
+
+- TRANSOM shows the questions and messages people and agents send you on your own transom server. The server must be reached over https by a public name.
+- To pair: open TRANSOM on the server's page, then DEVICES, PAIR A DEVICE. On the R1, click SCAN QR CODE and hold it before the code. A code for a phone's browser is not the one: the bar says USE PAIR A DEVICE.
+- What waits for you comes first, then what goes on, then the rest. A click opens one.
+- Turn the wheel to read on, and past the end of the text to stand on a choice. Nothing is chosen until you turn to it. A click answers with what is framed, once.
+- Or hold the button and say your answer: it is written down as a draft, which a click sends. Touch the robot to type instead. A left swipe lets go of a draft.
+- NOT SENT YET: the R1 keeps your answer and sends it once it reaches the server. YOUR ANSWER WAS NOT TAKEN says why, such as that someone answered first or that the message changed. Your words stay until you let go of them.
+- What goes on ends for everyone with End it and a second click.
+- SETTINGS, the last line: how often the R1 fetches while it sleeps, the server, your name there, and UNPAIR, which takes two clicks.
+- Unpair a lost R1 on the server's page under DEVICES. Do the same after UNPAIR without a network.
+
 ## Calls
 
 - CALLS, after SIGNAL once the R1 is linked, lists your calls, the newest first: who, which way, AUDIO, VIDEO or GROUP, how it went and when. NEW: stands before a call you have not seen.
@@ -127,7 +139,7 @@ The battery stands in a corner of home, in Pads at the top of the display, red w
 
 ## What goes to OpenAI, DeepInfra and Brave
 
-What you say or type to the robot and the photos you show it; your notes and translations; the news stories; what you say to the browser; a request to it that the device cannot open itself, with the page on screen; the address of a page the device cannot read; a page you have read aloud; what you say to the bell, with the rings that are set; what you ask of the sections, with the sections kept and their feeds; a name you say to the Pokedex; where the device is, by city and time zone, with every request that may search the web; photos for pixel art; Signal messages read aloud or said for a draft, the latter with your spellings, and in auto mode a conversation's recent messages; with the device tool on, what the robot reads of the device: its battery, settings and costs, what it runs, the rings, the sections and the spellings; with the Signal tool on, what the robot reads there; with the Hue tool on, the names of your bridge's rooms, zones, lights and scenes and how they stand; with the pictures tool on, what the robot has the image model draw. Nothing else. A picture the robot takes from the web the device fetches from its site itself. With DeepInfra selected all this goes to DeepInfra instead, except what the translator hears, which goes to OpenAI; Brave gets the search queries the model writes, which may name your place.
+What you say or type to the robot and the photos you show it; your notes and translations; the news stories; what you say to the browser; a request to it that the device cannot open itself, with the page on screen; the address of a page the device cannot read; a page you have read aloud; what you say to the bell, with the rings that are set; what you ask of the sections, with the sections kept and their feeds; a name you say to the Pokedex; where the device is, by city and time zone, with every request that may search the web; photos for pixel art; an answer said for transom; Signal messages read aloud or said for a draft, the latter with your spellings, and in auto mode a conversation's recent messages; with the device tool on, what the robot reads of the device: its battery, settings and costs, what it runs, the rings, the sections and the spellings; with the Signal tool on, what the robot reads there; with the Hue tool on, the names of your bridge's rooms, zones, lights and scenes and how they stand; with the pictures tool on, what the robot has the image model draw. Nothing else. A picture the robot takes from the web the device fetches from its site itself. With DeepInfra selected all this goes to DeepInfra instead, except what the translator hears, which goes to OpenAI; Brave gets the search queries the model writes, which may name your place.
 
 ## Words on the bar
 

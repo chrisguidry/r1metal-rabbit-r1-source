@@ -183,6 +183,7 @@ const CAMERA_ICON: &str = icon!("photo_camera");
 const MIC_ICON: &str = icon!("mic");
 const CHAT: Node = leaf(scene::CHAT, ROBOT, Use::Chat);
 const SIGNAL: Node = screen(scene::SIGNAL, SIGNAL_ICON, Destination::Signal);
+const TRANSOM: Node = screen(scene::TRANSOM, icon!("inbox"), Destination::Transom);
 const CALLS: Node = Node { presence: Presence::Linked, ..screen(scene::CALLS, CALL_ICON, Destination::Calls) };
 const PHOTO: Node = screen(scene::PHOTO, icon!("camera"), Destination::PhotoCamera);
 const VIDEO: Node = screen(scene::VIDEO, icon!("videocam"), Destination::VideoCamera);
@@ -317,9 +318,10 @@ const SETTINGS: [Node; 15] = [
 const CAMERA: Node = menu(Menu::Camera, CAMERA_ICON, &[PHOTO, VIDEO, PICTURES, VIDEOS]);
 const MIC: [Node; 2] = [AUDIO_NOTE, TRANSLATOR];
 
-pub(in crate::ui) const TREE: [Node; 10] = [
+pub(in crate::ui) const TREE: [Node; 11] = [
     CHAT,
     SIGNAL,
+    TRANSOM,
     CALLS,
     CAMERA,
     menu(Menu::Microphone, MIC_ICON, &MIC),
@@ -748,6 +750,7 @@ impl Ui {
             Destination::Spellings => self.open_spellings(),
             Destination::Web => self.open_web(),
             Destination::Signal => self.open_signal(),
+            Destination::Transom => self.open_transom(),
             Destination::Calls => self.open_calls(),
             Destination::Pokedex => self.open_pokedex(),
             Destination::Wifi => self.open_networks(),
@@ -866,6 +869,7 @@ impl Ui {
         match parent {
             Some(Screen::Memos) => (self.screen, self.memos.open_entry, self.memos.fault) = (parent, None, None),
             Some(Screen::Signal) => self.go_back_to_signal(),
+            Some(Screen::Transom(_)) => self.go_back_to_inbox(),
             Some(Screen::Bell) => {
                 self.screen = parent;
                 self.lay_bell_list();
@@ -977,6 +981,7 @@ impl Ui {
             Destination::Pokedex => text.push_str(self.paged_word(PageId::Pokedex)),
             Destination::Web => text.push_str(self.paged_word(PageId::Web)),
             Destination::Signal => self.write_signal_word(text),
+            Destination::Transom => self.write_transom_word(text),
             Destination::Calls => self.write_calls_word(text),
             Destination::Memory => text.push_str(MEMORY_WORD),
             Destination::Days => text.push_str(DAYS_WORD),

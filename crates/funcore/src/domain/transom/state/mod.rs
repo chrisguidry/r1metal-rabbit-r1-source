@@ -4,7 +4,7 @@ use super::exchange::{Answer, Exchange, Reply, Standing};
 use super::feed::Event;
 use super::inbox::{self, Inbox};
 use super::notices::{Candidate, Notices};
-use super::outbox::{Deed, Item, Outbox, Parcel};
+use super::outbox::{self, Deed, Item, Outbox, Parcel};
 use super::pairing::Pairing;
 use super::screens::{Command, Detail, Farewell, Link, Loss, Opened, Report, Status, Unused, View};
 use super::service::{LISTS, Request, Response, Verdict};
@@ -14,15 +14,16 @@ use crate::base::text::has_words;
 use crate::base::time::{MILLIS_PER_SECOND, SECONDS_PER_MINUTE};
 use crate::domain::cause::Cause;
 use crate::openai::fault::Fault;
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::time::Duration;
 
-// The longest a fetch of the alarm's, or what is still to be sent as the device goes to sleep, holds the sleep off, before the last request it began: together about a minute.
+// How long after the alarm, or after the device went to sleep with something still to be sent, a last errand may begin; with the half minute that errand is given, the longest the sleep is held off.
 const WINDOW_MS: u64 = 45_000;
 // The waits before the server is asked again, the last for every try after them.
 const WAITS_S: [u64; 7] = [1, 2, 4, 8, 16, 32, 60];
+// How long a live feed stands before the next that ends is no failure of the same kind.
+const STANDING_MS: u64 = 60_000;
 /// The log line of an alarm that fetches.
 pub const FETCH_LINE: &str = "transom: the alarm fetches";
 
@@ -32,6 +33,8 @@ const SESSION: usize = 0;
 const OUTBOX: usize = 1;
 const NOTICES: usize = 2;
 const SETTINGS: usize = 3;
+/// The files without which nothing is known of a sign-in: one of them that cannot be read is no reason to begin anew over it.
+pub const FATAL: [&str; 2] = [FILES[SESSION], FILES[OUTBOX]];
 /// The files that go as the sign-in does: the settings are no part of it.
 pub const FORGOTTEN: [&str; 3] = [FILES[SESSION], FILES[OUTBOX], FILES[NOTICES]];
 
@@ -135,16 +138,20 @@ pub struct State {
     pairing: Option<Pairing>,
     // The session to end at the server, which the R1 has forgotten.
     leaving: Option<Session>,
+    // How the last sign-in ended, and that the files could not be read, until another sign-in stands.
+    farewell: Option<Farewell>,
+    is_unreadable: bool,
     is_name_due: bool,
     // The server told the owner's name since it last refused a path with it.
     is_name_fresh: bool,
+    // The name an exchange went to that is not the owner's as the R1 knows it, which is asked once.
+    asked_handle: Option<String>,
     reread: Option<Item>,
     inbox: Inbox,
     // The lists were read since the start.
     is_listed: bool,
     outbox: Outbox,
     notices: Notices,
-    unused: BTreeMap<String, Unused>,
     interval: Interval,
     is_forget_due: bool,
     // The files that say something else than the state, by their places in `FILES`.
@@ -158,7 +165,11 @@ pub struct State {
     sending: Backoff,
     following: Backoff,
     saving: Backoff,
+    // The sending thread is there no more.
+    is_ended: bool,
     is_connected: bool,
+    // When the live feed that stands was opened.
+    opened_ms: u64,
     failure: Option<Cause>,
     is_inbox_new: bool,
     is_opened_new: bool,
@@ -174,14 +185,16 @@ impl Default for State {
             generation: 0,
             pairing: None,
             leaving: None,
+            farewell: None,
+            is_unreadable: false,
             is_name_due: false,
             is_name_fresh: false,
+            asked_handle: None,
             reread: None,
             inbox: Inbox::default(),
             is_listed: false,
             outbox: Outbox::default(),
             notices: Notices::default(),
-            unused: BTreeMap::new(),
             interval: Interval::default(),
             is_forget_due: false,
             dirty: [false; FILES.len()],
@@ -194,7 +207,9 @@ impl Default for State {
             sending: Backoff::default(),
             following: Backoff::default(),
             saving: Backoff::default(),
+            is_ended: false,
             is_connected: false,
+            opened_ms: 0,
             failure: None,
             is_inbox_new: false,
             is_opened_new: false,
@@ -204,13 +219,18 @@ impl Default for State {
 }
 
 impl State {
-    /// Takes the files' texts, or none of them where they were not read. What is left of a sign-in without its session is taken away.
+    /// Takes the files' texts, or none of them where the sign-in's were not read. What is left of a sign-in without its session is taken away.
     pub fn take_files(&mut self, texts: Option<[Option<String>; FILES.len()]>) {
-        self.link = Link::Unpaired(None);
-        let Some(texts) = texts else { return };
+        let Some(texts) = texts else {
+            self.is_unreadable = true;
+            self.link = self.unpaired_link();
+            return;
+        };
         let text = |place: usize| texts[place].as_deref().unwrap_or_default();
         self.interval = Interval::parse(text(SETTINGS));
         self.session = Session::parse(text(SESSION));
+        // A session that does not read is not taken for one that ended.
+        self.is_unreadable = self.session.is_none() && texts[SESSION].is_some();
         match &self.session {
             Some(session) => {
                 self.outbox = Outbox::parse(text(OUTBOX), session);
@@ -218,8 +238,18 @@ impl State {
                 self.link = Link::Pairing;
                 self.generation += 1;
             }
-            None => self.is_forget_due = texts[..SETTINGS].iter().any(Option::is_some),
+            None => {
+                self.farewell = outbox::parse_farewell(text(OUTBOX));
+                let is_left = texts[NOTICES].is_some() || texts[OUTBOX].is_some() && self.farewell.is_none();
+                self.is_forget_due = is_left && !self.is_unreadable;
+                self.link = self.unpaired_link();
+            }
         }
+    }
+
+    // What there is to tell where no one is signed in.
+    const fn unpaired_link(&self) -> Link {
+        if self.is_unreadable { Link::Unreadable } else { Link::Unpaired(self.farewell) }
     }
 
     /// Takes the screens' commands; true where a thread has something to do for them.
@@ -238,10 +268,11 @@ impl State {
                 Command::End(id) => {
                     let me = self.me();
                     if self.inbox.get(&id).is_some_and(|exchange| inbox::can_end(exchange, &self.outbox, &me)) {
-                        self.unused.remove(&id);
+                        self.let_go(&id);
                         self.put(Item { id, deed: Deed::End });
                     }
                 }
+                Command::LetGo(id) => self.let_go(&id),
                 Command::SetInterval(interval) => {
                     self.dirty[SETTINGS] |= interval != self.interval;
                     self.interval = interval;
@@ -271,7 +302,7 @@ impl State {
             return;
         }
         if self.inbox.get(&id).is_some_and(|exchange| inbox::can_answer(exchange, &self.outbox)) {
-            self.unused.remove(&id);
+            self.let_go(&id);
             self.put(Item { id, deed: Deed::Answer { revision, answer } });
         } else {
             // It closed as the owner answered: what they said is not lost for that.
@@ -296,8 +327,17 @@ impl State {
     }
 
     fn note_unused(&mut self, id: String, loss: Loss, answer: Option<Answer>) {
-        self.unused.insert(id, Unused { loss, answer });
+        self.outbox.note_unused(id, Unused { loss, answer });
+        self.dirty[OUTBOX] = true;
         self.note_changed();
+    }
+
+    // The owner has read that an answer was not taken, or does something else about its exchange.
+    fn let_go(&mut self, id: &str) {
+        if self.outbox.let_go(id) {
+            self.dirty[OUTBOX] = true;
+            self.note_changed();
+        }
     }
 
     fn note_changed(&mut self) {
@@ -313,17 +353,22 @@ impl State {
     // Lets go of the sign-in and all that came of it, and gives the session that ended.
     fn end_session(&mut self, is_over: bool) -> Option<Session> {
         let session = self.session.take()?;
-        self.link = Link::Unpaired(Some(Farewell { is_over, dropped: self.outbox.unsent() }));
+        self.farewell = Some(Farewell { is_over, dropped: self.outbox.unsent() });
+        self.link = self.unpaired_link();
         self.generation += 1;
         (self.is_name_due, self.is_name_fresh, self.is_listed, self.is_connected) = (false, false, false, false);
         (self.inbox, self.outbox, self.notices) = (Inbox::default(), Outbox::default(), Notices::default());
-        self.unused.clear();
-        (self.reread, self.failure, self.has_notice) = (None, None, false);
+        (self.reread, self.failure, self.has_notice, self.asked_handle) = (None, None, false, None);
         (self.sending, self.following) = (Backoff::default(), Backoff::default());
-        self.dirty = [false, false, false, self.dirty[SETTINGS]];
+        // Once the files are gone, how many answers went with them is written in their place.
+        self.dirty = [false, self.outbox_farewell().is_some(), false, self.dirty[SETTINGS]];
         self.is_forget_due = true;
         self.note_changed();
         Some(session)
+    }
+
+    fn outbox_farewell(&self) -> Option<Farewell> {
+        self.farewell.filter(|farewell| farewell.dropped > 0)
     }
 
     /// Takes the id drawn for a pairing; without one no code is spent.
@@ -356,7 +401,7 @@ impl State {
         (self.view, self.is_awake) = (view, is_awake);
         // A pairing that failed is told until its screen is left, also where that was after the owner had turned to another.
         if is_pairing_left && matches!(self.link, Link::Failed(_)) {
-            self.link = Link::Unpaired(None);
+            self.link = self.unpaired_link();
         }
         if is_new_view {
             self.is_opened_new = true;
@@ -385,8 +430,7 @@ impl State {
     /// Takes the report for the screens.
     pub fn take_report(&mut self) -> Report {
         let me = self.me();
-        let rows = core::mem::take(&mut self.is_inbox_new)
-            .then(|| self.inbox.rows(&me, &self.outbox, |id| self.unused.contains_key(id)));
+        let rows = core::mem::take(&mut self.is_inbox_new).then(|| self.inbox.rows(&me, &self.outbox));
         let opened = core::mem::take(&mut self.is_opened_new).then(|| self.to_opened(&me)).flatten();
         let account = self.session.as_ref().and_then(Session::to_account);
         let status = Status {
@@ -395,6 +439,7 @@ impl State {
             failure: self.failure,
             waiting: self.inbox.all().filter(|exchange| inbox::is_waiting(exchange, &self.outbox)).count(),
             unsent: self.outbox.unsent(),
+            lost: self.outbox.all_unused().filter(|id| self.inbox.get(id).is_none()).cloned().collect(),
             interval: self.interval,
         };
         Report { rows, opened, has_notice: core::mem::take(&mut self.has_notice), status }
@@ -402,7 +447,9 @@ impl State {
 
     fn to_opened(&self, me: &str) -> Option<Opened> {
         let id = self.view.exchange()?;
-        let Some(exchange) = self.inbox.get(id) else { return Some(Opened::Gone) };
+        let Some(exchange) = self.inbox.get(id) else {
+            return Some(Opened::Gone(self.outbox.unused_of(id).cloned()));
+        };
         let detail = Detail {
             exchange: exchange.clone(),
             is_unread: inbox::is_unread(exchange, &self.outbox),
@@ -410,7 +457,7 @@ impl State {
             can_end: inbox::can_end(exchange, &self.outbox, me),
             sending: self.outbox.answer_to(id).cloned(),
             is_ending: self.outbox.is_ending(id),
-            unused: self.unused.get(id).cloned(),
+            unused: self.outbox.unused_of(id).cloned(),
         };
         Some(Opened::Here(detail.into()))
     }
@@ -433,10 +480,14 @@ impl State {
         if let Some(item) = &self.reread {
             return Some(Task::Reread(item.clone()));
         }
+        // What the server has is read before anything is sent: an answer that does not go through would keep every fetch back.
+        if self.window.is_some_and(|window| window.is_fetch_due) {
+            return Some(Task::Fetch);
+        }
         if let Some(parcel) = self.outbox.next().filter(|_| !is_saved || !self.dirty[OUTBOX]) {
             return Some(Task::Send(parcel));
         }
-        self.window.is_some_and(|window| window.is_fetch_due).then_some(Task::Fetch)
+        None
     }
 
     fn to_errand(&self, task: Task) -> Option<Errand> {
@@ -503,7 +554,10 @@ impl State {
         let session = self.session.as_ref();
         let texts = [
             session.map(Session::to_text),
-            session.map(|session| self.outbox.to_text(session)),
+            session.map_or_else(
+                || self.outbox_farewell().map(outbox::farewell_text),
+                |session| Some(self.outbox.to_text(session)),
+            ),
             session.map(|_| self.notices.to_text()),
             Some(self.interval.to_text()),
         ];
@@ -526,7 +580,6 @@ impl State {
         unsaved.iter().for_each(|place| self.dirty[*place] = true);
         self.saving.note_failure(now);
         self.failure = Some(Cause::NotWritten);
-        self.window = None;
     }
 
     // When the alarm fetches next; a clock set back since the last fetch counts it as just made.
@@ -557,13 +610,12 @@ impl State {
 
     /// True while nothing here needs the network of a device asleep: the live feed holds off no sleep.
     pub const fn is_off(&self) -> bool {
-        self.window.is_none() && !self.is_asking
+        self.is_ended || self.window.is_none() && !self.is_asking
     }
 
     /// Notes that the sending thread has ended, which then holds off no sleep.
     pub fn end_thread(&mut self) {
-        (self.window, self.is_asking) = (None, false);
-        self.is_awake = true;
+        self.is_ended = true;
     }
 
     // Asks again later; asleep, not before the next alarm.
@@ -571,6 +623,24 @@ impl State {
         self.failure = Some(cause);
         self.sending.note_failure(now);
         self.window = None;
+    }
+
+    // The server answered, but not what was asked: another exchange's turn comes first, and a fetch keeps nothing back that is to be sent.
+    fn take_later(&mut self, task: Task, now: Now) {
+        match task {
+            Task::Send(parcel) => self.outbox.defer(&parcel),
+            Task::Reread(item) => {
+                self.reread = None;
+                self.outbox.defer(&Parcel::One(item));
+            }
+            Task::Fetch if self.outbox.next().is_some() => {
+                self.window = self.window.map(|window| Window { is_fetch_due: false, ..window });
+                self.failure = Some(Cause::NoAnswer);
+                return self.sending.note_failure(now);
+            }
+            _ => {}
+        }
+        self.put_off(Cause::NoAnswer, now);
     }
 
     /// Takes what an errand came to: the answers up to the first the server did not take, or the fault that left it without.
@@ -595,20 +665,20 @@ impl State {
             (_, Verdict::SessionOver) => self.note_over(),
             (Task::Name, verdict) => self.take_name(last, verdict, now),
             (_, Verdict::Renamed) if !self.is_name_fresh => self.is_name_due = true,
-            (_, Verdict::Later) => self.put_off(Cause::NoAnswer, now),
+            (task, Verdict::Later) => self.take_later(task, now),
             (Task::Register, Verdict::Done) => self.note_registered(),
             // The server never takes the device, and ends its session soon.
             (Task::Register, _) => {
                 self.leaving = self.end_session(false);
-                self.link = Link::Failed(Cause::Refused);
+                (self.link, self.farewell) = (Link::Failed(Cause::Refused), None);
             }
             (Task::Fetch, _) => {
-                if self.take_lists(&responses, now) {
+                if self.take_lists(responses, now) {
                     self.window = self.window.map(|window| Window { is_fetch_due: false, ..window });
                     self.note_success();
                 } else {
                     self.is_name_fresh = false;
-                    self.put_off(Cause::NoAnswer, now);
+                    self.take_later(Task::Fetch, now);
                 }
             }
             (Task::Send(parcel), verdict) => self.take_sent(parcel, last, verdict, now),
@@ -632,6 +702,7 @@ impl State {
         let is_paired = self.session.as_ref().is_some_and(Session::is_paired);
         self.end_session(true);
         if !is_paired {
+            self.farewell = None;
             self.link = Link::Failed(Cause::CodeExpired);
         }
     }
@@ -648,6 +719,7 @@ impl State {
             Some((token, device)) => {
                 self.session = Some(Session::new(pairing.server.clone(), token, device));
                 self.dirty = [true, true, true, self.dirty[SETTINGS]];
+                (self.farewell, self.is_unreadable) = (None, false);
                 self.sending = Backoff::default();
                 self.failure = None;
             }
@@ -674,19 +746,20 @@ impl State {
             // Someone without a name there has no inbox to read.
             None if session.name.is_none() && matches!(verdict, Verdict::Conflict | Verdict::Refused) => {
                 self.leaving = self.end_session(false);
-                self.link = Link::Failed(Cause::Refused);
+                (self.link, self.farewell) = (Link::Failed(Cause::Refused), None);
             }
             None => self.put_off(Cause::NoAnswer, now),
         }
     }
 
     // True where every list was read, which are then all the inbox holds.
-    fn take_lists(&mut self, responses: &[Response], now: Now) -> bool {
-        let lists: Option<Vec<Vec<Exchange>>> = responses.iter().map(Response::list).collect();
+    fn take_lists(&mut self, responses: Vec<Response>, now: Now) -> bool {
+        let lists: Option<Vec<Vec<Exchange>>> = responses.into_iter().map(Response::into_list).collect();
         let Some(lists) = lists.filter(|lists| lists.len() == LISTS.len()) else { return false };
         let shown = self.shown_revision();
-        let is_kept =
-            |id: &str| self.view.exchange() == Some(id) || self.outbox.has_word_of(id) || self.unused.contains_key(id);
+        let is_kept = |id: &str| {
+            self.view.exchange() == Some(id) || self.outbox.has_word_of(id) || self.outbox.unused_of(id).is_some()
+        };
         self.inbox.replace(lists.into_iter().flatten().collect(), is_kept);
         if self.shown_revision() != shown {
             self.read_shown();
@@ -694,6 +767,11 @@ impl State {
         self.is_listed = true;
         self.look(now);
         true
+    }
+
+    // True where an answer or an end of the exchange is on its way, or was not taken.
+    fn has_word_of(&self, id: &str) -> bool {
+        self.outbox.has_word_of(id) || self.outbox.unused_of(id).is_some()
     }
 
     // Has the notices go over the inbox as it is now.
@@ -744,7 +822,7 @@ impl State {
         let is_taken = verdict == Verdict::Done;
         // What a proxy says in the server's place settles nothing.
         if is_taken && !response.is_document() {
-            return self.put_off(Cause::NoAnswer, now);
+            return self.take_later(Task::Send(parcel), now);
         }
         let (id, deed) = match &parcel {
             Parcel::Reads(ids) => {
@@ -760,19 +838,19 @@ impl State {
                     self.set_read(&id, is_read);
                 }
             }
+            // It has ended already, or other changes reached it first: only the exchange itself tells.
+            Deed::End if verdict == Verdict::Conflict => self.reread = Some(Item { id, deed }),
             Deed::End => {
                 self.settle(&parcel);
                 match response.exchange() {
                     Some(exchange) => self.merge(exchange, now),
-                    // It has ended already, by someone else or by itself.
-                    None if verdict == Verdict::Conflict => self.note_unused(id, Loss::Closed, None),
                     None if !is_taken => self.note_unused(id, Loss::Refused, None),
                     None => {}
                 }
             }
             Deed::Answer { answer, .. } => match (response.exchange(), response.first_reply(), verdict) {
                 (Some(exchange), _, Verdict::Done) => self.take_accepted(&parcel, exchange, now),
-                (None, _, Verdict::Done) => self.put_off(Cause::NoAnswer, now),
+                (None, _, Verdict::Done) => self.take_later(Task::Send(parcel), now),
                 (_, Some(reply), Verdict::Conflict) if self.inbox.get(&id).is_some() => {
                     self.settle(&parcel);
                     self.take_first_reply(&id, reply, answer, now);
@@ -814,8 +892,12 @@ impl State {
 
     fn take_reread(&mut self, item: &Item, response: &Response, verdict: Verdict, now: Now) {
         let parcel = Parcel::One(item.clone());
-        let Deed::Answer { answer, .. } = &item.deed else { return };
         self.reread = None;
+        let answer = match &item.deed {
+            Deed::Answer { answer, .. } => answer,
+            Deed::End => return self.take_reread_end(item, response, verdict, now),
+            Deed::Mark(_) => return,
+        };
         match (response.exchange(), verdict) {
             (Some(exchange), Verdict::Done) if exchange.has_reply(&self.me(), answer) => {
                 self.take_accepted(&parcel, exchange, now);
@@ -832,13 +914,28 @@ impl State {
                 self.merge(exchange, now);
                 self.note_unused(item.id.clone(), loss, Some(answer.clone()));
             }
-            (None, Verdict::Done) => {
-                self.reread = Some(item.clone());
-                self.put_off(Cause::NoAnswer, now);
-            }
+            (None, Verdict::Done) => self.take_later(Task::Reread(item.clone()), now),
             _ => {
                 self.settle(&parcel);
                 self.note_unused(item.id.clone(), Loss::Closed, Some(answer.clone()));
+            }
+        }
+    }
+
+    // An exchange that goes on all the same is ended again.
+    fn take_reread_end(&mut self, item: &Item, response: &Response, verdict: Verdict, now: Now) {
+        match (response.exchange(), verdict) {
+            (Some(exchange), Verdict::Done) if exchange.is_ongoing && exchange.is_open() => {
+                self.merge(exchange, now);
+                self.sending.note_failure(now);
+            }
+            (None, Verdict::Done) => self.take_later(Task::Reread(item.clone()), now),
+            (exchange, _) => {
+                self.settle(&Parcel::One(item.clone()));
+                if let Some(exchange) = exchange {
+                    self.merge(exchange, now);
+                }
+                self.note_unused(item.id.clone(), Loss::Closed, None);
             }
         }
     }
@@ -885,20 +982,20 @@ impl State {
     }
 
     /// Takes the answers to what is asked once the feed is open, whose events are taken after them; true where the feed is followed on.
-    pub fn take_opening(&mut self, generation: u64, responses: &[Response], now: Now) -> bool {
-        let Some((registered, lists)) = responses.split_first().filter(|_| self.is_followed(generation)) else {
+    pub fn take_opening(&mut self, generation: u64, mut lists: Vec<Response>, now: Now) -> bool {
+        if lists.is_empty() || !self.is_followed(generation) {
             return false;
-        };
+        }
+        let registered = lists.remove(0);
         // A server that does not take the device sends the feed all the same.
         if !registered.goes_on() {
-            self.take_feed_verdict(registered);
+            self.take_feed_verdict(&registered);
             return false;
         }
         if !lists.iter().all(|list| self.take_feed_verdict(list)) || !self.take_lists(lists, now) {
             return false;
         }
-        self.is_connected = true;
-        self.following = Backoff::default();
+        (self.is_connected, self.opened_ms) = (true, now.up_ms);
         self.note_success();
         true
     }
@@ -910,10 +1007,19 @@ impl State {
         }
         for event in events {
             match event {
-                Event::Changed(exchange) => self.merge(*exchange, now),
+                Event::Changed(exchange) => {
+                    self.note_name(&exchange);
+                    self.merge(*exchange, now);
+                }
+                // What the owner answered to it stays readable until they let go of it.
+                Event::Gone(id) if self.has_word_of(&id) => {
+                    if let Some(exchange) = self.inbox.get_mut(&id) {
+                        (exchange.is_replyable, exchange.is_waiting) = (false, false);
+                    }
+                    self.look(now);
+                }
                 Event::Gone(id) => {
                     self.inbox.remove(&id);
-                    self.unused.remove(&id);
                     self.look(now);
                 }
             }
@@ -921,13 +1027,27 @@ impl State {
         true
     }
 
-    /// Notes a feed's end, or that none could be had: the next is tried after a wait, the shortest where this one had been open.
+    // What the owner received alone went to them by their name: where that is another now, the server is asked for it.
+    fn note_name(&mut self, exchange: &Exchange) {
+        let to = &exchange.to.handle;
+        let is_other = exchange.is_read.is_some() && !exchange.is_to_group && !to.is_empty() && *to != self.me();
+        if is_other && self.asked_handle.as_ref() != Some(to) {
+            self.asked_handle = Some(to.clone());
+            self.is_name_due = true;
+        }
+    }
+
+    /// Notes a feed's end, or that none could be had: the next is tried after a wait, the shortest where this one had stood for a minute.
     pub fn note_feed_end(&mut self, generation: u64, fault: Option<&Fault>, now: Now) {
         if !self.is_followed(generation) {
             self.is_connected = false;
             return;
         }
-        if !core::mem::take(&mut self.is_connected) {
+        let is_opened = core::mem::take(&mut self.is_connected);
+        if is_opened && now.up_ms.saturating_sub(self.opened_ms) >= STANDING_MS {
+            self.following = Backoff::default();
+        }
+        if !is_opened {
             self.failure = Some(fault.map_or(Cause::NoAnswer, |fault| Cause::from_fault(fault, Cause::NoAnswer)));
         }
         if !self.is_name_due {

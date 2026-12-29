@@ -29,7 +29,7 @@ pub enum Chore {
 /// Words said, for the owner to send or to let go.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Draft {
-    pub(crate) exchange: String,
+    pub exchange: String,
     pub words: String,
 }
 
@@ -91,6 +91,10 @@ impl Job for Dictation {
         let (Query::Voice { sound, seconds }, Some(exchange)) = (query, self.asked.clone()) else {
             return None;
         };
+        // One that waits to be written down for another exchange is not lost to this one: the screens take none before the owner lets go of it.
+        if self.kept.as_ref().is_some_and(|kept| kept.exchange != exchange) {
+            return None;
+        }
         let recording = Recording { exchange, sound: sound.into(), seconds };
         self.kept = Some(recording.clone());
         Some(recording)
@@ -214,6 +218,21 @@ mod tests {
         show(&mut state, Some("b"));
         state.take_recording(Some((vec![1], 2)));
         assert_eq!(kept(&mut state), Some(("a".into(), 2)));
+    }
+
+    #[test]
+    fn recording_kept_for_another_exchange_is_not_replaced() {
+        let mut state = said();
+        state.set_phase(Phase::Failed(Cause::NoNetwork));
+        show(&mut state, Some("b"));
+        state.hush();
+        state.begin_recording(true, 0);
+        state.take_recording(Some((vec![3], 7)));
+        assert_eq!(kept(&mut state), Some(("a".into(), 4)));
+        state.run_chore(Chore::LetGo);
+        state.begin_recording(true, 0);
+        state.take_recording(Some((vec![3], 7)));
+        assert_eq!(kept(&mut state), Some(("b".into(), 7)));
     }
 
     #[test]

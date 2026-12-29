@@ -44,6 +44,7 @@ impl Use {
                 Destination::Spellings => "spellings",
                 Destination::Web => "web",
                 Destination::Signal => SIGNAL_USE,
+                Destination::Transom => "transom",
                 Destination::Calls => CALLS_USE,
                 Destination::Pokedex => "pokedex",
                 Destination::Wifi => "wifi",
@@ -89,9 +90,15 @@ mod tests {
             [to_line(1_767_225_600, SIGNAL_USE), to_line(1_767_225_700, "photo"), to_line(1_767_225_800, SIGNAL_USE)];
         assert_eq!(uses[0], "1767225600 signal\n");
         assert_eq!(
-            [Destination::Passphrase, Destination::SimPin, Destination::Debug, Destination::Signal]
-                .map(|destination| Use::Open(destination).to_word()),
-            ["passphrase", "pin", "debug", SIGNAL_USE],
+            [
+                Destination::Passphrase,
+                Destination::SimPin,
+                Destination::Debug,
+                Destination::Signal,
+                Destination::Transom,
+            ]
+            .map(|destination| Use::Open(destination).to_word()),
+            ["passphrase", "pin", "debug", SIGNAL_USE, "transom"],
             "the words an earlier firmware kept them under"
         );
         assert_eq!(without_event(&uses.concat(), SIGNAL_USE), Some("1767225700 photo\n".into()));

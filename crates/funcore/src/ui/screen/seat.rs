@@ -1,4 +1,5 @@
 use super::Screen;
+use super::transom::TransomPage;
 use super::voice::PageId;
 use crate::base::math::round;
 use crate::domain::gallery::Kind;
@@ -159,6 +160,7 @@ impl Ui {
             Some(Screen::Chat) => Some(Beckon::Mute),
             Some(Screen::Call) if self.is_call_talking() => Some(Beckon::Mute),
             Some(Screen::Pokedex | Screen::Conversation) => Some(Beckon::Keys),
+            Some(Screen::Transom(TransomPage::Exchange)) => Some(Beckon::Keys),
             _ => None,
         }
     }
@@ -172,6 +174,7 @@ impl Ui {
             Beckon::Mute if self.screen == Some(Screen::Call) => self.mute_call(now_ns),
             Beckon::Mute => self.toggle_mute(now_ns),
             Beckon::Keys if self.does_conversation_show() => self.toggle_conversation_keys(now_ns),
+            Beckon::Keys if self.does_exchange_show() => self.toggle_exchange_keys(now_ns),
             Beckon::Keys => self.toggle_paged_keys(PageId::Pokedex, now_ns),
         }
         None

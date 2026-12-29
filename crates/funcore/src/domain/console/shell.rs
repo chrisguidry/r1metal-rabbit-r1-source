@@ -4,7 +4,7 @@ use super::command::{Command, READ_MOST};
 use super::wire::Reply;
 use crate::base::handoff::Orders;
 use crate::cell::{self, sim};
-use crate::domain::{hue, router};
+use crate::domain::{hue, router, transom};
 use crate::hw::uevent::holds_partition;
 use crate::net::wireguard::config::{Config, Flaw};
 use crate::openai::provider::KeyKind;
@@ -20,7 +20,7 @@ use alloc::vec::Vec;
 const DIRECTORY_MARK: char = '/';
 const LINK_MARK: char = '@';
 /// The answer to a verb on a denied path.
-pub const DENIAL: &str = "the shell reaches neither Signal's files, the tunnel's config, the OpenAI key, the Hue bridge's key, the known networks, the SIM's PIN, the safe's key files nor a restore's before the safe's passphrase is given, nor what is held in memory alone, nor climbs where nothing is yet";
+pub const DENIAL: &str = "the shell reaches neither Signal's files, transom's, the tunnel's config, the OpenAI key, the Hue bridge's key, the known networks, the SIM's PIN, the safe's key files nor a restore's before the safe's passphrase is given, nor what is held in memory alone, nor climbs where nothing is yet";
 /// The answer to a verb the gate keeps while it is shut.
 pub const LOCKED: &str = "the safe's passphrase is not given";
 /// The answer to a passphrase that is not the safe's.
@@ -96,7 +96,7 @@ fn holds_data<P: Paths>(paths: &mut P, path: &P::Path) -> bool {
     partition.is_some_and(|partition| holds_partition(&device, &partition))
 }
 
-/// True for a path that no verb reaches, by any link; Signal's files, the tunnel's config, the credentials kept in plain text, the safe's key files, a restore's and a block device that holds the data partition are reached once the gate is open.
+/// True for a path that no verb reaches, by any link; Signal's files, transom's, the tunnel's config, the credentials kept in plain text, the safe's key files, a restore's and a block device that holds the data partition are reached once the gate is open.
 pub fn is_path_denied<P: Paths>(paths: &mut P, path: &P::Path, is_unlocked: bool) -> bool {
     !is_unlocked && holds_data(paths, path) || is_denied(&to_real_path(paths, path), is_unlocked)
 }
@@ -228,7 +228,8 @@ fn is_denied(path: &str, is_unlocked: bool) -> bool {
         || is_under(wifi::DIRECTORY)
         || is_file(&format!("{}/{}", cell::DIRECTORY, sim::FILE))
         || is_under(hue::DIRECTORY);
-    let is_private = is_under(device::DIRECTORY) || is_under(router::DIRECTORY) || is_credential;
+    let is_private =
+        is_under(device::DIRECTORY) || is_under(router::DIRECTORY) || is_under(transom::DIRECTORY) || is_credential;
     let is_gated = is_private || is_key_file || is_under(RESTORE) || is_under(&staging());
     let is_number = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
     let is_process_memory =
@@ -528,6 +529,8 @@ mod tests {
         let gated = [
             "/data/.r1metal/signal",
             "/data/.r1metal/signal/account",
+            "/data/.r1metal/transom",
+            "/data/.r1metal/transom/session",
             "/data/.r1metal/router",
             "/data/.r1metal/router/tunnel",
             "/data/.r1metal/openai/key",

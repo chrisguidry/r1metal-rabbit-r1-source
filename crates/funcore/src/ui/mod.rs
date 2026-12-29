@@ -50,6 +50,7 @@ use ruler::{LIVE_SHARE, Ruler};
 use screen::Screen;
 use screen::input::Touch;
 use screen::seat::RobotPlace;
+use screen::transom::TransomPage;
 use screen::tree::{SUGGESTED, TREE, Tree, max_points, node_icons};
 use screen::voice::{PageId, RequestList};
 use view::lines::{List, Lists};
@@ -162,6 +163,7 @@ pub struct Ui {
     pokedex: screen::voice::PageScreen,
     web: screen::voice::PageScreen,
     signal: screen::signal::Signal,
+    transom: screen::transom::Transom,
     calls: screen::calls::Calls,
     microphone: screen::voice::Meter,
     format: PixelFormat,
@@ -207,6 +209,7 @@ impl Ui {
         let keys = Rect::new(0, height - keys_height, width, keys_height);
         let typed_keys = || Keyboard::new(keys).with_forms(|form| ruler.heading.has(form) && ruler.body.has(form));
         let (chat_keys, pokedex_keys, signal_keys, web_keys) = (typed_keys(), typed_keys(), typed_keys(), typed_keys());
+        let transom_keys = typed_keys();
         let (spelling_keys, search_keys) = (typed_keys(), typed_keys());
         let rim = ruler.lines().0 as usize;
         let stamp = |svg: &str| Stamp::new(&read_icon(svg), band / PHI / LIVE_SHARE, rim);
@@ -290,6 +293,7 @@ impl Ui {
             pokedex: screen::voice::PageScreen::new(pokedex_keys),
             web: screen::voice::PageScreen::new(web_keys),
             signal: screen::signal::Signal::new(signal_keys),
+            transom: screen::transom::Transom::new(transom_keys),
             calls: screen::calls::Calls::new(&ids, search_keys),
             microphone: screen::voice::Meter::default(),
             format,
@@ -560,7 +564,8 @@ impl Ui {
                 | Screen::Chat
                 | Screen::Pokedex
                 | Screen::Web
-                | Screen::Conversation,
+                | Screen::Conversation
+                | Screen::Transom(TransomPage::Exchange),
             ) => self.keys_up().is_some_and(|id| !self.keyboard(id).is_resting()),
             Some(Screen::Themes) => {
                 !self.themes.cards_grid.is_resting() || !self.themes.cards.is_resting() || self.themes.cards_due != 0
@@ -640,6 +645,7 @@ impl Ui {
         self.let_go_rolls();
         self.let_go_requests();
         self.let_go_signal();
+        self.let_go_transom();
         self.let_go_chat_pictures();
         let was_home = self.is_at_home();
         self.cost_tick();
@@ -719,6 +725,7 @@ impl Ui {
             self.let_go_request(list);
         }
         self.let_go_conversation();
+        self.let_go_answer();
         self.tree.levels[0].press(false, now_ns);
         if self.entered_screen().is_none() {
             self.tree.level_mut().press(false, now_ns);
@@ -733,6 +740,7 @@ impl Ui {
             self.leave_request_list(list);
         }
         self.leave_conversation();
+        self.leave_exchange();
     }
 
     /// Takes how the device is in a network now, if it is; true if the screen changed.

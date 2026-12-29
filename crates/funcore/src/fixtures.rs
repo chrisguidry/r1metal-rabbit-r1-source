@@ -312,7 +312,7 @@ fn file_paths_stable() {
     use crate::base::file_names::numbered_file;
     use crate::base::time::stamp::to_stamp;
     use crate::cell;
-    use crate::domain::{chat, flash, hue, magic, news, router, settings, signal};
+    use crate::domain::{chat, flash, hue, magic, news, router, settings, signal, transom};
     use crate::net::wireguard;
     use crate::storage::{CHAT, CHAT_DAYS, CHAT_PRIVATE, CHAT_TALK, INTERFACE, OPENAI, PICTURE_EXTENSION};
     use crate::wifi::{self, known, places, station};
@@ -356,6 +356,10 @@ fn file_paths_stable() {
         (device::SESSIONS, "", ".r1metal/signal/sessions/"),
         (device::SENDER_KEYS, "", ".r1metal/signal/sender-keys/"),
         (device::CONVERSATIONS, "", ".r1metal/signal/conversations/"),
+        (transom::DIRECTORY, transom::state::FILES[0], ".r1metal/transom/session"),
+        (transom::DIRECTORY, transom::state::FILES[1], ".r1metal/transom/outbox"),
+        (transom::DIRECTORY, transom::state::FILES[2], ".r1metal/transom/notices"),
+        (transom::DIRECTORY, transom::state::FILES[3], ".r1metal/transom/settings"),
         (uses::DIRECTORY, uses::FILE, ".r1metal/analytics/uses"),
         (router::DIRECTORY, wireguard::config::FILE, ".r1metal/router/tunnel"),
         (hue::DIRECTORY, hue::FILE, ".r1metal/hue/bridge"),
