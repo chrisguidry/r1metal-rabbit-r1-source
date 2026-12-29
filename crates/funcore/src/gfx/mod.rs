@@ -14,6 +14,7 @@ pub mod panel;
 pub(crate) mod pen;
 mod picture;
 pub mod png;
+pub mod portrait;
 mod rect;
 pub mod refresh;
 mod region;
@@ -32,8 +33,8 @@ pub use picture::{Picture, bands, share, to_cover, to_fit};
 pub use rect::Rect;
 pub(crate) use rect::turned_size;
 pub use surface::Surface;
-use surface::{BLACK, WEIGHT_WHOLE, WHITE};
-pub(crate) use surface::{Lettering, Stretching};
+use surface::WEIGHT_WHOLE;
+pub(crate) use surface::{BLACK, Lettering, Stretching, WHITE};
 
 #[cfg(test)]
 pub(crate) mod support {

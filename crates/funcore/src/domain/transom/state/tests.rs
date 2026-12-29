@@ -3,6 +3,7 @@ use crate::domain::transom::exchange::tests::exchange;
 use crate::domain::transom::pairing::to_server;
 use crate::domain::transom::service::tests::response;
 use crate::domain::transom::session::tests::session;
+use crate::gfx::portrait::Portrait;
 use alloc::string::ToString;
 use alloc::{format, vec};
 
@@ -46,7 +47,7 @@ fn open_feed(state: &mut State, exchanges: &[String]) -> u64 {
 // A device of `session`'s that was started with its files, `outbox` among them.
 fn started(session: &Session, outbox: &Outbox) -> State {
     let mut state = State::default();
-    let texts = [Some(session.to_text()), Some(outbox.to_text(session)), None, None];
+    let texts = [Some(session.to_text()), Some(outbox.to_text(session)), None, None, None];
     state.take_files(Some(texts));
     state
 }
@@ -127,7 +128,7 @@ fn pairing() -> Pairing {
 
 fn unpaired() -> State {
     let mut state = State::default();
-    state.take_files(Some([None, None, None, None]));
+    state.take_files(Some([None, None, None, None, None]));
     state.set_wanted(View::Pairing, true, at(0));
     state
 }
@@ -379,11 +380,11 @@ fn files_that_stay_are_taken_away_later() {
 #[test]
 fn leftovers_of_a_sign_in() {
     let mut state = State::default();
-    state.take_files(Some([None, Some("{}".into()), None, Some("60".into())]));
+    state.take_files(Some([None, Some("{}".into()), None, Some("60".into()), None]));
     assert!(matches!(state.next_step(at(0)), Step::Forget));
     assert_eq!(state.take_report().status.interval.minutes(), Some(60), "the settings are the device's");
     let mut state = State::default();
-    state.take_files(Some([None, None, None, Some("5".into())]));
+    state.take_files(Some([None, None, None, Some("5".into()), None]));
     assert!(is_waiting(&state.next_step(at(0))));
 }
 
@@ -393,7 +394,7 @@ fn outbox_of_another_sign_in_is_not_sent() {
     outbox.put(Item { id: "a".into(), deed: Deed::End });
     let mut state = State::default();
     let other = Session { server: to_server("https://other.example.com").unwrap(), ..session() };
-    state.take_files(Some([Some(session().to_text()), Some(outbox.to_text(&other)), None, None]));
+    state.take_files(Some([Some(session().to_text()), Some(outbox.to_text(&other)), None, None, None]));
     assert_eq!(state.take_report().status.unsent, 0);
     assert!(is_waiting(&state.next_step(at(0))));
 }
@@ -700,7 +701,7 @@ fn answer_not_taken_is_let_go_of() {
 #[test]
 fn dropped_answers_are_told_after_a_restart() {
     let mut state = State::default();
-    state.take_files(Some([None, Some(r#"{"over":true,"dropped":2}"#.into()), None, None]));
+    state.take_files(Some([None, Some(r#"{"over":true,"dropped":2}"#.into()), None, None, None]));
     let farewell = Farewell { is_over: true, dropped: 2 };
     assert_eq!(state.take_report().status.link, Link::Unpaired(Some(farewell)));
     assert!(is_waiting(&state.next_step(at(0))), "it is no leftover to take away");
@@ -718,7 +719,7 @@ fn dropped_answers_are_told_after_a_restart() {
 
 #[test]
 fn files_not_read_are_not_taken_for_none() {
-    for texts in [None, Some([Some("no session".into()), Some("{}".into()), None, None])] {
+    for texts in [None, Some([Some("no session".into()), Some("{}".into()), None, None, None])] {
         let mut state = State::default();
         state.take_files(texts);
         assert_eq!(state.take_report().status.link, Link::Unreadable);
@@ -913,7 +914,7 @@ fn radio_is_granted_anew_for_each_sleep_and_alarm() {
 #[test]
 fn unpaired_device_has_nothing_to_do() {
     let mut state = State::default();
-    state.take_files(Some([None, None, None, None]));
+    state.take_files(Some([None, None, None, None, None]));
     for is_awake in [true, false, true] {
         state.set_wanted(View::Nothing, is_awake, at(0));
         assert!(matches!(state.next_step(at(0)), Step::Wait { alarm_s: None, limit: None }), "no file and no time");
@@ -948,4 +949,81 @@ fn message_marked_unread_does_not_sound_again() {
         state.take_report().has_notice
     });
     assert_eq!(sounds, [true, false, false, false, true], "but one that changed does");
+}
+
+const PICTURED: &str = r#"{"exchanges":[
+    {"id":"a","from":"@deployer","from_picture":"https://transom.example.com/@deployer/picture?v=2","to":"@sam","read":true,"updated":"2026-10-16T14:00:00Z"},
+    {"id":"b","from":"@sam","from_picture":"/@sam/picture?v=1","to":"@alex","to_picture":"/@alex/picture?v=1","updated":"2026-10-16T14:01:00Z"},
+    {"id":"c","from":"@crawler","from_picture":"https://elsewhere.example.com/me.png","to":"@sam","read":true,"updated":"2026-10-16T14:02:00Z"}]}"#;
+
+// A paired device whose live feed is open, and whose inbox is as `list` tells it.
+fn pictured(list: &str) -> State {
+    let mut state = paired();
+    settle_files(&mut state);
+    let FeedStep::Open(following) = state.next_feed_step(at(0)) else { panic!("no feed is followed") };
+    let none = || response(OK, "", r#"{"exchanges":[]}"#);
+    let opening = vec![response("201 Created", "", "{}"), response(OK, "", list), none(), none()];
+    assert!(state.take_opening(following.generation, opening, at(0)));
+    state
+}
+
+// Has every picture that is asked for come to the same, and tells their paths.
+fn fetch_pictures(state: &mut State, outcome: &Outcome) -> Vec<String> {
+    let mut paths = Vec::new();
+    while let Some(errand) = state.next_picture() {
+        paths.push(errand.request.target.path.clone());
+        state.take_picture(errand, outcome.clone());
+    }
+    paths
+}
+
+fn portrait() -> Portrait {
+    let pixels: Vec<u32> = (0..64).map(|at| if at % 8 < 4 { 0xFF00_0000 } else { 0xFFFF_FFFF }).collect();
+    Portrait::from_pixels(&pixels, 8).unwrap()
+}
+
+#[test]
+fn pictures_come_from_the_server_alone() {
+    let mut state = pictured(PICTURED);
+    assert!(state.begin_pictures());
+    assert!(!state.begin_pictures(), "one thread is at it");
+    let paths = fetch_pictures(&mut state, &Outcome::Read(Some(portrait())));
+    assert_eq!(paths, ["/@alex/picture?v=1", "/@deployer/picture?v=2"], "whom the owner wrote to, not the owner");
+    assert!(!state.begin_pictures(), "each is fetched once");
+    let rows = state.take_report().rows.unwrap();
+    let drawn: Vec<(&str, bool)> = rows.iter().map(|row| (row.id.as_str(), row.picture.is_some())).collect();
+    assert_eq!(drawn, [("c", false), ("b", true), ("a", true)]);
+}
+
+#[test]
+fn pictures_are_kept_until_the_sign_in_ends() {
+    let mut state = pictured(PICTURED);
+    fetch_pictures(&mut state, &Outcome::Read(Some(portrait())));
+    let Step::Save(files) = state.next_step(at(0)) else { panic!("nothing is written") };
+    let [(PICTURES, text)] = &files[..] else { panic!("other files are written") };
+    let mut later = State::default();
+    later.take_files(Some([Some(session().to_text()), None, None, None, Some(text.clone())]));
+    assert_eq!(later.pictures.to_text(), *text);
+    later.take_commands(vec![Command::Unpair]);
+    assert_eq!(later.pictures.to_text(), "");
+}
+
+#[test]
+fn pictures_are_fetched_by_a_device_awake_alone() {
+    let mut state = pictured(PICTURED);
+    let errand = state.next_picture().unwrap();
+    state.set_wanted(View::Nothing, false, at(0));
+    assert!(!state.begin_pictures());
+    assert!(!state.take_picture(errand, Outcome::Lost));
+    state.set_wanted(View::Nothing, true, at(1));
+    assert_eq!(state.next_picture().unwrap().address, "/@alex/picture?v=1", "a sleep is no fault of the picture's");
+}
+
+#[test]
+fn picture_of_an_earlier_sign_in_is_let_go_of() {
+    let mut state = pictured(PICTURED);
+    let errand = state.next_picture().unwrap();
+    state.take_commands(vec![Command::Unpair]);
+    assert!(!state.take_picture(errand, Outcome::Read(Some(portrait()))));
+    assert_eq!(state.pictures.to_text(), "");
 }

@@ -7,6 +7,7 @@ mod words;
 use super::bar::BarWords;
 use super::voice::Voice;
 use super::{FORWARD, Screen, View};
+use crate::base::time::MILLIS_PER_SECOND;
 use crate::domain::cause::Cause;
 use crate::domain::chat::tools::Destination;
 use crate::domain::scene::{FETCH, SETTINGS, TRANSOM};
@@ -21,7 +22,7 @@ use crate::domain::voice::Bid;
 use crate::gfx::motion::Edge;
 use crate::ui::Ui;
 use crate::ui::grid::Grid;
-use crate::ui::item::{Item, Role};
+use crate::ui::item::{Face, Item, Look, Role};
 use crate::ui::keys::Keyboard;
 use crate::ui::robot::Reaction;
 use crate::ui::textroom::TextRoom;
@@ -30,6 +31,7 @@ use crate::ui::view::lines::List;
 use crate::ui::words::{CONNECTING, cause_word};
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use page::{Block, Draft, Open};
 use stops::Stop;
@@ -45,10 +47,10 @@ const PAIRED: &str = "PAIRED";
 const NOT_READABLE: &str = "SIGN-IN NOT READ";
 const LOST_NOTE: &str = "ITS MESSAGE IS GONE";
 const NO_SERVER: &str = "SERVER SILENT";
-const WAITING_ICON: &str = icon!("contact_support");
-const ONGOING_ICON: &str = icon!("autorenew");
-const RECENT_ICON: &str = icon!("mail");
-const SENT_ICON: &str = icon!("send");
+// What a face's badge says of its line.
+const WAITING_BADGE: &str = icon!("question_mark");
+const ONGOING_BADGE: &str = icon!("autorenew");
+const SENT_BADGE: &str = icon!("arrow_upward");
 const SETTINGS_ICON: &str = icon!("tune");
 const FETCH_ICON: &str = icon!("sync");
 const SERVER_ICON: &str = icon!("dns");
@@ -56,11 +58,10 @@ const NAME_ICON: &str = icon!("badge");
 const UNPAIR_ICON: &str = icon!("link_off");
 const LOST_ICON: &str = icon!("warning");
 const PAIRED_ICON: &str = icon!("check_circle");
-pub(super) const ICONS: [&str; 11] = [
-    WAITING_ICON,
-    ONGOING_ICON,
-    RECENT_ICON,
-    SENT_ICON,
+pub(super) const ICONS: [&str; 10] = [
+    WAITING_BADGE,
+    ONGOING_BADGE,
+    SENT_BADGE,
     SETTINGS_ICON,
     FETCH_ICON,
     SERVER_ICON,
@@ -77,6 +78,8 @@ const UNPAIR_LINE: usize = 3;
 const SETTING_LINES: usize = 4;
 // Two clicks sooner than this are one that slipped: the second confirms nothing.
 const REARM_NS: u64 = 500_000_000;
+// How much of a subject runs by on its line, in lines of small letters.
+const SUBJECT_LINES: usize = 2;
 
 // Which of transom's screens shows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -93,9 +96,16 @@ enum Entry {
     Settings,
 }
 
+// What a face is drawn from, and its badge.
+type Drawn = (Look, Option<&'static str>);
+
 pub(crate) struct Transom {
     status: Status,
     rows: Vec<Row>,
+    // Whom each row is of, then the faces of the lines under the rows.
+    faces: Vec<Arc<Face>>,
+    // Each of them once, with what it is drawn from.
+    drawn: Vec<(Drawn, Arc<Face>)>,
     pub(crate) grid: Grid,
     commands: Vec<Command>,
     open: Open,
@@ -127,6 +137,8 @@ impl Transom {
         Transom {
             status: Status::default(),
             rows: Vec::new(),
+            faces: Vec::new(),
+            drawn: Vec::new(),
             grid: Grid::empty(),
             commands: Vec::new(),
             open: Open::default(),
@@ -259,6 +271,7 @@ impl Ui {
         let open = &self.transom.open.id;
         self.transom.drafts.retain(|draft| draft.id == *open || rows.iter().any(|row| row.id == draft.id));
         self.transom.rows = rows;
+        self.draw_faces();
         let inbox = Some(Screen::Transom(TransomPage::Inbox));
         if self.screen == inbox || self.is_pairing_shown() && self.keying.window.beneath == inbox {
             let count = self.inbox_count();
@@ -291,6 +304,7 @@ impl Ui {
 
     fn show_inbox(&mut self, line: usize) {
         self.armed = None;
+        self.draw_faces();
         self.screen = Some(Screen::Transom(TransomPage::Inbox));
         let count = self.inbox_count();
         self.show_lines(List::Transom, count, Some(line.min(count - 1)));
@@ -308,6 +322,7 @@ impl Ui {
 
     // Lays the inbox that lies under the window that paired.
     pub(super) fn lay_paired_inbox(&mut self) {
+        self.draw_faces();
         let count = self.inbox_count();
         self.show_lines(List::Transom, count, Some(0));
     }
@@ -324,18 +339,44 @@ impl Ui {
             let (lost, settings) = (self.transom.status.lost.len(), self.settings_line());
             if index == settings {
                 let word = words::interval_word(self.transom.status.interval);
-                return Some(Item::lead(SETTINGS, format!("{FETCH}: {word}")).with_icon(SETTINGS_ICON));
+                let item = Item::lead(SETTINGS, format!("{FETCH}: {word}"));
+                return Some(Item { face: self.transom.faces.last().cloned(), ..item });
             }
-            return (index < settings).then(|| Item::lead(words::lost_words(lost), LOST_NOTE).with_icon(LOST_ICON));
+            let item = Item::lead(words::lost_words(lost), LOST_NOTE);
+            let face = self.transom.faces.get(self.transom.rows.len()).cloned();
+            return (index < settings).then_some(Item { face, ..item });
         };
-        let icon = match row.part {
-            Part::Waiting => WAITING_ICON,
-            Part::Ongoing => ONGOING_ICON,
-            Part::Recent if row.is_sent => SENT_ICON,
-            Part::Recent => RECENT_ICON,
+        let subject = words::first_line(words::summary_of(&row.summary), SUBJECT_LINES * self.line_room(List::Transom));
+        let now_ms = self.utc.unwrap_or_default() * MILLIS_PER_SECOND;
+        let item = Item::lead(subject, words::row_word(row, now_ms, self.settings.offset));
+        Some(Item { face: self.transom.faces.get(index).cloned(), ..item })
+    }
+
+    // Draws the inbox's faces, but for those that are drawn already.
+    fn draw_faces(&mut self) {
+        let of_row = |row: &Row| {
+            let badge = match row.part {
+                Part::Waiting => Some(WAITING_BADGE),
+                Part::Ongoing => Some(ONGOING_BADGE),
+                Part::Recent => row.is_sent.then_some(SENT_BADGE),
+            };
+            let initials = || Look::Initials(words::initials_of(&row.party));
+            (row.picture.clone().map_or_else(initials, Look::Portrait), badge)
         };
-        let word = words::first_line(&words::row_word(row), self.line_room(List::Transom));
-        Some(Item::lead(words::name_of(&row.party), word).with_icon(icon))
+        let others = [LOST_ICON, SETTINGS_ICON].map(|icon| (Look::Icon(icon), None));
+        let looks: Vec<_> = self.transom.rows.iter().map(of_row).chain(others).collect();
+        let mut drawn = core::mem::take(&mut self.transom.drawn);
+        drawn.retain(|(look, _)| looks.contains(look));
+        self.transom.faces.clear();
+        for look in looks {
+            let place = drawn.iter().position(|one| one.0 == look).unwrap_or_else(|| {
+                let face = Arc::new(Face::new(&self.kit(), &look.0, look.1));
+                drawn.push((look, face));
+                drawn.len() - 1
+            });
+            self.transom.faces.push(Arc::clone(&drawn[place].1));
+        }
+        self.transom.drawn = drawn;
     }
 
     fn transom_setting_item(&self, index: usize) -> Option<Item> {

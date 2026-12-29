@@ -8,10 +8,10 @@ mod target;
 
 pub use body::{Chunks, Framing};
 pub(crate) use head::{
-    CLIENT_ERRORS, CONFLICT, FORBIDDEN, GONE, IDENTITY, LENGTH_REQUIRED, NOT_FOUND, OK, PRECONDITION_REQUIRED,
+    CLIENT_ERRORS, CONFLICT, FORBIDDEN, GONE, IDENTITY, LENGTH_REQUIRED, NOT_FOUND, PRECONDITION_REQUIRED,
     REQUEST_TIMEOUT, SERVER_ERROR, SERVER_ERRORS, SUCCESSFUL, SWITCHING_PROTOCOLS, TOO_MANY_REQUESTS, UNAUTHORIZED,
 };
-pub use head::{CLOSE, Head, HeadError};
+pub use head::{CLOSE, Head, HeadError, OK};
 pub use idle::{Idle, take_idle};
 pub use request::{GET, POST, should_retry, write_request};
 pub(crate) use request::{HEAD, PATCH, PUT};

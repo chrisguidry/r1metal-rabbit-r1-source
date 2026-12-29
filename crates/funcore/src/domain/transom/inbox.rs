@@ -1,6 +1,6 @@
 //! The exchanges the R1 holds, and the rows its inbox shows of them.
 
-use super::exchange::{Exchange, Standing, Urgency};
+use super::exchange::{Exchange, Party, Standing, Urgency};
 use super::outbox::Outbox;
 use super::screens::{Part, Row};
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -38,6 +38,11 @@ pub(super) fn can_answer(exchange: &Exchange, outbox: &Outbox) -> bool {
 pub(super) fn can_end(exchange: &Exchange, outbox: &Outbox, me: &str) -> bool {
     let is_party = exchange.from.handle == me || exchange.is_read.is_some();
     is_party && exchange.is_ongoing && exchange.is_open() && !outbox.is_ending(&exchange.id)
+}
+
+/// Who sent it, or, of one the owner sent, whom it went to.
+pub(super) fn party_of<'a>(exchange: &'a Exchange, me: &str) -> &'a Party {
+    if exchange.from.handle == me { &exchange.to } else { &exchange.from }
 }
 
 impl Inbox {
@@ -95,27 +100,25 @@ impl Inbox {
                 || exchange.from.handle == SERVER && is_settled;
             !is_past || outbox.unused_of(&exchange.id).is_some()
         };
-        let to_row = |exchange: &Exchange| {
-            let is_sent = exchange.from.handle == me;
-            Row {
-                id: exchange.id.clone(),
-                part: if is_waiting(exchange, outbox) {
-                    Part::Waiting
-                } else if exchange.is_ongoing && exchange.is_open() {
-                    Part::Ongoing
-                } else {
-                    Part::Recent
-                },
-                standing: exchange.standing,
-                party: if is_sent { exchange.to.clone() } else { exchange.from.clone() },
-                is_sent,
-                summary: exchange.summary.clone(),
-                urgency: exchange.urgency,
-                at_ms: exchange.updated_ms,
-                is_unread: is_unread(exchange, outbox),
-                is_unsent: outbox.has_word_of(&exchange.id),
-                is_unused: outbox.unused_of(&exchange.id).is_some(),
-            }
+        let to_row = |exchange: &Exchange| Row {
+            id: exchange.id.clone(),
+            part: if is_waiting(exchange, outbox) {
+                Part::Waiting
+            } else if exchange.is_ongoing && exchange.is_open() {
+                Part::Ongoing
+            } else {
+                Part::Recent
+            },
+            standing: exchange.standing,
+            party: party_of(exchange, me).clone(),
+            picture: None,
+            is_sent: exchange.from.handle == me,
+            summary: exchange.summary.clone(),
+            urgency: exchange.urgency,
+            at_ms: exchange.updated_ms,
+            is_unread: is_unread(exchange, outbox),
+            is_unsent: outbox.has_word_of(&exchange.id),
+            is_unused: outbox.unused_of(&exchange.id).is_some(),
         };
         let mut rows: Vec<Row> = self.held.values().filter(is_shown).map(to_row).collect();
         rows.sort_by_key(|row| {

@@ -59,7 +59,7 @@ impl Target {
         Some(Target { host: host.to_string(), port, path })
     }
 
-    pub(super) fn is_same_server(&self, other: &Target) -> bool {
+    pub(crate) fn is_same_server(&self, other: &Target) -> bool {
         (self.host.as_str(), self.port) == (other.host.as_str(), other.port)
     }
 

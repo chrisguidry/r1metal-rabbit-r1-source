@@ -23,12 +23,18 @@ use std::thread;
 use std::time::Instant;
 
 const QUESTION: &str = r#"{"id":"q1","from":"@deployer","to":"@sam","state":"open","replyable":true,"waiting":true,"read":false,"updated":"2026-10-16T14:00:00Z","message":{"summary":"Deploy?","choices":[{"id":"yes","label":"Yes"}]}}"#;
+const PICTURE: &[u8] = include_bytes!("../../../funcore/assets/webp/cup.webp");
 const NEWS: &str = r#"{"id":"n1","from":"@deployer","to":"@sam","state":"open","read":false,"updated":"2026-10-16T14:05:00Z","message":{"summary":"Deployed"}}"#;
 
 type Requests = Arc<Mutex<Vec<(String, String)>>>;
 
 fn answer(status: &str, headers: &str, body: &str) -> Vec<u8> {
-    format!("HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\n\r\n{body}", body.len()).into_bytes()
+    answer_bytes(status, headers, body.as_bytes())
+}
+
+fn answer_bytes(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
+    let head = format!("HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\n\r\n", body.len());
+    [head.as_bytes(), body].concat()
 }
 
 // A transom server's answer to the request that begins so.
@@ -42,6 +48,9 @@ fn answer_to(line: &str) -> Vec<u8> {
         line if line.starts_with("PUT /@sam/devices/r1-") => answer("201 Created", json, "{}"),
         "GET /@sam/exchanges?limit=50" => answer("200 OK", json, &format!(r#"{{"exchanges":[{QUESTION}]}}"#)),
         line if line.starts_with("GET /@sam/exchanges?") => answer("200 OK", json, r#"{"exchanges":[]}"#),
+        "GET /@drawn/picture?v=1" => answer_bytes("200 OK", "Content-Type: image/webp\r\n", PICTURE),
+        "GET /@large/picture?v=1" => answer_bytes("200 OK", "", &vec![0; 300 << 10]),
+        "GET /@gone/picture?v=1" => answer("404 Not Found", json, "{}"),
         _ => answer("200 OK", json, "{}"),
     }
 }
@@ -140,6 +149,31 @@ fn paired_device_follows_the_feed() {
 }
 
 #[test]
+fn pictures_are_fetched_once_and_kept() {
+    let root = scratch("transom-pictures");
+    let (sender, events) = mpsc::channel();
+    let (transom, requests) = paired(&root, events);
+    let news = |id: &str, whose: &str, minute: u32| {
+        let news = NEWS.replace("\"n1\"", &format!("\"{id}\"")).replace(":05:", &format!(":{minute}:"));
+        let picture = format!("\"to\":\"@sam\",\"from_picture\":\"/@{whose}/picture?v=1\"");
+        format!("event: exchange\ndata: {}\n\n", news.replace("\"to\":\"@sam\"", &picture))
+    };
+    sender.send(news("n1", "large", 40) + &news("n2", "gone", 30) + &news("n3", "drawn", 20)).unwrap();
+    wait_until(|| file(&root, "pictures").lines().count() == 2);
+    let kept = file(&root, "pictures");
+    let (drawn, large) = kept.split_once('\n').unwrap();
+    assert!(drawn.starts_with("/@drawn/picture?v=1 ") && drawn.len() > 1000, "{kept}");
+    assert_eq!(large, "/@large/picture?v=1 \n", "one that is too large is not fetched again");
+    sender.send(news("n4", "drawn", 50)).unwrap();
+    wait_report(&transom, |report| report.rows.iter().flatten().any(|row| row.id == "n4"));
+    let asked = lock(&requests).iter().filter(|(line, _)| line.contains("/picture")).count();
+    assert_eq!(asked, 3);
+    transom.ask(vec![Command::Unpair]);
+    wait_until(|| !root.join(DIRECTORY).join("pictures").exists());
+    clear(&root);
+}
+
+#[test]
 fn answer_reaches_the_server() {
     let root = scratch("transom-answer");
     let (_sender, events) = mpsc::channel();
@@ -175,7 +209,7 @@ fn unpaired_device_forgets_and_signs_out() {
     let (transom, requests) = paired(&root, events);
     transom.ask(vec![Command::Unpair]);
     wait_until(|| has_asked(&requests, "POST /logout"));
-    assert_eq!(state::FORGOTTEN.map(|name| file(&root, name)), [const { String::new() }; 3]);
+    assert_eq!(state::FORGOTTEN.map(|name| file(&root, name)), [const { String::new() }; 4]);
     assert!(matches!(transom.latest().status.link, Link::Unpaired(Some(_))));
     clear(&root);
 }
@@ -232,12 +266,12 @@ fn sign_in(target: &Target) -> [Option<String>; state::FILES.len()] {
     let server = format!("https://{}:{}", target.host, target.port);
     let session =
         format!(r#"{{"server":"{server}","token":"transom_t0ken","device":"r1-1","name":"sam","registered":true}}"#);
-    [Some(session), None, None, None]
+    [Some(session), None, None, None, None]
 }
 
 // What a feed that is about to be followed is asked by, over a state of its own.
-fn following(target: &Target) -> (Shared, Following) {
-    let shared = Shared::new(State::default()).unwrap();
+fn following(target: &Target) -> (Arc<Shared>, Following) {
+    let shared = Arc::new(Shared::new(State::default()).unwrap());
     shared.board.lock().take_files(Some(sign_in(target)));
     let FeedStep::Open(following) = shared.board.lock().next_feed_step(now()) else { panic!("no feed to follow") };
     (shared, following)

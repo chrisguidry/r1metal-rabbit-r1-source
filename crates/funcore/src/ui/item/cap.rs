@@ -1,5 +1,5 @@
 use super::typed::LEAD_MARK;
-use super::{Aside, DISC, Item, Role, paint_blocks, split_room, split_value};
+use super::{Aside, DISC, FaceSize, Item, Role, paint_blocks, paint_face, split_room, split_value};
 use crate::base::pixel::Color;
 use crate::gfx::palette::{self, Roles};
 use crate::gfx::{Lettering, Surface};
@@ -66,7 +66,7 @@ pub(super) fn paint_cap(kit: &Kit<'_>, plate: &mut Surface<'_>, item: &Item, is_
     let (width, height) = (plate.width(), plate.height());
     let (large, small, cell, gap) = (ruler.large(), ruler.small(), ruler.cell(), ruler.gap);
     let (whole, plain) = (plate.bounds(), Lettering::default());
-    let mut left = ruler.cap_inset();
+    let mut left = paint_face(kit, plate, item, FaceSize::Small, ruler.cap_inset(), ink);
     let action = item.icon.filter(|_| item.role == Role::Action).map(|icon| (icon, ink));
     if let Some((icon, colour)) = item.is_recording.then_some((DISC, roles.alert)).or(action) {
         kit.paint_icon(plate, icon, (left, (height - small) / 2), small, (colour, fill));
@@ -84,6 +84,10 @@ pub(super) fn paint_cap(kit: &Kit<'_>, plate: &mut Surface<'_>, item: &Item, is_
     let (heading, body) = (&ruler.heading, &ruler.body);
     let is_named = item.role == Role::Named;
     let (mut held, is_preview) = item.detail();
+    // What someone wrote has the cap to itself, and the display tells who and when.
+    if item.face.is_some() {
+        held = "";
+    }
     if is_named {
         let (font, parts) = fit_name(ruler, &item.name, right - left);
         let name_width: i32 = parts.iter().map(|part| font.text_width(part)).sum();

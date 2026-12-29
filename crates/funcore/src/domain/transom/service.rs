@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 const DELETE: &str = "DELETE";
 const JSON: &str = "application/json";
 const EVENTS: &str = "text/event-stream";
+const PICTURES: &str = "image/webp, image/png, image/jpeg";
 const SEE_OTHER: u16 = 303;
 const PERMANENT_REDIRECT: u16 = 308;
 // The challenge of a session that is over; a proxy before the server has one of its own.
@@ -23,6 +24,7 @@ const REALM: &str = r#"Bearer realm="transom""#;
 // The most of an answer's body that is taken, of one exchange and of a list.
 const MAX_VIEW: usize = 1 << 20;
 const MAX_LIST: usize = 8 << 20;
+const MAX_PICTURE: usize = 256 << 10;
 // Why an answer is not read to its end.
 const TOO_LARGE: &str = "an answer larger than one of transom's is";
 // What the R1 is called in the owner's list of devices.
@@ -83,6 +85,11 @@ impl Request {
         self
     }
 
+    fn accepting(mut self, kinds: &str) -> Request {
+        self.headers.iter_mut().filter(|(name, _)| *name == "Accept").for_each(|(_, value)| *value = kinds.into());
+        self
+    }
+
     /// The headers as a request is written with them.
     pub fn headers(&self) -> Vec<(&str, &str)> {
         self.headers.iter().map(|(name, value)| (*name, value.as_str())).collect()
@@ -137,13 +144,15 @@ impl Request {
 
     /// Follows the live feed.
     pub(super) fn feed(session: &Session) -> Request {
-        let mut request = Request::of(session, GET, format!("/{}/exchanges", session.handle()));
-        for (name, value) in &mut request.headers {
-            if *name == "Accept" {
-                *value = EVENTS.into();
-            }
-        }
-        request
+        Request::of(session, GET, format!("/{}/exchanges", session.handle())).accepting(EVENTS)
+    }
+
+    /// Reads the picture at an address; none where that is not the server's own, which alone is shown the session.
+    pub(super) fn picture(session: &Session, address: &str) -> Option<Request> {
+        let is_path = address.starts_with('/') && !address.starts_with("//");
+        let address = if is_path { format!("{}{address}", session.server.to_origin()) } else { address.into() };
+        let target = Target::parse(&address).filter(|target| target.is_same_server(&session.server))?;
+        Some(Request { most: MAX_PICTURE, ..Request::of(session, GET, target.path).accepting(PICTURES) })
     }
 
     /// Reads the lists the inbox is made of.

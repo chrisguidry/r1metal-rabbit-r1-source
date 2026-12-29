@@ -13,8 +13,8 @@ use core::ops::Range;
 const HALVES: u32 = 0x00FF_00FF;
 const WEIGHT_BITS: u32 = 8;
 pub(super) const WEIGHT_WHOLE: u32 = 1 << WEIGHT_BITS;
-pub(super) const WHITE: Color = Color(0xFF_FFFF);
-pub(super) const BLACK: Color = Color(0);
+pub(crate) const WHITE: Color = Color(0xFF_FFFF);
+pub(crate) const BLACK: Color = Color(0);
 
 const fn halves(word: u32) -> (u32, u32) {
     (word & HALVES, word >> u8::BITS & HALVES)
@@ -134,7 +134,7 @@ impl<'a> Surface<'a> {
         }
     }
 
-    pub(super) fn stamp(&mut self, stamp: &Stamp, within: Rect, x: i32, y: i32, colour: Color) {
+    pub(crate) fn stamp(&mut self, stamp: &Stamp, within: Rect, x: i32, y: i32, colour: Color) {
         let side = stamp.side as i32;
         let Some(visible) = self.to_visible(Rect::new(x, y, side, side), within) else {
             return;

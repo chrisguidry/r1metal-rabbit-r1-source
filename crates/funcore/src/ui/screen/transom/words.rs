@@ -8,7 +8,7 @@ use crate::domain::transom::exchange::{Answer, Choice, Exchange, Party, Reply, S
 use crate::domain::transom::pairing::Flaw;
 use crate::domain::transom::screens::{Farewell, Link, Loss, Part, Row, Status, Unused};
 use crate::domain::transom::settings::Interval;
-use crate::ui::words::{NEW_MARK, OFF};
+use crate::ui::words::OFF;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -88,8 +88,11 @@ pub(super) const fn summary_of(summary: &str) -> &str {
     if summary.is_empty() { "a message without words" } else { summary }
 }
 
-// What a row of the inbox tells of its exchange: how it stands with the owner, then what it says.
-pub(super) fn row_word(row: &Row) -> String {
+// What parts the words under a row's subject.
+const PARTED: &str = " \u{B7} ";
+
+// The words under a row's subject: how it stands with the owner, whom it is from or went to, and when it came.
+pub(super) fn row_word(row: &Row, now_ms: u64, offset: i16) -> String {
     let marks = [
         (row.is_unused, "NOT TAKEN"),
         (row.is_unsent, "NOT SENT YET"),
@@ -101,13 +104,31 @@ pub(super) fn row_word(row: &Row) -> String {
     ];
     // An answer on its way tells of the exchange all there is to do.
     let mark = marks.iter().find(|mark| mark.0).map(|mark| mark.1);
-    let new = if row.is_unread { NEW_MARK } else { "" };
-    let summary = summary_of(&row.summary);
-    match mark {
-        Some(mark) if row.is_unread => format!("{mark}{BETWEEN}{new}{summary}"),
-        Some(mark) => format!("{mark}: {summary}"),
-        None => format!("{new}{summary}"),
+    let new = row.is_unread.then_some("NEW");
+    let to = if row.is_sent { "to " } else { "" };
+    let (who, at) = (format!("{to}{}", row.party.handle), when_of_row(row.at_ms, now_ms, offset));
+    let parts: Vec<&str> = mark.into_iter().chain(new).chain([who.as_str(), &at]).collect();
+    parts.join(PARTED)
+}
+
+// The time of day of a message of today, else its day, with its year where that is another.
+fn when_of_row(at_ms: u64, now_ms: u64, offset: i16) -> String {
+    let [at, now] = [at_ms, now_ms].map(|ms| Moment::from_seconds(to_local(ms / MILLIS_PER_SECOND, offset)));
+    if at.to_compact_date() == now.to_compact_date() {
+        at.to_time_text()
+    } else if at.year == now.year {
+        format!("{} {}", at.day, at.month_name())
+    } else {
+        at.to_date_words(false, false)
     }
+}
+
+// The letters that stand for someone without a picture: the first of the first two words of their name, or of their handle.
+pub(super) fn initials_of(party: &Party) -> String {
+    let name = name_of(party).trim_start_matches('@');
+    let words = name.split([' ', '\t', '\n', '-', '.']).filter_map(|word| word.chars().next());
+    let letters: String = words.take(2).flat_map(char::to_uppercase).collect();
+    if letters.is_empty() { "?".into() } else { letters }
 }
 
 // The time of day of a moment, behind its date where that is another day than `beside`.
@@ -311,24 +332,56 @@ mod tests {
             part,
             standing: Standing::Open,
             party: exchange("\"to_name\":\"Sam\"").from,
+            picture: None,
             is_sent: false,
             summary: "Deploy?".into(),
             urgency: Urgency::Normal,
-            at_ms: 0,
+            at_ms: 1_792_159_320_000,
             is_unread,
             is_unsent: false,
             is_unused: false,
         };
         for (row, word) in [
-            (row(Part::Waiting, false), "WAITS: Deploy?"),
-            (row(Part::Waiting, true), "WAITS, NEW: Deploy?"),
-            (Row { is_unsent: true, ..row(Part::Waiting, false) }, "NOT SENT YET: Deploy?"),
-            (Row { is_unused: true, is_unsent: true, ..row(Part::Recent, false) }, "NOT TAKEN: Deploy?"),
-            (row(Part::Ongoing, false), "ONGOING: Deploy?"),
-            (row(Part::Recent, false), "Deploy?"),
-            (Row { summary: String::new(), ..row(Part::Recent, true) }, "NEW: a message without words"),
+            (row(Part::Waiting, false), "WAITS \u{B7} @deployer \u{B7} 14:02"),
+            (row(Part::Waiting, true), "WAITS \u{B7} NEW \u{B7} @deployer \u{B7} 14:02"),
+            (Row { is_unsent: true, ..row(Part::Waiting, false) }, "NOT SENT YET \u{B7} @deployer \u{B7} 14:02"),
+            (
+                Row { is_unused: true, is_unsent: true, ..row(Part::Recent, false) },
+                "NOT TAKEN \u{B7} @deployer \u{B7} 14:02",
+            ),
+            (row(Part::Ongoing, false), "ONGOING \u{B7} @deployer \u{B7} 14:02"),
+            (row(Part::Recent, false), "@deployer \u{B7} 14:02"),
+            (Row { is_sent: true, ..row(Part::Recent, false) }, "SENT \u{B7} to @deployer \u{B7} 14:02"),
         ] {
-            assert_eq!(row_word(&row), word);
+            assert_eq!(row_word(&row, 1_792_173_600_000, 0), word);
+        }
+    }
+
+    #[test]
+    fn rows_of_other_days_tell_their_day() {
+        let at_ms = 1_792_159_320_000;
+        for (now_ms, offset, word) in [
+            (at_ms, 120, "16:02"),
+            (at_ms + 86_400_000, 0, "16 october"),
+            (at_ms, 600, "00:02"),
+            (at_ms + 90 * 86_400_000, 0, "16 october 2026"),
+        ] {
+            assert_eq!(when_of_row(at_ms, now_ms, offset), word);
+        }
+    }
+
+    #[test]
+    fn initials_of_names_and_handles() {
+        for (name, handle, letters) in [
+            (Some("Deploy Agent"), "@deployer", "DA"),
+            (None, "@mail-relay", "MR"),
+            (None, "@sam.example.com", "SE"),
+            (Some("the\tTravel Planner"), "@travel", "TT"),
+            (Some("\u{DF}eta"), "@b", "SS"),
+            (None, "@-", "?"),
+        ] {
+            let party = Party { handle: handle.into(), name: name.map(String::from), ..Party::default() };
+            assert_eq!(initials_of(&party), letters);
         }
     }
 

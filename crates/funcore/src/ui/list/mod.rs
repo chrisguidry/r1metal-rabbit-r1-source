@@ -85,6 +85,8 @@ impl ListStyle {
     pub(super) fn form_for(&self, item: &Item) -> Form {
         if item.palette.is_some() && self.form == ListForm::Typed {
             Form::PaletteTyped
+        } else if item.face.is_some() && self.form == ListForm::Typed {
+            Form::NameTyped
         } else {
             self.form_of(item.role)
         }

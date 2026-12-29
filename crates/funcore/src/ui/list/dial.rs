@@ -7,7 +7,7 @@ use crate::gfx::palette::{self, Roles};
 use crate::gfx::pen::Pen;
 use crate::gfx::store::{Placement, SOLE, SoleSpot, Store};
 use crate::ui::field::{draw_field, draw_tickers, write_name};
-use crate::ui::item::{FIGURE_SCALE, Form, Item, Role, Table};
+use crate::ui::item::{FIGURE_SCALE, FaceSize, Form, Item, Role, Table};
 use crate::ui::kit::{IconPlace, Kit, draw_rule, find_glyph, mix_colour};
 use crate::ui::ruler::Ruler;
 use alloc::borrow::Cow;
@@ -58,6 +58,11 @@ fn draw_roll_line(
             kit.draw_icon(pen, glyph, place, (colour, kit.roles.background));
         }
         left += height + gap;
+    }
+    if let Some(face) = &item.face {
+        let side = FaceSize::Small.side();
+        pen.stamp(face.stamp(FaceSize::Small), pen.bounds(), left, centre - side / 2, colour);
+        left += side + gap;
     }
     let (right, y) = (ruler.width - gap - ruler.framed_inset(), centre - height / 2);
     let mut x = left;

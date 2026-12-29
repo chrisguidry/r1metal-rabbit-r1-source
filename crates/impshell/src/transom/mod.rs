@@ -1,6 +1,7 @@
 mod dictation;
 mod feed;
 mod files;
+mod pictures;
 mod requests;
 
 pub use dictation::Dictation;

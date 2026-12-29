@@ -13,7 +13,8 @@ const KEEP_ALIVE: &str = "keep-alive";
 const WHITESPACE: [char; 2] = [' ', '\t'];
 pub(super) const INFORMATIONAL: Range<u16> = 100..200;
 pub(crate) const SWITCHING_PROTOCOLS: u16 = 101;
-pub(crate) const OK: u16 = 200;
+/// The status of an answer that holds what was asked for.
+pub const OK: u16 = 200;
 // The classes of RFC 9110, 15: an answer that succeeded, one that faults the request, one that faults the server.
 pub(crate) const SUCCESSFUL: Range<u16> = 200..300;
 pub(crate) const CLIENT_ERRORS: Range<u16> = 400..500;

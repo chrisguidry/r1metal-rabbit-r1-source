@@ -1,6 +1,6 @@
 use super::{
-    Aside, CHEVRON, DISC, FIGURE_SCALE, Item, Role, SAMPLE_TIME, paint_blocks, paint_name, paint_sample, paint_under,
-    split_value,
+    Aside, CHEVRON, DISC, FIGURE_SCALE, FaceSize, Item, Role, SAMPLE_TIME, paint_blocks, paint_face, paint_name,
+    paint_sample, paint_under, split_value,
 };
 use crate::base::math::round;
 use crate::gfx::palette::{self, Roles};
@@ -114,6 +114,7 @@ pub(super) fn paint_band(kit: &Kit<'_>, plate: &mut Surface<'_>, item: &Item) {
         kit.paint_icon(plate, DISC, (left, top), disc, (roles.alert, roles.background));
         left += disc + gap;
     }
+    left = paint_face(kit, plate, item, FaceSize::Large, left, item.ink(&roles));
     if let Some(icon) = item.icon {
         let side = band_icon(kit);
         kit.paint_icon(plate, icon, (left, (height - side) / 2), side, (item.ink(&roles), roles.background));

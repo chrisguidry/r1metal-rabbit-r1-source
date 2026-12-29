@@ -4,8 +4,10 @@ use super::exchange::{Answer, Exchange, Party, Standing, Urgency};
 use super::pairing::Pairing;
 use super::settings::Interval;
 use crate::domain::cause::Cause;
+use crate::gfx::portrait::Portrait;
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 /// The transom screen that shows.
@@ -106,6 +108,8 @@ pub struct Row {
     pub(crate) standing: Standing,
     /// Who sent it, or, of one the owner sent, whom it went to.
     pub(crate) party: Party,
+    /// Their picture, once it is there.
+    pub(crate) picture: Option<Arc<Portrait>>,
     pub(crate) is_sent: bool,
     pub(crate) summary: String,
     pub(crate) urgency: Urgency,
