@@ -17,7 +17,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, TryS
 use std::time::{Duration, Instant};
 
 /// What takes a microphone's samples while a recording runs, and ends with it as it is dropped.
-pub type Ear = Box<dyn FnMut(&[i16]) + Send>;
+pub(super) type Ear = Box<dyn FnMut(&[i16]) + Send>;
 
 // The microphone's samples handed over at once are a tenth of a second; the microphone waits for nobody, so past ten seconds that no one took the words miss some.
 const PER_SECOND: usize = 10;
@@ -174,7 +174,7 @@ mod tests {
     use r1_funcore::base::json::text_at;
     use r1_funcore::openai::account::Terms;
     use r1_funcore::openai::provider::Provider;
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -322,14 +322,14 @@ mod tests {
             peer.greet();
             // Nothing is taken off the socket.
             released.recv().unwrap();
-            peer.0.read_to_end(&mut Vec::new())
+            peer.0.take_error()
         });
         let (sender, words) = shown();
         let mut ear =
             listen_at(&account, target, TOLD, || true, move |text| sender.send(text.into()).unwrap()).unwrap();
         speak(&mut ear, || words.try_recv() == Err(TryRecvError::Disconnected));
         release.send(()).unwrap();
-        assert_eq!(server.join().unwrap().unwrap_err().kind(), io::ErrorKind::ConnectionReset, "what waited is let go");
+        assert_eq!(server.join().unwrap(), Some(io::ErrorKind::ConnectionReset), "what waited is let go");
         std::fs::remove_dir_all(root).unwrap();
     }
 

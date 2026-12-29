@@ -448,6 +448,24 @@ mod tests {
     }
 
     #[test]
+    fn choices_read_once_asked_for() {
+        use r1_funcore::openai::deepinfra::choices::{Chosen, Slot};
+        let root = crate::storage::scratch("choices");
+        let mut kept = Choices::default();
+        kept.choose(Slot::Voice, Chosen { name: "example/Voice-1".into(), ..kept.chosen(Slot::Voice) });
+        fs::create_dir_all(root.join(INTERFACE)).unwrap();
+        fs::write(root.join(INTERFACE).join(choices::FILE), kept.to_text()).unwrap();
+        let keeper = Keeper::start(Data::with_root(&root), None).unwrap();
+        let mut epoll = Epoll::with_fd(keeper.fd());
+        epoll.wait(Some(Duration::from_secs(10))).unwrap();
+        assert!(keeper.take_stored().is_some() && keeper.take_choices().is_none(), "a start does not look for them");
+        keeper.read_choices();
+        assert_eq!(epoll.wait(Some(Duration::from_secs(10))).unwrap(), vec![7]);
+        assert_eq!(keeper.take_choices(), Some(kept));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn forget_uses_in_order() {
         let root = crate::storage::scratch("uses");
         let keeper = Keeper::start(Data::with_root(&root), None).unwrap();

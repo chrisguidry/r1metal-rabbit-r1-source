@@ -21,8 +21,8 @@ const VOICE: &str = "af_heart";
 const DIRECTED_MODEL: &str = "inworld-ai/realtime-tts-2";
 const MOST_TONE: usize = 60;
 /// What stands before and behind the tone in the task of a voice that has one.
-pub const TONE_LEAD: &str = "The user wants the robot to sound ";
-pub const TONE_TAIL: &str = ": let that colour how you speak";
+pub(crate) const TONE_LEAD: &str = "The user wants the robot to sound ";
+pub(crate) const TONE_TAIL: &str = ": let that colour how you speak";
 const CUT_SHORT: &str = "the service closed in the middle of the passage";
 // A refusal in no known form, whose words may hold the passage's.
 const UNNAMED: &str = "unnamed";

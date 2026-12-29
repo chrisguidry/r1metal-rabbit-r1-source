@@ -58,6 +58,11 @@ impl Connection {
     pub(crate) fn accept(listener: &TcpListener) -> Connection {
         Connection::handshake(listener.accept().unwrap().0)
     }
+
+    // What went wrong with the connection since that was last asked, before anything more is read of it.
+    pub(crate) fn take_error(&self) -> Option<io::ErrorKind> {
+        self.0.sock.take_error().unwrap().map(|e| e.kind())
+    }
 }
 
 impl Read for Connection {
