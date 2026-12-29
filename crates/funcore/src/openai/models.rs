@@ -166,7 +166,7 @@ pub(super) const VOICE: &str = "marin";
 pub const TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The model list, where a key proves itself.
-pub(crate) mod check {
+pub(super) mod check {
     /// Listing the models costs nothing.
     pub(crate) const ADDRESS: &str = "https://api.openai.com/v1/models";
 }

@@ -127,15 +127,15 @@ impl ListKind {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Listed {
     pub chosen: Chosen,
-    pub(crate) is_featured: bool,
+    pub(super) is_featured: bool,
 }
 
 /// The models on offer, `fetched` in seconds of UTC, and each model withdrawn with the one in its place.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Catalog {
-    pub(crate) fetched: u64,
+    pub(super) fetched: u64,
     pub listed: Vec<(ListKind, Listed)>,
-    pub(crate) replaced: Vec<(String, String)>,
+    pub(super) replaced: Vec<(String, String)>,
 }
 
 // True for a name that is one word of a file's line and plain letters on a screen.

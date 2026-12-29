@@ -54,7 +54,7 @@ pub(super) fn check_target() -> Result<Target, Fault> {
 }
 
 /// The headers of a search under that token, which has a header of its own.
-pub(crate) fn headers(token: &str) -> Vec<(&'static str, &str)> {
+pub(super) fn headers(token: &str) -> Vec<(&'static str, &str)> {
     vec![("User-Agent", USER_AGENT), (TOKEN_HEADER, token), ("Accept", JSON)]
 }
 

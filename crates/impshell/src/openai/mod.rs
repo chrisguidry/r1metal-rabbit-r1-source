@@ -174,7 +174,7 @@ impl Account {
     }
 
     /// `hold` as `Online::hold_quietly` does, for a holder that had the time asked in an earlier stay.
-    pub fn hold_quietly(&self) -> Result<Hold, Fault> {
+    fn hold_quietly(&self) -> Result<Hold, Fault> {
         self.check_key_of(self.provider_key())?;
         self.0.online.hold_quietly()
     }
