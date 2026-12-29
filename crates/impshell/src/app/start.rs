@@ -38,6 +38,7 @@ use crate::sys::uevent::Monitor;
 use crate::sys::{self, Epoll};
 use crate::timekeeper::Timing;
 use crate::translator::Translator;
+use crate::transom::{Dictation, Transom};
 use crate::usb::drive::Drive;
 use crate::web::Web;
 use crate::wifi::radio::Radio;
@@ -47,7 +48,7 @@ use r1_funcore::domain::app::cycle::Cycle;
 use r1_funcore::domain::app::light::Light;
 use r1_funcore::domain::app::{self, Boost};
 use r1_funcore::domain::camera::CallPicture;
-use r1_funcore::domain::{device, hue, magic, news, place, router, uses};
+use r1_funcore::domain::{device, hue, magic, news, place, router, transom, uses};
 use r1_funcore::gfx::panel::to_shape;
 use r1_funcore::gfx::refresh::REFRESH_NS;
 use r1_funcore::hw::power::alarm::Reason;
@@ -155,6 +156,10 @@ impl App {
         let signal = Signal::start(signal_scope, online.clone(), account.clone(), (keeper.uses(), format));
         let signal = require(&mut epoll, Epoll::add, Source::Signal, signal, Signal::fd);
         let drafts = require(&mut epoll, Epoll::add, Source::Drafts, Drafts::start(account.clone()), Drafts::fd);
+        let transom = Transom::start(storage.within(&[transom::DIRECTORY]), online.clone());
+        let transom = require(&mut epoll, Epoll::add, Source::Transom, transom, Transom::fd);
+        let dictation = Dictation::start(account.clone());
+        let dictation = require(&mut epoll, Epoll::add, Source::Dictation, dictation, Dictation::fd);
         let calls = require(&mut epoll, Epoll::add, Source::Calls, Calls::start(online.clone(), format), Calls::fd);
         let cost_account = account.clone();
         let cost = require(&mut epoll, Epoll::add, Source::Cost, Cost::new(move || cost_account.ledger()), Cost::fd);
@@ -220,6 +225,8 @@ impl App {
                 curator,
                 signal,
                 drafts,
+                transom,
+                dictation,
                 calls,
                 cost,
                 models,

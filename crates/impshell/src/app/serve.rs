@@ -1,3 +1,4 @@
+use super::steer::notice_sound;
 use super::{App, Source, mark_slot, turn};
 use crate::input::Inputs;
 use crate::sys::devnodes::{self, DEV};
@@ -142,6 +143,12 @@ impl App {
                 self.cycle.note_change(self.ui.set_signal_draft(report.phase, report.draft, now));
                 self.cycle.note_change(self.ui.set_signal_note(report.note, now));
             }
+            Source::Transom => {
+                if self.parts.transom.latest().has_notice {
+                    self._notice_sound = notice_sound();
+                }
+            }
+            Source::Dictation => drop(self.parts.dictation.latest()),
             Source::Rundown => {
                 if let Some(status) = self.parts.rundown.latest().status {
                     self.cycle.note_change(self.ui.set_rundown(status));

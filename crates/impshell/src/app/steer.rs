@@ -18,6 +18,7 @@ use r1_funcore::domain::recording::to_asked_line;
 use r1_funcore::domain::router::{Asker, Order};
 use r1_funcore::domain::scribe;
 use r1_funcore::domain::signal::auto::Limits;
+use r1_funcore::domain::transom::screens::View;
 use r1_funcore::domain::voice::Bid;
 use r1_funcore::domain::{app, bell, scene};
 use r1_funcore::gfx::palette::Roles;
@@ -55,7 +56,7 @@ fn ring_sound() -> Option<sound::SoundStream> {
     sound::play_sound(fill).inspect_err(|e| log!("sound: the bell: {e}")).ok()
 }
 
-fn notice_sound() -> Option<sound::SoundStream> {
+pub(super) fn notice_sound() -> Option<sound::SoundStream> {
     let mut notice = r1_funcore::hw::sound::notice()?;
     sound::play_sound(move |block| notice.fill_block(block)).inspect_err(|e| log!("sound: the notice: {e}")).ok()
 }
@@ -227,6 +228,10 @@ impl App {
         self.parts.signal.set_calling(self.ui.are_calls_wanted(self.parts.calls.is_standing()));
         self.parts.drafts.want(self.ui.are_drafts_wanted());
         self.parts.drafts.ask(self.ui.take_signal_bids());
+        // No screen of transom's shows yet, and none asks anything: the live feed is followed on any.
+        self.parts.transom.want(View::Nothing, self.ui.is_awake());
+        self.parts.transom.ask(Vec::new());
+        self.parts.dictation.want_for(&View::Nothing, self.ui.is_awake());
     }
 
     fn steer_bell(&mut self) {
@@ -320,6 +325,7 @@ impl App {
             reader: parts.reader.is_owing(),
             chat: parts.chat.is_owing(),
             signal: !parts.signal.is_off(),
+            transom: !parts.transom.is_off(),
             router: parts.router.is_routing(),
         };
         if let Some(grant) = parts.radio.set_resting(debts.is_resting(self.ui.is_awake())) {
@@ -327,6 +333,7 @@ impl App {
                 match grantee {
                     app::Grantee::Editor => parts.editor.grant_radio(&grant),
                     app::Grantee::Signal => parts.signal.grant_radio(&grant),
+                    app::Grantee::Transom => parts.transom.grant_radio(&grant),
                 }
             }
         }

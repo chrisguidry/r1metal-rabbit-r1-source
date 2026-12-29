@@ -1,0 +1,186 @@
+//! What transom and its screens tell each other: the screen that shows and what the owner asks there, and the report of what there is to show.
+
+use super::exchange::{Answer, Exchange, Party, Urgency};
+use super::pairing::Pairing;
+use super::settings::Interval;
+use crate::domain::cause::Cause;
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+/// The transom screen that shows.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub enum View {
+    // None of transom's: the feed goes on all the same.
+    #[default]
+    Nothing,
+    // Where a code is scanned, and where a pairing that failed is told.
+    Pairing,
+    Inbox,
+    // The exchange of that id, which the owner has read by it.
+    Exchange(String),
+}
+
+impl View {
+    // The exchange a message said now answers.
+    pub(super) fn exchange(&self) -> Option<&str> {
+        match self {
+            View::Exchange(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+
+/// What the screens ask.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Command {
+    Pair(Pairing),
+    Unpair,
+    // An answer to the exchange of that id, with the revision its screen showed.
+    Answer { id: String, revision: u64, answer: Answer },
+    // Marks an exchange the owner received read or unread.
+    Mark { id: String, is_read: bool },
+    // Ends an ongoing exchange for everyone it went to.
+    End(String),
+    SetInterval(Interval),
+}
+
+/// Whom the R1 is signed in as, for the screens.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Account {
+    /// The server's host, with its port where that is not the usual one.
+    pub(crate) host: String,
+    /// The owner's name there, as `@sam`.
+    pub(crate) handle: String,
+}
+
+impl core::fmt::Debug for Account {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Account").finish_non_exhaustive()
+    }
+}
+
+/// Why the R1 is signed in no more.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Farewell {
+    /// True where the server ended the session, false where the owner unpaired.
+    pub(crate) is_over: bool,
+    /// How many answers and ends had not reached the server, and never will.
+    pub(crate) dropped: usize,
+}
+
+/// How the R1 stands with a server.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub enum Link {
+    // The files are not read yet.
+    #[default]
+    Reading,
+    // With how the last sign-in ended, where one did since the start.
+    Unpaired(Option<Farewell>),
+    // A code is being traded for a session, and the R1 registered under it: nothing is paired before both.
+    Pairing,
+    // A pairing came to nothing: its code is spent, and another is scanned for the next.
+    Failed(Cause),
+    Paired(Account),
+}
+
+/// The part of the inbox a row stands in, in the order the parts are shown.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(crate) enum Part {
+    // It waits on the owner.
+    Waiting,
+    // A situation that goes on.
+    Ongoing,
+    Recent,
+}
+
+/// A row of the inbox.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Row {
+    pub id: String,
+    pub(crate) part: Part,
+    /// Who sent it, or, of one the owner sent, whom it went to.
+    pub(crate) party: Party,
+    pub(crate) is_sent: bool,
+    pub(crate) summary: String,
+    pub(crate) urgency: Urgency,
+    pub(crate) at_ms: u64,
+    pub(crate) is_unread: bool,
+    /// True while an answer or an end of it is not at the server yet.
+    pub(crate) is_unsent: bool,
+    /// True where an answer to it was not taken, which its screen tells the reason of.
+    pub(crate) is_unused: bool,
+}
+
+impl core::fmt::Debug for Row {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Row").field("part", &self.part).field("is_unread", &self.is_unread).finish_non_exhaustive()
+    }
+}
+
+/// Why an answer or an end was not taken.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Loss {
+    // Someone else answered first: the exchange holds their reply.
+    AnsweredFirst,
+    // The message changed before the answer reached the server, and may be answered again.
+    Changed,
+    // It is over, or takes no answer now.
+    Closed,
+    Refused,
+}
+
+/// An answer that was not taken, none for an end, and why.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct Unused {
+    pub(crate) loss: Loss,
+    pub(crate) answer: Option<Answer>,
+}
+
+/// The exchange whose screen shows, with what the owner may do about it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Detail {
+    pub(crate) exchange: Exchange,
+    pub(crate) is_unread: bool,
+    pub can_answer: bool,
+    pub(crate) can_end: bool,
+    /// The owner's answer that is not at the server yet.
+    pub(crate) sending: Option<Answer>,
+    pub(crate) is_ending: bool,
+    pub(crate) unused: Option<Unused>,
+}
+
+/// What the screen of an exchange has to show.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Opened {
+    Here(Box<Detail>),
+    // The R1 holds the exchange no more.
+    Gone,
+}
+
+/// transom's status for the screens.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Status {
+    pub link: Link,
+    /// True while the live feed is open.
+    pub is_connected: bool,
+    /// Why the last request came to nothing, until one goes through.
+    pub(crate) failure: Option<Cause>,
+    /// How many exchanges wait on the owner.
+    pub(crate) waiting: usize,
+    /// How many answers and ends are not at the server yet.
+    pub(crate) unsent: usize,
+    pub(crate) interval: Interval,
+}
+
+/// transom's report for the main loop.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Report {
+    /// The inbox, when it changed: all of its rows, in their order.
+    pub rows: Option<Vec<Row>>,
+    /// The exchange whose screen shows, when it changed.
+    pub opened: Option<Opened>,
+    /// True where a message came that sounds.
+    pub has_notice: bool,
+    pub status: Status,
+}

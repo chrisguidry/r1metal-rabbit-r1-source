@@ -69,6 +69,7 @@ pub struct Debts {
     pub reader: bool,
     pub chat: bool,
     pub signal: bool,
+    pub transom: bool,
     pub router: bool,
 }
 
@@ -77,17 +78,18 @@ pub struct Debts {
 pub enum Grantee {
     Editor,
     Signal,
+    Transom,
 }
 
 impl Debts {
     /// True while the radio rests: the device asleep, and nothing owed.
     pub const fn is_resting(self, is_awake: bool) -> bool {
-        !is_awake && !(self.editor || self.reader || self.chat || self.signal || self.router)
+        !is_awake && !(self.editor || self.reader || self.chat || self.signal || self.transom || self.router)
     }
 
-    /// The parts the lifted rest is granted to: the editor and Signal where they owe, by the look that lifted it.
+    /// The parts the lifted rest is granted to: the editor, Signal and transom where they owe, by the look that lifted it.
     pub fn to_grantees(self) -> impl Iterator<Item = Grantee> {
-        [(self.editor, Grantee::Editor), (self.signal, Grantee::Signal)]
+        [(self.editor, Grantee::Editor), (self.signal, Grantee::Signal), (self.transom, Grantee::Transom)]
             .into_iter()
             .filter_map(|(is_owing, grantee)| is_owing.then_some(grantee))
     }
@@ -122,7 +124,7 @@ mod tests {
     #[test]
     fn quiet_and_radio_rest() {
         assert!(is_quiet(&[true; 13]) && !is_quiet(&[true, false, true]), "one part running");
-        let none = Debts { editor: false, reader: false, chat: false, signal: false, router: false };
+        let none = Debts { editor: false, reader: false, chat: false, signal: false, transom: false, router: false };
         assert!(none.is_resting(false) && !none.is_resting(true), "asleep with nothing owed it rests, awake never");
         assert_eq!(none.to_grantees().count(), 0);
         let owing = [
@@ -130,13 +132,21 @@ mod tests {
             Debts { reader: true, ..none },
             Debts { chat: true, ..none },
             Debts { signal: true, ..none },
+            Debts { transom: true, ..none },
             Debts { router: true, ..none },
         ];
         assert!(owing.iter().all(|debts| !debts.is_resting(false)), "whatever is owed keeps it from its rest");
         assert_eq!(
             owing.map(|debts| debts.to_grantees().collect::<alloc::vec::Vec<Grantee>>()),
-            [alloc::vec![Grantee::Editor], alloc::vec![], alloc::vec![], alloc::vec![Grantee::Signal], alloc::vec![]],
-            "the editor and Signal alone go on behind the grant, each where it owes"
+            [
+                alloc::vec![Grantee::Editor],
+                alloc::vec![],
+                alloc::vec![],
+                alloc::vec![Grantee::Signal],
+                alloc::vec![Grantee::Transom],
+                alloc::vec![]
+            ],
+            "the editor, Signal and transom alone go on behind the grant, each where it owes"
         );
         let both = Debts { editor: true, signal: true, ..none };
         assert!(both.to_grantees().eq([Grantee::Editor, Grantee::Signal]), "both from one look");
