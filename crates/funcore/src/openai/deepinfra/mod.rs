@@ -20,9 +20,9 @@ pub(super) const ADDRESS_CHECK: &str = "https://api.deepinfra.com/v1/models";
 pub const ADDRESS_RESPONSES: &str = "https://api.deepinfra.com/v1/responses";
 pub const ADDRESS_TRANSCRIPTIONS: &str = "https://api.deepinfra.com/v1/audio/transcriptions";
 /// Where a picture is drawn of words alone.
-pub(super) const ADDRESS_DRAWINGS: &str = "https://api.deepinfra.com/v1/images/generations";
+const ADDRESS_DRAWINGS: &str = "https://api.deepinfra.com/v1/images/generations";
 /// Where a photo is redrawn.
-pub(super) const ADDRESS_REDRAWINGS: &str = "https://api.deepinfra.com/v1/images/edits";
+const ADDRESS_REDRAWINGS: &str = "https://api.deepinfra.com/v1/images/edits";
 pub const ADDRESS_SPEECH: &str = "https://api.deepinfra.com/v1/audio/speech";
 /// The public list of the models and their prices, which takes no key.
 pub const ADDRESS_CATALOG: &str = "https://api.deepinfra.com/models/list";
