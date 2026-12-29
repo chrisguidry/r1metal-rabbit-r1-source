@@ -132,20 +132,24 @@ impl Ui {
         }
     }
 
-    fn touch_at(&mut self, x: i32, y: i32, now_ns: u64) -> bool {
+    // Whether the touch changed the screen, and what it asks of the device.
+    fn touch_at(&mut self, x: i32, y: i32, now_ns: u64) -> (bool, Option<Action>) {
         let size = (self.ruler.width, self.ruler.height);
         let start_y = self.track_touch((x, y), now_ns).start.1;
         if let Some(id) = self.on_keys(start_y) {
             self.keyboard_mut(id).touch(x, y, now_ns);
-            return true;
+            return (true, None);
         }
         let Some(touch) = self.touch.as_mut().filter(|touch| !touch.is_spent) else {
-            return false;
+            return (false, None);
         };
         let Some(swipe) = touch.swipe(size) else {
-            return false;
+            return (false, None);
         };
         touch.is_spent = true;
+        if swipe == Swipe::Home && self.is_home_entered() {
+            return (true, Some(self.fall_asleep(now_ns)));
+        }
         let is_dropped = swipe == Swipe::Back && (self.drop_draft() || self.drop_answer());
         if !is_dropped {
             self.leave_screen();
@@ -159,7 +163,7 @@ impl Ui {
             Swipe::Back if self.is_reviewing() => self.finder.review = None,
             Swipe::Back => self.go_back(now_ns),
         }
-        true
+        (true, None)
     }
 
     fn wheel_text(&mut self, detents: i32) {
@@ -396,8 +400,9 @@ impl Ui {
                 if self.touch.is_none() && !was_asleep {
                     self.robot_feels((x, y), now_ns);
                 }
-                self.does_redraw = self.touch_at(x, y, now_ns);
-                None
+                let (does_redraw, asked) = self.touch_at(x, y, now_ns);
+                self.does_redraw = does_redraw;
+                asked
             }
             (Event::TouchUp, _) => self.lift_finger(screen, armed, now_ns),
             (Event::PttDown, Some(Screen::Chat)) => {
@@ -446,6 +451,63 @@ impl Ui {
             }
             (Event::PttUp, _) => self.click(screen, now_ns),
             (Event::Wheel(detents), _) => self.wheel(detents, screen, now_ns),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::settings::Settings;
+    use crate::gfx::theme::{THEMES, Theme};
+    use crate::ui::PixelFormat;
+    use alloc::vec::Vec;
+
+    const STEP_NS: u64 = 1_000_000_000;
+
+    // An R1 in that theme, its safe open, on home's first line.
+    fn at_home(theme: Theme) -> Ui {
+        let mut ui = Ui::new(480, 640, PixelFormat::XRGB8888, Vec::new());
+        let _ = ui.set_settings(Settings { theme, ..ui.settings });
+        ui.safe.is_shut = false;
+        ui.ready(0);
+        ui
+    }
+
+    // Draws a finger down from the top edge and lifts it; what the swipe asks of the device.
+    fn swipe_down(ui: &mut Ui, now_ns: u64) -> Option<Action> {
+        let mut touch = |y| ui.handle(Event::TouchAt { x: 240, y }, now_ns);
+        let asked = [touch(4), touch(60), touch(200), touch(300)];
+        assert_eq!(ui.handle(Event::TouchUp, now_ns), None);
+        asked.into_iter().flatten().next()
+    }
+
+    #[test]
+    fn swipe_down_at_home_sleeps() {
+        for theme in THEMES {
+            let mut ui = at_home(theme);
+            assert_eq!(swipe_down(&mut ui, STEP_NS), Some(Action::Sleep), "{theme:?}");
+            assert!(!ui.is_awake(), "{theme:?}");
+        }
+    }
+
+    #[test]
+    fn swipe_down_elsewhere_goes_home_first() {
+        for theme in THEMES {
+            let mut ui = at_home(theme);
+            ui.open_power();
+            assert_eq!(swipe_down(&mut ui, STEP_NS), None, "{theme:?}");
+            assert!(ui.is_awake() && ui.screen.is_none(), "{theme:?}");
+            assert_eq!(swipe_down(&mut ui, 2 * STEP_NS), Some(Action::Sleep), "{theme:?}: and the next one sleeps");
+        }
+    }
+
+    #[test]
+    fn swipe_down_from_a_line_of_home() {
+        for (theme, asked) in THEMES.map(|theme| (theme, (theme != Theme::Stage).then_some(Action::Sleep))) {
+            let mut ui = at_home(theme);
+            assert!(ui.show_on_level(1, STEP_NS).is_some());
+            assert_eq!(swipe_down(&mut ui, 2 * STEP_NS), asked, "{theme:?}: Stage goes back to its robot first");
         }
     }
 }

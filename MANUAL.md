@@ -25,7 +25,7 @@ At the first start after an update from an earlier r1metal, type your passphrase
 - **Wheel**: moves through lines, pictures and text, and sets what a screen sets.
 - **Click**: opens or does what is shown.
 - **Hold** the button a little under half a second: talks to the robot, from home and from nearly every screen. Speak while you hold, let go to send; back returns you to where you were.
-- **Swipe in from the left edge**: back. **Swipe down from the top**: home.
+- **Swipe in from the left edge**: back. **Swipe down from the top**: home; at home already, it puts the device to sleep.
 - **Touch the robot**: on home it opens the conversation; elsewhere it does what that screen offers.
 - After a minute without use the device sleeps. A press wakes it on the same screen; held, that press talks to the robot.
 - Delete and forget stand last on an item's page. A stamped icon on a picture arms at the first touch and acts at the second.

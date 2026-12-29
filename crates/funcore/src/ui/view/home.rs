@@ -27,6 +27,13 @@ impl Ui {
         self.screen.is_none() && self.tree.path.len() == 1 && level.stage().is_none_or(|main| main.selection == HOME)
     }
 
+    // At home with no screen entered: Rail shows one beside its icons, which the wheel still turns.
+    pub(in crate::ui) fn is_home_entered(&self) -> bool {
+        self.entered_screen().is_none()
+            && self.tree.path.len() == 1
+            && self.tree.levels[0].stage().is_none_or(|main| main.selection == HOME)
+    }
+
     pub(in crate::ui) fn do_stages_show(&self) -> bool {
         self.screen.is_none() && self.tree.level().stage().is_some()
     }
