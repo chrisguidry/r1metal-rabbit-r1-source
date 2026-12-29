@@ -28,8 +28,10 @@ fn run_by(shared: &Shared<Robot>, folding: &mut Folding, sum_up: impl FnOnce(&Ac
 // Puts the summary into the thread between two turns, which the instructions' loan keeps apart: a running turn knows its messages by their places.
 fn put(shared: &Shared<Robot>, fold: &Fold, summary: &str) {
     let mut instructions = shared.board.wait(|state| state.job.instructions.take());
+    // A provider chosen meanwhile that folds a thread itself is sent the turns as they were.
+    let is_due = shared.account.thread_bytes().is_some();
     let is_folded = shared.change_store(|store| {
-        let change = store.thread.take_fold(fold, summary);
+        let change = is_due.then(|| store.thread.take_fold(fold, summary)).flatten();
         change.iter().for_each(|change| {
             files::write_item(&shared.job.data, change);
         });
@@ -45,15 +47,26 @@ fn put(shared: &Shared<Robot>, fold: &Fold, summary: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::turn::tests::{answer, at, deepinfra, fill, lend_key, message, say, shared, thread_of};
+    use super::super::turn::tests::{answer, at, deepinfra, fill, message, say, shared, thread_of};
     use super::*;
     use crate::net::served::serve_answers;
     use crate::openai::chat::Conversation;
+    use crate::openai::lend_key;
     use crate::wifi::radio::tests::up;
     use r1_funcore::base::json::{text_at, unescape};
+    use r1_funcore::domain::chat::instructions::Instructions;
+    use r1_funcore::domain::chat::memory::Memory;
     use r1_funcore::domain::chat::state::Lapse;
+    use r1_funcore::domain::chat::tools::Search;
+    use r1_funcore::domain::chat::{CORE_FILE, THREAD_FILE, transcript};
+    use r1_funcore::domain::settings::Tools;
+    use r1_funcore::openai::account::Terms;
     use r1_funcore::openai::chat::request::{function_output, user_message};
     use r1_funcore::openai::provider::{KeyKind, Provider};
+    use r1_funcore::storage::{CHAT, CHAT_PRIVATE, CHAT_TALK};
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::thread;
+    use std::time::Duration;
 
     const SUMMARY: &str = "They talked of tides.";
 
@@ -122,6 +135,88 @@ mod tests {
             assert!(!thread_of(&shared).contains(SUMMARY), "{lapse:?}, once it stood");
             shared.forget(&Lapse::Thread);
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn summary_goes_before_what_is_forgotten() {
+        let (shared, root) = deepinfra("chat-fold-order");
+        let fact = String::from("Ada has a cat.");
+        shared.change_store(|store| store.memory = Memory::parse(&format!("## Always\n- {fact}\n"), ""));
+        // A directory in a file's place, which neither a write nor a removal gets past: the device cut off there.
+        let day = String::from("20261016");
+        std::fs::create_dir_all(root.join(CHAT).join(CORE_FILE).join("x")).unwrap();
+        std::fs::create_dir_all(root.join(CHAT_TALK).join(transcript::file_name(&day)).join("x")).unwrap();
+        for lapse in [Lapse::Fact(fact), Lapse::Day(day)] {
+            fill(&shared);
+            fold_by(&shared, summary);
+            assert!(thread_of(&shared).contains(SUMMARY));
+            shared.forget(&lapse);
+            assert!(!thread_of(&shared).contains(SUMMARY), "{lapse:?}");
+            shared.forget(&Lapse::Thread);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn forgetting_begins_with_the_thread() {
+        let (shared, root) = deepinfra("chat-fold-first");
+        let fact = String::from("Ada has a cat.");
+        shared.change_store(|store| store.memory = Memory::parse(&format!("## Always\n- {fact}\n"), ""));
+        let day = String::from("20261016");
+        let words = root.join(CHAT_TALK).join(transcript::file_name(&day));
+        std::fs::create_dir_all(words.parent().unwrap()).unwrap();
+        std::fs::write(&words, "x").unwrap();
+        fill(&shared);
+        // Nothing can be put in the file's place: the device cut off before the thread was written.
+        let thread = root.join(CHAT_PRIVATE).join(THREAD_FILE);
+        std::fs::remove_file(&thread).unwrap();
+        std::fs::create_dir_all(thread.join("x")).unwrap();
+        shared.forget(&Lapse::Fact(fact));
+        shared.forget(&Lapse::Day(day));
+        assert!(words.exists() && !root.join(CHAT).join(CORE_FILE).exists(), "neither is touched before it");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn service_changed_while_the_summary_is_written() {
+        let (shared, root) = deepinfra("chat-fold-changed");
+        fill(&shared);
+        let before = thread_of(&shared);
+        fold_by(&shared, || {
+            shared.account.set_terms(Terms::default());
+            summary()
+        });
+        assert_eq!(thread_of(&shared), before, "OpenAI is sent the turns, and folds them itself");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn running_turn_waited_for_and_the_next_told_anew() {
+        let (shared, root) = deepinfra("chat-fold-waits");
+        fill(&shared);
+        let before = thread_of(&shared);
+        let told = (Tools::default(), Search::NoKey);
+        let held = Some(Instructions::new("Told.".into(), told.clone(), Duration::ZERO));
+        assert!(instructions::warm_text(&held, Duration::ZERO, (told.0, &told.1)).is_some());
+        // As a running turn does.
+        shared.board.wait(|state| state.job.instructions.take());
+        thread::scope(|scope| {
+            let (sender, end) = mpsc::channel();
+            let shared = &shared;
+            scope.spawn(move || {
+                fold_by(shared, summary);
+                sender.send(()).unwrap();
+            });
+            assert_eq!(end.recv_timeout(Duration::from_millis(200)), Err(RecvTimeoutError::Timeout));
+            assert_eq!(thread_of(shared), before, "the turn goes by the places of its messages");
+            shared.board.lock().job.give_instructions(held);
+            shared.board.notify();
+            end.recv_timeout(Duration::from_secs(10)).unwrap();
+        });
+        assert!(thread_of(&shared).contains(SUMMARY));
+        let held = shared.board.lock().job.instructions.take().unwrap();
+        assert!(held.is_some() && instructions::warm_text(&held, Duration::ZERO, (told.0, &told.1)).is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
 

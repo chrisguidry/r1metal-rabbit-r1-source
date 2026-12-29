@@ -21,7 +21,7 @@ All themes present the same screen tree (`TREE` in `ui/screen/tree.rs`), walked 
 | `POKEDEX` | no stage; opens the Pokédex; an extra |
 | `SETTINGS` | `FEATURES`, `AI`, `WIFI`, `MOBILE DATA`, `BRIGHTNESS`, `VOLUME`, `THEMES`, `COLORS`, `CLOCK`, `PASSPHRASE`, `USB DRIVE`, `COST`, `POWER`, `ABOUT`; `DEBUG` after `ABOUT` once unlocked |
 | `SETTINGS`, `FEATURES` | `ROBOT`, `SIGNAL`, `NOTES`, `NEWS`, `WEB`, `BELL`, and `POKEDEX`, an extra, each the settings of that feature ([Settings](#settings)) |
-| `SETTINGS`, `AI` | `AI SERVICE`, a setting's line, and `SET API KEY`; on DeepInfra also `TRANSCRIPTION MODEL`, `PICTURE MODEL` and `VOICE MODEL` ([DeepInfra](deepinfra.md#models)) |
+| `SETTINGS`, `AI` | `AI SERVICE`, a setting's line, and `SET API KEY`; on DeepInfra also `TRANSCRIPTION MODEL`, the switches `LIVE WORDS` and `MISHEARD NAMES`, `PICTURE MODEL` and `VOICE MODEL` ([DeepInfra](deepinfra.md#models)) |
 | `SETTINGS`, `MOBILE DATA` | `MODEM` and `KEEP PIN`, two settings' lines, and `SIM PIN` between them; then `USB MODEM` and `VPN`, two settings' lines, and `TUNNEL` ([Mobile data](#mobile-data)) |
 | `SETTINGS`, `USB DRIVE` | `DRIVE`, a setting's line ([Settings](#settings)) |
 

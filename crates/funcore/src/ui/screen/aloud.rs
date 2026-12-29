@@ -1,5 +1,6 @@
 use super::Round;
 use super::memos::Text;
+use crate::base::language::Language;
 use crate::domain::aloud::state::ReadingRequest;
 use crate::domain::aloud::{ReadingSource, Words};
 use crate::domain::shelf::Shelf;
@@ -31,6 +32,14 @@ impl Ui {
         is_read.then(|| (ReadingSource::Text(shelf), self.script_text().unwrap_or_default(), block))
     }
 
+    // The language of the rundown the reader shows, as the owner has it written now; none of any other text.
+    fn rundown_language(&self) -> Option<Language> {
+        let Some(Text::Rundown(at)) = self.reader.text.filter(|_| self.screen == Some(Screen::Reader)) else {
+            return None;
+        };
+        self.kept_rundowns().language_of(&self.current_memo()?.rundowns.get(at)?.0)
+    }
+
     pub(super) fn does_read_aloud(&self) -> bool {
         self.aloud_script().is_some()
     }
@@ -47,7 +56,12 @@ impl Ui {
     /// The reader's request, `reply` the number of the conversation's reply to be said.
     pub fn reading_request(&self, reply: Option<u32>) -> Option<ReadingRequest<'_>> {
         let text = self.aloud_request().zip(self.aloud_script()).map(|((round, is_held), (source, text, _))| {
-            ReadingRequest { round, source, is_held, words: Some(Words::Text(text, self.aloud.start_block)) }
+            let block = self.aloud.start_block;
+            let words = match self.rundown_language() {
+                Some(language) => Words::Rundown(text, block, language),
+                None => Words::Text(text, block),
+            };
+            ReadingRequest { round, source, is_held, words: Some(words) }
         });
         let reply =
             reply.map(|round| ReadingRequest { round, source: ReadingSource::Reply, is_held: false, words: None });

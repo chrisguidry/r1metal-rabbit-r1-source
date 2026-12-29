@@ -275,14 +275,25 @@ impl Shared<Robot> {
             return;
         }
         let data = &self.job.data;
+        // Before the fact or the day itself, for a device cut off in between would keep a summary that still tells it; false where the thread's file cannot be written.
+        let is_folding = self.account.thread_bytes().is_none();
+        let let_summary_go = |store: &mut Store| {
+            store.thread.note_forgotten(is_folding).is_none_or(|change| files::write_item(data, &change))
+        };
         // What is forgotten is what left its file: a fact no file held, or a write that failed, is none.
         let is_forgotten = match lapse {
-            Lapse::Fact(line) => {
-                self.change_store(|store| store.memory.forget(line) && files::write_memory(data, &store.memory))
-            }
+            Lapse::Fact(line) => self.change_store(|store| {
+                let is_known = store.memory.forget(line);
+                is_known && let_summary_go(store) && files::write_memory(data, &store.memory)
+            }),
             // Under the store's loan, as a day's settling writes under it: a day forgotten while it settles keeps nothing of the settling.
             Lapse::Day(day) => {
-                let removed = self.change_store(|_| files::forget_day(data, day));
+                let removed = self.change_store(|store| {
+                    if !let_summary_go(store) {
+                        return Err(io::Error::other("the thread cannot be written"));
+                    }
+                    files::forget_day(data, day)
+                });
                 let removed = removed.inspect_err(|e| log!("chat: what was to be forgotten is not: {e}"));
                 if removed.is_ok() {
                     self.board.lock().job.note_forgotten(day.clone());
@@ -293,11 +304,6 @@ impl Shared<Robot> {
         };
         if is_forgotten {
             log!("{}", to_forgotten_line(lapse));
-            self.change_store(|store| {
-                store.thread.note_forgotten().iter().for_each(|change| {
-                    files::write_item(data, change);
-                });
-            });
         }
         if let Err(e) = data.trim() {
             log!("chat: the free blocks are not handed back to the medium: {e}");

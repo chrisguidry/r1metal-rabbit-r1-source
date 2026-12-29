@@ -3,7 +3,9 @@
 pub mod catalog;
 pub mod choices;
 pub mod failure;
+pub mod heard;
 pub mod image;
+pub mod names;
 pub mod price;
 pub mod speech;
 pub mod text;

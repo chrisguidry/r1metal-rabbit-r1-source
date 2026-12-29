@@ -14,7 +14,7 @@ use r1_funcore::domain::chat::transcript::{Entry, EntryKind};
 use r1_funcore::domain::chat::{InputKind, MET_LINE, message, recall};
 use r1_funcore::domain::settings::{Settings, Tools};
 use r1_funcore::domain::signal::robot::Reply as Answered;
-use r1_funcore::domain::voice::Query;
+use r1_funcore::domain::voice::{Query, ShowWords};
 use r1_funcore::openai::chat::answer::{Answer, Call};
 use r1_funcore::openai::chat::request::{Location, user_message};
 use r1_funcore::openai::fault::Fault;
@@ -30,6 +30,10 @@ impl Worker for Robot {
     const FILE: &CStr = c"chat";
     const READY_CHECK: Option<ReadyCheck<Robot>> = Some(Robot::check_ready);
     const CHORE: Option<ChoreRunner<Robot>> = Some(Robot::run_chore);
+    const LIVE_WORDS: Option<(Subject, ShowWords<Turns>)> = Some((Subject::Conversation, |turns, words| {
+        let now = Moment::from_seconds(clock::local());
+        turns.show_current(words.map(|words| Entry::new(EntryKind::User(InputKind::Voice), &now, words)));
+    }));
     const DOWN: fn(&(Conversation, Hold)) -> &NetworkDown = |(_, hold)| hold.down();
 
     fn stay(&self, shared: &Shared<Robot>, _: bool) -> Result<(Conversation, Hold), Fault> {
@@ -410,10 +414,10 @@ impl Shared<Robot> {
 pub(super) mod tests {
     use super::*;
     use crate::net::served::{Connection, head, listen, serve_answers};
-    use crate::openai::Account;
+    use crate::openai::{Account, lend_key};
     use crate::storage::{Data, scratch};
     use crate::sync::Board;
-    use crate::wifi::radio::tests::{up, without_networks};
+    use crate::wifi::radio::tests::{hold, unanswered, up, without_networks};
     use r1_funcore::base::json::{text_at, unescape, value_at};
     use r1_funcore::codec::http::Target;
     use r1_funcore::domain::camera::Shot;
@@ -425,7 +429,7 @@ pub(super) mod tests {
     use r1_funcore::openai::provider::{KeyKind, Provider};
     use r1_funcore::storage::{CHAT_PRIVATE, OPENAI};
     use std::io::Write;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::sync::mpsc;
     use std::thread;
 
@@ -498,6 +502,19 @@ pub(super) mod tests {
 
     pub(in crate::chat) fn answer(output: &[String]) -> Vec<u8> {
         format!("{STREAM_HEAD}{}", done(output)).into_bytes()
+    }
+
+    #[test]
+    fn fold_due_once_a_turn_is_over() {
+        let (shared, root) = deepinfra("chat-due");
+        let (target, _requests) = serve_answers("/deepinfra", vec![answer(&[message("Yes.")])]);
+        let mut stay = Some((at(&shared, &target), hold(&unanswered())));
+        shared.board.lock().set_wanted(true);
+        assert!(!shared.board.lock().take_fold_due());
+        let input = Input::Message { query: Query::Text("Well?".into()), cut_reply: None, photo: None };
+        shared.job.turn(&shared, &mut stay, vec![input]);
+        assert!(shared.board.lock().take_fold_due() && thread_of(&shared).contains("Yes."));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -758,17 +775,6 @@ pub(super) mod tests {
         shared.trim_thread(&mut None);
         assert_eq!(thread_of(&shared), kept, "OpenAI folds the thread itself");
         std::fs::remove_dir_all(root).unwrap();
-    }
-
-    // Lends the account a key of the environment's, which lies in memory alone and goes with the file returned.
-    pub(in crate::chat) fn lend_key(root: &Path, kind: KeyKind, variable: &str) -> std::fs::File {
-        use std::os::fd::AsRawFd;
-        let mut file = sys::memory_file(c"key").unwrap();
-        file.write_all(std::env::var(variable).unwrap_or_else(|_| panic!("a key in {variable}")).as_bytes()).unwrap();
-        let path = root.join(OPENAI).join(kind.file());
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink(format!("/proc/self/fd/{}", file.as_raw_fd()), path).unwrap();
-        file
     }
 
     // Two turns at the real services, one that needs a tool and one that needs a search; run by hand.

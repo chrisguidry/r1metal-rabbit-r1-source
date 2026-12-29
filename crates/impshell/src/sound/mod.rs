@@ -164,7 +164,11 @@ impl Outlet for SoundSender {
     }
 }
 
+/// What hears a recording's samples beside its file while it runs, and is dropped as it ends.
+pub type Ear = Box<dyn FnMut(&[i16]) + Send>;
+
 struct CaptureSink {
+    ear: Option<Ear>,
     lineup: Lineup,
     sender: SoundSender,
     file_start: Arc<OnceLock<Instant>>,
@@ -180,21 +184,24 @@ impl CaptureSink {
                     (start.saturating_duration_since(file_start), file_start.saturating_duration_since(start))
                 });
                 self.lineup.take(samples, offsets, &mut self.sender);
+                self.ear.iter_mut().for_each(|ear| ear(samples));
             }
             Capture::Gap(samples) => {
                 log!("{}", to_lost_line(samples as u64));
                 self.lineup.add_lost(samples, &mut self.sender);
             }
-            Capture::End => self.lineup.end(&mut self.sender),
+            Capture::End => {
+                self.ear = None;
+                self.lineup.end(&mut self.sender);
+            }
         }
     }
 }
 
-/// Starts the microphone for a recording; packets go to `sender` from the moment `begin` names.
-pub fn record(sender: SoundSender, bits_per_second: u32) -> io::Result<Recording> {
-    let file_start = Arc::new(OnceLock::new());
-    let mut sink =
-        CaptureSink { lineup: Lineup::new(bits_per_second), sender, file_start: Arc::clone(&file_start), start: None };
+/// Starts the microphone for a recording, which `ear` hears too; packets go to `sender` from the moment `begin` names.
+pub fn record(sender: SoundSender, bits_per_second: u32, ear: Option<Ear>) -> io::Result<Recording> {
+    let (file_start, lineup) = (Arc::new(OnceLock::new()), Lineup::new(bits_per_second));
+    let mut sink = CaptureSink { ear, lineup, sender, file_start: Arc::clone(&file_start), start: None };
     let stream = capture(card::RATE, move |capture| sink.take(capture))?;
     Ok(Recording { _capture: stream, file_start })
 }
@@ -220,13 +227,14 @@ impl VoiceRecording {
     }
 }
 
-/// Begins recording a voice into the file `create` makes.
+/// Begins recording a voice into the file `create` makes, which `ear` hears too.
 pub fn record_voice(
     create: impl FnOnce() -> io::Result<(File, String)> + Send + 'static,
+    ear: Option<Ear>,
 ) -> io::Result<VoiceRecording> {
     let content = Content::Sound { sound: sound_format(), creation_time: sys::realtime_seconds() };
     let (reel, sender) = Reel::start(create, content)?;
-    let recording = record(sender, VOICE_BITS_PER_SECOND)?;
+    let recording = record(sender, VOICE_BITS_PER_SECOND, ear)?;
     recording.begin(Instant::now());
     Ok(VoiceRecording { reel, recording })
 }
@@ -466,8 +474,8 @@ mod tests {
         let file_path = path.clone();
         let content = Content::Sound { sound: sound_format(), creation_time: 0 };
         let (reel, sender) = Reel::start(move || Ok((File::create(file_path)?, "note.m4a".into())), content).unwrap();
-        let sink =
-            CaptureSink { lineup: Lineup::new(BITS), sender, file_start: Arc::new(OnceLock::new()), start: None };
+        let (lineup, file_start) = (Lineup::new(BITS), Arc::new(OnceLock::new()));
+        let sink = CaptureSink { ear: None, lineup, sender, file_start, start: None };
         (sink, reel.close(), path)
     }
 
@@ -512,6 +520,24 @@ mod tests {
             !is_loud(&samples[..4800]) && is_loud(&samples[samples.len() / 2..]),
             "the 100 ms the microphone began late are silence in the file, and its hum sounds behind them"
         );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn ear_hears_what_is_recorded_until_its_end() {
+        let (mut sink, pending, path) = sink("ear");
+        let (sender, heard) = std::sync::mpsc::channel();
+        sink.ear = Some(Box::new(move |samples| sender.send(samples.len()).unwrap()));
+        let start = Instant::now();
+        sink.file_start.set(start).unwrap();
+        sink.take(Capture::Start(start));
+        for _ in 0..30 {
+            sink.take(Capture::Samples(&hum(BLOCK), 0));
+        }
+        sink.take(Capture::End);
+        assert_eq!(heard.iter().collect::<Vec<_>>(), [BLOCK; 30], "and is let go of though its recording stands");
+        drop(sink);
+        assert_eq!(pending.finish().unwrap().unwrap().packets, 31, "the file holds the same with an ear");
         fs::remove_file(path).unwrap();
     }
 

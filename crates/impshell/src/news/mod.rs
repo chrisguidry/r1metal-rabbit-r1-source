@@ -25,7 +25,7 @@ use r1_funcore::gfx::palette::Roles;
 use r1_funcore::hw::power::alarm::Reason;
 use r1_funcore::openai::background::{Poll, Text, WorkStatus};
 use r1_funcore::openai::fault::Fault;
-use r1_funcore::openai::provider::KeyKind;
+use r1_funcore::openai::provider::{Job, KeyKind, Provider};
 use std::convert::identity;
 use std::io;
 use std::os::fd::RawFd;
@@ -290,7 +290,7 @@ impl Shared {
         self.end(&result, writing_day);
     }
 
-    // Has `ask` ask anew for the rundowns lost with the network, where it is there again: each once a day.
+    // Has `ask` ask anew for the rundowns lost with the network, where it is there again: each once a day, and once more at DeepInfra, which goes on with no work whose asker is gone.
     fn retry_lost(
         &self,
         request: EditionRequest,
@@ -312,10 +312,24 @@ impl Shared {
         match self.account.hold() {
             Ok(hold) => {
                 self.mailbox.board.lock().lost = Lost::default();
-                let mut anew = lost;
-                anew.retain(|topic| self.note(|text| editor::note_anew(text, &day, &topic.name)));
+                let has_more = self.account.provider_of(Job::Writing) == Provider::DeepInfra;
+                let (mut anew, mut names) = (lost, Vec::new());
+                anew.retain(|topic| {
+                    if self.note(|text| editor::note_anew(text, &day, &topic.name)) {
+                        names.push(topic.name.clone());
+                        return true;
+                    }
+                    has_more && self.note(|text| editor::note_again(text, &day, &topic.name))
+                });
                 anew.iter().for_each(|topic| log!("{}", editor::to_lost_line(&topic.name)));
-                add_outcomes(&mut result, ask(&anew, (now, request.offset), hold.down()));
+                let outcomes = ask(&anew, (now, request.offset), hold.down());
+                if has_more {
+                    let first: Vec<TopicOutcome> =
+                        outcomes.iter().filter(|(name, _)| names.contains(name)).cloned().collect();
+                    let line = self.mailbox.board.lock().lost.note(&day, &first, sys::realtime_seconds());
+                    line.iter().for_each(|line| log!("{line}"));
+                }
+                add_outcomes(&mut result, outcomes);
             }
             Err(fault) => log!("news: the rundowns lost with the network wait for it still: {fault}"),
         }
@@ -511,7 +525,6 @@ mod tests {
     use r1_funcore::domain::cause::Cause;
     use r1_funcore::domain::news::rundowns::FIRST_LOOK_S;
     use r1_funcore::openai::account::Terms;
-    use r1_funcore::openai::provider::Provider;
     use std::thread;
     use std::time::Duration;
 
@@ -833,24 +846,35 @@ mod tests {
     }
 
     #[test]
-    fn rundown_lost_twice_asked_anew_once() {
-        let radio = without_networks();
-        let grant = radio.set_resting(false).expect("awake the radio does not rest");
-        let (editor, mut epoll, root) = deepinfra_editor("news_twice", DEEPINFRA_KEY, there(2));
-        let request = EditionRequest { edition: Edition { hour: Some(0) }, ..request(false, false) };
-        let mut asked = Vec::new();
-        for _ in 0..2 {
-            lose_news(&editor, request);
-            run_granted(&editor, &grant, &mut epoll, |shared| {
-                shared.retry_lost(request, |topics, _, _| {
-                    asked.extend(topics.iter().map(|topic| topic.name.clone()));
-                    vec![("news".into(), Err(Fault::Offline("the stay ended".into())))]
+    fn rundown_lost_again_and_again_asked_anew_so_often() {
+        let table = [
+            (Provider::OpenAi, (KeyKind::OpenAi, "sk-proj-Fake0Key_-9"), vec!["news"], false),
+            (Provider::DeepInfra, DEEPINFRA_KEY, vec!["news", "news"], true),
+        ];
+        for (provider, key, expected, has_more) in table {
+            let radio = without_networks();
+            let grant = radio.set_resting(false).expect("awake the radio does not rest");
+            let (editor, mut epoll, root) = deepinfra_editor("news_twice", key, there(3));
+            editor.shared.account.set_terms(Terms { provider, ..Terms::default() });
+            let request = EditionRequest { edition: Edition { hour: Some(0) }, ..request(false, false) };
+            let mut asked = Vec::new();
+            for look in 0..3 {
+                lose_news(&editor, request);
+                run_granted(&editor, &grant, &mut epoll, |shared| {
+                    shared.retry_lost(request, |topics, _, _| {
+                        asked.extend(topics.iter().map(|topic| topic.name.clone()));
+                        topics
+                            .iter()
+                            .map(|topic| (topic.name.clone(), Err(Fault::Offline("the stay ended".into()))))
+                            .collect()
+                    });
                 });
-            });
-            assert_eq!(editor.shared.mailbox.board.lock().lost, Lost::default(), "it is not looked for further");
+                let is_looked_for = editor.shared.mailbox.board.lock().lost != Lost::default();
+                assert_eq!(is_looked_for, has_more && look == 0, "{provider:?}, look {look}");
+            }
+            assert_eq!(asked, expected, "OpenAI once a day, DeepInfra once more");
+            std::fs::remove_dir_all(root).unwrap();
         }
-        assert_eq!(asked, ["news"], "once a day, however often it is lost");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

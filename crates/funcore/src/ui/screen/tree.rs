@@ -279,10 +279,12 @@ const BELL_SETTINGS: [Node; 2] = [
     setting(scene::MODEL, MODEL_ICON, Setting::Model(Task::Bell)),
     setting(scene::REASONING, EFFORT_ICON, Setting::Effort(Task::Bell)),
 ];
-const AI_SETTINGS: [Node; 5] = [
+const AI_SETTINGS: [Node; 7] = [
     setting(scene::AI_SERVICE, icon!("cloud"), Setting::Provider),
     Node { name: SET_KEY, icon: KEY_ICON, content: Content::Keys, presence: Presence::Always },
     slot(Slot::Transcription, NOTES_ICON),
+    Node { presence: Presence::DeepInfra, ..setting(scene::LIVE_WORDS, MIC_ICON, Setting::LiveWords) },
+    Node { presence: Presence::DeepInfra, ..setting(scene::MISHEARD_NAMES, MIC_ICON, Setting::Names) },
     slot(Slot::Picture, PICTURES_ICON),
     slot(Slot::Voice, READING_ICON),
 ];

@@ -12,6 +12,9 @@ mod session;
 pub mod transcript;
 pub mod write;
 
+pub use deepinfra::heard;
+#[cfg(test)]
+pub(crate) use deepinfra::live::lend_key;
 pub use session::Session;
 
 use crate::net::pool::Pool;
@@ -96,8 +99,19 @@ impl Account {
     }
 
     /// Who does a job, as the owner's terms have it.
-    fn provider_of(&self, job: Job) -> Provider {
+    pub fn provider_of(&self, job: Job) -> Provider {
         provider_of(lock(&self.0.state).terms.provider, job)
+    }
+
+    // True where what is said shows as it is said: at DeepInfra, whose streaming model tells it, and where the owner has it so.
+    fn has_live_words(&self) -> bool {
+        let terms = lock(&self.0.state).terms;
+        provider_of(terms.provider, Job::Transcription) == Provider::DeepInfra && terms.has_live_words
+    }
+
+    // True where the owner has names DeepInfra misheard put right, which a message waits for.
+    fn puts_names_right(&self) -> bool {
+        lock(&self.0.state).terms.puts_names_right
     }
 
     /// Takes the owner's models at DeepInfra.

@@ -83,7 +83,7 @@ mod tests {
             words(&format!(
                 "[The user cut your last reply short: the last they heard of it was \"Go to {address} now, \".] and {address}\".] Go on"
             )),
-            user_message(&super::super::fold::to_summary_text(&format!("Ada asked for {address} .")), &[]),
+            user_message(&super::super::fold::to_summary_text(&format!("[Ada] asked for {address} .")), &[]),
             format!(
                 "{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{address}\"}}]}}"
             ),

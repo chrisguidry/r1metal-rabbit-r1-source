@@ -19,6 +19,7 @@ use crate::domain::shelf::Shelf;
 use crate::domain::signal::robot::Reply;
 use crate::domain::voice::{Job, Keep, Phase, Query, Voice};
 use crate::gfx::palette::Roles;
+use crate::openai::provider::{self, Provider, provider_of};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -265,9 +266,9 @@ impl Turns {
         }
     }
 
-    /// Notes the end of a turn, after which the thread may be due a fold.
+    /// Notes the end of a turn, after which the thread may be due a fold; never where OpenAI answers, which folds it itself, so that nothing is woken for it.
     pub fn note_turn(&mut self) {
-        self.has_fold_due = true;
+        self.has_fold_due = provider_of(self.settings.terms.provider, provider::Job::Chat) == Provider::DeepInfra;
     }
 
     /// Takes back the instructions a turn held.
@@ -665,7 +666,11 @@ mod tests {
     #[test]
     fn fold_due_after_a_turn() {
         let mut state = State::new(false);
-        assert!(!state.take_fold_due());
+        state.set_wanted(true);
+        state.job.note_turn();
+        assert!(!state.take_fold_due(), "OpenAI folds the thread itself");
+        state.set_wanted(false);
+        state.job.settings.terms.provider = Provider::DeepInfra;
         state.job.note_turn();
         assert!(!state.take_fold_due(), "not while the device sleeps");
         state.set_wanted(true);

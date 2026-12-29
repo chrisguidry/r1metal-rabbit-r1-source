@@ -18,8 +18,8 @@ use core::time::Duration;
 
 const ADDRESS: &str = "https://api.search.brave.com/res/v1/web/search";
 const TOKEN_HEADER: &str = "X-Subscription-Token";
-// The headers that tell a search where the device is.
-const PLACE_HEADERS: [&str; 3] = ["X-Loc-City", "X-Loc-State", "X-Loc-Country"];
+// The headers that tell a search where the device is: a region by its name, for `X-Loc-State` takes a code of three characters at most and refuses the search for more.
+const PLACE_HEADERS: [&str; 3] = ["X-Loc-City", "X-Loc-State-Name", "X-Loc-Country"];
 // The characters of a place's name sent at most.
 const PLACE_CHARACTERS: usize = 100;
 const UNKNOWN_TOKEN_STATUS: u16 = 422;
@@ -110,9 +110,10 @@ pub(super) fn cut(text: &str, most: usize) -> &str {
     text[..end].trim_end()
 }
 
-fn to_result(number: usize, result: &str) -> (String, (String, String)) {
+// A result as the model is given it, its address on the second line, with its title and address; none for one without an address.
+fn to_result(number: usize, result: &str) -> Option<(String, (String, String))> {
     let field = |name: &str| text_at(result, &[name]).map(|text| to_plain(&unescape(text))).unwrap_or_default();
-    let address = text_at(result, &["url"]).map(|url| to_one_line(&unescape(url))).unwrap_or_default();
+    let address = text_at(result, &["url"]).map(|url| to_one_line(&unescape(url))).filter(|url| has_words(url))?;
     let (title, age) = (field("title"), field("age"));
     let extracts = items(result, &["extra_snippets"]).filter_map(|extract| {
         let text = extract.trim().strip_prefix('"')?.strip_suffix('"')?;
@@ -120,7 +121,7 @@ fn to_result(number: usize, result: &str) -> (String, (String, String)) {
     });
     let lines = [format!("{number}. {title}"), address.clone(), age, field("description")];
     let text = lines.into_iter().chain(extracts).filter(|line| !line.is_empty()).collect::<Vec<String>>().join("\n");
-    (cut(&text, RESULT_BYTES).into(), (title, address))
+    Some((cut(&text, RESULT_BYTES).into(), (title, address)))
 }
 
 /// What an answer of that status to a search found; or why there is nothing, which never tells the token.
@@ -141,8 +142,8 @@ pub fn parse_results(status: u16, body: &[u8]) -> Result<Found, Fault> {
     let document = core::str::from_utf8(body).ok().filter(|text| text.trim_start().starts_with('{'));
     let document = document.ok_or_else(no_results)?;
     let (mut text, mut sources) = (String::from(NOTICE), Vec::new());
-    for (at, result) in items(document, &["web", "results"]).take(MOST_RESULTS).enumerate() {
-        let (words, source) = to_result(at + 1, result);
+    for result in items(document, &["web", "results"]).take(MOST_RESULTS) {
+        let Some((words, source)) = to_result(sources.len() + 1, result) else { continue };
         let room = TEXT_BYTES.saturating_sub(text.len() + 2);
         let words = cut(&words, room);
         if words.is_empty() {
@@ -210,6 +211,18 @@ mod tests {
     }
 
     #[test]
+    fn result_without_an_address_skipped() {
+        let nameless = "{\"title\":\"A\",\"description\":\"https://b.example\"}".into();
+        let found = parse_results(200, answer(&[nameless, result("C", "https://c.example", "d")]).as_bytes()).unwrap();
+        assert_eq!(
+            found.text,
+            format!("{NOTICE}\n\n1. C\nhttps://c.example\nd"),
+            "its words stand where an address does"
+        );
+        assert_eq!(found.sources, [("C".into(), "https://c.example".into())]);
+    }
+
+    #[test]
     fn result_cut_at_a_character() {
         let long = result("\u{1F600}", "https://a.example/", &"\u{1F600}".repeat(400));
         let found = parse_results(200, answer(&[long]).as_bytes()).unwrap();
@@ -269,7 +282,7 @@ mod tests {
         let told = place_headers(Some(&place("Vienna", "Vienna")));
         assert_eq!(
             told,
-            [("X-Loc-City", "Vienna".into()), ("X-Loc-State", "Vienna".into()), ("X-Loc-Country", "AT".into())],
+            [("X-Loc-City", "Vienna".into()), ("X-Loc-State-Name", "Vienna".into()), ("X-Loc-Country", "AT".into())],
             "and nothing else of it, the time zone neither"
         );
         let told = place_headers(Some(&place("Vienna\r\nX-Other: 1", " ")));

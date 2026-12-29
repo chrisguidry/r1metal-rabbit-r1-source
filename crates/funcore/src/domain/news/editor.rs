@@ -12,6 +12,8 @@ use alloc::vec::Vec;
 
 /// The file of the last day the thread tried unasked, with the rundowns it asked for anew that day.
 pub const TRIED_FILE: &str = "tried";
+// Ends the line of a lost rundown asked for anew once more.
+const AGAIN: &str = "again";
 
 /// True while a news screen shows, so a due and incomplete edition is tried again.
 pub fn is_wanted(shelf: Option<Shelf>) -> bool {
@@ -138,6 +140,11 @@ pub fn note_try(text: Option<&str>, day: &str) -> Option<String> {
 /// The tried file's text with a rundown noted as asked for anew that day, none where it was asked anew that day before.
 pub fn note_anew(text: Option<&str>, day: &str, topic: &str) -> Option<String> {
     note(text, day, &format!("{day} {topic}"))
+}
+
+/// The tried file's text with a lost rundown noted as asked for anew for the second time that day, none where it was that day before.
+pub fn note_again(text: Option<&str>, day: &str, topic: &str) -> Option<String> {
+    note(text, day, &format!("{day} {topic} {AGAIN}"))
 }
 
 /// The rundowns lost with the network they were asked for over, which the service has no work of to look after: each is asked for anew once the network is there again.
@@ -281,6 +288,9 @@ mod tests {
         );
         let noted = note_anew(Some("20261228\n"), day, "news");
         assert_eq!(note_anew(noted.as_deref(), day, "news"), None, "and is asked for anew once a day");
+        let again = note_again(noted.as_deref(), day, "news");
+        assert_eq!(again.as_deref(), Some("20261228\n20261228 news\n20261228 news again\n"), "or once more");
+        assert_eq!(note_again(again.as_deref(), day, "news"), None, "and never a third time");
     }
 
     #[test]

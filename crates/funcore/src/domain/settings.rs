@@ -48,6 +48,8 @@ const KEY_USB_DRIVE: &str = "usb_drive";
 const KEY_USB_MODEM: &str = "usb_modem";
 const KEY_VPN: &str = "vpn";
 const KEY_PROVIDER: &str = "ai_service";
+const KEY_LIVE_WORDS: &str = "live_words";
+const KEY_NAMES: &str = "misheard_names";
 const NO_LIMIT: &str = "none";
 const SAID_AS_TEXT: &str = "text";
 const SAID_AS_VOICE: &str = "voice";
@@ -282,10 +284,13 @@ pub enum Setting {
     Modem,
     Tunnel,
     Provider,
+    LiveWords,
+    // Whether names DeepInfra misheard are put right, for which a message waits.
+    Names,
 }
 
 impl Setting {
-    // Every setting the robot may change, in the order it is told them. The provider is none of them: a change of it spends the owner's money elsewhere and sends their words to another company, so the robot is not told its name.
+    // Every setting the robot may change, in the order it is told them. The provider is none of them: a change of it spends the owner's money elsewhere and sends their words to another company, so the robot is not told its name; nor are the live words, which that other company alone hears.
     pub(super) const ALL: [Setting; 39] = [
         Setting::Edition,
         Setting::SignalAloud,
@@ -375,6 +380,8 @@ impl Setting {
             Setting::Modem => "usb_modem",
             Setting::Tunnel => "vpn",
             Setting::Provider => KEY_PROVIDER,
+            Setting::LiveWords => KEY_LIVE_WORDS,
+            Setting::Names => KEY_NAMES,
         }
     }
 
@@ -395,7 +402,9 @@ impl Setting {
             | Setting::KeepPin
             | Setting::Drive
             | Setting::Modem
-            | Setting::Tunnel => Value::Switch(parse_switch(word)?),
+            | Setting::Tunnel
+            | Setting::LiveWords
+            | Setting::Names => Value::Switch(parse_switch(word)?),
             Setting::Model(_) => Value::Model(Model::parse(word)?),
             Setting::Effort(_) => Value::Effort(Effort::parse(word)?),
             Setting::Edition => Value::Step(parse_hour(word)?.map(u16::from)),
@@ -507,6 +516,8 @@ impl Settings {
             (Setting::Modem, Value::Switch(is_on)) => next.is_modem = is_on,
             (Setting::Tunnel, Value::Switch(is_on)) => next.uses_tunnel = is_on,
             (Setting::Provider, Value::Provider(provider)) => next.terms.provider = provider,
+            (Setting::LiveWords, Value::Switch(is_on)) => next.terms.has_live_words = is_on,
+            (Setting::Names, Value::Switch(is_on)) => next.terms.puts_names_right = is_on,
             (
                 Setting::Tool(_)
                 | Setting::SignalAloud
@@ -526,7 +537,9 @@ impl Settings {
                 | Setting::Drive
                 | Setting::Modem
                 | Setting::Tunnel
-                | Setting::Provider,
+                | Setting::Provider
+                | Setting::LiveWords
+                | Setting::Names,
                 _,
             ) => {}
         }
@@ -554,6 +567,8 @@ impl Settings {
             Setting::Modem => Value::Switch(self.is_modem),
             Setting::Tunnel => Value::Switch(self.uses_tunnel),
             Setting::Provider => Value::Provider(self.terms.provider),
+            Setting::LiveWords => Value::Switch(self.terms.has_live_words),
+            Setting::Names => Value::Switch(self.terms.puts_names_right),
         }
     }
 
@@ -580,7 +595,10 @@ impl Settings {
             Setting::Tunnel => next.uses_tunnel || !self.uses_tunnel,
             // With another provider everything said and written goes to another company.
             Setting::Provider => next.terms.provider == self.terms.provider,
+            // With live words the microphone is heard elsewhere while it still records.
+            Setting::LiveWords => !next.terms.has_live_words || self.terms.has_live_words,
             Setting::TextOnly
+            | Setting::Names
             | Setting::Edition
             | Setting::Limit
             | Setting::SignalWake
@@ -636,7 +654,9 @@ impl Settings {
             | Setting::KeepPin
             | Setting::Drive
             | Setting::Modem
-            | Setting::Tunnel => {
+            | Setting::Tunnel
+            | Setting::LiveWords
+            | Setting::Names => {
                 if let Value::Switch(is_on) = self.value(setting) {
                     next = self.with_value(setting, Value::Switch(!is_on));
                 }
@@ -694,6 +714,16 @@ impl Settings {
                     merge_field(self.terms.models[at], default.terms.models[at], stored.terms.models[at])
                 }),
                 limit: merge_field(self.terms.limit, default.terms.limit, stored.terms.limit),
+                has_live_words: merge_field(
+                    self.terms.has_live_words,
+                    default.terms.has_live_words,
+                    stored.terms.has_live_words,
+                ),
+                puts_names_right: merge_field(
+                    self.terms.puts_names_right,
+                    default.terms.puts_names_right,
+                    stored.terms.puts_names_right,
+                ),
             },
             tools: Tools(core::array::from_fn(|at| {
                 merge_field(self.tools.0[at], default.tools.0[at], stored.tools.0[at])
@@ -723,6 +753,8 @@ impl Settings {
         }
         terms.limit = last_value(text, KEY_LIMIT, parse_limit).unwrap_or(terms.limit);
         terms.provider = last_value(text, KEY_PROVIDER, |word| Provider::parse(word.trim())).unwrap_or(terms.provider);
+        terms.has_live_words = last_value(text, KEY_LIVE_WORDS, |word| parse_switch(word.trim())).unwrap_or(true);
+        terms.puts_names_right = last_value(text, KEY_NAMES, |word| parse_switch(word.trim())).unwrap_or(false);
         let tools = values(text, KEY_TOOL)
             .filter_map(|line| parse_named_switch(line, Tool::parse))
             .fold(default.tools, |tools, (tool, is_on)| tools.with(tool, is_on));
@@ -807,6 +839,12 @@ impl Settings {
         if self.terms.provider != Provider::default() {
             line(KEY_PROVIDER, &self.terms.provider.to_word());
         }
+        if !self.terms.has_live_words {
+            line(KEY_LIVE_WORDS, &switch_word(false));
+        }
+        if self.terms.puts_names_right {
+            line(KEY_NAMES, &switch_word(true));
+        }
         text
     }
 
@@ -854,7 +892,9 @@ pub(crate) mod tests {
     #[test]
     fn robot_cannot_name_the_provider() {
         use crate::domain::chat::tools::functions;
-        assert_eq!(Setting::parse_name("ai_service"), None);
+        for name in ["ai_service", "live_words", "misheard_names"] {
+            assert_eq!(Setting::parse_name(name), None);
+        }
         let every_tool = Tool::ALL.into_iter().fold(Tools::default(), |tools, tool| tools.with(tool, true));
         let told = functions(every_tool).to_lowercase() + &Settings::default().to_readout();
         assert!(!told.contains("ai_service") && !told.contains("deepinfra"), "{told}");
@@ -883,6 +923,8 @@ pub(crate) mod tests {
                     provider: Provider::DeepInfra,
                     models: [Thinking::new(Model::Astra, Effort::Max); Task::ALL.len()],
                     limit: None,
+                    has_live_words: false,
+                    puts_names_right: true,
                 },
                 tools: Tools::default().with(Tool::Web, false).with(Tool::Signal, true),
                 edition: Edition { hour: None },

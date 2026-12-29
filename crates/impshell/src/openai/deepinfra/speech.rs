@@ -6,7 +6,7 @@ use crate::wifi::radio::NetworkDown;
 use r1_funcore::codec::http::{POST, READ_BYTES, Target};
 use r1_funcore::net::tls::Purpose;
 use r1_funcore::openai::deepinfra::choices::Slot;
-use r1_funcore::openai::deepinfra::speech::{self, Answer, Piece, SOUND};
+use r1_funcore::openai::deepinfra::speech::{self, Answer, Manner, Piece, SOUND};
 use r1_funcore::openai::deepinfra::{ADDRESS_SPEECH, is_model_gone};
 use r1_funcore::openai::fault::Fault;
 use r1_funcore::openai::models::reader::TIMEOUT;
@@ -26,17 +26,20 @@ pub struct SpeechStream {
     buffer: Vec<u8>,
     // The model asked for the passage.
     model: String,
+    manner: Manner,
 }
 
 impl SpeechStream {
-    /// Connects in the stay `down`, for an account that may pay for a passage.
-    pub fn open(account: &Account, down: &NetworkDown) -> Result<SpeechStream, Fault> {
-        SpeechStream::reach(account.paying_to(KeyKind::DeepInfra)?, parse_target(ADDRESS_SPEECH)?, down)
+    /// Connects in the stay `down`, for an account that may pay for a passage, of a text spoken in that manner.
+    pub fn open(account: &Account, down: &NetworkDown, manner: Manner) -> Result<SpeechStream, Fault> {
+        let speech = SpeechStream::reach(account.paying_to(KeyKind::DeepInfra)?, parse_target(ADDRESS_SPEECH)?, down)?;
+        Ok(SpeechStream { manner, ..speech })
     }
 
     fn reach(key: Key, target: Target, down: &NetworkDown) -> Result<SpeechStream, Fault> {
         let (answer, buffer, model) = (Answer::default(), vec![0; READ_BYTES], String::new());
-        let mut speech = SpeechStream { key, target, down: down.clone(), stream: None, answer, buffer, model };
+        let (down, manner) = (down.clone(), Manner::default());
+        let mut speech = SpeechStream { key, target, down, stream: None, answer, buffer, model, manner };
         speech.renew()?;
         Ok(speech)
     }
@@ -63,11 +66,12 @@ impl SpeechStream {
     pub fn ask(&mut self, words: &str) -> io::Result<u64> {
         let chosen = self.key.account.chosen(Slot::Voice);
         let headers = headers_under(self.key.kind, &self.key.credential, SOUND, Some(JSON), false);
-        let body = speech::body(&chosen, words);
+        let input = self.manner.input(&chosen, words);
+        let body = speech::body(&chosen, &self.manner, &input);
         let mut stream = self.stream.take().ok_or(io::ErrorKind::NotConnected)?;
         http::send(&mut stream, POST, &self.target, &headers, body.as_bytes())?;
         self.stream = Some(stream);
-        let micros = speech::micros(&chosen, words);
+        let micros = speech::micros(&chosen, &input);
         (self.answer, self.model) = (Answer::awaited(words), chosen.name);
         Ok(micros)
     }

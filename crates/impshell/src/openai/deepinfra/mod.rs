@@ -1,7 +1,9 @@
 pub(super) mod failure;
+pub mod heard;
 pub(super) mod image;
 #[cfg(test)]
-mod live;
+pub(super) mod live;
+mod names;
 pub(super) mod speech;
 pub(super) mod text;
 pub(super) mod transcript;

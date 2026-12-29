@@ -16,7 +16,10 @@ pub fn search(
     down: &NetworkDown,
     (query, place): (&str, Option<&Location>),
 ) -> Result<Found, Fault> {
-    search_at(account, down, (&search_target(query)?, place))
+    let target = search_target(query)?;
+    #[cfg(test)]
+    let target = tests::SERVED.take().unwrap_or(target);
+    search_at(account, down, (&target, place))
 }
 
 fn search_at(
@@ -41,11 +44,42 @@ fn search_at(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::net::served::serve_answers;
+    use crate::net::served::{Request, serve_answers};
     use crate::storage::Data;
     use crate::wifi::radio::tests::{up, without_networks};
+    use std::cell::Cell;
+    use std::sync::mpsc::Receiver;
+
+    thread_local! {
+        // Where this thread's next search goes in the place of Brave.
+        pub(super) static SERVED: Cell<Option<Target>> = const { Cell::new(None) };
+    }
+
+    /// Has this thread's next search, under a key put into the account, answered here with nothing found; its request is told.
+    pub(crate) fn serve_search(account: &Account) -> Receiver<Vec<Request>> {
+        account.write_key(KeyKind::Brave, "Fake0BraveKey_-9").unwrap();
+        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_vec();
+        let (target, requests) = serve_answers("/res/v1/web/search", vec![answer]);
+        SERVED.set(Some(target));
+        requests
+    }
+
+    // A region whose name is long, at Brave itself, which refuses a header it does not like; run by hand.
+    #[test]
+    #[ignore = "asks Brave"]
+    fn live_region_by_its_name() {
+        let root = crate::storage::scratch("brave_live");
+        let account = Account::new(Data::with_root(&root), without_networks().online());
+        let _key = crate::openai::lend_key(&root, KeyKind::Brave, "BRAVE_API_KEY");
+        let place = "US\nMassachusetts\nSpringfield\nAmerica/New_York\n";
+        let place = r1_funcore::domain::place::parse(place).unwrap();
+        let found = search(&account, &up(), ("hardware store near me", Some(&place))).unwrap();
+        println!("{}", found.to_log_line(0));
+        assert!(!found.sources.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn busy_search_asked_once_more() {

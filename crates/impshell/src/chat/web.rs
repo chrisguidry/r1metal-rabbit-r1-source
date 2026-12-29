@@ -38,10 +38,12 @@ impl Shared<Robot> {
 #[cfg(test)]
 mod tests {
     use super::super::files;
-    use super::super::turn::tests::{answer, at, deepinfra, lend_key, message, phase, say, shared, thread_of};
+    use super::super::turn::tests::{answer, at, deepinfra, message, phase, say, shared, thread_of};
     use super::*;
     use crate::net::served::serve_answers;
+    use crate::openai::brave::tests::serve_search;
     use crate::openai::chat::Conversation;
+    use crate::openai::lend_key;
     use crate::wifi::radio::tests::up;
     use r1_funcore::base::json::{text_at, unescape};
     use r1_funcore::domain::chat::transcript::EntryKind;
@@ -75,6 +77,17 @@ mod tests {
         let days = files::every_day(&shared.job.data);
         let kinds: Vec<EntryKind> = days[0].1.iter().map(|entry| entry.kind).collect();
         assert!(!kinds.contains(&EntryKind::Sources), "no page was read: {kinds:?}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn search_told_where_the_device_is() {
+        let (shared, root) = deepinfra("chat-place");
+        shared.job.data.put(place::DIRECTORY, place::LOCATION_FILE, b"AT\n\nVienna\nEurope/Vienna\n").unwrap();
+        let requests = serve_search(&shared.account);
+        assert!(shared.search_web("bakery", &up()).contains("found nothing"));
+        let (_, head, _) = requests.recv().unwrap().remove(0);
+        assert!(head.contains("X-Loc-City: Vienna\r\nX-Loc-Country: AT"), "{head}");
         std::fs::remove_dir_all(root).unwrap();
     }
 

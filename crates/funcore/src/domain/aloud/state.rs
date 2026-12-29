@@ -47,8 +47,7 @@ impl State {
         let is_held = request.as_ref().is_some_and(|request| request.is_held);
         let is_new = self.request.claim(reading);
         if is_new {
-            self.script =
-                request.and_then(|request| request.words).map(|words| Script::from_passages(words.to_passages()));
+            self.script = request.and_then(|request| request.words).map(|words| words.to_script());
         }
         let has_changed = is_new || self.is_held != is_held;
         self.is_held = is_held;

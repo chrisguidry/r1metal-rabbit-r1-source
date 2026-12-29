@@ -1,7 +1,9 @@
 use super::deepinfra::speech::SpeechStream;
 use super::{Account, Session};
 use crate::wifi::radio::{Hold, NetworkDown};
+use r1_funcore::base::language::Language;
 use r1_funcore::openai::aloud;
+use r1_funcore::openai::deepinfra::speech::Manner;
 use r1_funcore::openai::fault::Fault;
 use r1_funcore::openai::ledger::Kind;
 use r1_funcore::openai::models::reader::{ADDRESS, TIMEOUT};
@@ -42,11 +44,17 @@ pub enum Voice {
 }
 
 impl Voice {
-    /// Opens what the provider reads a passage of `task` over in the stay `down`; DeepInfra's voices take no task.
-    pub fn open(account: &Account, provider: Provider, down: &NetworkDown, task: &str) -> Result<Voice, Fault> {
+    /// Opens what the provider reads a passage of `task` over in the stay `down`; DeepInfra's voices take no task but the tone it names, and the language the text is known to be in.
+    pub fn open(
+        account: &Account,
+        provider: Provider,
+        down: &NetworkDown,
+        (task, language): (&str, Option<Language>),
+    ) -> Result<Voice, Fault> {
         match provider {
             Provider::OpenAi => ReadingSession::open(account, down, task).map(Voice::OpenAi),
-            Provider::DeepInfra => SpeechStream::open(account, down).map(|stream| Voice::DeepInfra(Box::new(stream))),
+            Provider::DeepInfra => SpeechStream::open(account, down, Manner::new(task, language))
+                .map(|stream| Voice::DeepInfra(Box::new(stream))),
         }
     }
 
@@ -146,7 +154,7 @@ mod tests {
         for (provider, key) in [(Provider::OpenAi, KeyKind::OpenAi), (Provider::DeepInfra, KeyKind::DeepInfra)] {
             let missing = Some(Fault::NoKey(key));
             let faults = [
-                Voice::open(&account, provider, &down, aloud::TASK).err(),
+                Voice::open(&account, provider, &down, (aloud::TASK, None)).err(),
                 hold(&account, provider, false).err(),
                 hold(&account, provider, true).err(),
             ];

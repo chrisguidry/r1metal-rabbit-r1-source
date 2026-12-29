@@ -13,17 +13,25 @@ use crate::base::handoff::Loan;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-/// What the owner has set for asking the services: the provider, the model and effort of each use, and the most a month may cost, in dollars.
+/// What the owner has set for asking the services: the provider, the model and effort of each use, the most a month may cost, in dollars, and of DeepInfra whether what is said shows as it is said, and whether names it misheard are put right, which costs a message half a second.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Terms {
     pub provider: Provider,
     pub models: [Thinking; Task::ALL.len()],
     pub limit: Option<u16>,
+    pub has_live_words: bool,
+    pub puts_names_right: bool,
 }
 
 impl Default for Terms {
     fn default() -> Terms {
-        Terms { provider: Provider::OpenAi, models: [Thinking::STANDARD; Task::ALL.len()], limit: None }
+        Terms {
+            provider: Provider::OpenAi,
+            models: [Thinking::STANDARD; Task::ALL.len()],
+            limit: None,
+            has_live_words: true,
+            puts_names_right: false,
+        }
     }
 }
 

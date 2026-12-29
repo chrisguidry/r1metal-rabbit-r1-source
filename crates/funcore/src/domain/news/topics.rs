@@ -333,6 +333,11 @@ impl Topics {
         self.get(name).map_or_else(|| to_drawing(name, ""), Topic::drawing)
     }
 
+    // The language a rundown of that name is written in; none where it is kept no longer.
+    pub(crate) fn language_of(&self, name: &str) -> Option<Language> {
+        self.get(name).map(|topic| topic.language)
+    }
+
     // The rundowns that are switched on.
     pub(crate) fn made(&self) -> impl Iterator<Item = &Topic> {
         self.0.iter().filter(|topic| topic.is_on)

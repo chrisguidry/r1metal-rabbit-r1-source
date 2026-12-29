@@ -1,4 +1,4 @@
-use super::{VoiceRecording, record_voice};
+use super::{Ear, VoiceRecording, record_voice};
 use crate::sys;
 use std::ffi::CStr;
 use std::fs::File;
@@ -26,9 +26,9 @@ impl Memo {
         Ok(Files { file, writer })
     }
 
-    /// Begins recording a voice into the file `files` made.
-    pub fn record(Files { file, writer }: Files) -> io::Result<Memo> {
-        let recording = record_voice(move || Ok((writer, String::from(FILE_NAME))))?;
+    /// Begins recording a voice into the file `files` made, which `ear` hears too.
+    pub fn record(Files { file, writer }: Files, ear: Option<Ear>) -> io::Result<Memo> {
+        let recording = record_voice(move || Ok((writer, String::from(FILE_NAME))), ear)?;
         Ok(Memo { recording, file })
     }
 

@@ -76,7 +76,7 @@ impl Fold {
             format!("chat: the thread's {count} oldest items are folded into a summary")
         } else {
             format!(
-                "chat: the thread's {count} oldest items stay: their summary is empty, or the thread changed meanwhile"
+                "chat: the thread's {count} oldest items stay: their summary is empty, or the thread or the service changed meanwhile"
             )
         }
     }
@@ -142,12 +142,14 @@ impl Thread {
         Some(FileChange::Rewrite(self.to_text()))
     }
 
-    /// Has the thread hold no summary of what was said until now, now or later, for something of it was forgotten: the summary goes, since what it holds cannot be told apart, and the turns that stand are never summed up. Returns the file's change; none for a thread without items.
-    pub fn note_forgotten(&mut self) -> Option<FileChange> {
+    /// Has the thread hold no summary of what was said until now, now or later, for something of it was forgotten: the summary goes, since what it holds cannot be told apart, and the turns that stand are never summed up. Returns the file's change, which has to be written before what was forgotten goes; none for a thread without items, and none where the provider `is_folding` the thread itself and no summary stood, as nobody sums it up here: the next item's line then brings the mark.
+    pub fn note_forgotten(&mut self, is_folding: bool) -> Option<FileChange> {
         let (first, head) = (self.fold_count(), self.head_count());
         self.replace(first..head, None);
         self.forgotten = self.items.len();
-        (head > 0 || self.forgotten > 0).then(|| FileChange::Rewrite(self.to_text()))
+        let is_due = head > first || (!is_folding && self.forgotten > 0);
+        self.is_mark_due = !is_due && self.forgotten > 0;
+        is_due.then(|| FileChange::Rewrite(self.to_text()))
     }
 }
 
@@ -314,14 +316,32 @@ mod tests {
         let fold = thread.to_fold(most).unwrap();
         let mut folded = thread.clone();
         folded.take_fold(&fold, "Tom0 is a cat.").unwrap();
-        let change = folded.note_forgotten().unwrap();
+        let change = folded.note_forgotten(false).unwrap();
         assert!(matches!(&change, FileChange::Rewrite(file) if !file.contains("Tom0") && file.contains("Tom5")));
-        thread.note_forgotten().unwrap();
+        thread.note_forgotten(false).unwrap();
         let whole = thread.clone();
         assert_eq!(thread.take_fold(&fold, "Tom0 is a cat."), None, "one on its way neither");
         assert_eq!(thread, whole);
         assert!(thread.to_fold(most).is_none(), "nor is a later one written of the turns that stood");
-        assert_eq!(Thread::default().note_forgotten(), None);
+        assert_eq!(Thread::default().note_forgotten(false), None);
+    }
+
+    #[test]
+    fn mark_waits_for_the_next_item_where_the_provider_folds() {
+        let (mut thread, most) = ten();
+        let file = thread.to_text();
+        assert_eq!(thread.note_forgotten(true), None, "nothing is written for it");
+        let change = thread.add(turn(10).remove(0));
+        let FileChange::Line(line) = &change else { panic!("{change:?}") };
+        let read = Thread::parse(&(file + line));
+        assert_eq!((read.forgotten, read.items.len()), (thread.forgotten, thread.items.len()), "{line}");
+        assert!(read.to_fold(most).is_none(), "a switch later sums none of it up");
+        let FileChange::Line(line) = thread.add(turn(11).remove(0)) else { panic!("a second line") };
+        assert_eq!(line.lines().count(), 1, "the mark comes once");
+        let (mut folded, _) = ten();
+        let fold = folded.to_fold(most).unwrap();
+        folded.take_fold(&fold, "Five cats.").unwrap();
+        assert!(folded.note_forgotten(true).is_some(), "a summary goes at once, whoever answers");
     }
 
     #[test]
@@ -329,7 +349,7 @@ mod tests {
         let mut thread = thread(3);
         // Into the third turn: what is left of that one stays untold too.
         thread.items.truncate(12);
-        thread.note_forgotten().unwrap();
+        thread.note_forgotten(false).unwrap();
         thread.items.extend(turn(2).split_off(2));
         thread.items.extend((3..10).flat_map(turn));
         let mut read = Thread::parse(&thread.to_text());

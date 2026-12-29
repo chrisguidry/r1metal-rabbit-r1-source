@@ -7,6 +7,7 @@ use crate::base::text::{AND, has_words, to_listing};
 use crate::base::time::stamp::parse_compact_day;
 use crate::domain::settings::{Tool, Tools};
 use crate::openai::chat::request::Location;
+use crate::openai::deepinfra::speech::{TONE_LEAD, TONE_TAIL};
 use crate::openai::models::chat::CACHE_DURATION;
 use crate::openai::request::with_modules;
 use alloc::format;
@@ -165,11 +166,7 @@ pub fn to_voice_instructions(memory: &Memory) -> String {
     if tones.is_empty() {
         return VOICE.trim().into();
     }
-    format!(
-        "{}\n\nThe user wants the robot to sound {}: let that colour how you speak, never what you say.",
-        VOICE.trim(),
-        to_listing(&tones, AND)
-    )
+    format!("{}\n\n{TONE_LEAD}{}{TONE_TAIL}, never what you say.", VOICE.trim(), to_listing(&tones, AND))
 }
 
 /// The speech model's prompt: the two names, for their spelling.

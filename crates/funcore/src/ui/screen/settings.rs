@@ -31,6 +31,10 @@ const DRIVE_SHOWN: &str = "SHOWS THE FILES TO A COMPUTER";
 const TUNNEL_ALONE: &str = "MODEM THROUGH THE TUNNEL";
 const ONLINE: &str = "ONLINE";
 const NO_KEY: &str = ", NO KEY";
+// The one language the model of the live words hears.
+const HEARD_LANGUAGE: &str = "ENGLISH";
+const PUT_RIGHT: &str = "PUT RIGHT, A LITTLE LATER";
+const AS_HEARD: &str = "AS HEARD";
 const SEARCHES: &str = "SEARCHES THE WEB, BY";
 const NO_SEARCH_KEY: &str = "NEEDS A BRAVE KEY";
 
@@ -192,6 +196,8 @@ impl Ui {
             Setting::Drive => text.write_str(if settings.is_drive_shown { DRIVE_SHOWN } else { OFF }),
             Setting::Modem => text.write_str(if settings.is_modem { router_word(self.router) } else { OFF }),
             Setting::Tunnel => text.write_str(if settings.uses_tunnel { TUNNEL_ALONE } else { OFF }),
+            Setting::LiveWords => text.write_str(if settings.terms.has_live_words { HEARD_LANGUAGE } else { OFF }),
+            Setting::Names => text.write_str(if settings.terms.puts_names_right { PUT_RIGHT } else { AS_HEARD }),
             Setting::Provider => text
                 .write_str(service.name())
                 .and_then(|()| text.write_str(if self.lacks_key(service) { NO_KEY } else { "" })),
@@ -414,7 +420,15 @@ mod tests {
         assert_eq!(ui.settings.terms.provider, Provider::DeepInfra);
         assert_eq!(
             names(&ui),
-            ["AI SERVICE", "SET API KEY", "TRANSCRIPTION MODEL", "PICTURE MODEL", "VOICE MODEL"],
+            [
+                "AI SERVICE",
+                "SET API KEY",
+                "TRANSCRIPTION MODEL",
+                "LIVE WORDS",
+                "MISHEARD NAMES",
+                "PICTURE MODEL",
+                "VOICE MODEL"
+            ],
             "and its lines are there at once"
         );
     }
@@ -456,6 +470,23 @@ mod tests {
         );
         let _ = ui.take_key_report(&KeyReport::with_start(Some(Kept::default().with(KeyKind::Brave, true)), false), 0);
         assert_eq!(word(&ui, Setting::Tool(Tool::Web)), "SEARCHES THE WEB, BY BRAVE");
+    }
+
+    #[test]
+    fn deepinfras_switches_at_a_click() {
+        let mut ui = ui(&[KeyKind::DeepInfra]);
+        for setting in [Setting::LiveWords, Setting::Names] {
+            assert!(ui.route_to(&|content| content.sets(setting)).is_none(), "OpenAI's settings have no such line");
+        }
+        let mut settings = ui.settings();
+        settings.terms.provider = Provider::DeepInfra;
+        let _ = ui.recall(settings);
+        let words = |ui: &Ui| [Setting::LiveWords, Setting::Names].map(|setting| word(ui, setting));
+        assert_eq!(words(&ui), ["ENGLISH", "AS HEARD"]);
+        let _ = ui.reach(&|content| content.sets(Setting::LiveWords), true, 0);
+        let _ = ui.reach(&|content| content.sets(Setting::Names), true, 0);
+        assert!(!ui.settings.terms.has_live_words && ui.settings.terms.puts_names_right);
+        assert_eq!(words(&ui), ["OFF", "PUT RIGHT, A LITTLE LATER"]);
     }
 
     #[test]

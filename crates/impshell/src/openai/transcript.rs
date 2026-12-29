@@ -27,7 +27,7 @@ pub fn prepare(account: &Account, down: &NetworkDown) {
     }
 }
 
-/// Has a recording of `seconds` written down, prompted as `prompt` tells with `keywords` written as they are written, and books it as its subject's; `on_words` gets the words as they come, at DeepInfra, whose models are told neither the prompt nor the keywords, all at once, and `down` tells when the network is gone. Returns the words, empty where nothing was said.
+/// Has a recording of `seconds` written down, prompted as `prompt` tells with `keywords` written as they are written, and books it as its subject's; `on_words` gets the words as they come, at DeepInfra, whose models are told neither the prompt nor the keywords and have the names among them put right afterwards, all at once, and `down` tells when the network is gone. Returns the words, empty where nothing was said.
 pub fn transcribe(
     account: &Account,
     down: &NetworkDown,
@@ -37,7 +37,7 @@ pub fn transcribe(
 ) -> Result<String, Fault> {
     match account.provider_of(Job::Transcription) {
         Provider::OpenAi => transcribe_told(account, down, sound, told, on_words),
-        Provider::DeepInfra => deepinfra::transcript::transcribe(account, down, sound, told.0, on_words),
+        Provider::DeepInfra => deepinfra::transcript::transcribe(account, down, sound, told, on_words),
     }
 }
 

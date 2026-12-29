@@ -23,10 +23,18 @@ pub fn write(
     request: Request,
     keep: impl FnMut() -> Result<NetworkDown, Fault>,
 ) -> Result<Text, Fault> {
-    let place = request.location().cloned();
-    let search = |down: &NetworkDown, query: &str| brave::search(account, down, (query, place.as_ref()));
+    let search = searching(account, &request);
     let open = |down: &NetworkDown, target: Target| page::open(target, down);
     write_at(account, &parse_target(ADDRESS_RESPONSES)?, (task, entry), request, keep, (search, open))
+}
+
+// The search of the web for that request, from where it says.
+fn searching<'a>(
+    account: &'a Account,
+    request: &Request,
+) -> impl Fn(&NetworkDown, &str) -> Result<Found, Fault> + use<'a> {
+    let place = request.location().cloned();
+    move |down, query| brave::search(account, down, (query, place.as_ref()))
 }
 
 fn write_at(
@@ -143,6 +151,18 @@ mod tests {
         assert_eq!(account.ledger().unwrap(), expected, "what broke off counted nothing");
         let (text, ..) = write_page(&account, vec![broken(), broken(), stream(PAGE, 1_000)]);
         assert!(matches!(text, Err(Fault::Temporary(_))), "a second break is the end");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn search_told_where_the_request_is_from() {
+        let (account, root) = account("text_place");
+        let requests = brave::tests::serve_search(&account);
+        let place = r1_funcore::domain::place::parse("AT\n\nVienna\nEurope/Vienna\n").unwrap();
+        let request = web::to_request(account.thinking(Task::Web), "tides", Some(&place));
+        assert_eq!(searching(&account, &request)(&up(), "tides").unwrap().sources, []);
+        let (_, head, _) = requests.recv().unwrap().remove(0);
+        assert!(head.contains("X-Loc-City: Vienna\r\nX-Loc-Country: AT"), "{head}");
         std::fs::remove_dir_all(root).unwrap();
     }
 

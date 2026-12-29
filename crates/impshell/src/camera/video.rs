@@ -73,7 +73,7 @@ impl VideoRecording {
         let content = Content::Video(track, sound_format());
         let (reel, sender) = Reel::start(move || place.create(VIDEOS, &stem, VIDEO_EXTENSION), content)?;
         // A recording whose microphone cannot be had is made without sound.
-        let sound = sound::record(sender, SOUND_BITS_PER_SECOND)
+        let sound = sound::record(sender, SOUND_BITS_PER_SECOND, None)
             .inspect_err(|e| log!("camera: a recording without sound: {e}"))
             .ok();
         Ok(VideoRecording {

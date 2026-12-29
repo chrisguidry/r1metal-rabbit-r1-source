@@ -1,10 +1,11 @@
 use crate::log;
 use crate::openai::{self, Account};
-use crate::sound::Memo;
+use crate::sound::{Ear, Memo};
 use crate::sync::Board;
 use crate::sys;
 use crate::wifi::radio::NetworkDown;
-use r1_funcore::domain::voice::{self, Action, Bid, Hold, Phase, Query, Step, Voice};
+use r1_funcore::domain::voice::{self, Action, Bid, Hold, Phase, Query, ShowWords, Step, Voice};
+use r1_funcore::hw::sound::card::RATE;
 use r1_funcore::openai::fault::Fault;
 use r1_funcore::openai::transcript::{self, Subject};
 use r1_funcore::storage::SaveFault;
@@ -23,6 +24,8 @@ pub trait Worker: Send + Sync + Sized + 'static {
     // Why nothing can be recorded (true) or typed now (false), for a job that may have a reason.
     const READY_CHECK: Option<ReadyCheck<Self>> = None;
     const CHORE: Option<ChoreRunner<Self>> = None;
+    // How the words of a recording show while they are said, for a job that shows them; whose they are, for the book.
+    const LIVE_WORDS: Option<(Subject, ShowWords<Self::State>)> = None;
     // The end of the stay in the network a stay of the job's stands in.
     const DOWN: fn(&Self::Stay) -> &NetworkDown;
     fn stay(&self, shared: &Shared<Self>, needs_key: bool) -> Result<Self::Stay, Fault>;
@@ -84,7 +87,21 @@ impl<J: Worker> Shared<J> {
         self.board.tell(|state| state.fail_saving(fault));
     }
 
-    fn begin_recording(&self, is_claimed: bool) -> Result<Memo, SaveFault> {
+    // What hears a recording for the words shown while it runs, where the job shows them and the service tells them.
+    fn ear(self: &Arc<Self>) -> Option<Ear> {
+        let (subject, show) = J::LIVE_WORDS?;
+        let (asked, shown) = (Arc::clone(self), Arc::clone(self));
+        openai::heard::listen(
+            &self.account,
+            (subject, RATE),
+            move || asked.board.lock().should_connect_ahead(),
+            move |words| {
+                shown.board.tell(|state| state.show_live_words(words, show));
+            },
+        )
+    }
+
+    fn begin_recording(self: &Arc<Self>, is_claimed: bool) -> Result<Memo, SaveFault> {
         if let Some(fault) = J::READY_CHECK.and_then(|check| check(self, true)) {
             return Err(fault);
         }
@@ -94,7 +111,7 @@ impl<J: Worker> Shared<J> {
         };
         let files = Memo::files(J::FILE).map_err(to_fault)?;
         self.board.lock().begin_recording(is_claimed, sys::monotonic_ns());
-        match Memo::record(files) {
+        match Memo::record(files, self.ear()) {
             Ok(memo) => {
                 self.wake_all();
                 Ok(memo)
@@ -110,13 +127,19 @@ impl<J: Worker> Shared<J> {
         if let Err(e) = memo.discard() {
             log!("{}: a recording that was let go: {e}", J::NAME);
         }
-        self.board.lock().end_recording();
+        let mut state = self.board.lock();
+        state.end_recording();
+        state.drop_live_words(J::LIVE_WORDS.map(|words| words.1));
+        drop(state);
         self.wake_all();
     }
 
     fn send(&self, memo: Memo) {
         let result = memo.finish(transcript::recording_seconds);
         let mut state = self.board.lock();
+        if !matches!(result, Ok(Some(_))) {
+            state.drop_live_words(J::LIVE_WORDS.map(|words| words.1));
+        }
         match result {
             Ok(recording) => {
                 log!("{}", voice::to_recorded_line(J::NAME, recording.as_ref().map(|(sound, _)| sound.len())));
@@ -132,7 +155,7 @@ impl<J: Worker> Shared<J> {
         self.wake_all();
     }
 
-    fn take_bid(&self, bid: Bid<Chore<J>>, is_wanted: bool, memo: &mut Option<Memo>) {
+    fn take_bid(self: &Arc<Self>, bid: Bid<Chore<J>>, is_wanted: bool, memo: &mut Option<Memo>) {
         match voice::to_action(bid, is_wanted, memo.is_some()) {
             Action::Record => {
                 self.board.tell(Voice::hush);
@@ -179,7 +202,7 @@ impl<J: Worker> Shared<J> {
     }
 }
 
-fn listen<J: Worker>(shared: &Shared<J>) -> ! {
+fn listen<J: Worker>(shared: &Arc<Shared<J>>) -> ! {
     let mut memo: Option<Memo> = None;
     loop {
         let (bids, is_wanted) = shared.board.wait(|state| state.take_bids(memo.is_some()));
@@ -212,7 +235,10 @@ fn work<J: Worker>(shared: &Shared<J>) -> ! {
                     shared.job.turn(shared, &mut current, inputs);
                     stay = current.map(|current| (current, has_key));
                 }
-                Err(fault) => shared.fail(&fault),
+                Err(fault) => shared.board.tell(|state| {
+                    state.drop_live_words(J::LIVE_WORDS.map(|words| words.1));
+                    state.fail(&fault)
+                }),
             }
             shared.end_turn();
         }
@@ -336,9 +362,11 @@ mod tests {
     use crate::sync::tests::wait_until;
     use crate::sys::lock;
     use crate::wifi::radio::tests::up;
+    use r1_funcore::base::language::Language;
     use r1_funcore::domain::cause::Cause;
     use r1_funcore::domain::pokedex::state::Lookup;
-    use r1_funcore::openai::provider::KeyKind;
+    use r1_funcore::openai::account::Terms;
+    use r1_funcore::openai::provider::{KeyKind, Provider};
     use std::sync::Mutex;
     use std::sync::mpsc::{self, Receiver};
     use std::time::{Duration, Instant};
@@ -443,6 +471,56 @@ mod tests {
             ["keyless taken", "keyless let go"],
             "nothing is held for a recording that cannot be written down"
         );
+    }
+
+    // A job that is never in a network, and shows live words: its language is French while any show.
+    struct Hearing;
+
+    impl Worker for Hearing {
+        type State = Lookup;
+        type Stay = NetworkDown;
+        const NAME: &str = "hearing";
+        const THREADS: [&str; 2] = ["hearing", "hearing turns"];
+        const FILE: &CStr = c"hearing";
+        const DOWN: fn(&NetworkDown) -> &NetworkDown = |down| down;
+        const LIVE_WORDS: Option<(Subject, ShowWords<Lookup>)> = Some((Subject::PokedexName, |lookup, words| {
+            lookup.language = if words.is_some() { Language::French } else { Language::English };
+        }));
+
+        fn stay(&self, _: &Shared<Self>, _: bool) -> Result<NetworkDown, Fault> {
+            Err(Fault::Offline("no network".into()))
+        }
+
+        fn turn(&self, _: &Shared<Self>, _: &mut Option<NetworkDown>, _: Vec<Query>) {}
+    }
+
+    #[test]
+    fn live_words_go_with_a_recording_nobody_writes_down() {
+        let part = Part::spawn(Hearing, true, crate::openai::tests::unusable()).unwrap();
+        let mut state = part.shared.board.lock();
+        state.begin_recording(true, sys::monotonic_ns());
+        assert!(state.show_live_words("My cat", Hearing::LIVE_WORDS.unwrap().1));
+        state.take_recording(Some((vec![1], 20)));
+        drop(state);
+        assert_eq!(part.shared.board.lock().job.language, Language::French, "they stay until the turn");
+        part.shared.wake_all();
+        wait_until(|| part.shared.board.lock().job.language == Language::English);
+    }
+
+    #[test]
+    fn no_ear_without_words_to_show_or_with_openai() {
+        let (sender, gate) = mpsc::channel();
+        let silent =
+            Part::spawn(Tokens::new(&Events::default(), false, gate), true, crate::openai::tests::unusable()).unwrap();
+        let hearing = Part::spawn(Hearing, true, crate::openai::tests::unusable()).unwrap();
+        for (provider, has_ear) in [(Provider::OpenAi, false), (Provider::DeepInfra, true)] {
+            let terms = Terms { provider, ..Terms::default() };
+            silent.shared.account.set_terms(terms);
+            hearing.shared.account.set_terms(terms);
+            assert!(silent.shared.ear().is_none());
+            assert_eq!(hearing.shared.ear().is_some(), has_ear, "{provider:?}");
+        }
+        drop(sender);
     }
 
     #[test]

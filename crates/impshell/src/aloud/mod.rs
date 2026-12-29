@@ -5,6 +5,7 @@ use crate::sound::{self, SoundStream};
 use crate::sync::Mailbox;
 use crate::sys::{self, PiMutex, Wake};
 use crate::wifi::radio::{Hold, NetworkDown};
+use r1_funcore::base::language::Language;
 use r1_funcore::domain::aloud::reading::{
     self, CLOSED_UNPAID_LINE, GONE_UNPAID_LINE, Lane, MessageOutcome, Reading, SESSION_ENDED_LINE, SETTLE_TIMEOUT,
     SessionStats, Settle, SettleWait, Step,
@@ -53,10 +54,15 @@ impl Connection {
     }
 }
 
-fn connect(shared: &Shared, provider: Provider, is_repeat: bool, task: &str) -> Result<Connection, Fault> {
+fn connect(
+    shared: &Shared,
+    provider: Provider,
+    is_repeat: bool,
+    told: (&str, Option<Language>),
+) -> Result<Connection, Fault> {
     let start = Instant::now();
     let hold = openai::aloud::hold(&shared.account, provider, is_repeat).inspect_err(|fault| log!("aloud: {fault}"))?;
-    let voice = Voice::open(&shared.account, provider, hold.down(), task)
+    let voice = Voice::open(&shared.account, provider, hold.down(), told)
         .inspect_err(|fault| log!("{}", reading::to_no_session_line(start.elapsed().as_millis(), fault)))?;
     log!("{}", reading::to_session_line(start.elapsed().as_millis()));
     Ok(Connection { voice, hold, start })
@@ -173,6 +179,7 @@ struct ReadingRun<'a> {
     round: u32,
     source: ReadingSource,
     task: String,
+    language: Option<Language>,
     lane: Arc<PiMutex<Lane>>,
     speaker_end: Arc<Wake>,
     reading: Reading,
@@ -239,7 +246,8 @@ impl ReadingRun<'_> {
 
     fn connect(&mut self) -> Result<(), Fault> {
         let start = Instant::now();
-        let connection = connect(self.shared, self.reading.provider(), self.sessions.is_repeat(), &self.task)?;
+        let connection =
+            connect(self.shared, self.reading.provider(), self.sessions.is_repeat(), (&self.task, self.language))?;
         self.reading.mark_connected(start.elapsed());
         self.sessions.note_opened();
         self.connection = Some(connection);
@@ -401,12 +409,13 @@ fn run_reading(
         Ok(shared) => shared,
         Err(e) => return (fault::Ending::Failed(e.into()), None),
     };
-    let Script { passages, is_growing, task } = script;
+    let Script { passages, is_growing, language, task } = script;
     let mut run = ReadingRun {
         shared,
         round,
         source,
         task,
+        language,
         lane,
         speaker_end,
         reading: Reading::new(passages, is_growing, sys::monotonic()).read_by(provider),
@@ -692,6 +701,7 @@ mod tests {
             round: REPLY.0,
             source: REPLY.1,
             task: TASK.into(),
+            language: None,
             lane,
             speaker_end,
             reading: Reading::new(passages, false, sys::monotonic()).read_by(Provider::DeepInfra),

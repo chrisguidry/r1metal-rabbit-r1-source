@@ -6,6 +6,7 @@ pub mod state;
 
 use super::paper::markdown::Blocks;
 use super::shelf::Shelf;
+use crate::base::language::Language;
 use crate::openai::aloud::TASK;
 use crate::openai::ledger::Kind;
 use alloc::format;
@@ -17,18 +18,20 @@ use alloc::vec::Vec;
 pub struct Script {
     pub passages: Vec<String>,
     pub is_growing: bool,
+    // The language it is written in, where the owner chose one for it.
+    pub language: Option<Language>,
     pub task: String,
 }
 
 impl Script {
     // A whole text.
     fn from_passages(passages: Vec<String>) -> Script {
-        Script { passages, is_growing: false, task: TASK.into() }
+        Script { passages, is_growing: false, language: None, task: TASK.into() }
     }
 
     /// A reply that grows passage by passage, said in the way `task` tells.
     pub const fn for_reply(task: String) -> Script {
-        Script { passages: Vec::new(), is_growing: true, task }
+        Script { passages: Vec::new(), is_growing: true, language: None, task }
     }
 }
 
@@ -37,13 +40,21 @@ pub enum Words<'a> {
     Arrived(&'a [String]),
     // A text, from that block on.
     Text(&'a str, usize),
+    // A rundown likewise, in the language the owner has it written in.
+    Rundown(&'a str, usize, Language),
 }
 
 impl Words<'_> {
+    // A whole text of these words.
+    fn to_script(&self) -> Script {
+        let language = if let Words::Rundown(.., language) = self { Some(*language) } else { None };
+        Script { language, ..Script::from_passages(self.to_passages()) }
+    }
+
     fn to_passages(&self) -> Vec<String> {
         match self {
             Words::Arrived(passages) => passages.to_vec(),
-            Words::Text(text, first_block) => {
+            Words::Text(text, first_block) | Words::Rundown(text, first_block, _) => {
                 Blocks::new(text, 0).skip(*first_block).filter_map(|block| block.0.to_voice_text()).collect()
             }
         }
@@ -123,6 +134,12 @@ mod tests {
             !text.is_growing && text.task == TASK,
             "a whole text is read by the reader's own task, and grows no more"
         );
+        assert_eq!(
+            Words::Rundown("# Un\n\nDeux.", 1, Language::French).to_script(),
+            Script { language: Some(Language::French), ..Script::from_passages(alloc::vec![String::from("Deux.")]) },
+            "a rundown is a text of a known language"
+        );
+        assert_eq!(Words::Text("One.", 0).to_script(), text, "any other text's is not known");
         let reply = Script::for_reply("Say it.".into());
         assert!(reply.is_growing && reply.passages.is_empty() && reply.task == "Say it.", "a reply grows from nothing");
     }

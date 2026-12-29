@@ -51,7 +51,7 @@ fn begin_note(shared: &Shared) -> Result<NoteRecording, SaveFault> {
     let stem = stem_now(InDirectory(data, NOTES)).map_err(to_fault)?;
     let (place, name) = (data.clone(), stem.clone());
     let create = move || place.create(&folder(SummaryKind::Note, &name), &name, names::SOUND_EXTENSION);
-    let recording = record_voice(create).map_err(to_fault)?;
+    let recording = record_voice(create, None).map_err(to_fault)?;
     log!("{}", memos::to_recording_line(&stem));
     Ok(NoteRecording { stem, recording })
 }

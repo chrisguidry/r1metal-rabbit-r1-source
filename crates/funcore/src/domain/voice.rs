@@ -153,6 +153,9 @@ pub enum Keep {
     All,
 }
 
+/// Has a job show the words said so far of a recording, or none any more.
+pub type ShowWords<J> = fn(&mut J, Option<&str>);
+
 /// What of a voice job is its own.
 pub trait Job {
     type Input;
@@ -185,6 +188,8 @@ pub struct Voice<J: Job> {
     is_recording: bool,
     recording_since_ns: u64,
     is_claimed: bool,
+    // Words of the recording show that no turn has taken yet.
+    has_live_words: bool,
     inputs: VecDeque<J::Input>,
     has_recording_waiting: bool,
     // The turn thread is at a turn.
@@ -201,6 +206,7 @@ impl<J: Job + Default> Voice<J> {
             is_recording: false,
             recording_since_ns: 0,
             is_claimed: false,
+            has_live_words: false,
             inputs: VecDeque::new(),
             has_recording_waiting: false,
             is_working: false,
@@ -271,6 +277,25 @@ impl<J: Job> Voice<J> {
         self.is_recording = true;
         self.recording_since_ns = now_ns;
         self.is_claimed = is_claimed;
+        self.has_live_words = false;
+    }
+
+    /// Has the job `show` the words said so far of the recording that runs, until its transcript is there; false where none may show: its button is let go, or a turn shows words of its own.
+    pub fn show_live_words(&mut self, words: &str, show: ShowWords<J>) -> bool {
+        let may_show = self.should_connect_ahead() && !self.is_working;
+        if may_show {
+            self.has_live_words = true;
+            show(&mut self.job, Some(words));
+        }
+        may_show
+    }
+
+    /// Lets go of words that show and that no transcript will take the place of.
+    pub fn drop_live_words(&mut self, show: Option<ShowWords<J>>) {
+        let has_any = core::mem::take(&mut self.has_live_words);
+        if let Some(show) = show.filter(|_| has_any) {
+            show(&mut self.job, None);
+        }
     }
 
     /// Stops what the job sounds, as a recording for it begins; true where something sounded.
@@ -492,7 +517,10 @@ mod tests {
     use alloc::vec;
 
     #[derive(Default)]
-    struct Seconds;
+    struct Seconds {
+        // How many bytes of live words show.
+        shown: usize,
+    }
 
     impl Job for Seconds {
         type Input = u64;
@@ -585,6 +613,29 @@ mod tests {
         assert_eq!(voice.take_report(), Phase::Thinking);
         assert!(voice.begin_search());
         assert_eq!(voice.take_report(), Phase::Searching);
+    }
+
+    #[test]
+    fn live_words_while_the_button_is_held() {
+        let show: ShowWords<Seconds> = |job, words| job.shown = words.map_or(0, str::len);
+        let mut voice = Voice::<Seconds>::new(true);
+        let says = |voice: &mut Voice<Seconds>, words: &str| voice.show_live_words(words, show);
+        assert!(!says(&mut voice, "My"), "nothing is recorded");
+        voice.begin_recording(false, 7);
+        assert!(!says(&mut voice, "My"), "a press at home that is no hold yet");
+        voice.begin_recording(true, 7);
+        assert!(says(&mut voice, "My cat") && voice.job.shown == 6);
+        voice.drop_live_words(Some(show));
+        assert_eq!(voice.job.shown, 0, "let go of");
+        voice.job.shown = 3;
+        voice.drop_live_words(Some(show));
+        assert_eq!(voice.job.shown, 3, "what a turn shows stays");
+        assert!(says(&mut voice, "My cat"));
+        voice.take_recording(Some((vec![1], 20)));
+        assert!(!says(&mut voice, "My cat is") && voice.job.shown == 6, "words that come late show no more");
+        voice.pick_up(30 * NANOS_PER_SECOND);
+        voice.begin_recording(true, 7);
+        assert!(!says(&mut voice, "And") && voice.job.shown == 6, "a turn that still works shows words of its own");
     }
 
     #[test]

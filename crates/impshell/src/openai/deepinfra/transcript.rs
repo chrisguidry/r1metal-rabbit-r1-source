@@ -1,27 +1,47 @@
 use super::super::{Account, boundary};
+use super::names;
 use crate::log;
 use crate::wifi::radio::NetworkDown;
 use r1_funcore::codec::form;
 use r1_funcore::codec::http::{POST, Target};
-use r1_funcore::openai::deepinfra::ADDRESS_TRANSCRIPTIONS;
 use r1_funcore::openai::deepinfra::choices::Slot;
 use r1_funcore::openai::deepinfra::failure::Chances;
+use r1_funcore::openai::deepinfra::names::known;
 use r1_funcore::openai::deepinfra::transcript::{parse_answer, request_form, to_log_line};
+use r1_funcore::openai::deepinfra::{ADDRESS_RESPONSES, ADDRESS_TRANSCRIPTIONS};
 use r1_funcore::openai::fault::Fault;
 use r1_funcore::openai::provider::KeyKind;
 use r1_funcore::openai::request::parse_target;
 use r1_funcore::openai::transcript::Subject;
 use std::time::Instant;
 
-/// Has a recording of `seconds` written down by the owner's model, once more where the service fails by itself, and books it as its subject's by its seconds; `on_words` gets the words, which come all at once.
+/// Has a recording of `seconds` written down by the owner's model, once more where the service fails by itself, and books it as its subject's by its seconds; the names the prompt or the keywords hold are then put right where they were misheard, where the owner has it so. `on_words` gets the words, which come all at once.
 pub fn transcribe(
     account: &Account,
     down: &NetworkDown,
     sound: (&[u8], u64),
-    subject: Subject,
+    told: (Subject, &str, &[String]),
     on_words: Option<&mut dyn FnMut(&str)>,
 ) -> Result<String, Fault> {
-    transcribe_at(account, (&parse_target(ADDRESS_TRANSCRIPTIONS)?, down), sound, subject, on_words)
+    let targets = [parse_target(ADDRESS_TRANSCRIPTIONS)?, parse_target(ADDRESS_RESPONSES)?];
+    let words = write_down(account, (&targets, down), sound, told)?;
+    if let Some(on_words) = on_words {
+        on_words(&words);
+    }
+    Ok(words)
+}
+
+fn write_down(
+    account: &Account,
+    ([speech, text], down): (&[Target; 2], &NetworkDown),
+    sound: (&[u8], u64),
+    (subject, prompt, keywords): (Subject, &str, &[String]),
+) -> Result<String, Fault> {
+    let words = transcribe_at(account, (speech, down), sound, subject)?;
+    if !account.puts_names_right() {
+        return Ok(words);
+    }
+    Ok(names::put_right(account, (text, down), (subject, &known(subject, prompt, keywords)), words))
 }
 
 fn transcribe_at(
@@ -29,7 +49,6 @@ fn transcribe_at(
     (target, down): (&Target, &NetworkDown),
     (recording, seconds): (&[u8], u64),
     subject: Subject,
-    on_words: Option<&mut dyn FnMut(&str)>,
 ) -> Result<String, Fault> {
     let (boundary, start, mut chances) = (boundary()?, Instant::now(), Chances::new(Slot::Transcription));
     let kind = form::content_type(&boundary);
@@ -49,9 +68,6 @@ fn transcribe_at(
         true
     });
     log!("{}", to_log_line(&words, recording.len(), subject, start.elapsed().as_millis(), (seconds, micros)));
-    if let Some(on_words) = on_words {
-        on_words(&words);
-    }
     Ok(words)
 }
 
@@ -62,22 +78,20 @@ mod tests {
     use crate::net::served::serve_answers;
     use crate::wifi::radio::tests::up;
     use r1_funcore::openai::account::Terms;
+    use r1_funcore::openai::provider::Provider;
+    use std::time::Duration;
 
     const PATH: &str = "/v1/audio/transcriptions";
 
     fn write(account: &Account, target: &Target) -> Result<String, Fault> {
-        transcribe_at(account, (target, &up()), (b"sound", 600), Subject::Note, None)
+        transcribe_at(account, (target, &up()), (b"sound", 600), Subject::Note)
     }
 
     #[test]
     fn whole_text_at_once() {
         let (account, root) = account("transcript");
         let (target, requests) = serve_answers(PATH, vec![answer("200 OK", br#"{"text":" Buy milk. "}"#)]);
-        let mut heard = Vec::new();
-        let mut on_words = |words: &str| heard.push(words.to_string());
-        let sound = (&b"sound"[..], 600);
-        let words = transcribe_at(&account, (&target, &up()), sound, Subject::Note, Some(&mut on_words));
-        assert_eq!((words, heard), (Ok("Buy milk.".into()), vec!["Buy milk.".to_string()]));
+        assert_eq!(write(&account, &target), Ok("Buy milk.".into()));
         let requests = requests.recv().unwrap();
         assert!(
             requests[0].1.contains("\r\nAuthorization: Bearer Fake0Fake0Fake0Fake0Fake0Fake0Fa\r\n")
@@ -85,6 +99,22 @@ mod tests {
         );
         let expected = ledger(|ledger, year, month| Subject::Note.book(ledger, (year, month), 600, 1_998));
         assert_eq!(account.ledger().unwrap(), expected, "ten minutes at the listed price");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn names_put_right_where_the_owner_has_it_so() {
+        let (account, root) = account("transcript_names");
+        for puts_names_right in [false, true] {
+            account.set_terms(Terms { provider: Provider::DeepInfra, puts_names_right, ..Terms::default() });
+            let (speech, _requests) = serve_answers(PATH, vec![answer("200 OK", br#"{"text":"Ask Shivan."}"#)]);
+            let (text, asked) = serve_answers("/v1/responses", vec![inference_error()]);
+            let told = (Subject::Message, "", &[String::from("Siobhan")][..]);
+            let words = write_down(&account, (&[speech, text], &up()), (b"sound", 2), told);
+            assert_eq!(words.as_deref(), Ok("Ask Shivan."), "a failure leaves them as they were heard");
+            let has_asked = asked.recv_timeout(Duration::from_millis(300)).is_ok();
+            assert_eq!(has_asked, puts_names_right, "a message waits for nothing the owner did not ask for");
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

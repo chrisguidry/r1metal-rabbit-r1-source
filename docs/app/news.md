@@ -127,7 +127,7 @@ A `news` thread that can wait no more, its `epoll_wait` failing, ends until the 
 
 ## Fetched later
 
-On DeepInfra a rundown is one request read to its end, over a held network, and one lost with the network is asked for anew once a day when it is there again ([DeepInfra](deepinfra.md#requests)). At OpenAI the network is not held while the model writes ([OpenAI](openai.md#models)): a poll is one request in a wake, where a link held through the writing would keep the radio up for as long as the model writes.
+On DeepInfra a rundown is one request read to its end, over a held network, and one lost with the network is asked for anew when it is there again, and once more if it is lost again, twice a day at most ([DeepInfra](deepinfra.md#requests)). At OpenAI the network is not held while the model writes ([OpenAI](openai.md#models)): a poll is one request in a wake, where a link held through the writing would keep the radio up for as long as the model writes.
 
 1. During the edition's stay the editor fetches the feeds and sends the requests; each response is `queued` or `in_progress` with an id (`resp_...`).
 2. Each id is written at once to `.r1metal/news/pending` (`r1_funcore::domain::news::rundowns`, via `Data::put`): one tab-separated line per rundown with its name, id, request time in UTC seconds, day and sources line. A newer request for the same day and rundown replaces its line; a damaged line, one whose first field is no rundown's name among them, is dropped. An id that cannot be stored is kept in memory all the same and polled as the others, until a restart.

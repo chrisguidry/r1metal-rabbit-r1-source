@@ -66,6 +66,8 @@ pub struct Thread {
     pub(crate) items: Vec<String>,
     // How many of them stood when a fact or a day was last forgotten, which no summary may bring back.
     pub(super) forgotten: usize,
+    // The file does not tell that yet: the next item's line brings it.
+    pub(super) is_mark_due: bool,
 }
 
 /// The change of the thread's file after a new item.
@@ -136,7 +138,9 @@ impl Thread {
 
     /// Adds an item and returns the file's change.
     pub fn add(&mut self, item: String) -> FileChange {
-        let line = to_line(&item);
+        let has_mark = core::mem::take(&mut self.is_mark_due) && self.forgotten == self.items.len();
+        let mark = if has_mark { to_line(FORGOTTEN) } else { String::new() };
+        let line = mark + &to_line(&item);
         if self.push(item) { FileChange::Rewrite(self.to_text()) } else { FileChange::Line(line) }
     }
 
@@ -160,11 +164,17 @@ impl Thread {
         (change, Shown { at: self.items.len() - 1, kept, sent })
     }
 
-    /// The items as a request of the turn sends them: each of `shown` in the place of the item it is kept as, while that item stands where it was added.
+    /// The items as a request of the turn sends them: each of `shown` in the place of the item it is kept as, while that item stands. Items before it may have gone since it was added, and none come there, so it is the last of its words up to where it was added.
     pub fn to_sent<'a>(&'a self, shown: &'a [Shown]) -> Vec<&'a str> {
-        let sent_at = |at: usize, item: &String| shown.iter().find(|shown| shown.at == at && shown.kept == *item);
-        let items = self.items.iter().enumerate();
-        items.map(|(at, item)| sent_at(at, item).map_or(item.as_str(), |shown| shown.sent.as_str())).collect()
+        let mut sent: Vec<&str> = self.items.iter().map(String::as_str).collect();
+        let mut end = sent.len();
+        for shown in shown.iter().rev() {
+            end = end.min(shown.at + 1);
+            if let Some(at) = self.items[..end].iter().rposition(|item| *item == shown.kept) {
+                (sent[at], end) = (&shown.sent, at);
+            }
+        }
+        sent
     }
 
     /// Lets every item go and returns the file's change.
@@ -173,13 +183,18 @@ impl Thread {
         FileChange::Rewrite(self.to_text())
     }
 
-    /// Lets the oldest turns go where the items hold more than `most` bytes, until they hold half or less, and returns the file's change; none where they fit. A service's fold of what came before stays, uncounted: it alone reads it; so does the device's own summary, which is short.
+    /// Lets the oldest turns go where the items hold more than `most` bytes, until they hold half or less or the newest turn alone stands, and returns the file's change; none where they fit or none can go. A service's fold of what came before stays, uncounted: it alone reads it; so does the device's own summary, which is short.
     pub fn trim(&mut self, most: usize) -> Option<FileChange> {
         let first = self.head_count();
         if self.size_from(first) <= most {
             return None;
         }
-        self.replace(first..self.start_of_newest(first, most / 2), None);
+        let newest = self.items.iter().rposition(|item| is_user_message(item)).unwrap_or(first);
+        let end = self.start_of_newest(first, most / 2).min(newest);
+        if end <= first {
+            return None;
+        }
+        self.replace(first..end, None);
         Some(FileChange::Rewrite(self.to_text()))
     }
 
@@ -285,6 +300,8 @@ mod tests {
             [call("2"), function_output("2", CUT_OFF), call("3"), function_output("3", "done")],
             "a call whose output was never written is answered as cut off"
         );
+        let marked = Thread::parse(&format!("{file}{FORGOTTEN}\n{}\n", user_message("a", &[])));
+        assert_eq!((marked.forgotten, marked.items.len()), (6, 7), "the mark stays behind what stood before it");
         assert!(parsed.needs_rewrite(&file) && Thread::parse(&parsed.to_text()) == parsed, "once");
         assert_eq!(Thread::parse(&function_output("1", "saved")), Thread::default(), "an output of no call goes");
         thread.clear();
@@ -307,6 +324,12 @@ mod tests {
             thread.to_sent(&shown),
             [r#"{"kept":1}"#, r#"{"photo":1}"#, r#"{"photo":2}"#],
             "messages of the same words go each with its own photo, an earlier one of those words with none"
+        );
+        thread.replace(0..1, None);
+        assert_eq!(
+            thread.to_sent(&shown),
+            [r#"{"photo":1}"#, r#"{"photo":2}"#],
+            "nor is one lost as an older item goes"
         );
         thread.add(r#"{"type":"compaction"}"#.into());
         thread.add(r#"{"type":"message"}"#.into());
@@ -361,11 +384,11 @@ mod tests {
         // Every place the cut may fall at, within the calls among them.
         for most in 0..size(&whole.items) {
             let mut thread = whole.clone();
-            thread.trim(most).expect("too long");
+            assert!(thread.trim(most).is_some(), "too long");
             let file = thread.to_text();
             let parsed = Thread::parse(&file);
             assert!(parsed == thread && !parsed.needs_rewrite(&file), "{most}: {file}");
-            assert!(thread.items.is_empty() || thread.items == last, "{most}: whole turns alone: {file}");
+            assert_eq!(thread.items, last, "{most}: whole turns alone, the newest whatever it holds");
         }
         let mut thread =
             Thread { items: [turn("a"), turn("a"), called.clone(), last.clone()].concat(), ..Thread::default() };
@@ -375,10 +398,12 @@ mod tests {
     }
 
     #[test]
-    fn last_turn_too_large_goes_too() {
-        let mut thread = Thread { items: [turn("a"), turn(&"b".repeat(1_000))].concat(), ..Thread::default() };
-        assert_eq!(thread.trim(1_000), Some(FileChange::Rewrite(String::new())));
-        assert!(thread.items.is_empty());
+    fn newest_turn_stays_however_large() {
+        let newest = turn(&"b".repeat(1_000));
+        let mut thread = Thread { items: [turn("a"), newest.clone()].concat(), ..Thread::default() };
+        assert!(thread.trim(1_000).is_some());
+        assert_eq!(thread.items, newest);
+        assert_eq!(thread.trim(1_000), None, "there is no older one to let go of");
     }
 
     #[test]
