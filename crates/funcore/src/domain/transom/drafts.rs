@@ -41,7 +41,7 @@ pub struct Kept {
 }
 
 /// The dictation's report for the main loop.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct Report {
     pub phase: Phase,
     /// Words just written down, told once.

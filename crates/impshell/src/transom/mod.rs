@@ -13,9 +13,9 @@ use crate::storage::Data;
 use crate::sync::Mailbox;
 use crate::sys::{self, Epoll};
 use crate::wifi::radio::{self, Hold, Online};
-use r1_funcore::domain::transom::THREADS;
 use r1_funcore::domain::transom::screens::{Command, Report, View};
-use r1_funcore::domain::transom::state::{Errand, FETCH_LINE, Now, State, Step};
+use r1_funcore::domain::transom::state::{Errand, FETCH_LINE, FILES, Now, State, Step};
+use r1_funcore::domain::transom::{DIRECTORY, THREADS};
 use r1_funcore::hw::power::alarm::Reason;
 use r1_funcore::openai::fault::Fault;
 use std::cell::RefCell;
@@ -66,13 +66,17 @@ struct Sender {
     epoll: Epoll,
     // Held from one errand to the next, and let go of before a wait.
     hold: Option<Hold>,
+    // True where the files were found not to be there before the thread began.
+    is_empty: bool,
 }
 
 impl Sender {
     fn run(&mut self) -> io::Error {
-        let texts = files::read(&self.data);
-        self.shared.board.lock().take_files(texts);
-        self.shared.tell_others();
+        if !self.is_empty {
+            let texts = files::read(&self.data);
+            self.shared.board.lock().take_files(texts);
+            self.shared.tell_others();
+        }
         loop {
             let step = self.shared.board.lock().next_step(now());
             match step {
@@ -139,30 +143,71 @@ impl Sender {
     }
 }
 
-/// The main loop's handle of transom's threads.
+// What the threads begin with once there is something for them to do.
+struct Idle {
+    data: Data,
+    online: Online,
+    is_empty: bool,
+}
+
+// Starts the thread that sends and fetches and the one that follows the live feed.
+fn spawn(shared: &Arc<Shared>, Idle { data, online, is_empty }: Idle) -> io::Result<()> {
+    let alarm = Alarm::new(Reason::TransomMessages)?;
+    let mut epoll = Epoll::new()?;
+    epoll.add_wakeup(alarm.fd(), ALARM)?;
+    epoll.add(shared.nudge_fd(), NUDGE)?;
+    let (thread, follower, way) = (Arc::clone(shared), Arc::clone(shared), online.clone());
+    let mut sender = Sender { shared: Arc::clone(shared), online, data, alarm, epoll, hold: None, is_empty };
+    sys::spawn_background(THREADS[0], move || {
+        log!("transom: waiting: {}", sender.run());
+        thread.board.lock().end_thread();
+        thread.tell_others();
+    })?;
+    sys::spawn_background(THREADS[1], move || feed::follow(&follower, &way))
+}
+
+/// The main loop's handle of transom's threads, none of which runs before a sign-in is found on the partition or a screen of transom's shows.
 pub struct Transom {
     shared: Arc<Shared>,
+    // None once the threads run.
+    idle: RefCell<Option<Idle>>,
     // What the threads were last told of the screens: nothing is told twice.
     wanted: RefCell<(View, bool)>,
 }
 
 impl Transom {
-    /// Starts the thread that sends and fetches and the one that follows the live feed, with files on `data` and the server through `online`.
-    pub fn start(data: Data, online: Online) -> io::Result<Transom> {
+    /// transom with its files on `data` and its server through `online`.
+    pub fn new(data: Data, online: Online) -> io::Result<Transom> {
         let shared = Arc::new(Shared::new(State::default())?);
-        let alarm = Alarm::new(Reason::TransomMessages)?;
-        let mut epoll = Epoll::new()?;
-        epoll.add_wakeup(alarm.fd(), ALARM)?;
-        epoll.add(shared.nudge_fd(), NUDGE)?;
-        let (thread, follower, way) = (Arc::clone(&shared), Arc::clone(&shared), online.clone());
-        let mut sender = Sender { shared: Arc::clone(&shared), online, data, alarm, epoll, hold: None };
-        sys::spawn_background(THREADS[0], move || {
-            log!("transom: waiting: {}", sender.run());
-            thread.board.lock().end_thread();
-            thread.board.raise();
-        })?;
-        sys::spawn_background(THREADS[1], move || feed::follow(&follower, &way))?;
-        Ok(Transom { shared, wanted: RefCell::new((View::Nothing, true)) })
+        let idle = RefCell::new(Some(Idle { data, online, is_empty: false }));
+        Ok(Transom { shared, idle, wanted: RefCell::new((View::Nothing, true)) })
+    }
+
+    /// Looks once the partition is there whether transom has files on it, which its threads begin with; where it has none, no thread begins.
+    pub fn note_storage(&self) {
+        let is_kept = match &mut *self.idle.borrow_mut() {
+            Some(idle) if !idle.is_empty && idle.data.is_ready() => {
+                let is_kept = FILES.iter().any(|name| idle.data.has(DIRECTORY, name).unwrap_or(true));
+                idle.is_empty = !is_kept;
+                is_kept
+            }
+            _ => return,
+        };
+        if is_kept {
+            self.begin();
+        } else {
+            self.shared.board.lock().take_files(Some([const { None }; FILES.len()]));
+            self.shared.board.raise();
+        }
+    }
+
+    fn begin(&self) {
+        let Some(idle) = self.idle.take() else { return };
+        if let Err(e) = spawn(&self.shared, idle) {
+            log!("transom: its threads do not start: {e}");
+            self.shared.board.lock().end_thread();
+            self.shared.board.raise();
+        }
     }
 
     /// Readable when there is something new for the screens.
@@ -173,6 +218,7 @@ impl Transom {
     /// Hands on the screens' commands.
     pub fn ask(&self, commands: Vec<Command>) {
         if !commands.is_empty() {
+            self.begin();
             self.shared.tell(|state| state.take_commands(commands));
             self.shared.board.raise();
         }
@@ -185,6 +231,9 @@ impl Transom {
             return false;
         }
         self.wanted.replace((view.clone(), is_awake));
+        if *view != View::Nothing {
+            self.begin();
+        }
         if self.shared.board.lock().set_wanted(view.clone(), is_awake, now()) {
             self.shared.nudge();
             self.shared.board.raise();

@@ -11,7 +11,7 @@ The R1 is a device of the owner's on their own transom server: it shows the exch
 | Not here | asking or telling something new, marking unread, groups, who else reads |
 | The robot | has no way to it: no tool of the model's opens, reads or answers an exchange, and what is said to the robot never reaches the server |
 | Files | `.r1metal/transom/`, never shown to a USB host or logged, and reached by the debug shell only for a host that gave the safe's passphrase ([Files](#files)) |
-| Unpaired | nothing runs: no connection, no timer, no alarm, no file; four threads sleep until they are told of a pairing or a recording |
+| Unpaired | nothing runs: no connection, no timer, no alarm, no file, no thread; as the partition is mounted the R1 looks once whether transom has files on it ([Threads](#threads)) |
 | Code | `r1_funcore::domain::transom` (the protocol, the state the threads and the main loop share, every decision), `r1_funcore::ui::screen::transom` (the screens), `crates/impshell/src/transom/` (the threads, their connections and files) |
 
 ## Pairing
@@ -40,7 +40,7 @@ What the server sends is held to bounds: a list to 8 MiB, an exchange to 1 MiB, 
 
 The server tells an exchange's `from_picture` and `to_picture`, each the address of a picture's version. While the feed stands, the `transom faces` thread fetches those the inbox shows and lacks, the newest exchange's first, over one connection, and ends once all are there. It asks only the server the R1 is paired with: an address elsewhere is not fetched, and no redirect is followed. Files of up to 256 KiB and 1024 px a side are read, PNG, baseline JPEG and lossless WebP (`codec::webp`). What is kept of each is its figure in one ink, 1064 bytes for the three sides it is drawn at (`gfx/portrait.rs`): a picture on a clear ground is its outline, a detail within it in a clear tone of its own left out as a hole; one without a clear ground is parted into its light and its dark by Otsu's cut, and turned round where the lighter part is at its border.
 
-Each version is fetched once. One that is none the R1 draws, such as a lossy WebP, is not fetched again; one the server did not give waits for the next feed, and after two faults of the network in a row the rest do too. Until a picture is there, and where none is, the initials stand in its place. Nothing waits for one: a device asleep fetches none, the alarm's fetch among it. 64 are held; those no exchange shows go first, and where all show, no more are fetched.
+Each version is fetched once. One that is none the R1 draws, such as a lossy WebP, is not fetched again until a firmware changes the form of the file (`pictures::FORM`), which it does as it comes to read other files; before a file is read, a note of it is written, and one over which the app ended twice is let be; one the server did not give waits for the next feed, and after two faults of the network in a row the rest do too. Until a picture is there, and where none is, the initials stand in its place. Nothing waits for one: a device asleep fetches none, the alarm's fetch among it. 64 are held; those no exchange shows go first, and where all show, no more are fetched.
 
 ## Answers
 
@@ -76,13 +76,13 @@ Asleep there is no feed. transom's settings set how often its alarm fetches: eve
 | `outbox` | the answers, ends and read marks not at the server yet, and the answers that were not taken; after a sign-in, how it ended and how many answers went with it |
 | `notices` | what has sounded, so that nothing sounds twice |
 | `settings` | the interval in minutes |
-| `pictures` | the pictures of who sent the exchanges, a line for each: its address and its figure, or nothing for one that is not drawn |
+| `pictures` | its form, then the pictures of who sent the exchanges, a line for each: its address and its figure, `-` for one that is not drawn, or how many times its file was begun to be read |
 
 Every file is written whole through `put` ([Storage](../firmware/storage.md)). They come into being with the first pairing. `session`, `outbox`, `notices` and `pictures` go with the sign-in, the session first, and the free blocks are handed back to the medium after them. Where `session` or `outbox` cannot be read, the R1 does not take itself for unpaired: the window tells `SIGN-IN NOT READ`, nothing is written over it, and only a new pairing, which says that it drops what waits, begins anew. The others are begun anew.
 
 ## Threads
 
-`transom` keeps the files, sends and fetches; `transom feed` follows the feed; `transom faces` is there only while a picture lacks; they share one board with the main loop, which takes a report from it only when one says something new and builds the rows only of a changed inbox. Answers of the server's are read before the board is locked. None of them takes part in the conversation's turn, its connections or its sound. `transom ear` and `transom words` are a voiced job as Signal's dictation is ([Architecture](../architecture.md)).
+`transom` keeps the files, sends and fetches; `transom feed` follows the feed; `transom faces` is there only while a picture lacks; they share one board with the main loop. The first two begin where the partition holds a file of transom's, or else once a screen of transom's shows, `transom ear` and `transom words` once an exchange's page does, and go on until the R1 is switched off. The main loop takes a report from the board only when a thread says something new, builds the rows only of a changed inbox, and draws the faces only of one that shows. Answers of the server's are read before the board is locked. None of them takes part in the conversation's turn, its connections or its sound. `transom ear` and `transom words` are a voiced job as Signal's dictation is ([Architecture](../architecture.md)).
 
 ## Privacy
 

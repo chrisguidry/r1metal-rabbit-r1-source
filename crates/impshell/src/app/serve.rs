@@ -219,6 +219,7 @@ impl App {
             self.cycle.note_change(self.ui.take_safe_change(number, change, now));
         }
         self.follow_safe_exit(pass);
+        self.parts.transom.note_storage();
     }
 
     fn follow_safe_exit(&self, pass: &mut Pass) {

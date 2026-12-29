@@ -43,12 +43,12 @@ pub struct Image {
 }
 
 /// True for a file that says that it is a WebP.
-pub fn is_webp(file: &[u8]) -> bool {
+pub(crate) fn is_webp(file: &[u8]) -> bool {
     file.starts_with(RIFF) && file.get(HEAD..HEAD + FORM.len()) == Some(FORM)
 }
 
 /// Decodes a lossless WebP whose sides are no longer than `largest_side`; a lossy one and an animation are not read.
-pub fn decode(file: &[u8], largest_side: usize) -> Result<Image, Flaw> {
+pub(crate) fn decode(file: &[u8], largest_side: usize) -> Result<Image, Flaw> {
     if !is_webp(file) {
         return Err(Flaw::Invalid("WebP signature"));
     }

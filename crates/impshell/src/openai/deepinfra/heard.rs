@@ -17,7 +17,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, TryS
 use std::time::{Duration, Instant};
 
 /// What takes a microphone's samples while a recording runs, and ends with it as it is dropped.
-pub(super) type Ear = Box<dyn FnMut(&[i16]) + Send>;
+type Ear = Box<dyn FnMut(&[i16]) + Send>;
 
 // The microphone's samples handed over at once are a tenth of a second; the microphone waits for nobody, so past ten seconds that no one took the words miss some.
 const PER_SECOND: usize = 10;

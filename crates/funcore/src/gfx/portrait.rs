@@ -31,8 +31,8 @@ const fn bytes_of(side: usize) -> usize {
     (side * side).div_ceil(u8::BITS as usize)
 }
 
-/// The bytes a portrait is kept in.
-pub const PORTRAIT_BYTES: usize = bytes_of(SIDES[0]) + bytes_of(SIDES[1]) + bytes_of(SIDES[2]);
+// The bytes a portrait is kept in.
+const PORTRAIT_BYTES: usize = bytes_of(SIDES[0]) + bytes_of(SIDES[1]) + bytes_of(SIDES[2]);
 
 fn is_set(bits: &[u8], at: usize) -> bool {
     bits[at / 8] >> (at % 8) & 1 == 1
