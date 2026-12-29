@@ -93,6 +93,9 @@ Outside the key: none of the owner's files. The private directory, the four publ
 | `.r1metal/wifi/place` | per known network: its name, whether it has a password, the frequency of its last join and its frequency on the other band; no password |
 | `.r1metal/clock/place`, `where` | the place service's last UTC offset; the location it returned (country, region, city and time zone, one per line), never logged ([Sleep and clock](sleep.md#clock)) |
 | `.r1metal/openai/key` | the OpenAI key on one line; replaces any earlier key once OpenAI accepts it, and is removed once OpenAI rejects it ([OpenAI](../app/openai.md#the-key)); reached by the debug shell only once the safe's passphrase is given ([Console](console.md#the-gate)) |
+| `.r1metal/openai/deepinfra_key`, `brave_key` | the DeepInfra and Brave keys, a line each, kept, removed and guarded as the OpenAI key is ([DeepInfra](../app/deepinfra.md#keys)) |
+| `.r1metal/openai/deepinfra_list` | the list of DeepInfra's models on offer as last fetched ([DeepInfra](../app/deepinfra.md#models)) |
+| `.r1metal/interface/deepinfra_models` | the models chosen at DeepInfra, with their prices, a line a slot |
 | `.r1metal/openai/ledger` | the record of what the services cost ([OpenAI](../app/openai.md#ledger)) |
 | `.r1metal/chat/state`, `thread` | the conversation's state and its thread |
 | `.r1metal/magic/STAMP.jpg` | a photo sent to the pixel cam whose pixel art has not arrived yet |
@@ -125,7 +128,8 @@ A test of `r1_funcore::fixtures` lists every path of `.r1metal`, the robot's mem
 | `auto_gap N` | seconds between two of auto mode's replies at the least: 10, 30, 60, 120, 300 | 30 |
 | `auto_hourly N` | auto mode's replies an hour at the most: 10, 20, 30, 60 | 30 |
 | `colours WORD L` | one line per theme, palette `A` to `T` | C for every theme |
-| `limit N\|none` | the most OpenAI's services may cost a month, in dollars: 1, 2, 5, 10, 20, 25, 50, 100, or none ([OpenAI](../app/openai.md#spending-limit)) | 25 |
+| `ai_service deepinfra` | whose models do the work; no line for OpenAI ([DeepInfra](../app/deepinfra.md)) | OpenAI |
+| `limit N\|none` | the most the AI services may cost a month, in dollars: 1, 2, 5, 10, 20, 25, 50, 100, or none ([OpenAI](../app/openai.md#spending-limit)) | 25 |
 | `model USE MODEL EFFORT` | one line per use of the language model, `robot`, `recollection`, `notes` (the summaries of notes and translations; a `translator` line of an earlier firmware is passed over), `news`, `auto`, `web`, `bell` (the reading of a request to the bell), `rundowns` (the reading of a request for the rundowns): its model, `gpt-6-luna`, `gpt-6.1-terra`, `gpt-6.2-sol`, `gpt-6.2-astra` (an earlier firmware's `gpt-6.1-sol` and `gpt-6-astra` read as the latter two), and its effort, `none`, `low`, `medium`, `high`, `xhigh`, `max` ([OpenAI](../app/openai.md#language-models)) | `gpt-6.1-terra high` for every use |
 | `tool WORD on\|off` | one line per tool of the robot's, `web`, `device`, `notes`, `news`, `camera`, `signal`, `hue`, `pictures` ([Chat](../app/chat.md#tools)) | on, `signal` off |
 | `news N\|off` | the hour of the clock on screen the daily edition is made at, 0 to 23, or none ([News](../app/news.md)) | 8 |
@@ -195,7 +199,7 @@ A confirmed restore's files take the partition's place at the next start, in the
 
 Every step is a removal or a rename on the one filesystem. A start cut short anywhere is taken up by the next from what `.restore` still holds; where it was cut between `.r1metal` moved away and its successor moved in, the next start moves the successor in before it looks at the safe, which the R1's passphrase opens as before: the staged `.r1metal` is under the R1's own key, so a restore changes no passphrase. A step that fails leaves the partition unmounted for that run, the debug screen's `DATA` line tells the error, and the next start tries again. The log tells what a restore put in place (`data: a restore put in place: camera, chat, .r1metal`).
 
-The staged files need room on the partition beside what it keeps. With the backup come the OpenAI key, the Hue bridge's key, the known networks with their passwords and the secret their MAC addresses are derived from, the tunnel's config with its private key, and Signal's account as the backup's R1 held it, with its device ID and keys: of two R1s that hold one account so, only one may run with it ([Signal](../app/signal.md#privacy)), and of two that hold one tunnel's config only one may run the tunnel at a time, as its peer knows one end by that key.
+The staged files need room on the partition beside what it keeps. With the backup come the services' keys, the Hue bridge's key, the known networks with their passwords and the secret their MAC addresses are derived from, the tunnel's config with its private key, and Signal's account as the backup's R1 held it, with its device ID and keys: of two R1s that hold one account so, only one may run with it ([Signal](../app/signal.md#privacy)), and of two that hold one tunnel's config only one may run the tunnel at a time, as its peer knows one end by that key.
 
 ## USB drive
 

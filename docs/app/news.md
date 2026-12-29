@@ -83,7 +83,7 @@ Each field becomes one plain line: entities decoded, tags removed, whitespace co
 
 A feed yields nothing (`net::fetch::check_head` and `check_read` with a `net::fetch::Fault` reason, the rounds and `document::parse_document` with a `FeedError`) for: a URL that does not parse; a redirect to an invalid address or beyond `MAX_HOPS`; a status other than 200; a `Content-Encoding` other than `identity` (nothing is decompressed); more than `net::fetch::MAX_BYTES` (4 MiB); a document without stories; no complete response 30 s after the request to one address (`net::fetch::TIMEOUT`). The browser fetches a page under the same checks of an answer's head, size and time and the same count of redirects, which `r1_funcore::net::fetch` holds for both ([Interface](interface.md#web)). The log names each feed that yielded nothing and why, how many answered per rundown (`news: 20 of 21 feeds of news answered, with 652 stories`), the time taken, the largest document and the most redirects. The feeds that yielded nothing are kept as their rundown's silent feeds ([The rundowns kept](#the-rundowns-kept)). A day's gathering reads a feed at its own address and follows no page to a feed it names; only the reading of the feeds a request adds does ([Requests](#requests)).
 
-Every morning the feed servers, Google (for VentureBeat) and the resolver see the device's network address; OpenAI receives the stories.
+Every morning the feed servers, Google (for VentureBeat) and the resolver see the device's network address; the selected provider, OpenAI or DeepInfra, receives the stories.
 
 ## The day's rundowns
 
@@ -121,13 +121,13 @@ On its own (alarm or start) the editor tries each day once: it writes the day to
 5. Stores the response ids on the partition and releases the network; the device may sleep.
 6. Stores each rundown as its two files at the first poll that finds it ready.
 
-Meanwhile a news screen shows `GATHERING` and `WRITING`, and the robot nods when a rundown is stored. A try that stored no complete rundown shows `NO NETWORK`, `NO OPENAI KEY`, `LIMIT REACHED`, `REFUSED` or `NOT WRITTEN`: the failure of the first rundown that failed, or of the attempt (`editor::EditionResult`). A newer attempt's failure replaces one the screen has not shown yet.
+Meanwhile a news screen shows `GATHERING` and `WRITING`, and the robot nods when a rundown is stored. A try that stored no complete rundown shows `NO NETWORK`, `NO OPENAI KEY` or `NO DEEPINFRA KEY`, `LIMIT REACHED`, `REFUSED` or `NOT WRITTEN`: the failure of the first rundown that failed, or of the attempt (`editor::EditionResult`). A newer attempt's failure replaces one the screen has not shown yet.
 
 A `news` thread that can wait no more, its `epoll_wait` failing, ends until the app starts again, as Signal's does: from then on no edition is made or looked after, nothing is asked of it, and nothing shows as gathered or written (`State::end_thread`).
 
 ## Fetched later
 
-The network is not held while the model writes ([OpenAI](openai.md#models)): a poll is one request in a wake, where a link held through the writing would keep the radio up for as long as the model writes.
+On DeepInfra a rundown is one request read to its end, over a held network, and one lost with the network is asked for anew once a day when it is there again ([DeepInfra](deepinfra.md#requests)). At OpenAI the network is not held while the model writes ([OpenAI](openai.md#models)): a poll is one request in a wake, where a link held through the writing would keep the radio up for as long as the model writes.
 
 1. During the edition's stay the editor fetches the feeds and sends the requests; each response is `queued` or `in_progress` with an id (`resp_...`).
 2. Each id is written at once to `.r1metal/news/pending` (`r1_funcore::domain::news::rundowns`, via `Data::put`): one tab-separated line per rundown with its name, id, request time in UTC seconds, day and sources line. A newer request for the same day and rundown replaces its line; a damaged line, one whose first field is no rundown's name among them, is dropped. An id that cannot be stored is kept in memory all the same and polled as the others, until a restart.

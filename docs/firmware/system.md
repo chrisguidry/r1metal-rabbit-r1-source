@@ -31,7 +31,7 @@
 | `accelerometer` | switches the sensor on and off for the main loop; [Accelerometer](#accelerometer) | lowest |
 | `storage` | finds, formats and mounts the data partition, opens the safe and brings what was kept plain under its key, then serves changes of the passphrase for as long as the app runs; [Storage](storage.md#the-safe) | ordinary |
 | `settings` | reads the settings, the bell, the rundowns the owner keeps and the known networks once the partition is mounted; writes them on change, and appends each deed done to the uses | ordinary |
-| `keys` | reports whether an OpenAI key is stored; checks and stores a key read from a QR code or sent by the console; [OpenAI](../app/openai.md#the-key) | ordinary |
+| `keys` | reports which services' keys are stored; checks and stores a key read from a QR code or sent by the console; [OpenAI](../app/openai.md#the-key) | ordinary |
 | `drive`, `drive fuse` | the USB drive's medium, and the answers to the kernel's reads of it; [Storage](storage.md#usb-drive) | ordinary |
 | `radio`, `radio power` | the radio core and the stay in a network; [Network](network.md) | ordinary |
 | `ccci_mdinit`, `modem monitor`, `modem rpc` | start the modem while mobile data is wanted, serve its files and AT channel; answer the kernel's monitor and hand the first the failures it tells; answer the modem's RPC; [Modem](../hardware/modem.md#in-r1metal) | ordinary |

@@ -1,6 +1,6 @@
 # Audio
 
-Notes, their transcripts and summaries, the translator, and reading aloud. Screens: [Interface](interface.md#notes-and-texts). Recording, playback and volume: [Media](../firmware/media.md#sound). Models and prices: [OpenAI](openai.md).
+Notes, their transcripts and summaries, the translator, and reading aloud. Screens: [Interface](interface.md#notes-and-texts). Recording, playback and volume: [Media](../firmware/media.md#sound). Models and prices: [OpenAI](openai.md). What follows names OpenAI's models and requests; with [DeepInfra](deepinfra.md) selected, transcription, summaries and reading aloud go there as that page says, and the translator stays with OpenAI.
 
 ## Notes
 
@@ -24,7 +24,7 @@ The `scribe` thread (`crates/impshell/src/memos/scribe.rs`; requests in `openai/
 3. Send the transcript (if not empty, `scribe::needs_summary`) or the conversation's remarks to the summaries' model at its reasoning (`SUMMARIZE MODEL` and `SUMMARIZE REASONING` under `FEATURES`, `NOTES`; `gpt-6.1-terra` at `high` on a new device, [OpenAI](openai.md#language-models)) as a background request with `crates/funcore/assets/notes/summary.txt` or `talk.txt`, polled as all background work is ([OpenAI](openai.md#models)). A note's summary is concise, in the recording's language, with sections only where the recording has them. A conversation's summary is written in both languages, each under a second level heading in that language (`## Deutsch`, `## English`).
 4. Release the network unless another entry is due. Store `STAMP_summary.md` and `STAMP_summary.pdf`. A summary whose pages cannot be written is kept without them, which the log tells (`Desk::note_unpaged`).
 
-Costs are booked as each response is read: transcription seconds as note audio, summary tokens as a note's or a translation's summary. A note counts once its complete transcript is stored. An entry deleted while a model works on it gets nothing written, and its folder is never made again (`Data::put_into`). A failure that stalls the work shows on the screen whichever entry met it: `NO NETWORK`, `NO OPENAI KEY` or `LIMIT REACHED`, and nothing more is sent until such a screen opens again (`Fault::is_stalling`). Any other failure shows only for an entry just handed over, as `REFUSED` or `NOT WRITTEN`, the latter also for a 429 or 5xx; for an entry the scan found it is logged alone (`scribe::state::State::take_outcome`). The log has details (`scribe::to_log_line`), never the key.
+Costs are booked as each response is read: transcription seconds as note audio, summary tokens as a note's or a translation's summary. A note counts once its complete transcript is stored. An entry deleted while a model works on it gets nothing written, and its folder is never made again (`Data::put_into`). A failure that stalls the work shows on the screen whichever entry met it: `NO NETWORK`, `NO OPENAI KEY` or `NO DEEPINFRA KEY`, or `LIMIT REACHED`, and nothing more is sent until such a screen opens again (`Fault::is_stalling`). Any other failure shows only for an entry just handed over, as `REFUSED` or `NOT WRITTEN`, the latter also for a 429 or 5xx; for an entry the scan found it is logged alone (`scribe::state::State::take_outcome`). The log has details (`scribe::to_log_line`), never the key.
 
 ## Documents
 

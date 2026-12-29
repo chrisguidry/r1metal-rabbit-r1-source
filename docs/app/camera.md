@@ -1,6 +1,6 @@
 # Camera
 
-The viewfinders, the pixel cam and the two rolls. The camera pipeline is in [Camera](../firmware/camera.md), decoding and playback in [Media](../firmware/media.md). The `CAMERA` menu has the same four entries in every theme: photo, video, pictures, videos. The window that scans a code, for the OpenAI key or a tunnel's config, has its own viewfinder ([Interface](interface.md#the-openai-key)).
+The viewfinders, the pixel cam and the two rolls. The camera pipeline is in [Camera](../firmware/camera.md), decoding and playback in [Media](../firmware/media.md). The `CAMERA` menu has the same four entries in every theme: photo, video, pictures, videos. The window that scans a code, for a service's key or a tunnel's config, has its own viewfinder ([Interface](interface.md#the-ai-keys)).
 
 ## Viewfinders
 
@@ -20,9 +20,9 @@ The viewfinders, the pixel cam and the two rolls. The camera pipeline is in [Cam
 
 ## Pixel cam
 
-Every saved photo is sent to `gpt-image-2.6-flare`, which redraws it as pixel art. The result is saved next to the photo as `STAMP_pixel.jpg`, 1024x1024, unchanged from the model's output. Sending starts when the photo is saved, whatever screen shows. A second photo taken in the same second is named `STAMP_1`.
+Every saved photo is sent to `gpt-image-2.6-flare`, or on DeepInfra to the picture model the owner chose ([DeepInfra](deepinfra.md)), which redraws it as pixel art. The result is saved next to the photo as `STAMP_pixel.jpg`, 1024x1024, unchanged from the model's output. Sending starts when the photo is saved, whatever screen shows. A second photo taken in the same second is named `STAMP_1`.
 
-**Request** (`r1_funcore::openai::image`, sent by `crates/impshell/src/openai/image.rs`): a multipart form posted to `/v1/images/edits` with the key as bearer token. Fields: `model`, `prompt` (`crates/funcore/assets/magic/prompt.txt`), `size` `1024x1024`, `quality` `medium`, `output_format` `jpeg`, `output_compression` `90`, and `image[]`, the photo at 1024x1024 ([Camera](../firmware/camera.md#photo)).
+**Request** to OpenAI (`r1_funcore::openai::image`, sent by `crates/impshell/src/openai/image.rs`): a multipart form posted to `/v1/images/edits` with the key as bearer token. Fields: `model`, `prompt` (`crates/funcore/assets/magic/prompt.txt`), `size` `1024x1024`, `quality` `medium`, `output_format` `jpeg`, `output_compression` `90`, and `image[]`, the photo at 1024x1024 ([Camera](../firmware/camera.md#photo)).
 
 The prompt asks for the scene as a 16-bit-era adventure game artist would draw it. It must keep every main object with its position and material, the place, the time of day and the light, and add nothing. Style: bold shapes, square pixels as if drawn at about 128x128, flat colour, dark outlines, dithering only for gradients, no text, no frame. Palette: 16 to 24 colours, warm, cozy and vibrant, keeping the scene as bright or dark as it is.
 
@@ -45,7 +45,7 @@ At most three photos are with the model at once (`magic::MAX_PARALLEL`): the ser
 | Photo deleted while the model drew it | the art just saved and the copy are deleted, and a roll that listed the art meanwhile lists anew (`magic::Outcome::Withdrawn`); the tokens are booked | nothing |
 | Refused for good (`moderation_blocked`), or status 200 without a picture | not sent again, the copy is deleted; the tokens a 200 counted are booked | `PIXELS REFUSED` |
 | No network | nothing more is sent until a photo screen opens again | `NO NETWORK` |
-| No key | the same | `NO OPENAI KEY` |
+| No key | the same | `NO OPENAI KEY` or `NO DEEPINFRA KEY` |
 | Any other failure | this photo waits until a photo screen opens or new art is requested; other photos continue | `NO PIXELS` |
 
 `magic::State::take_outcome` takes how the redraw ended, kept, not needed or the `Fault` it came to. A response without art is refused when the service blocks the photo or answered 200 without it (`image::Error::to_fault`); a network lost mid-request, or a 429 or 5xx, counts as "any other failure". A redraw that is done (`magic::is_done`: saved, not needed, or refused) is not retried, and its copy is deleted.
