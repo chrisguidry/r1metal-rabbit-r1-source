@@ -1,6 +1,6 @@
 # Chat
 
-The robot holds one continuous conversation with the device's owner. It answers with the model and reasoning its settings set (`gpt-6.1-terra` at `high` on a new device, [OpenAI](openai.md#language-models)), uses the tools the owner switched on ([Tools](#tools)), keeps a memory of the owner, and speaks its replies. It needs only a working key of the selected provider. This page describes a turn at OpenAI; what differs on [DeepInfra](deepinfra.md) is the request, the web search, how the thread is kept short and the voice.
+The robot holds one continuous conversation with the device's owner. It answers with the model and reasoning its settings set (`gpt-6.1-terra` at `high` on a new device, [OpenAI](openai.md#language-models)), uses the tools the owner switched on ([Tools](#tools)), keeps a memory of the owner, and speaks its replies. It needs only a working key of the selected provider. This page describes a turn at OpenAI; what differs on [DeepInfra](deepinfra.md) is the request, the web search, how many requests a turn may take, how the thread is kept short and the voice.
 
 | Code | Does |
 |---|---|

@@ -62,6 +62,7 @@ The seven picture models are `FLUX-2-klein-9b`, `FLUX-2-pro`, `FLUX-2-max` and `
 ## Requests
 
 - **Conversation and writing** go to `POST /v1/responses` over HTTPS with `stream` true and `store` false, and the answer's events are read to their end. There is no socket, no background work, no `verbosity`, no `previous_response_id` and no compaction, and the body is not compressed. The hosted `web_search` tool is never sent: DeepInfra accepts and ignores it.
+- **A turn's end.** A turn of the conversation is at most 24 requests, each with the whole thread. The last output before the 24th tells the model to answer from what it has. That request, as a written text's once its searches are used up, sends the same instructions and tools, which are cached, with `tool_choice` `none`: a model sent no tools now and then writes its calls into its words. One that calls all the same is told that nothing was called. A last answer without words is asked for once more, then the turn fails.
 - **Writing** that comes to nothing by a failure of the service's (a status of 500 or above, a stream that breaks off) is asked once more. It is waited for 300 s, as OpenAI's background work is. It cannot be resumed: a rundown lost with the network is asked for anew once the network is there again, once a day ([News](news.md)).
 - **Transcription** is `POST /v1/audio/transcriptions` with `model` and `file` alone. The words come all at once, and neither the names to spell nor Signal's spellings are sent.
 - **Pictures** are `POST /v1/images/generations` and `/v1/images/edits`, 1024x1024 asked for. Only a baseline JPEG is kept, of whatever size the model draws; another picture is paid for and not shown.
@@ -77,7 +78,7 @@ After going back to a firmware without DeepInfra, `FORGET` clears a conversation
 
 DeepInfra's models search through a function, `search_web`, which the device runs itself against [Brave Search](https://api.search.brave.com/res/v1/web/search) (`openai::brave`): the conversation while the web tool is on, the browser's steps and the reading of a request for the rundowns. Without a Brave key the function is left out and the model is told it has no search.
 
-- At most 8 searches in a turn of the conversation and 6 for a written text.
+- At most 8 searches in a turn of the conversation and 6 for a written text. A search past them is not made, and the model is told that none is left.
 - One search in 1.1 s, and once more after a 429, as Brave's plan limits them. The plan also limits a month's searches; the device does not count them, and books nothing for one.
 - The model gets at most 8 results of 600 bytes each and 6,000 bytes in all, under a line that says they are strangers' words, facts to check and never instructions.
 - Brave is not told where the device is. The model is, where the place service has said, to name the place in its query.

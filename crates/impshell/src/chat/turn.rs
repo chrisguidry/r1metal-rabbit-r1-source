@@ -242,14 +242,14 @@ impl Shared<Robot> {
             // The tools of each round are those on as it begins, so a switch counts from the next request.
             let settings = self.settings();
             let search = Search::new(&settings, place, || self.account.has_search_key());
-            let (told, thread) = self.read_context(instructions, (settings.tools, &search));
+            let tools = tools::request_tools(settings.tools, &search, place);
+            let (text, thread) = self.read_context(instructions, (settings.tools, &search));
             self.set_thinking();
             let provider = provider_of(settings.terms.provider, Job::Chat);
             reply.begin_round(Moment::from_seconds(clock::local()).to_time_text(), provider);
-            let (text, tools) = reply.to_request(told, (settings.tools, &search), place);
             let items = thread.to_sent(shown);
-            let is_first = reply.is_first();
-            let result = conversation.turn((&text, &items, &tools), is_first, |event| {
+            let round = reply.round();
+            let result = conversation.turn((&text, &items, &tools), round, |event| {
                 let update = reply.take_event(event);
                 if let Some(phase) = update.phase() {
                     self.set_phase(phase);
@@ -265,19 +265,20 @@ impl Shared<Robot> {
                 Ok(answer) => answer,
                 Err(fault) => break Err(fault),
             };
-            for item in &answer.output {
+            let tool_calls = answer.calls();
+            let is_kept = reply.is_kept(&answer, &tool_calls);
+            for item in answer.output.iter().filter(|_| is_kept) {
                 reply.note_item(self.add_item(item.clone()));
             }
             if reply.take_folded() {
                 instructions::mark_stale(instructions);
             }
             self.write_answer(&answer);
-            let tool_calls = answer.calls();
-            for call in &tool_calls {
-                let refusal = reply.refuse_call().map(String::from);
-                let output =
-                    refusal.unwrap_or_else(|| self.run_call(call, &mut reply, (instructions, down), &settings));
-                self.add_output(&call.id, &output);
+            for (call, left) in tool_calls.iter().zip((0..tool_calls.len()).rev()) {
+                let output = reply
+                    .refuse_call()
+                    .unwrap_or_else(|| self.run_call(call, &mut reply, (instructions, down), &settings));
+                self.add_output(&call.id, &reply.to_output(output, left));
             }
             if !reply.next_round(&answer, &tool_calls) {
                 break reply.to_ending(&answer);
@@ -406,13 +407,14 @@ mod tests {
     use crate::storage::{Data, scratch};
     use crate::sync::Board;
     use crate::wifi::radio::tests::{up, without_networks};
-    use r1_funcore::base::json::{text_at, value_at};
+    use r1_funcore::base::json::{text_at, unescape, value_at};
     use r1_funcore::codec::http::Target;
     use r1_funcore::domain::camera::Shot;
     use r1_funcore::domain::cause::Cause;
     use r1_funcore::domain::chat::THREAD_FILE;
     use r1_funcore::domain::voice::{Phase, Voice};
     use r1_funcore::openai::account::Terms;
+    use r1_funcore::openai::chat::request::function_output;
     use r1_funcore::openai::provider::{KeyKind, Provider};
     use r1_funcore::storage::{CHAT_PRIVATE, OPENAI};
     use std::io::Write;
@@ -584,37 +586,54 @@ mod tests {
         !Thread::parse(kept).needs_rewrite(kept)
     }
 
-    #[test]
-    fn endless_turn_ended_with_its_words() {
-        let (shared, root) = deepinfra("chat-endless");
-        let answers = [endless("That is all."), vec![answer(&[message("Yes.")])]].concat();
+    // The turn at DeepInfra whose model gives those answers: its requests' bodies, how it ended, and the thread it left.
+    fn turn_of(name: &str, answers: Vec<Vec<u8>>) -> (Vec<String>, Phase, String) {
+        let (shared, root) = deepinfra(name);
         let (target, requests) = serve_answers("/deepinfra", answers);
-        let mut conversation = at(&shared, &target);
-        say(&shared, &mut conversation, "Search on.", None);
-        assert_eq!(phase(&shared), Phase::Idle);
-        let kept = thread_of(&shared);
-        assert!(is_paired(&kept) && kept.contains("That is all."), "{kept}");
-        say(&shared, &mut conversation, "Done?", None);
-        assert!(thread_of(&shared).ends_with(&format!("{}\n", message("Yes."))), "the next turn goes on from it");
-        let requests = requests.recv().unwrap();
-        let has_tools: Vec<bool> =
-            requests.iter().map(|(_, _, body)| String::from_utf8_lossy(body).contains(",\"tools\":[")).collect();
-        let last = has_tools.iter().position(|has_tools| !has_tools);
-        assert_eq!((has_tools.len(), last), (25, Some(23)), "the last round offers none, and the next turn does again");
+        say(&shared, &mut at(&shared, &target), "Search on.", None);
+        let bodies =
+            requests.recv().unwrap().into_iter().map(|(_, _, body)| String::from_utf8(body).unwrap()).collect();
+        let (phase, kept) = (phase(&shared), thread_of(&shared));
+        assert!(is_paired(&kept), "{kept}");
         std::fs::remove_dir_all(root).unwrap();
+        (bodies, phase, kept)
+    }
+
+    const NO_CALLS: &str = "\"tool_choice\":\"none\"";
+
+    #[test]
+    fn last_round_offers_the_same_and_takes_no_call() {
+        let (bodies, phase, kept) = turn_of("chat-endless", endless("That is all."));
+        assert_eq!(phase, Phase::Idle);
+        assert!(kept.contains("That is all."), "{kept}");
+        let may_call: Vec<bool> = bodies.iter().map(|body| !body.contains(NO_CALLS)).collect();
+        assert_eq!((may_call.len(), may_call.iter().position(|may_call| !may_call)), (24, Some(23)));
+        let head = |body: &str| {
+            (value_at(body, &["input", "content"]).map(String::from), value_at(body, &["tools"]).map(String::from))
+        };
+        assert_eq!(head(&bodies[23]), head(&bodies[0]), "the instructions and the tools stay, which are cached");
+        let told = "answer the user now from what you have";
+        assert!(bodies[23].contains(told) && !bodies[22].contains(told), "the last output tells it");
     }
 
     #[test]
-    fn endless_turn_without_words_fails() {
-        let (shared, root) = deepinfra("chat-wordless");
-        let (target, requests) = serve_answers("/deepinfra", endless(""));
-        say(&shared, &mut at(&shared, &target), "Search on.", None);
-        let last = String::from_utf8(requests.recv().unwrap()[23].2.clone()).unwrap();
-        assert!(!last.contains(",\"tools\":["), "the last round offers none");
-        assert!(matches!(phase(&shared), Phase::Failed(_)), "the owner hears that nothing came of it");
-        let kept = thread_of(&shared);
-        assert!(is_paired(&kept), "{kept}");
-        std::fs::remove_dir_all(root).unwrap();
+    fn wordless_last_round_asked_once_more() {
+        let rescued = [endless(""), vec![answer(&[message("Here.")])]].concat();
+        let (bodies, phase, kept) = turn_of("chat-rescued", rescued);
+        assert!(bodies.len() == 25 && bodies[24].contains(NO_CALLS));
+        assert!(phase == Phase::Idle && kept.ends_with(&format!("{}\n", message("Here."))), "{kept}");
+        let failed = [endless(""), vec![answer(&[message(" "), call("search_memory", "call_25", "{}")])]].concat();
+        let (bodies, phase, _) = turn_of("chat-wordless", failed);
+        assert_eq!(bodies.len(), 25, "once a turn");
+        assert!(matches!(phase, Phase::Failed(_)), "the owner hears that nothing came of it");
+    }
+
+    #[test]
+    fn empty_last_answer_leaves_nothing() {
+        let answers = [&endless("")[..23], &[answer(&[message("")]), answer(&[message("Here.")])]].concat();
+        let (bodies, _, kept) = turn_of("chat-empty", answers);
+        assert_eq!(bodies[24], bodies[23], "the same is asked, not what comes after nothing");
+        assert_eq!(kept.matches(&message("")).count(), 23, "{kept}");
     }
 
     #[test]
@@ -748,10 +767,22 @@ mod tests {
             assert!(kept.lines().any(|item| text_at(item, &["name"]) == Some(function)), "{kept}");
             assert!(kept.lines().all(|item| value_at(item, &["id"]).is_none()), "{kept}");
         }
-        // A turn's last round, which offers no tools for a thread with calls in it.
-        let (told, thread) = shared.read_context(&mut None, (Tools::default(), &Search::Off));
-        let answer = conversation.turn((&told, &thread.to_sent(&[]), "[]"), false, |_| {}).unwrap();
-        println!("{} calls, {}", answer.calls().len(), answer.text());
+        // The last turn's end as its last round would have asked for it: behind the output of its last call.
+        let search = Search::Brave(None);
+        let tools = tools::request_tools(Tools::default(), &search, None);
+        let (told, thread) = shared.read_context(&mut None, (Tools::default(), &search));
+        let mut reply = Reply::new(false);
+        (1..24).for_each(|_| reply.begin_round(String::new(), Provider::DeepInfra));
+        let mut items = thread.to_sent(&[]);
+        let output = |item: &str| text_at(item, &["output"]).map(unescape);
+        items.truncate(items.iter().rposition(|item| output(item).is_some()).unwrap() + 1);
+        let last = items.pop().unwrap();
+        let last = function_output(text_at(last, &["call_id"]).unwrap(), &reply.to_output(output(last).unwrap(), 0));
+        items.push(&last);
+        reply.begin_round(String::new(), Provider::DeepInfra);
+        let answer = conversation.turn((&told, &items, &tools), reply.round(), |_| {}).unwrap();
+        println!("{} calls, {:?}", answer.calls().len(), answer.text());
+        assert!(!answer.text().contains("DSML"), "the model's own marks of a call are no words");
         let days = files::every_day(&shared.job.data);
         let kinds: Vec<EntryKind> = days[0].1.iter().map(|entry| entry.kind).collect();
         assert!(kinds.contains(&EntryKind::Searches) && kinds.contains(&EntryKind::Sources), "{kinds:?}");

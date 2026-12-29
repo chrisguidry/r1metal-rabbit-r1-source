@@ -63,6 +63,14 @@ pub fn readable<'a>(items: &[&'a str]) -> Vec<&'a str> {
     items.iter().copied().filter(|item| is_thought_encrypted(item) != Some(false)).collect()
 }
 
+/// Where a request stands among those of a turn.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Round {
+    pub is_first: bool,
+    // No function can be called any more: DeepInfra's models alone are held to a last round.
+    pub is_last: bool,
+}
+
 /// The thread state of the conversation's WebSocket between turns: the id of the answer the service holds, with the items it holds with it.
 #[derive(Default)]
 pub struct SocketThread {

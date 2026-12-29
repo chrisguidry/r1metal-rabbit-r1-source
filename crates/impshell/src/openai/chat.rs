@@ -3,7 +3,7 @@ use crate::log;
 use crate::net::websocket::Incoming;
 use crate::wifi::radio::NetworkDown;
 use r1_funcore::openai::chat::answer::{Answer, End, Event, parse_event};
-use r1_funcore::openai::chat::turn::{Retry, SocketThread, decide_retry, readable};
+use r1_funcore::openai::chat::turn::{Retry, Round, SocketThread, decide_retry, readable};
 use r1_funcore::openai::deepinfra::ADDRESS_RESPONSES;
 use r1_funcore::openai::fault::Fault;
 use r1_funcore::openai::models::{TIMEOUT, Task, chat};
@@ -51,18 +51,18 @@ impl Conversation {
         }
     }
 
-    /// Puts a turn to the provider's language model, handing `on_event` what its answer writes and searches, and books the answer as the conversation's, a turn of its own where `is_first`. A failed answer is booked as far as the service counted it.
+    /// Puts a turn to the provider's language model, handing `on_event` what its answer writes and searches, and books the answer as the conversation's, a turn of its own in its first `round`. A failed answer is booked as far as the service counted it.
     pub fn turn(
         &mut self,
         request: TurnRequest<'_>,
-        is_first: bool,
+        round: Round,
         on_event: impl FnMut(Event),
     ) -> Result<Answer, Fault> {
         match self.account.provider_of(Job::Chat) {
-            Provider::OpenAi => self.ask_openai(request, is_first, on_event),
+            Provider::OpenAi => self.ask_openai(request, round.is_first, on_event),
             Provider::DeepInfra => {
                 self.close_socket();
-                self.ask_deepinfra(request, is_first, on_event)
+                self.ask_deepinfra(request, round, on_event)
             }
         }
     }
@@ -504,7 +504,7 @@ mod tests {
         let mut conversation = Conversation::new(&account, &crate::wifi::radio::tests::up());
         conversation.socket = Some(socket);
         account.set_terms(Terms { provider: Provider::DeepInfra, ..Terms::default() });
-        assert!(conversation.turn(("x", &[], TOOLS), true, |_| {}).is_err(), "no key can be read");
+        assert!(conversation.turn(("x", &[], TOOLS), Round::default(), |_| {}).is_err(), "no key can be read");
         assert!(conversation.socket.is_none());
         assert_eq!(server.join().unwrap(), None, "OpenAI got the close, and nothing of the turn");
     }
@@ -512,7 +512,7 @@ mod tests {
     #[test]
     fn no_key_no_request() {
         let mut conversation = Conversation::new(&account(), &crate::wifi::radio::tests::up());
-        assert!(matches!(conversation.turn(("x", &[], TOOLS), true, |_| {}), Err(Fault::Temporary(_))));
+        assert!(matches!(conversation.turn(("x", &[], TOOLS), Round::default(), |_| {}), Err(Fault::Temporary(_))));
         assert!(conversation.socket.is_none(), "nor a socket opened");
     }
 }

@@ -3,6 +3,7 @@ use crate::log;
 use crate::openai::Account;
 use crate::sys::lock;
 use r1_funcore::openai::chat::answer::{Answer, Event, parse_event};
+use r1_funcore::openai::chat::turn::Round;
 use r1_funcore::openai::deepinfra::turn::{self, Outcome, SLOT};
 use r1_funcore::openai::fault::Fault;
 use r1_funcore::openai::models::Task;
@@ -36,14 +37,14 @@ impl Conversation {
     pub(in crate::openai) fn ask_deepinfra(
         &self,
         request: TurnRequest<'_>,
-        is_first: bool,
+        Round { is_first, is_last }: Round,
         mut on_event: impl FnMut(Event),
     ) -> Result<Answer, Fault> {
         let (key, target) = (self.account.paying_to(KeyKind::DeepInfra)?, parse_target(&self.deepinfra)?);
         let start = Instant::now();
         loop {
             let chosen = self.account.chosen(SLOT);
-            let body = turn::body(&chosen, self.account.thinking(Task::Chat), request);
+            let body = turn::body(&chosen, self.account.thinking(Task::Chat), request, is_last);
             let mut end = None;
             let answered = key.ask_events(&target, body.as_bytes(), &self.down, |data| match parse_event(data) {
                 Event::End(told) => end = Some(told),
@@ -91,6 +92,8 @@ mod tests {
     const DELTA: &str = "{\"type\":\"response.output_text.delta\",\"delta\":\"Hi\"}";
     const STREAM_HEAD: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
 
+    const FIRST: Round = Round { is_first: true, is_last: false };
+
     fn account(name: &str) -> (Account, PathBuf) {
         let root = scratch(name);
         let account = Account::new(Data::with_root(&root), without_networks().online());
@@ -118,13 +121,13 @@ mod tests {
         let mut conversation = Conversation::at(&account, &up(), &target);
         let message = user_message("Hallo", &[]);
         let mut events = Vec::new();
-        let answer = conversation.turn(("Be dry.", &[&message], "[]"), true, |event| events.push(event)).unwrap();
+        let answer = conversation.turn(("Be dry.", &[&message], "[]"), FIRST, |event| events.push(event)).unwrap();
         assert_eq!((answer.text().as_str(), events), ("Hi", vec![Event::Text("Hi".into())]));
         let (_, head, body) = &requests.recv().unwrap()[0];
         assert!(head.contains("\r\nAuthorization: Bearer Fake0DeepInfraKey_-9\r\n"), "{head}");
         let chosen = account.chosen(SLOT);
         let thinking = account.thinking(Task::Chat);
-        assert_eq!(*body, turn::body(&chosen, thinking, ("Be dry.", &[&message], "[]")).into_bytes());
+        assert_eq!(*body, turn::body(&chosen, thinking, ("Be dry.", &[&message], "[]"), false).into_bytes());
         assert_eq!(account.ledger().unwrap(), one_turn(127), "1,000 tokens in and 100 out at the default's price");
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -139,7 +142,7 @@ mod tests {
         let (target, _requests) = serve_answers("/deepinfra", answers);
         let mut conversation = Conversation::at(&account, &up(), &target);
         for _ in 0..2 {
-            let result = conversation.turn(("x", &[], "[]"), true, |_| {});
+            let result = conversation.turn(("x", &[], "[]"), FIRST, |_| {});
             assert!(matches!(result, Err(Fault::Temporary(_))), "{result:?}");
         }
         assert_eq!(account.ledger().unwrap(), Ledger::default(), "nothing the service counted, nothing booked");
@@ -161,7 +164,7 @@ mod tests {
         });
         let mut conversation = Conversation::at(&account, &down, &target);
         // The network goes once the first words are there, while the server holds the stream open.
-        let result = conversation.turn(("x", &[], "[]"), true, |_| raised.raise());
+        let result = conversation.turn(("x", &[], "[]"), FIRST, |_| raised.raise());
         assert!(matches!(result, Err(Fault::Temporary(_))), "{result:?}");
         drop(server.join().unwrap());
         std::fs::remove_dir_all(root).unwrap();
@@ -179,7 +182,7 @@ mod tests {
         let gone = format!("HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\n\r\n{gone}", gone.len());
         let (target, requests) = serve_answers("/deepinfra", vec![gone.into_bytes(), stream(&[DELTA, DONE])]);
         let mut conversation = Conversation::at(&account, &up(), &target);
-        assert_eq!(conversation.turn(("x", &[], "[]"), true, |_| {}).unwrap().text(), "Hi");
+        assert_eq!(conversation.turn(("x", &[], "[]"), FIRST, |_| {}).unwrap().text(), "Hi");
         let models: Vec<bool> = requests
             .recv()
             .unwrap()
@@ -198,7 +201,7 @@ mod tests {
         account.remove_key(KeyKind::DeepInfra).unwrap();
         account.write_key(KeyKind::OpenAi, "sk-proj-Fake0Key_-9").unwrap();
         let mut conversation = Conversation::new(&account, &up());
-        let result = conversation.turn(("x", &[], "[]"), true, |_| {});
+        let result = conversation.turn(("x", &[], "[]"), FIRST, |_| {});
         assert_eq!(result, Err(Fault::NoKey(KeyKind::DeepInfra)), "another service's key is no help");
         std::fs::remove_dir_all(root).unwrap();
     }

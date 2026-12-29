@@ -1,6 +1,7 @@
 //! The conversation's turns at DeepInfra.
 
 use super::choices::{Chosen, Slot};
+use super::failure::has_stand_in;
 use super::is_model_gone;
 use super::price::Price;
 use crate::base::json::{escape, is_object, items, members, text_at, unescape};
@@ -24,7 +25,8 @@ pub const SLOT: Slot = Slot::Use(Task::Chat);
 const BODY_SLACK: usize = 512;
 const PHOTO: &str = "input_image";
 const ARGUMENTS: &str = "arguments";
-const NO_TOOLS: &str = "[]";
+// What a request says that tells of tools the model may call no more.
+pub(super) const NO_CALLS: &str = ",\"tool_choice\":\"none\"";
 // What a model that sees none is told in a photo's place.
 const UNSEEN_PHOTO: &str = "[The language model you run on sees no photos, so you do not see this one: tell the user so, and that the settings have models that do.]";
 // The most tokens of a thread sent, however many the model holds: what the thread costs grows with it every turn.
@@ -71,8 +73,13 @@ fn to_deepinfra(item: &str, sees_photos: bool) -> Option<Cow<'_, str>> {
     Some(if !sees_photos && has_photo() { Cow::Owned(without_photos(item)) } else { Cow::Borrowed(item) })
 }
 
-/// The body that puts a turn to the model `chosen`, at the effort the use is set to: the thread whole behind the instructions, for the service keeps none of it.
-pub fn body(chosen: &Chosen, thinking: Thinking, (instructions, items, tools): (&str, &[&str], &str)) -> String {
+/// The body that puts a turn to the model `chosen`, at the effort the use is set to: the thread whole behind the instructions, for the service keeps none of it. In the last round the tools are told of as ever, so that the cache of what precedes serves it too, and none may be called; a model told of none writes its calls into its words.
+pub fn body(
+    chosen: &Chosen,
+    thinking: Thinking,
+    (instructions, items, tools): (&str, &[&str], &str),
+    is_last: bool,
+) -> String {
     let developer = message("developer", instructions, &[]);
     let sent = items.iter().filter_map(|item| to_deepinfra(item, chosen.traits.sees_photos));
     let items: Vec<Cow<'_, str>> = core::iter::once(Cow::Borrowed(developer.as_str())).chain(sent).collect();
@@ -84,11 +91,8 @@ pub fn body(chosen: &Chosen, thinking: Thinking, (instructions, items, tools): (
     }
     body.push_str(",\"input\":[");
     body.push_str(&items.join(","));
-    body.push(']');
-    if tools != NO_TOOLS {
-        let _ = write!(body, ",\"tools\":{tools}");
-    }
-    body.push_str(",\"stream\":true,\"store\":false}");
+    let choice = if is_last { NO_CALLS } else { "" };
+    let _ = write!(body, "],\"tools\":{tools}{choice},\"stream\":true,\"store\":false}}");
     body
 }
 
@@ -143,7 +147,7 @@ pub fn to_outcome(chosen: &Chosen, end: Option<End>, answered: Result<(u16, Vec<
             let refusal = parse_refusal_bytes(&body);
             let refusal = refusal.unwrap_or_else(|| Refusal { code: String::new(), message: NO_WORDS.into() });
             // The default has nothing to stand in for it.
-            if is_model_gone(status, &refusal) && *chosen != Chosen::standard(SLOT) {
+            if is_model_gone(status, &refusal) && has_stand_in(SLOT, &chosen.name) {
                 return Outcome::ModelGone;
             }
             failed(Fault::from_refusal(Some(status), &refusal))
@@ -172,6 +176,7 @@ mod tests {
     use crate::openai::chat::answer::{Event, parse_event};
     use crate::openai::chat::request::{function_output, user_message};
     use crate::openai::deepinfra::choices::Traits;
+    use crate::openai::deepinfra::price::TokenPrice;
     use crate::openai::ledger::{Kind, Ledger, Paid};
     use crate::openai::provider::Provider;
 
@@ -189,8 +194,12 @@ mod tests {
     #[test]
     fn body_without_what_deepinfra_refuses() {
         let (message, output) = (user_message("Hallo", &[]), function_output("call_1", "Kept."));
-        let body =
-            body(&Chosen::standard(SLOT), Thinking::STANDARD, ("Be \"dry\".", &[&message, CALL, &output], TOOLS));
+        let body = body(
+            &Chosen::standard(SLOT),
+            Thinking::STANDARD,
+            ("Be \"dry\".", &[&message, CALL, &output], TOOLS),
+            false,
+        );
         assert_eq!(
             body,
             format!(
@@ -199,7 +208,7 @@ mod tests {
             "no verbosity, no background, no answer before, no folding, no cache's time and no search of the service's"
         );
         assert!(
-            !super::body(&blind(), Thinking::STANDARD, ("x", &[], TOOLS)).contains("reasoning"),
+            !super::body(&blind(), Thinking::STANDARD, ("x", &[], TOOLS), false).contains("reasoning"),
             "a model that does not reason is asked for no effort"
         );
     }
@@ -325,9 +334,9 @@ mod tests {
     }
 
     #[test]
-    fn body_without_tools() {
-        let body = body(&blind(), Thinking::STANDARD, ("x", &[], NO_TOOLS));
-        assert!(body.ends_with("}],\"stream\":true,\"store\":false}"), "{body}");
+    fn last_round_told_of_tools_it_may_not_call() {
+        let [round, last] = [false, true].map(|is_last| body(&blind(), Thinking::STANDARD, ("x", &[], TOOLS), is_last));
+        assert_eq!(last, round.replace(",\"stream\"", ",\"tool_choice\":\"none\",\"stream\""));
     }
 
     #[test]
@@ -356,6 +365,12 @@ mod tests {
         assert!(
             matches!(to_outcome(&Chosen::standard(SLOT), None, gone()), Outcome::Failed(Fault::Refused(_), _)),
             "the default itself gone fails the turn: there is no other to ask"
+        );
+        let price = Price::Tokens(TokenPrice { input: 1, cached: 1, output: 1 });
+        let listed = Chosen { price, ..Chosen::standard(SLOT) };
+        assert!(
+            matches!(to_outcome(&listed, None, gone()), Outcome::Failed(Fault::Refused(_), _)),
+            "nor where the list has another price for it"
         );
     }
 }

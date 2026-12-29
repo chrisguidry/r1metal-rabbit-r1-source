@@ -1,14 +1,13 @@
 //! A turn's reply across its rounds with the model.
 
 use super::passage::Passages;
-use super::tools::{Act, Search, ToolCall, request_tools};
+use super::tools::{Act, ToolCall};
 use super::transcript::{Entry, EntryKind, to_source_line};
 use crate::base::text::{has_words, to_one_line};
-use crate::domain::settings::Tools;
 use crate::domain::voice::Phase;
 use crate::openai::brave::Found;
 use crate::openai::chat::answer::{Answer, Call, Event};
-use crate::openai::chat::request::Location;
+use crate::openai::chat::turn::Round;
 use crate::openai::fault::Fault;
 use crate::openai::output::strip_citations;
 use crate::openai::provider::Provider;
@@ -25,11 +24,10 @@ const NO_SEARCH_LEFT: &str =
 const MOST_SEARCHES: usize = 8;
 // The most rounds of a turn at DeepInfra, whose models may call without end, each round paid for with the whole thread.
 const MOST_ROUNDS: usize = 24;
-const SEARCHES_SPENT: &str = "The web searches of this turn are used up, and search_web is gone until the user writes again: answer from what you have.";
-const LAST_ROUND: &str = "This is your last answer in this turn, and you have no functions now: answer the user from what you have, and say what stays open.";
-const NO_CALL_LEFT: &str = "Not called: the turn was over.";
-const ENDLESS: &str = "the model called functions to the turn's last round and wrote no answer";
-const NO_TOOLS: &str = "[]";
+const ANSWER_NOW: &str =
+    "No function can be called any more in this turn: answer the user now from what you have, and say what stays open.";
+const NOT_CALLED: &str = "Not called.";
+const WORDLESS: &str = "the model wrote no answer in the turn's last round, nor when asked once more";
 
 /// The entries an answer writes into the day's file, in order.
 pub fn to_entries(answer: &Answer) -> Vec<(EntryKind, String)> {
@@ -103,8 +101,12 @@ pub struct Reply {
     is_folded: bool,
     searches: usize,
     rounds: usize,
-    // True in the round after which the model is not asked again.
+    // Whose model the round asks.
+    provider: Provider,
+    // True in the round in which no function can be called any more.
     is_last: bool,
+    // True once the last round was asked for again.
+    is_repeated: bool,
 }
 
 impl Reply {
@@ -122,7 +124,9 @@ impl Reply {
             is_folded: false,
             searches: 0,
             rounds: 0,
+            provider: Provider::default(),
             is_last: false,
+            is_repeated: false,
         }
     }
 
@@ -131,33 +135,29 @@ impl Reply {
         self.round_text.clear();
         self.time = time;
         self.rounds += 1;
+        self.provider = provider;
         self.is_last = provider == Provider::DeepInfra && self.rounds >= MOST_ROUNDS;
     }
 
-    /// The instructions and the tools of the round's request, `told` being the instructions of every turn: without the search once the device has made the turn's last, and without any tool in the last round, which the model is told.
-    pub fn to_request(
-        &self,
-        told: String,
-        (tools, search): (Tools, &Search),
-        place: Option<&Location>,
-    ) -> (String, String) {
-        if self.is_last {
-            return (format!("{told}\n\n{LAST_ROUND}"), NO_TOOLS.into());
-        }
-        if matches!(search, Search::Brave(_)) && self.searches >= MOST_SEARCHES {
-            return (format!("{told}\n\n{SEARCHES_SPENT}"), request_tools(tools, &Search::Off, place));
-        }
-        (told, request_tools(tools, search, place))
+    /// The round as the provider is asked for it.
+    pub const fn round(&self) -> Round {
+        Round { is_first: self.is_first, is_last: self.is_last }
+    }
+
+    /// True where the thread keeps the answer: not one of the last round with neither words nor calls, for which the same is asked again.
+    pub fn is_kept(&self, answer: &Answer, calls: &[Call]) -> bool {
+        !self.is_last || !calls.is_empty() || has_words(&answer.text())
     }
 
     /// The answer to a call of the last round, which nothing is done for: the thread holds no call without one.
-    pub fn refuse_call(&self) -> Option<&'static str> {
-        self.is_last.then_some(NO_CALL_LEFT)
+    pub fn refuse_call(&self) -> Option<String> {
+        self.is_last.then(|| format!("{NOT_CALLED} {ANSWER_NOW}"))
     }
 
-    /// True in the turn's first round.
-    pub const fn is_first(&self) -> bool {
-        self.is_first
+    /// The output of a call as the thread takes it, `left` more following in the round: the last one before the turn's last round tells the model to answer, for the instructions stay as the service has them cached.
+    pub fn to_output(&self, output: String, left: usize) -> String {
+        let is_next_last = self.provider == Provider::DeepInfra && self.rounds + 1 == MOST_ROUNDS;
+        if is_next_last && left == 0 { format!("{output}\n\n{ANSWER_NOW}") } else { output }
     }
 
     pub fn take_event(&mut self, event: Event) -> Update {
@@ -213,10 +213,14 @@ impl Reply {
         core::mem::replace(&mut self.is_folded, false)
     }
 
-    /// Takes an answer and its handled calls; true where the model is asked again.
+    /// Takes an answer and its handled calls; true where the model is asked again, which it is once more for a last round without words.
     pub fn next_round(&mut self, answer: &Answer, calls: &[Call]) -> bool {
-        let is_wanted = self.needs_answer || (!calls.is_empty() && answer.text().is_empty());
-        let is_continued = is_wanted && !self.is_last;
+        let has_words = has_words(&answer.text());
+        let is_continued = if self.is_last {
+            !has_words && !core::mem::replace(&mut self.is_repeated, true)
+        } else {
+            self.needs_answer || (!calls.is_empty() && answer.text().is_empty())
+        };
         (self.is_first, self.needs_answer) = (false, false);
         if is_continued {
             self.text.push('\n');
@@ -227,7 +231,7 @@ impl Reply {
     /// How the turn ended whose last answer that was: a fault where its last round wrote no words.
     pub fn to_ending(&self, answer: &Answer) -> Result<(), Fault> {
         if self.is_last && !has_words(&answer.text()) {
-            return Err(Fault::Temporary(ENDLESS.into()));
+            return Err(Fault::Temporary(WORDLESS.into()));
         }
         Ok(())
     }
@@ -283,8 +287,8 @@ mod tests {
     #[test]
     fn call_continues_turn() {
         let mut reply = Reply::new(false);
-        assert!(reply.is_first());
-        assert!(!reply.next_round(&answer(), &[]) && !reply.is_first());
+        assert!(reply.round().is_first);
+        assert!(!reply.next_round(&answer(), &[]) && !reply.round().is_first);
         reply.note_call(Some(&ToolCall::Memory(MemoryCall::Tone(Vec::new()))));
         reply.note_refusal(false);
         assert!(!reply.next_round(&answer(), &[]), "a call the model waits for no answer of");
@@ -333,21 +337,6 @@ mod tests {
         assert_eq!(Reply::new(false).take_search(), None, "the next turn starts anew");
     }
 
-    #[test]
-    fn search_gone_once_spent() {
-        let (tools, search, mut reply) = (Tools::default(), Search::Brave(None), Reply::new(false));
-        reply.begin_round("10:00".into(), Provider::DeepInfra);
-        (1..MOST_SEARCHES).for_each(|_| assert_eq!(reply.take_search(), None));
-        let offered = (String::from("Told."), request_tools(tools, &search, None));
-        assert_eq!(reply.to_request("Told.".into(), (tools, &search), None), offered, "one is left");
-        reply.take_search();
-        let spent = (format!("Told.\n\n{SEARCHES_SPENT}"), request_tools(tools, &Search::Off, None));
-        assert_eq!(reply.to_request("Told.".into(), (tools, &search), None), spent);
-        assert!(!spent.1.contains("search_web") && spent.1.contains("search_memory"), "the other functions stay");
-        let service = (String::from("Told."), request_tools(tools, &Search::Service, None));
-        assert_eq!(reply.to_request("Told.".into(), (tools, &Search::Service), None), service);
-    }
-
     fn answer_with(text: &str) -> Answer {
         let item = format!("{{\"type\":\"message\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{text}\"}}]}}");
         Answer { output: vec![item], ..Answer::default() }
@@ -367,30 +356,42 @@ mod tests {
 
     #[test]
     fn deepinfra_turn_has_a_last_round() {
-        let (tools, search) = (Tools::default(), Search::Brave(None));
-        let mut reply = calling(Provider::DeepInfra, MOST_ROUNDS);
-        assert_eq!(
-            reply.to_request("Told.".into(), (tools, &search), None),
-            (format!("Told.\n\n{LAST_ROUND}"), "[]".into())
-        );
-        assert_eq!(reply.refuse_call(), Some(NO_CALL_LEFT), "a call all the same is not made");
+        let mut reply = calling(Provider::DeepInfra, MOST_ROUNDS - 1);
+        assert!(!reply.round().is_last);
+        assert_eq!(reply.to_output("Noon.".into(), 1), "Noon.");
+        assert_eq!(reply.to_output("Noon.".into(), 0), format!("Noon.\n\n{ANSWER_NOW}"), "the round's last output");
+        assert!(reply.next_round(&answer(), &[call()]));
+        reply.begin_round("10:00".into(), Provider::DeepInfra);
+        assert_eq!(reply.round(), Round { is_first: false, is_last: true });
+        assert!(reply.refuse_call().is_some_and(|told| told.ends_with(ANSWER_NOW)), "a call all the same is not made");
         reply.note_refusal(true);
-        assert!(!reply.next_round(&answer(), &[call()]), "nor is the model asked once more");
-        assert_eq!(reply.to_ending(&answer_with("Tea.")), Ok(()), "its words end the turn");
+        assert!(!reply.next_round(&answer_with("Tea."), &[call()]), "its words end the turn");
+        assert_eq!(reply.to_ending(&answer_with("Tea.")), Ok(()));
+    }
+
+    #[test]
+    fn wordless_last_round_has_one_repeat() {
         for wordless in [answer(), answer_with(" ")] {
-            assert_eq!(reply.to_ending(&wordless), Err(Fault::Temporary(ENDLESS.into())));
+            let mut reply = calling(Provider::DeepInfra, MOST_ROUNDS);
+            assert!(!reply.is_kept(&wordless, &[]) && reply.is_kept(&wordless, &[call()]));
+            assert!(reply.next_round(&wordless, &[]));
+            reply.begin_round("10:01".into(), Provider::DeepInfra);
+            assert!(reply.round().is_last && reply.is_kept(&answer_with("Tea."), &[]));
+            assert_eq!(reply.to_output("Not called.".into(), 0), "Not called.", "which tells it by itself");
+            assert!(!reply.next_round(&wordless, &[call()]));
+            assert_eq!(reply.to_ending(&wordless), Err(Fault::Temporary(WORDLESS.into())));
         }
     }
 
     #[test]
     fn openai_turn_has_no_last_round() {
-        let tools = Tools::default();
         let mut reply = calling(Provider::OpenAi, 5 * MOST_ROUNDS);
-        let request = (String::from("Told."), request_tools(tools, &Search::Service, None));
-        assert_eq!(reply.to_request("Told.".into(), (tools, &Search::Service), None), request);
+        assert_eq!(reply.round(), Round { is_first: false, is_last: false });
+        assert!(reply.is_kept(&answer(), &[]));
+        assert_eq!(calling(Provider::OpenAi, MOST_ROUNDS - 1).to_output("Noon.".into(), 0), "Noon.");
         assert!(reply.next_round(&answer(), &[call()]));
         reply.begin_round("10:00".into(), Provider::DeepInfra);
-        assert!(reply.refuse_call().is_some(), "switched in the midst of a long turn, DeepInfra is asked once");
+        assert!(reply.round().is_last, "switched in the midst of a long turn, DeepInfra is asked for its end");
     }
 
     #[test]

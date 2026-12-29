@@ -3,6 +3,7 @@
 use super::choices::{Chosen, Slot};
 use super::failure::{Chances, Failure, Next};
 use super::price::Price;
+use super::turn::NO_CALLS;
 use crate::base::json::{escape, text_at, unescape};
 use crate::base::text::has_words;
 use crate::base::time::Moment;
@@ -125,13 +126,26 @@ fn to_query(call: &Call) -> Option<String> {
     query.filter(|query| has_words(query))
 }
 
-/// The body of a request that has `chosen` answer: the instructions, the input, the items exchanged since, and the web search where one may be made.
-pub(super) fn body(chosen: &Chosen, effort: Effort, texts: (&str, &str), items: &[String], may_search: bool) -> String {
+// How a request offers the web search.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Offer {
+    Nothing,
+    Search,
+    // None is left: the function is told of as before, so that the cache of what precedes serves the request too, and may not be called.
+    Spent,
+}
+
+// The body of a request that has `chosen` answer: the instructions, the input, the items exchanged since, and the web search as offered.
+fn body(chosen: &Chosen, effort: Effort, texts: (&str, &str), items: &[String], offer: Offer) -> String {
     let (instructions, input) = texts;
     let reasoning = chosen
         .effort(effort)
         .map_or_else(String::new, |effort| format!(",\"reasoning\":{{\"effort\":\"{}\"}}", effort.to_word()));
-    let tools = if may_search { format!(",\"tools\":[{}]", brave::FUNCTION) } else { String::new() };
+    let tools = match offer {
+        Offer::Nothing => String::new(),
+        Offer::Search => format!(",\"tools\":[{}]", brave::FUNCTION),
+        Offer::Spent => format!(",\"tools\":[{}]{NO_CALLS}", brave::FUNCTION),
+    };
     let mut list = user_message(input, &[]);
     for item in items {
         list.push(',');
@@ -165,7 +179,12 @@ impl Writing {
     /// The body of the next request, to `chosen`.
     pub fn to_body(&self, chosen: &Chosen) -> String {
         let Request { thinking, instructions, input, .. } = &self.request;
-        body(chosen, thinking.effort(), (instructions, input), &self.items, self.may_search())
+        let offer = match self.may_search() {
+            true => Offer::Search,
+            false if self.has_search => Offer::Spent,
+            false => Offer::Nothing,
+        };
+        body(chosen, thinking.effort(), (instructions, input), &self.items, offer)
     }
 
     /// Takes the reply of `chosen` to that request; returns what it cost and what follows.
@@ -245,7 +264,7 @@ pub fn to_lost(fault: Fault, is_stay_over: bool) -> Fault {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::base::json::items;
+    use crate::base::json::{items, value_at};
     use crate::openai::background::{request, search_request};
     use crate::openai::deepinfra::choices::Traits;
     use crate::openai::ledger::{Entry, Kind, Ledger};
@@ -324,7 +343,8 @@ mod tests {
             ),
             "{body}"
         );
-        for refused in ["verbosity", "background", "web_search", "tools", "previous_response_id", "ttl"] {
+        for refused in ["verbosity", "background", "web_search", "tools", "tool_choice", "previous_response_id", "ttl"]
+        {
             assert!(!body.contains(&format!("\"{refused}\"")), "{refused}");
         }
         let plain = Chosen { traits: Traits::default(), ..chosen() };
@@ -390,14 +410,18 @@ mod tests {
     }
 
     #[test]
-    fn last_ask_without_search() {
+    fn last_ask_takes_no_call() {
         let mut writing = searching(true);
+        let head = |body: &str| ["instructions", "tools"].map(|name| value_at(body, &[name]).map(String::from));
+        let first = writing.to_body(&chosen());
         for round in 0..MOST_SEARCHES {
-            assert!(writing.to_body(&chosen()).contains("\"tools\""), "round {round}");
+            assert!(!writing.to_body(&chosen()).contains("tool_choice"), "round {round}");
             let (_, step) = writing.take(&chosen(), reply("completed", &asked("call_1")));
             assert!(matches!(step, Step::Search(searches) if searches.len() == 1));
         }
-        assert!(!writing.to_body(&chosen()).contains("\"tools\""));
+        let last = writing.to_body(&chosen());
+        assert!(last.contains(",\"tool_choice\":\"none\""), "{last}");
+        assert_eq!(head(&last), head(&first), "the function is still told of, which is cached");
         assert!(matches!(writing.take(&chosen(), written("What I have.")).1, Step::Done(_)));
     }
 
