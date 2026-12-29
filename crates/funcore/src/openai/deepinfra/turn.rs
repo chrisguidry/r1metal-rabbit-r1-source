@@ -3,10 +3,10 @@
 use super::choices::{Chosen, Slot};
 use super::is_model_gone;
 use super::price::Price;
-use crate::base::json::{escape, items, members, text_at};
+use crate::base::json::{escape, is_object, items, members, text_at, unescape};
 use crate::codec::http::OK;
 use crate::openai::account::State;
-use crate::openai::chat::answer::{Answer, End, is_compaction, is_thought_encrypted};
+use crate::openai::chat::answer::{Answer, End, call_id, is_compaction, is_thought_encrypted};
 use crate::openai::chat::request::message;
 use crate::openai::fault::Fault;
 use crate::openai::models::{Task, Thinking};
@@ -23,6 +23,8 @@ use core::fmt::Write;
 pub const SLOT: Slot = Slot::Use(Task::Chat);
 const BODY_SLACK: usize = 512;
 const PHOTO: &str = "input_image";
+const ARGUMENTS: &str = "arguments";
+const NO_TOOLS: &str = "[]";
 // What a model that sees none is told in a photo's place.
 const UNSEEN_PHOTO: &str = "[The language model you run on sees no photos, so you do not see this one: tell the user so, and that the settings have models that do.]";
 // The most tokens of a thread sent, however many the model holds: what the thread costs grows with it every turn.
@@ -82,7 +84,11 @@ pub fn body(chosen: &Chosen, thinking: Thinking, (instructions, items, tools): (
     }
     body.push_str(",\"input\":[");
     body.push_str(&items.join(","));
-    let _ = write!(body, "],\"tools\":{tools},\"stream\":true,\"store\":false}}");
+    body.push(']');
+    if tools != NO_TOOLS {
+        let _ = write!(body, ",\"tools\":{tools}");
+    }
+    body.push_str(",\"stream\":true,\"store\":false}");
     body
 }
 
@@ -97,12 +103,18 @@ pub enum Outcome {
     ModelGone,
 }
 
-// An item without the id the service gave it, which OpenAI never issued and might refuse in a thread it is sent; the id that pairs a call with its output is another.
-fn without_id(item: &str) -> String {
-    let kept: Vec<String> = members(item, &[])
-        .filter(|(name, _)| *name != "id")
-        .map(|(name, value)| format!("\"{name}\":{value}"))
-        .collect();
+// The id of a call whose arguments are not one whole JSON object, as an answer cut off inside it leaves them.
+fn malformed_call(item: &str) -> Option<&str> {
+    let is_whole = text_at(item, &[ARGUMENTS]).is_some_and(|arguments| is_object(&unescape(arguments)));
+    call_id(item).filter(|_| !is_whole)
+}
+
+// An item as the thread keeps it, for OpenAI too may be sent it: without the id the service gave it, which OpenAI never issued, and with empty arguments in the place of malformed ones. The id that pairs a call with its output is another.
+fn to_kept(item: &str) -> String {
+    let empty = malformed_call(item).map(|_| format!("\"{ARGUMENTS}\":\"{{}}\""));
+    let is_kept = |name: &str| name != "id" && !(name == ARGUMENTS && empty.is_some());
+    let own = members(item, &[]).filter(|(name, _)| is_kept(name)).map(|(name, value)| format!("\"{name}\":{value}"));
+    let kept: Vec<String> = own.chain(empty.clone()).collect();
     format!("{{{}}}", kept.join(","))
 }
 
@@ -112,7 +124,8 @@ fn taken(answer: Answer, chosen: &Chosen) -> Answer {
         Price::Tokens(price) => answer.usage.priced(price),
         Price::Second(_) | Price::Character(_) | Price::Image(_) => answer.usage,
     };
-    Answer { output: answer.output.iter().map(|item| without_id(item)).collect(), usage, ..answer }
+    let malformed = answer.output.iter().filter_map(|item| malformed_call(item)).map(String::from).collect();
+    Answer { output: answer.output.iter().map(|item| to_kept(item)).collect(), malformed, usage, ..answer }
 }
 
 /// What asking `chosen` came to: by the end its stream told, whatever became of the connection after it, else by the answer's status and the body of a refusal.
@@ -121,7 +134,7 @@ pub fn to_outcome(chosen: &Chosen, end: Option<End>, answered: Result<(u16, Vec<
     match (end, answered) {
         (Some(End::Done(answer)), _) => Outcome::Answered(taken(answer, chosen)),
         (Some(End::Fault(refusal, answer)), _) => {
-            Outcome::Failed(Fault::from_refusal(None, &refusal), taken(answer, chosen))
+            Outcome::Failed(Fault::from_refusal(None, &refusal), taken(*answer, chosen))
         }
         (Some(End::Refused(refusal, status)), _) => failed(Fault::from_refusal(status, &refusal)),
         (None, Err(fault)) => failed(fault),
@@ -271,8 +284,50 @@ mod tests {
             (THOUGHT, THOUGHT),
             (CALL, CALL),
         ] {
-            assert_eq!(without_id(item), kept);
+            assert_eq!(to_kept(item), kept);
         }
+    }
+
+    #[test]
+    fn malformed_arguments_kept_empty() {
+        let call = |id: &str, arguments: &str| {
+            format!(
+                "{{\"type\":\"function_call\",\"name\":\"search_memory\",\"call_id\":\"{id}\",\"arguments\":{arguments}}}"
+            )
+        };
+        let output = [
+            call("whole", r#""{\"query\": \"tea\"}""#),
+            call("cut", r#""{\"query\": \"te""#),
+            call("trailed", r#""{\"query\": \"tea\"}}""#),
+            call("none", r#""""#),
+            call("bare", r#"{"query":"tea"}"#),
+            r#"{"type":"function_call","name":"search_memory","call_id":"lacking"}"#.into(),
+        ];
+        let answer = taken(Answer { output: output.clone().into(), ..Answer::default() }, &Chosen::standard(SLOT));
+        assert_eq!(answer.output[0], output[0], "whole ones stay as they are");
+        for item in &answer.output[1..] {
+            assert_eq!(text_at(item, &[ARGUMENTS]), Some("{}"), "{item}");
+        }
+        let calls: Vec<(String, String)> = answer.calls().into_iter().map(|call| (call.id, call.arguments)).collect();
+        let told = |id: &str, arguments: &str| (id.into(), arguments.into());
+        assert_eq!(
+            calls,
+            [
+                told("whole", "{\"query\": \"tea\"}"),
+                told("cut", ""),
+                told("trailed", ""),
+                told("none", ""),
+                told("bare", ""),
+                told("lacking", "")
+            ],
+            "every call is answered, and none that was malformed passes for one with empty arguments"
+        );
+    }
+
+    #[test]
+    fn body_without_tools() {
+        let body = body(&blind(), Thinking::STANDARD, ("x", &[], NO_TOOLS));
+        assert!(body.ends_with("}],\"stream\":true,\"store\":false}"), "{body}");
     }
 
     #[test]

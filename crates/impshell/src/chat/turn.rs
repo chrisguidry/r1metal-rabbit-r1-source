@@ -18,6 +18,7 @@ use r1_funcore::domain::voice::Query;
 use r1_funcore::openai::chat::answer::{Answer, Call};
 use r1_funcore::openai::chat::request::{Location, user_message};
 use r1_funcore::openai::fault::Fault;
+use r1_funcore::openai::provider::{Job, provider_of};
 use r1_funcore::openai::transcript::Subject;
 use std::ffi::CStr;
 
@@ -241,10 +242,11 @@ impl Shared<Robot> {
             // The tools of each round are those on as it begins, so a switch counts from the next request.
             let settings = self.settings();
             let search = Search::new(&settings, place, || self.account.has_search_key());
-            let tools = tools::request_tools(settings.tools, &search, place);
-            let (text, thread) = self.read_context(instructions, (settings.tools, &search));
+            let (told, thread) = self.read_context(instructions, (settings.tools, &search));
             self.set_thinking();
-            reply.begin_round(Moment::from_seconds(clock::local()).to_time_text());
+            let provider = provider_of(settings.terms.provider, Job::Chat);
+            reply.begin_round(Moment::from_seconds(clock::local()).to_time_text(), provider);
+            let (text, tools) = reply.to_request(told, (settings.tools, &search), place);
             let items = thread.to_sent(shown);
             let is_first = reply.is_first();
             let result = conversation.turn((&text, &items, &tools), is_first, |event| {
@@ -272,11 +274,13 @@ impl Shared<Robot> {
             self.write_answer(&answer);
             let tool_calls = answer.calls();
             for call in &tool_calls {
-                let output = self.run_call(call, &mut reply, (instructions, down), &settings);
+                let refusal = reply.refuse_call().map(String::from);
+                let output =
+                    refusal.unwrap_or_else(|| self.run_call(call, &mut reply, (instructions, down), &settings));
                 self.add_output(&call.id, &output);
             }
             if !reply.next_round(&answer, &tool_calls) {
-                break Ok(());
+                break reply.to_ending(&answer);
             }
         };
         if has_voice {
@@ -569,6 +573,67 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    // The turn's most rounds of a model that calls in each, the last of them with that text as well.
+    fn endless(last: &str) -> Vec<Vec<u8>> {
+        let remember = |round: usize| call("search_memory", &format!("call_{round}"), "{\\\"query\\\":\\\"tea\\\"}");
+        let words = |round: usize| if round == 24 { message(last) } else { message("") };
+        (1..=24).map(|round| answer(&[words(round), remember(round)])).collect()
+    }
+
+    fn is_paired(kept: &str) -> bool {
+        !Thread::parse(kept).needs_rewrite(kept)
+    }
+
+    #[test]
+    fn endless_turn_ended_with_its_words() {
+        let (shared, root) = deepinfra("chat-endless");
+        let answers = [endless("That is all."), vec![answer(&[message("Yes.")])]].concat();
+        let (target, requests) = serve_answers("/deepinfra", answers);
+        let mut conversation = at(&shared, &target);
+        say(&shared, &mut conversation, "Search on.", None);
+        assert_eq!(phase(&shared), Phase::Idle);
+        let kept = thread_of(&shared);
+        assert!(is_paired(&kept) && kept.contains("That is all."), "{kept}");
+        say(&shared, &mut conversation, "Done?", None);
+        assert!(thread_of(&shared).ends_with(&format!("{}\n", message("Yes."))), "the next turn goes on from it");
+        let requests = requests.recv().unwrap();
+        let has_tools: Vec<bool> =
+            requests.iter().map(|(_, _, body)| String::from_utf8_lossy(body).contains(",\"tools\":[")).collect();
+        let last = has_tools.iter().position(|has_tools| !has_tools);
+        assert_eq!((has_tools.len(), last), (25, Some(23)), "the last round offers none, and the next turn does again");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn endless_turn_without_words_fails() {
+        let (shared, root) = deepinfra("chat-wordless");
+        let (target, requests) = serve_answers("/deepinfra", endless(""));
+        say(&shared, &mut at(&shared, &target), "Search on.", None);
+        let last = String::from_utf8(requests.recv().unwrap()[23].2.clone()).unwrap();
+        assert!(!last.contains(",\"tools\":["), "the last round offers none");
+        assert!(matches!(phase(&shared), Phase::Failed(_)), "the owner hears that nothing came of it");
+        let kept = thread_of(&shared);
+        assert!(is_paired(&kept), "{kept}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cut_call_answered_and_kept_whole() {
+        let (shared, root) = deepinfra("chat-cut");
+        let cut = call("save_memory", "call_1", "{\\\"content\\\":\\\"Likes te");
+        let (target, requests) = serve_answers("/deepinfra", vec![answer(&[cut]), answer(&[message("Again?")])]);
+        say(&shared, &mut at(&shared, &target), "I like tea.", None);
+        let body = String::from_utf8(requests.recv().unwrap()[1].2.clone()).unwrap();
+        for text in [body, thread_of(&shared)] {
+            assert!(!text.contains("Likes te") && text.contains("\"arguments\":\"{}\""), "{text}");
+            assert!(
+                text.contains(&format!("\"call_id\":\"call_1\",\"output\":\"{UNKNOWN}\"")),
+                "told as it was: {text}"
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn broken_answer_leaves_a_thread_that_goes_on() {
         let (shared, root) = deepinfra("chat-broken");
@@ -683,6 +748,10 @@ mod tests {
             assert!(kept.lines().any(|item| text_at(item, &["name"]) == Some(function)), "{kept}");
             assert!(kept.lines().all(|item| value_at(item, &["id"]).is_none()), "{kept}");
         }
+        // A turn's last round, which offers no tools for a thread with calls in it.
+        let (told, thread) = shared.read_context(&mut None, (Tools::default(), &Search::Off));
+        let answer = conversation.turn((&told, &thread.to_sent(&[]), "[]"), false, |_| {}).unwrap();
+        println!("{} calls, {}", answer.calls().len(), answer.text());
         let days = files::every_day(&shared.job.data);
         let kinds: Vec<EntryKind> = days[0].1.iter().map(|entry| entry.kind).collect();
         assert!(kinds.contains(&EntryKind::Searches) && kinds.contains(&EntryKind::Sources), "{kinds:?}");

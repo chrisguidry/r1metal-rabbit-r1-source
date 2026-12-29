@@ -215,6 +215,25 @@ mod tests {
             "without a partition there is no kept key to check anew"
         );
     }
+
+    #[test]
+    fn unreadable_key_hides_no_other_and_stays() {
+        let root = crate::storage::scratch("keys-unreadable");
+        let account = Account::new(Data::with_root(&root), without_networks().online());
+        account.write_key(KeyKind::OpenAi, KEY).unwrap();
+        let file = crate::openai::tests::break_key(&root, KeyKind::Brave);
+        let keys = Keys::start(account).unwrap();
+        let mut epoll = Epoll::with_fd(keys.fd());
+        keys.begin(None);
+        let kept = Kept::default().with(KeyKind::OpenAi, true);
+        assert_eq!(next_report(&keys, &mut epoll).kept, Some(kept), "with which the window lets the owner go");
+        keys.recheck(KeyKind::Brave);
+        assert_eq!(next_report(&keys, &mut epoll), Report::default(), "nothing is said of a key nobody read");
+        assert!(file.is_symlink(), "nor is it taken away");
+        drop(keys);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn handed_keys_kept_by_kind() {
         let root = crate::storage::scratch("keys");

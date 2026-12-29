@@ -10,6 +10,7 @@ use crate::openai::ledger::{Entry, Kind, Ledger};
 use crate::openai::output::{COMPLETED, MESSAGE, SEARCH_CALL, SEARCH_MICROS, output_text, search_count};
 use crate::openai::refusal::{Refusal, parse_refusal};
 use crate::openai::tokens::Usage;
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -70,6 +71,8 @@ pub struct Answer {
     pub(crate) status: String,
     pub(crate) reason: Option<String>,
     pub output: Vec<String>,
+    // The ids of the calls whose arguments were none, in whose place `output` holds empty ones.
+    pub(crate) malformed: Vec<String>,
     pub usage: Usage,
 }
 
@@ -80,6 +83,7 @@ impl Answer {
             status: text_at(response, &["status"]).unwrap_or_default().into(),
             reason: text_at(response, &["incomplete_details", "reason"]).map(unescape),
             output: items(response, &["output"]).map(to_single_line).collect(),
+            malformed: Vec::new(),
             usage: Usage::parse(response),
         }
     }
@@ -180,14 +184,16 @@ impl Answer {
         )
     }
 
-    /// The answer's function calls, in order.
+    /// The answer's function calls, in order; a malformed one without arguments, which none of the functions takes.
     pub fn calls(&self) -> Vec<Call> {
         self.items_of_type(FUNCTION_CALL)
             .filter_map(|item| {
+                let id = String::from(text_at(item, &["call_id"])?);
+                let arguments = text_at(item, &["arguments"]).filter(|_| !self.malformed.contains(&id));
                 Some(Call {
                     name: text_at(item, &["name"])?.into(),
-                    id: text_at(item, &["call_id"])?.into(),
-                    arguments: text_at(item, &["arguments"]).map(unescape).unwrap_or_default(),
+                    id,
+                    arguments: arguments.map(unescape).unwrap_or_default(),
                 })
             })
             .collect()
@@ -200,7 +206,7 @@ pub enum End {
     // Complete or cut short.
     Done(Answer),
     // The answer as far as it went is paid for as the service counted it.
-    Fault(Refusal, Answer),
+    Fault(Refusal, Box<Answer>),
     // With the status the WebSocket's event gives.
     Refused(Refusal, Option<u16>),
 }
@@ -229,7 +235,7 @@ pub fn parse_event(data: &str) -> Event {
                 code: text_at(response, &["status"]).unwrap_or_default().into(),
                 message: "the answer failed".into(),
             });
-            Event::End(End::Fault(refusal, Answer::parse(response)))
+            Event::End(End::Fault(refusal, Box::new(Answer::parse(response))))
         }
         "error" => Event::End(End::Refused(
             parse_refusal(data).unwrap_or_else(|| Refusal {

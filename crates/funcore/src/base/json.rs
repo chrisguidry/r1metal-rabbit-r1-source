@@ -12,6 +12,8 @@ const SURROGATE_PAYLOAD_BITS: u32 = 10;
 const FIRST_SUPPLEMENTARY: u32 = 0x1_0000;
 const ESCAPE_DIGITS: usize = 4;
 const ESCAPE_RADIX: u32 = 16;
+// The deepest nesting `is_object` and `is_array` follow.
+const DEEPEST: usize = 64;
 
 fn string_length(bytes: &[u8]) -> Option<usize> {
     let mut at = 1;
@@ -133,6 +135,86 @@ pub(crate) fn members<'a>(document: &'a str, path: &[&str]) -> impl Iterator<Ite
         rest = next;
         Some((&name[1..name.len() - 1], value))
     })
+}
+
+fn past_blanks(text: &str) -> &str {
+    text.trim_start_matches([' ', '\t', '\n', '\r'])
+}
+
+fn past_string(text: &str) -> Option<&str> {
+    let mut rest = text.strip_prefix('"')?.chars();
+    loop {
+        match rest.next()? {
+            '"' => return Some(rest.as_str()),
+            '\\' => match rest.next()? {
+                'u' => drop(read_escape_number(&mut rest)?),
+                '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => {}
+                _ => return None,
+            },
+            '\0'..='\x1F' => return None,
+            _ => {}
+        }
+    }
+}
+
+fn past_digits(text: &str) -> Option<&str> {
+    let rest = text.trim_start_matches(|digit: char| digit.is_ascii_digit());
+    (rest.len() < text.len()).then_some(rest)
+}
+
+fn past_number(text: &str) -> Option<&str> {
+    let text = text.strip_prefix('-').unwrap_or(text);
+    let mut rest = text.strip_prefix('0').or_else(|| past_digits(text))?;
+    if let Some(fraction) = rest.strip_prefix('.') {
+        rest = past_digits(fraction)?;
+    }
+    match rest.strip_prefix(['e', 'E']) {
+        Some(power) => past_digits(power.strip_prefix(['+', '-']).unwrap_or(power)),
+        None => Some(rest),
+    }
+}
+
+fn past_list<'a>(text: &'a str, close: char, past_entry: impl Fn(&'a str) -> Option<&'a str>) -> Option<&'a str> {
+    let mut rest = past_blanks(text);
+    if let Some(rest) = rest.strip_prefix(close) {
+        return Some(rest);
+    }
+    loop {
+        rest = past_blanks(past_entry(rest)?);
+        if let Some(rest) = rest.strip_prefix(close) {
+            return Some(rest);
+        }
+        rest = past_blanks(rest.strip_prefix(',')?);
+    }
+}
+
+// What follows the value a text begins with; none where that is no JSON to the letter, or nests deeper than `depth`.
+fn past_value(text: &str, depth: usize) -> Option<&str> {
+    let past_nested = |rest| past_value(rest, depth - 1);
+    match text.chars().next()? {
+        '"' => past_string(text),
+        '{' | '[' if depth == 0 => None,
+        '{' => past_list(&text[1..], '}', |rest| {
+            past_nested(past_blanks(past_blanks(past_string(rest)?).strip_prefix(':')?))
+        }),
+        '[' => past_list(&text[1..], ']', past_nested),
+        _ => ["true", "false", "null"].iter().find_map(|word| text.strip_prefix(word)).or_else(|| past_number(text)),
+    }
+}
+
+fn is_one_value(text: &str, open: char) -> bool {
+    let text = past_blanks(text);
+    text.starts_with(open) && past_value(text, DEEPEST).is_some_and(|rest| past_blanks(rest).is_empty())
+}
+
+// True where a text is one JSON object to the letter and nothing else, which the readers above do not ask.
+pub(crate) fn is_object(text: &str) -> bool {
+    is_one_value(text, '{')
+}
+
+// As `is_object`, for one JSON array.
+pub(crate) fn is_array(text: &str) -> bool {
+    is_one_value(text, '[')
 }
 
 fn read_escape_number(digits: &mut Chars<'_>) -> Option<u32> {
@@ -313,6 +395,68 @@ mod tests {
             (Some("{\"a\": 1}"), Some(7), vec!["1", "2"], vec![("a", "1")]),
             "a document read whole may begin with blanks, as one read by a path may"
         );
+    }
+
+    #[test]
+    fn one_whole_object() {
+        for text in [
+            "{}",
+            " {\n} ",
+            r#"{"a": [1, -0.5e+3, {"b": null}, []], "c": "\u00e4 \"}{\"", "d": true}"#,
+            "{\"\u{E4}\":\"\u{1F407}\"}",
+        ] {
+            assert!(is_object(text), "{text}");
+        }
+        for text in [
+            "",
+            "[]",
+            "\"x\"",
+            "null",
+            r#"{"a": "b"#,
+            r#"{"a": 1"#,
+            r#"{"a": 1} {}"#,
+            r#"{"a": 1}x"#,
+            r#"{"a" 1}"#,
+            r#"{"a": }"#,
+            r#"{"a": 1,}"#,
+            r#"{a: 1}"#,
+            r#"{'a': 1}"#,
+            r#"{"a": 01}"#,
+            r#"{"a": 1.}"#,
+            r#"{"a": tru}"#,
+            r#"{"a": "\x"}"#,
+            r#"{"a": "\u12"}"#,
+            "{\"a\": \"\n\"}",
+            "{\"a\": [1 2]}",
+        ] {
+            assert!(!is_object(text), "{text}");
+        }
+        assert!(!is_object(&"{\"a\":".repeat(100_000)), "nor does a deep one use up the stack");
+    }
+
+    #[test]
+    fn one_whole_array() {
+        let whole = r#"[{"a": [1, "]"]}, "b\"", -2.5, null, []]"#;
+        assert!(is_array(whole) && is_array("[]") && is_array(" [ ]\n"));
+        for end in 0..whole.len() {
+            assert!(!is_array(&whole[..end]), "cut: {}", &whole[..end]);
+        }
+        for text in [format!("{whole} and more"), format!("{whole}]"), format!("{whole}{whole}"), "{}".into()] {
+            assert!(!is_array(&text), "{text}");
+        }
+        let nested = |depth: usize| ["[".repeat(depth), "]".repeat(depth)].concat();
+        assert!(is_array(&nested(DEEPEST)) && !is_array(&nested(DEEPEST + 1)) && !is_array(&nested(100_000)));
+    }
+
+    #[test]
+    fn long_array_walked_once() {
+        extern crate std;
+        let entry = r#"{"name": "example/Model-1", "price": 0.25, "tags": ["a", "b"]}"#;
+        let list = format!("[{}]", vec![entry; 8_000].join(","));
+        assert!(list.len() > 500_000);
+        let start = std::time::Instant::now();
+        assert!(is_array(&list) && !is_array(&list[..list.len() - 1]));
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "a walk for each entry would take minutes");
     }
 
     #[test]

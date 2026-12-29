@@ -128,11 +128,19 @@ impl Account {
         lock(&self.0.state).terms.provider.key()
     }
 
-    // The kinds a key is stored of.
+    // The kinds a key is stored of, one that cannot be read counted as none; fails where none can be.
     fn kept(&self) -> io::Result<Kept> {
-        KeyKind::ALL
-            .into_iter()
-            .try_fold(Kept::default(), |kept, kind| Ok(kept.with(kind, self.read_key(kind)?.is_some())))
+        let mut kept: io::Result<Kept> = Err(io::Error::other("no key is read"));
+        for kind in KeyKind::ALL {
+            kept = match self.read_key(kind) {
+                Ok(key) => Ok(kept.unwrap_or_default().with(kind, key.is_some())),
+                Err(e) => {
+                    log!("{}: reading whether a key is kept: {e}", kind.to_word());
+                    kept.or(Err(e))
+                }
+            };
+        }
+        kept
     }
 
     fn check_key_of(&self, kind: KeyKind) -> Result<(), Fault> {
@@ -331,6 +339,29 @@ pub(crate) mod tests {
         assert_eq!(credentials, [Some("Bearer Fake0DeepInfraKey_-9".into()), Some("Fake0BraveKey_-9".into())]);
         account.remove_key(KeyKind::DeepInfra).unwrap();
         assert_eq!(account.kept().unwrap(), Kept::default().with(KeyKind::Brave, true), "one goes, the other stays");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // Has the read of that kind's key fail: its file is a link that leads to itself, which could be removed.
+    pub(super) fn break_key(root: &std::path::Path, kind: KeyKind) -> std::path::PathBuf {
+        let file = root.join(OPENAI).join(kind.file());
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&file, &file).unwrap();
+        file
+    }
+
+    #[test]
+    fn unreadable_key_costs_itself_alone() {
+        let root = crate::storage::scratch("unreadable");
+        let account = Account::new(Data::with_root(&root), crate::wifi::radio::tests::without_networks().online());
+        break_key(&root, KeyKind::Brave);
+        assert_eq!(account.kept().unwrap(), Kept::default(), "two that are not there, and one that cannot be read");
+        account.write_key(KeyKind::DeepInfra, "Fake0DeepInfraKey_-9").unwrap();
+        assert_eq!(account.kept().unwrap(), Kept::default().with(KeyKind::DeepInfra, true));
+        account.remove_key(KeyKind::DeepInfra).unwrap();
+        break_key(&root, KeyKind::OpenAi);
+        break_key(&root, KeyKind::DeepInfra);
+        assert!(account.kept().is_err(), "none can be read, so nothing is known");
         std::fs::remove_dir_all(root).unwrap();
     }
 
