@@ -18,7 +18,7 @@ OpenAI does r1metal's paid work unless the owner selects [DeepInfra](deepinfra.m
 
 ## The key
 
-There are three keys, a file each in `.r1metal/openai/` (`KeyKind` in `r1_funcore::openai::provider`): OpenAI's `key`, `deepinfra_key` and `brave_key`. This section describes OpenAI's; the other two are given and stored the same ways, and [DeepInfra](deepinfra.md#keys) says how they are checked. A scanned or handed-over text of `deepinfra:KEY` or `brave:KEY` is that company's key, and a key alone is OpenAI's (`key::parse_scan`).
+There are three keys, a file each in `.r1metal/openai/` (`KeyKind` in `r1_funcore::openai::provider`): OpenAI's `key`, `deepinfra_key` and `brave_key`. This section describes OpenAI's; the other two are given and stored the same ways, and [DeepInfra](deepinfra.md#keys) says how they are checked. A scanned or handed-over text is a key alone, whose beginning tells the company, or `deepinfra:KEY` or `brave:KEY` (`key::parse_scan`).
 
 The key file holds one line: the key as OpenAI issued it. Only a string shaped like a key is checked: `sk-` followed by letters, digits, `-` and `_` (`parse_key` in `r1_funcore::openai::key`), and not `sk-di-`, which begins DeepInfra's. The check is `GET /v1/models` (`models::check::ADDRESS`) with the key as bearer token, which costs nothing; `parse_verdict` reads the response:
 
@@ -33,7 +33,7 @@ The key file holds one line: the key as OpenAI issued it. Only a string shaped l
 |---|---|---|
 | `r1 flash`, pasted or typed, unless the R1 already runs r1metal with a key and the flash erases no user data: neither `--wipe` nor an unlock ([r1metal](../../README.md#use)) | `r1`, before anything is written | in the boot image's `flashed` file ([Logs](../firmware/logs.md#the-logging-switch)); the device stores it on the first boot of that flash, replacing any OpenAI key; a flash takes OpenAI's alone |
 | `r1 key [--service openai\|deepinfra\|brave]` | `r1`, with that service | sent over the console (`key KEY`, [Console](../firmware/console.md#verbs)), replacing that service's key |
-| QR code from `r1 key --qr`, with `--service` for another company's, scanned in the key window ([Interface](interface.md#the-ai-keys)) | the device, over its network | if accepted, replacing that service's key |
+| QR code of the key, from `r1 key --qr`, with `--service` for another company's, or from anything else that makes codes, scanned in the key window ([Interface](interface.md#the-ai-keys)) | the device, over its network | if accepted, replacing that service's key |
 
 **On the computer** (`crates/flasher/src/key/`):
 

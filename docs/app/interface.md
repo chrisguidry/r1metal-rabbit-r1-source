@@ -138,14 +138,14 @@ The window's bar says `AI KEY` over its state (`NONE YET`, `KEPT`, `SCANNING`, `
 
 | Line | Subtitle | Click |
 |---|---|---|
-| `SCAN QR CODE` | `MADE BY r1 key --qr`, or the companies whose keys are kept | opens the window's viewfinder |
+| `SCAN QR CODE` | `OPENAI, DEEPINFRA OR BRAVE`, whose keys it takes | opens the window's viewfinder |
 | `WIFI` | the network chosen last, or `NONE KNOWN` | opens the network list ([WiFi](#wifi)); a left swipe there returns to the window, and while no key is stored so does a swipe down |
 
 **Viewfinder** (`SCANNING`). Shows the photo viewfinder's picture in the largest square below the window's bar: 464x464, 382x382 in Rail's pane (`Ui::scan_side`). It starts on the camera the viewfinders last used (rear after boot); the wheel switches between rear and front. A click or a left swipe returns to the lines. Every frame goes to the QR scanner ([Camera](../firmware/camera.md#scanning)).
 
 | Scanned code | Result |
 |---|---|
-| not a key (OpenAI's is `sk-` followed by letters, digits, `-` and `_`; the others are `deepinfra:` or `brave:` and their key, [DeepInfra](deepinfra.md#keys)) | `NOT A KEY`; the robot shakes its head; the same code is ignored until a different one is read |
+| not a key (a code holds the key as its company gives it, made by `r1 key --qr` or by anything else that makes codes: its beginning tells whose it is, [DeepInfra](deepinfra.md#keys)) | `NOT A KEY`; the robot shakes its head; the same code is ignored until a different one is read |
 | a key | `CHECKING`: the camera stops, its last frame stays, and the robot thinks while the key's service is asked over the device's network |
 
 | Check result | Window |
@@ -158,7 +158,7 @@ A code is ignored only in the window that read it: a window that rises anew read
 
 A key stored another way while the window is open and not checking (`r1 key`, [Console](../firmware/console.md#verbs)) switches the window to `KEY SET` at once. If OpenAI or DeepInfra later refuses its stored key ([OpenAI](openai.md#the-key)), the window comes back over home from any screen, its bar showing `KEY REFUSED`, and the robot slumps.
 
-**Adding or replacing a key.** `SET API KEY`, the last line of the cost screen ([Cost](#cost)) and a line of `SETTINGS`, `AI`, opens the same window over that screen; its bar shows `KEPT` while an OpenAI or DeepInfra key is stored, and the line's word names the companies kept (`ALL THREE`, or `NONE YET`). With such a key stored, a left swipe on the lines drops the window back, and a swipe down goes home.
+**Adding or replacing a key.** `SET API KEY`, the last line of the cost screen ([Cost](#cost)) and a line of `SETTINGS`, `AI`, opens the same window over that screen; its bar shows `KEPT` while an OpenAI or DeepInfra key is stored, and the line's word names the companies kept (`KEPT: OPENAI, BRAVE`, `ALL THREE KEPT`, or `NONE YET`). With such a key stored, a left swipe on the lines drops the window back, and a swipe down goes home.
 
 ## Light and sleep
 

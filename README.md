@@ -50,7 +50,7 @@ Design priorities:
 - **Hue**: the robot pairs with a Philips Hue bridge on the device's WiFi, found there or by its address, after a press of the bridge's button, reads its rooms, zones, lights and scenes, and switches, dims, colors and whitens them or recalls a scene as it is asked; it forgets the bridge on request ([Chat](docs/app/chat.md#the-hue-bridge)).
 - **Pokédex**: looks up a Pokémon name, said or typed, on PokéAPI in English, German, French, Spanish or Italian, and stores nothing; shown in firmware built with `r1 build --enable-extras` ([Interface](docs/app/interface.md#pokédex)).
 - **AI services**: OpenAI, or DeepInfra for everything but the live translator, with web search through Brave; switched on the device, one spending limit for both ([DeepInfra](docs/app/deepinfra.md)).
-- **Keys**: given to a running R1 by `r1 key` (`--service openai`, the default, `deepinfra` or `brave`), or with `--qr` as a QR code that the key window scans; OpenAI's can also be pasted during `r1 flash`. Each is checked with its service and stored ([OpenAI](docs/app/openai.md#the-key)):
+- **Keys**: given to a running R1 by `r1 key` (`--service openai`, the default, `deepinfra` or `brave`), or with `--qr` as a QR code that the key window scans, which takes a plain code of any of the three keys, however made; OpenAI's can also be pasted during `r1 flash`. Each is checked with its service and stored ([OpenAI](docs/app/openai.md#the-key)):
 
   ```sh
   r1 key --qr                      # OpenAI
@@ -90,7 +90,7 @@ cargo r1 stock                  # put Rabbit's firmware back and boot Rabbit OS,
 cargo r1 backup r1.age          # copy what the running R1 keeps into a file, encrypted under its safe's passphrase
 cargo r1 restore r1.age         # put a backup's files on a running R1 in place of what it keeps
 cargo r1 key                    # check an OpenAI key with OpenAI and store it on the running R1
-cargo r1 key --qr               # check the key, then show it as a QR code for the R1's OPENAI KEY window
+cargo r1 key --qr               # check the key, then show it as a QR code for the R1's AI KEY window
 cargo r1 devices                # list connected R1s: what each runs, its port, its serial number
 cargo r1 build                  # build out/boot.img and out/dtbo.img
 cargo r1 build --enable-extras  # the same with the extras shown: the Pokédex

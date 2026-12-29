@@ -11,7 +11,7 @@ use crate::domain::scene::{self, CHECKING, KEEPING, KeyStep, SCANNING, Scan, Sce
 use crate::domain::uses::Use;
 use crate::gfx::Rect;
 use crate::net::wireguard::config::Flaw;
-use crate::openai::key::{self, CheckResult, Report, SCAN_COMMAND};
+use crate::openai::key::{self, CheckResult, Report};
 use crate::openai::provider::{Kept, KeyKind, Provider};
 use crate::ui::Ui;
 use crate::ui::corner::WIFI_ICON;
@@ -35,13 +35,15 @@ const NAME: &str = "AI KEY";
 pub(super) const SET_KEY: &str = "SET API KEY";
 const NONE_YET: &str = "NONE YET";
 const KEPT: &str = "KEPT";
-const ALL_KEPT: &str = "ALL THREE";
+const ALL_KEPT: &str = "ALL THREE KEPT";
 const KEY_SET: &str = "KEY SET";
 const CONFIG_SET: &str = "CONFIG SET";
 const NOT_A_KEY: &str = "NOT A KEY";
 const NOT_KEPT: &str = "NOT KEPT";
 const NONE_KNOWN: &str = "NONE KNOWN";
 const SCAN_CODE: &str = "SCAN QR CODE";
+// Whose keys the scan takes.
+const COMPANIES: &str = "OPENAI, DEEPINFRA OR BRAVE";
 // The window's lines while it asks: the scan's, then the one that opens the networks or forgets the config.
 const SCAN_LINE: usize = 0;
 const OTHER_LINE: usize = 1;
@@ -294,12 +296,9 @@ impl Ui {
             }
             (Scan::Tunnel, Step::Done, 0) => Some(Item::new("DONE", "THE CONFIG IS KEPT").with_icon(DONE_ICON)),
             (_, Step::Done, _) => None,
+            // The names need a line of their own in the narrowest theme.
             (Scan::Key, _, SCAN_LINE) => {
-                let word = self.kept_word().unwrap_or_else(|| format!("MADE BY {SCAN_COMMAND}"));
-                // The names of more keys than one need a line of their own in the narrowest theme.
-                let count = |kept: Kept| KeyKind::ALL.into_iter().filter(|kind| kept.has(*kind)).count();
-                let role = if self.kept_keys.map_or(0, count) > 1 { Role::Named } else { Role::Plain };
-                Some(Item { role, ..Item::lead(SCAN_CODE, word) }.with_icon(SCAN_ICON))
+                Some(Item { role: Role::Named, ..Item::lead(SCAN_CODE, COMPANIES) }.with_icon(SCAN_ICON))
             }
             (Scan::Key, _, OTHER_LINE) => {
                 let known = self.networks.first_known();
@@ -323,7 +322,7 @@ impl Ui {
         if self.kept_keys.is_some_and(|kept| KeyKind::ALL.into_iter().all(|kind| kept.has(kind))) {
             return ALL_KEPT.into();
         }
-        self.kept_keys.and_then(kept_names).unwrap_or_else(|| NONE_YET.into())
+        self.kept_word().map_or_else(|| NONE_YET.into(), |names| format!("{KEPT}: {names}"))
     }
 
     pub(super) fn set_key_item(&self) -> Item {
@@ -627,7 +626,7 @@ mod tests {
     fn deepinfra_key_opens_the_window() {
         let mut ui = started(&[]);
         assert!(ui.is_key_held(), "without a key there is nothing else to do");
-        assert_eq!(word(&ui, SCAN_LINE), "MADE BY r1 key --qr");
+        assert_eq!(word(&ui, SCAN_LINE), "OPENAI, DEEPINFRA OR BRAVE", "whose key it takes");
         scan(&mut ui, DEEPINFRA, CheckResult::Stored, &[KeyKind::DeepInfra]);
         assert!(!ui.is_key_held() && ui.keying.step == Step::Done);
         assert_eq!(word(&ui, 0), "DEEPINFRA");
@@ -637,7 +636,11 @@ mod tests {
 
     #[test]
     fn check_told_whose_key_it_is() {
-        for (code, text) in [(OPENAI, "sk-proj-Fake0Key_-9"), (BRAVE, "brave:Fake0Key1Fake2Key3Fake4Key5")] {
+        for (code, text) in [
+            (OPENAI, "sk-proj-Fake0Key_-9"),
+            (BRAVE, "brave:Fake0Key1Fake2Key3Fake4Key5"),
+            (b" sk-di-Fake0Key1Fake2Key3\n", "sk-di-Fake0Key1Fake2Key3"),
+        ] {
             let mut ui = started(&[]);
             assert_eq!(ui.click_key(0), None);
             let _ = ui.take_scan(code, 0);
@@ -650,7 +653,7 @@ mod tests {
         let mut ui = started(&[]);
         scan(&mut ui, BRAVE, CheckResult::Stored, &[KeyKind::Brave]);
         assert!(ui.is_key_held() && ui.keying.step == Step::Asking);
-        assert_eq!((ui.keying.told, word(&ui, SCAN_LINE)), (Some("BRAVE KEY SET"), "BRAVE".into()));
+        assert_eq!(ui.keying.told, Some("BRAVE KEY SET"));
         scan(&mut ui, DEEPINFRA, CheckResult::Stored, &[KeyKind::Brave, KeyKind::DeepInfra]);
         assert!(!ui.is_key_held() && ui.keying.step == Step::Done);
         assert_eq!(word(&ui, 0), "DEEPINFRA, BRAVE");
@@ -738,14 +741,14 @@ mod tests {
         let kept = keys(&[KeyKind::OpenAi, KeyKind::DeepInfra]);
         assert!(ui.take_key_report(&Report::from_recheck(KeyKind::DeepInfra, true, kept), 0));
         assert!(ui.keying.step == Step::Asking);
-        assert_eq!((ui.keying.told, word(&ui, SCAN_LINE)), (Some("KEY REFUSED"), "OPENAI".into()));
+        assert_eq!((ui.keying.told, ui.set_key_item().word), (Some("KEY REFUSED"), "KEPT: OPENAI".into()));
     }
 
     #[test]
     fn key_line_names_the_keys() {
         assert_eq!(started(&[]).set_key_item().word, NONE_YET);
-        assert_eq!(started(&KeyKind::ALL).set_key_item().word, ALL_KEPT);
+        assert_eq!(started(&KeyKind::ALL).set_key_item().word, "ALL THREE KEPT");
         let two = started(&[KeyKind::DeepInfra, KeyKind::Brave]);
-        assert_eq!(two.set_key_item().word, "DEEPINFRA, BRAVE");
+        assert_eq!(two.set_key_item().word, "KEPT: DEEPINFRA, BRAVE");
     }
 }

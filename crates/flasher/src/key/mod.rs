@@ -96,7 +96,7 @@ mod tests {
 
     #[test]
     fn scan_command_shows_code() {
-        let parsed = crate::tests::parsed(r1_funcore::openai::key::SCAN_COMMAND);
+        let parsed = crate::tests::parsed("r1 key --qr");
         assert!(matches!(parsed, Some((_, crate::Task::Key { service: KeyKind::OpenAi, qr: true }))));
     }
 

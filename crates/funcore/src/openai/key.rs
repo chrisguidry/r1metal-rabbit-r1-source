@@ -15,16 +15,15 @@ use alloc::string::String;
 use core::ops::RangeInclusive;
 
 const PREFIX: &str = "sk-";
-// What DeepInfra's keys begin with now; its older ones begin with no mark.
+// What DeepInfra's and Brave's keys begin with now; their older ones tell nobody's.
 const DEEPINFRA_PREFIX: &str = "sk-di-";
+const BRAVE_PREFIX: &str = "bsk_live_";
 // What parts the company's word from its key in a scanned code; OpenAI's key goes alone.
 const SEPARATOR: char = ':';
 // The characters a key behind a company's word may have.
 const LENGTHS: RangeInclusive<usize> = 16..=256;
 /// Why a text handed over as a key is not kept.
 pub const NOT_A_KEY: &str = "that is no key";
-/// The flasher's command that makes the code the key's window scans.
-pub const SCAN_COMMAND: &str = "r1 key --qr";
 pub const SCANNED_KEY: &str = "a key read off a code";
 pub const STORED_KEY: &str = "the kept key";
 
@@ -273,17 +272,22 @@ impl State {
     }
 }
 
-/// The key a scanned or typed text holds and whose it is: a company's word, a colon and its key, or OpenAI's key alone.
+// Whose key a text begins as; every other company's that begins with `sk-` counts as OpenAI's.
+fn begins_as(key: &str) -> Option<KeyKind> {
+    let prefixes = [(DEEPINFRA_PREFIX, KeyKind::DeepInfra), (BRAVE_PREFIX, KeyKind::Brave), (PREFIX, KeyKind::OpenAi)];
+    prefixes.into_iter().find(|(prefix, _)| key.starts_with(prefix)).map(|(_, kind)| kind)
+}
+
+/// The key a scanned or typed text holds and whose it is: a company's word, a colon and its key, or a key alone whose beginning tells the company.
 pub fn parse_scan(text: &str) -> Option<(KeyKind, &str)> {
     let text = text.trim();
     let named = [KeyKind::DeepInfra, KeyKind::Brave].into_iter().find_map(|kind| {
         let key = text.strip_prefix(kind.to_word())?.strip_prefix(SEPARATOR)?;
         Some((kind, key))
     });
-    match named {
-        Some((kind, key)) if !is_token(kind, key) => None,
-        Some(named) => Some(named),
-        None => parse_key(text).map(|key| (KeyKind::OpenAi, key)),
+    match named.or_else(|| Some((begins_as(text)?, text)))? {
+        (KeyKind::OpenAi, key) => parse_key(key).map(|key| (KeyKind::OpenAi, key)),
+        (kind, key) => is_token(kind, key).then_some((kind, key)),
     }
 }
 
@@ -301,14 +305,10 @@ const fn is_key_byte(byte: u8) -> bool {
 
 /// True for a key that begins as another company's do, given as one of that kind: it is never sent there.
 pub fn is_of_another(kind: KeyKind, key: &str) -> bool {
-    match kind {
-        KeyKind::OpenAi => key.starts_with(DEEPINFRA_PREFIX),
-        KeyKind::DeepInfra => key.starts_with(PREFIX) && !key.starts_with(DEEPINFRA_PREFIX),
-        KeyKind::Brave => key.starts_with(PREFIX),
-    }
+    begins_as(key).is_some_and(|whose| whose != kind)
 }
 
-// True for what may be the key behind a company's word.
+// True for what may be a key of DeepInfra's or Brave's.
 fn is_token(kind: KeyKind, key: &str) -> bool {
     !is_of_another(kind, key) && LENGTHS.contains(&key.len()) && key.bytes().all(is_key_byte)
 }
@@ -548,6 +548,8 @@ mod tests {
     // As DeepInfra issues them now.
     const DEEPINFRA_MARKED_KEY: &str = "sk-di-Fake0Fake0Fake0Fake0Fake0Fake0Fa";
     const BRAVE_KEY: &str = "Fake_1Fake-1Fake_1Fake-1";
+    // As Brave issues them now.
+    const BRAVE_MARKED_KEY: &str = "bsk_live_Fake_1Fake-1Fake_1Fake-1";
 
     #[test]
     fn codes_of_three_companies() {
@@ -556,6 +558,7 @@ mod tests {
             (KeyKind::DeepInfra, DEEPINFRA_KEY),
             (KeyKind::DeepInfra, DEEPINFRA_MARKED_KEY),
             (KeyKind::Brave, BRAVE_KEY),
+            (KeyKind::Brave, BRAVE_MARKED_KEY),
         ];
         for (kind, key) in keys {
             assert_eq!(parse_scan(&format!(" {}\n", to_scan(kind, key))), Some((kind, key)), "the code of its key");
@@ -564,6 +567,27 @@ mod tests {
         assert_eq!(to_scan(KeyKind::OpenAi, "sk-a"), "sk-a", "OpenAI's goes as it always has");
         assert_eq!(parse_scan(&format!("deepinfra:{DEEPINFRA_KEY}")), Some((KeyKind::DeepInfra, DEEPINFRA_KEY)));
         assert_eq!(parse_scan(&format!("brave:{BRAVE_KEY}")), Some((KeyKind::Brave, BRAVE_KEY)));
+    }
+
+    #[test]
+    fn code_of_a_key_alone() {
+        for (kind, key) in [
+            (KeyKind::OpenAi, "sk-proj-Fake0Key_-9"),
+            (KeyKind::DeepInfra, DEEPINFRA_MARKED_KEY),
+            (KeyKind::Brave, BRAVE_MARKED_KEY),
+        ] {
+            assert_eq!(parse_scan(&format!(" {key}\n")), Some((kind, key)), "its beginning tells whose it is");
+        }
+        for text in [
+            DEEPINFRA_KEY,
+            BRAVE_KEY,
+            "sk-di-short",
+            "bsk_live_short",
+            "bsk_admin_Fake_1Fake-1Fake_1",
+            "sk-di-Fake0 Fake0Fake0",
+        ] {
+            assert_eq!(parse_scan(text), None, "{text:?} is nobody's");
+        }
     }
 
     #[test]
@@ -595,8 +619,12 @@ mod tests {
         assert!(!is_of_another(KeyKind::DeepInfra, DEEPINFRA_MARKED_KEY));
         for kind in [KeyKind::OpenAi, KeyKind::Brave] {
             assert!(is_of_another(kind, DEEPINFRA_MARKED_KEY));
-            assert_eq!(parse_scan(&to_scan(kind, DEEPINFRA_MARKED_KEY)), None, "{} is not asked", kind.to_word());
         }
+        assert_eq!(parse_scan(&to_scan(KeyKind::Brave, DEEPINFRA_MARKED_KEY)), None, "Brave is not asked");
+        assert_eq!(parse_scan(&to_scan(KeyKind::DeepInfra, BRAVE_MARKED_KEY)), None, "nor DeepInfra");
+        assert!(
+            is_of_another(KeyKind::DeepInfra, BRAVE_MARKED_KEY) && !is_of_another(KeyKind::Brave, BRAVE_MARKED_KEY)
+        );
     }
 
     #[test]
