@@ -308,8 +308,10 @@ impl Ui {
 
     pub(super) fn open_pairing(&mut self) {
         self.open_keying(Scan::Pairing, scene::TRANSOM, None);
-        if *self.transom_link() == Link::Pairing {
-            self.keying.step = Step::Keeping;
+        match self.transom_link() {
+            Link::Pairing => self.keying.step = Step::Keeping,
+            Link::Failed(cause) => self.keying.told = Some(cause_word(*cause)),
+            _ => {}
         }
     }
 

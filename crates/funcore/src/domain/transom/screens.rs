@@ -1,6 +1,6 @@
 //! What transom and its screens tell each other: the screen that shows and what the owner asks there, and the report of what there is to show.
 
-use super::exchange::{Answer, Exchange, Party, Urgency};
+use super::exchange::{Answer, Exchange, Party, Standing, Urgency};
 use super::pairing::Pairing;
 use super::settings::Interval;
 use crate::domain::cause::Cause;
@@ -103,6 +103,7 @@ pub(crate) enum Part {
 pub struct Row {
     pub id: String,
     pub(crate) part: Part,
+    pub(crate) standing: Standing,
     /// Who sent it, or, of one the owner sent, whom it went to.
     pub(crate) party: Party,
     pub(crate) is_sent: bool,
@@ -145,7 +146,7 @@ pub struct Unused {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Detail {
     pub(crate) exchange: Exchange,
-    pub(crate) is_unread: bool,
+    pub(super) is_unread: bool,
     pub can_answer: bool,
     pub(crate) can_end: bool,
     /// The owner's answer that is not at the server yet.

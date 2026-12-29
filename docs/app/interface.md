@@ -366,22 +366,22 @@ A voice note ends at its end, on leaving the conversation and at sleep. With `TE
 
 **Pairing.** The window that scans keys ([The AI keys](#the-ai-keys)) under the name `TRANSOM`, with `SCAN QR CODE` over `DEVICES > PAIR A DEVICE`, where the server's pages show the code. Under it stands a line where a sign-in ended: `SESSION ENDED` or `UNPAIRED` over how many answers went with it, or `SIGN-IN NOT READ` over `PAIRING DROPS WHAT WAITS`. Once paired it shows `PAIRED`, `SERVER` over the host and `YOUR NAME` over the owner's name there; a click opens the inbox.
 
-**Inbox** (`TransomPage::Inbox`, a list). A line per exchange: first what waits on the owner (`contact_support`), then what goes on (`autorenew`), then the last ones, received (`mail`) or sent (`send`), each part the newest first: who it is from, or went to, over how it stands (`WAITS`, `ONGOING`, `SENT`, `NOT SENT YET`, `NOT TAKEN`), `NEW` while unread, and its summary. After them `1 LOST ANSWER` where an answer was not taken to an exchange the R1 holds no more, and last `SETTINGS`. The line chosen stays the exchange it was as others come. The bar shows `TRANSOM` over the position, `CONNECTING` or the failure while the feed does not stand (`SERVER SILENT` where it does not answer), or `NO MESSAGES YET`.
+**Inbox** (`TransomPage::Inbox`, a list). A line per exchange: first what waits on the owner (`contact_support`), then what goes on (`autorenew`), then the last ones, received (`mail`) or sent (`send`), each part the newest first: who it is from, or went to, over how it stands (`WAITS`, `ONGOING`, `SENT`, `NOT ALLOWED YET`, `DECLINED`, `NOT SENT YET`, `NOT TAKEN`), `NEW` while unread, and its summary. After them `1 LOST ANSWER` where an answer was not taken to an exchange the R1 holds no more, and last `SETTINGS`. The line chosen stays what it was as others come. The bar shows `TRANSOM` over the position, `CONNECTING` or the failure while the feed does not stand (`SERVER SILENT` where it does not answer), or `NO MESSAGES YET`.
 
-**Exchange** (`TransomPage::Exchange`), laid out as a conversation of Signal's in every theme: the day, a leaning line of whom it is from, when, how it presses (`urgent`, `pressing`) and until when, the summary, the text, its links by title, the question, then what became of it, and last what a click may be for, each in a frame of its own: the choices with their descriptions, `End it` of an ongoing one, a draft, `Try again` for a recording not written down, and what may be let go of. A page opens at its top with nothing chosen.
+**Exchange** (`TransomPage::Exchange`), laid out as a conversation of Signal's in every theme: the day, a leaning line of whom it is from, when, how it presses (`urgent`, `pressing`) and until when, the summary, the text, its links by title, the question, then what became of it, and last what a click may be for, each in a frame of its own: the choices with their descriptions, `End it` of an ongoing one, a draft, `Try again` for a recording not written down, and what may be let go of. A page opens at its top with nothing chosen, and shows again so after an alarm, a call or a sleep.
 
 | On an exchange | Effect |
 |---|---|
 | wheel | reads on, in the direction every page read from its top does; past the text, a detent each goes to the next frame, one taller than the room read to its end first; back over the first nothing is chosen |
 | click | does what the frame chosen as the button went down says: answers with the choice, sends the draft, tries the recording again, lets go; with nothing chosen the page swings and nothing is sent |
-| click on `End it` | arms it, `CLICK AGAIN TO END`; the next click ends it for everyone, any turn of the wheel takes the first back |
-| button held, keys down | records while held; on release the speech model writes it down as a draft, chosen as it comes unless the owner stands on another frame |
-| touch on the robot | the keyboard rises where an answer is taken; the done key sends what is typed |
-| left swipe | lets go of the draft, else of the recording kept, else goes back |
+| click on `End it` | arms it, `CLICK AGAIN TO END`; the next click, half a second later at the soonest, ends it for everyone, any turn of the wheel takes the first back |
+| button held, keys down | records while held; on release the speech model writes it down as a draft, chosen as it comes unless the owner stands on another frame or on an earlier draft; for its first second it takes no click |
+| touch on the robot | the keyboard rises where an answer is taken; the done key or a click sends what is typed, a held button does not. What is typed when the page is left, by a swipe, the robot, an alarm, a call or a sleep, stays as a draft, under the words of an earlier one |
+| left swipe | lets go of the draft, one too late to send too, else of the recording kept, else goes back |
 
 An answer sent stands at the foot under `not sent yet` until the server has it, and nothing can be chosen meanwhile. Where the message changes under a choice, a draft or words being said, the choice is let go of, the draft stays, and the page and the bar say so (`MESSAGE CHANGED`); words being typed then become a draft at the done key instead of going out. Other messages that come change nothing on the page.
 
-**Settings**, the inbox's last line: `FETCH BY ITSELF`, how often the inbox is fetched asleep, which a click steps on; `SERVER`; `YOUR NAME`; and `UNPAIR`, which takes a second click and tells how many answers are not sent.
+**Settings**, the inbox's last line: `FETCH BY ITSELF`, how often the inbox is fetched asleep, which a click steps on; `SERVER`; `YOUR NAME`; and `UNPAIR`, which takes a second click as `End it` does and tells how many answers are not sent.
 
 ## Spellings
 

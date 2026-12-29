@@ -74,8 +74,8 @@ impl Notices {
             let exchange = candidate.exchange;
             let earlier = self.heard.get(&exchange.id).copied();
             if !candidate.calls(since_ms, now_ms) {
-                // An answer the server may still refuse: what sounded for the message does not sound for the refusal.
-                if let Some(earlier) = earlier.filter(|_| candidate.is_answered) {
+                // What sounded does not sound again as it is marked unread, or as the server refuses an answer to it.
+                if let Some(earlier) = earlier.filter(|_| candidate.is_answered || exchange.is_open()) {
                     heard.insert(exchange.id.clone(), earlier);
                 }
                 continue;

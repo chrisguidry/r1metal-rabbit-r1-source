@@ -106,6 +106,7 @@ impl Inbox {
                 } else {
                     Part::Recent
                 },
+                standing: exchange.standing,
                 party: if is_sent { exchange.to.clone() } else { exchange.from.clone() },
                 is_sent,
                 summary: exchange.summary.clone(),

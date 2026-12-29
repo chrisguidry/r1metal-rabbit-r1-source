@@ -264,7 +264,7 @@ impl Ui {
                 | Screen::CallSearch,
             ) => {}
             Some(Screen::Signal) => self.pick_signal(),
-            Some(Screen::Transom(_)) => self.pick_transom(),
+            Some(Screen::Transom(_)) => self.pick_transom(now_ns),
             Some(Screen::Calls) => self.pick_call(),
             Some(Screen::CallChoice) => self.pick_call_choice(),
             Some(Screen::Call) => self.click_call(),

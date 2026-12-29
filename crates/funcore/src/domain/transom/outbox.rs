@@ -41,6 +41,8 @@ pub(super) enum Parcel {
 pub(super) struct Outbox {
     items: Vec<Item>,
     unused: BTreeMap<String, Unused>,
+    // The server could not take what is no read mark, and the read marks have not had their turn since.
+    is_reads_turn: bool,
 }
 
 // The words of the file for why an answer was not taken.
@@ -124,6 +126,7 @@ impl Outbox {
         Outbox {
             items: items(text, &["items"]).filter_map(Item::parse).collect(),
             unused: items(text, &["unused"]).filter_map(to_unused).collect(),
+            is_reads_turn: false,
         }
     }
 
@@ -148,6 +151,7 @@ impl Outbox {
 
     /// Takes away what the server settled; a mark made anew meanwhile stays.
     pub(super) fn settle(&mut self, parcel: &Parcel) {
+        self.is_reads_turn = false;
         self.items.retain(|item| match parcel {
             Parcel::One(settled) => item != settled,
             Parcel::Reads(ids) => item.deed != Deed::Mark(true) || !ids.contains(&item.id),
@@ -156,6 +160,7 @@ impl Outbox {
 
     /// Has the exchanges of a parcel wait behind all others, which the server could not take now; what is of one exchange keeps its order.
     pub(super) fn defer(&mut self, parcel: &Parcel) {
+        self.is_reads_turn = matches!(parcel, Parcel::One(_));
         let is_of = |item: &Item| match parcel {
             Parcel::One(late) => item.id == late.id,
             Parcel::Reads(ids) => ids.contains(&item.id),
@@ -182,13 +187,14 @@ impl Outbox {
         self.unused.keys()
     }
 
-    /// The next to send: the oldest that is no read mark, else the read marks together.
+    /// The next to send: the oldest that is no read mark, else the read marks together, which go first after one the server could not take.
     pub(super) fn next(&self) -> Option<Parcel> {
-        if let Some(item) = self.items.iter().find(|item| item.deed != Deed::Mark(true)) {
-            return Some(Parcel::One(item.clone()));
-        }
-        let reads: Vec<String> = self.items.iter().take(MAX_READS).map(|item| item.id.clone()).collect();
-        (!reads.is_empty()).then_some(Parcel::Reads(reads))
+        let is_read = |item: &&Item| item.deed == Deed::Mark(true);
+        let reads: Vec<String> =
+            self.items.iter().filter(is_read).take(MAX_READS).map(|item| item.id.clone()).collect();
+        let reads = (!reads.is_empty()).then_some(Parcel::Reads(reads));
+        let one = self.items.iter().find(|item| !is_read(item)).cloned().map(Parcel::One);
+        if self.is_reads_turn { reads.or(one) } else { one.or(reads) }
     }
 
     /// The answer to the exchange on its way.

@@ -57,6 +57,10 @@ pub(super) const fn farewell_word(farewell: Farewell) -> &'static str {
     if farewell.is_over { SESSION_ENDED } else { UNPAIRED }
 }
 
+// Of a message whose sender its recipient has not allowed yet, or did not allow.
+const NOT_ALLOWED: &str = "NOT ALLOWED YET";
+const DECLINED: &str = "DECLINED";
+
 // What the line that opens transom tells: how many exchanges wait on the owner, or that a device is to be paired.
 pub(super) fn home_word(status: &Status) -> String {
     match (&status.link, status.waiting) {
@@ -91,6 +95,8 @@ pub(super) fn row_word(row: &Row) -> String {
         (row.is_unsent, "NOT SENT YET"),
         (row.part == Part::Waiting, "WAITS"),
         (row.part == Part::Ongoing, "ONGOING"),
+        (row.standing == Standing::Pending, NOT_ALLOWED),
+        (row.standing == Standing::Declined, DECLINED),
         (row.is_sent, "SENT"),
     ];
     // An answer on its way tells of the exchange all there is to do.
@@ -190,11 +196,17 @@ pub(super) fn reply_line(exchange: &Exchange, me: &str, offset: i16) -> Option<S
 
 // How an exchange ended where no reply tells it; none of one that is open.
 pub(super) fn end_line(exchange: &Exchange, me: &str, offset: i16) -> Option<String> {
+    let is_mine = exchange.to.handle == me;
+    let name = |handle: &'_ str| String::from(if handle == me { "you" } else { handle });
+    let (sender, recipient) = (name(&exchange.from.handle), name(&exchange.to.handle));
     let line = match exchange.standing {
         Standing::Open | Standing::Replied => return None,
-        Standing::Expired => "expired without an answer".into(),
+        Standing::Pending if is_mine => format!("held until you allow {sender}, which @transom asks you"),
+        Standing::Pending => format!("held until {recipient} allows {sender}"),
+        Standing::Expired if exchange.is_question => "expired without an answer".into(),
+        Standing::Expired => "its time was over".into(),
         Standing::Withdrawn => "taken back by its sender".into(),
-        Standing::Declined => "declined".into(),
+        Standing::Declined => format!("declined: {recipient} did not allow {sender}"),
         Standing::Replaced => "a later message took its place".into(),
         Standing::Closed => "closed".into(),
         Standing::Ended => {
@@ -229,10 +241,11 @@ pub(super) fn loss_line(reply: Option<&Reply>, unused: &Unused) -> String {
 pub(super) const fn standing_word(exchange: &Exchange) -> Option<&'static str> {
     match exchange.standing {
         Standing::Open => None,
+        Standing::Pending => Some(NOT_ALLOWED),
         Standing::Replied => Some("ANSWERED"),
         Standing::Expired => Some("EXPIRED"),
         Standing::Withdrawn => Some("TAKEN BACK"),
-        Standing::Declined => Some("DECLINED"),
+        Standing::Declined => Some(DECLINED),
         Standing::Replaced => Some("REPLACED"),
         Standing::Ended => Some("ENDED"),
         Standing::Closed => Some("CLOSED"),
@@ -253,7 +266,7 @@ mod tests {
     // An exchange as the feed tells of it.
     fn exchange(fields: &str) -> Exchange {
         let event = format!(
-            "event: exchange\ndata: {{\"id\":\"a\",\"from\":\"@deployer\",\"from_name\":\"Deploy Agent\",\"to\":\"@sam\",\"updated\":\"2026-10-16T14:02:00Z\",{fields}}}\n\n"
+            "event: exchange\ndata: {{{fields},\"id\":\"a\",\"from\":\"@deployer\",\"from_name\":\"Deploy Agent\",\"to\":\"@sam\",\"updated\":\"2026-10-16T14:02:00Z\"}}\n\n"
         );
         let Some(Event::Changed(exchange)) = Feed::default().take(event.as_bytes()).unwrap().pop() else {
             panic!("no exchange")
@@ -296,6 +309,7 @@ mod tests {
         let row = |part, is_unread| Row {
             id: "a".into(),
             part,
+            standing: Standing::Open,
             party: exchange("\"to_name\":\"Sam\"").from,
             is_sent: false,
             summary: "Deploy?".into(),
@@ -361,9 +375,16 @@ mod tests {
         for (fields, line) in [
             ("\"state\":\"open\"", None),
             ("\"state\":\"replied\"", None),
-            ("\"state\":\"expired\"", Some("expired without an answer")),
+            ("\"state\":\"pending\"", Some("held until you allow @deployer, which @transom asks you")),
+            ("\"state\":\"pending\",\"to_group\":true,\"to\":\"@ops\"", Some("held until @ops allows @deployer")),
+            ("\"state\":\"pending\",\"from\":\"@sam\",\"to\":\"@alex\"", Some("held until @alex allows you")),
+            ("\"state\":\"declined\"", Some("declined: you did not allow @deployer")),
+            ("\"state\":\"declined\",\"from\":\"@sam\",\"to\":\"@alex\"", Some("declined: @alex did not allow you")),
+            ("\"state\":\"expired\"", Some("its time was over")),
+            ("\"state\":\"expired\",\"question\":true", Some("expired without an answer")),
             ("\"state\":\"withdrawn\"", Some("taken back by its sender")),
             ("\"state\":\"replaced\"", Some("a later message took its place")),
+            ("\"state\":\"made-up\"", Some("closed")),
             (
                 "\"state\":\"ended\",\"ended\":\"2026-10-16T14:02:00Z\",\"ended_by\":\"@sam\"",
                 Some("ended 14:02 by you"),
@@ -371,6 +392,23 @@ mod tests {
             ("\"state\":\"ended\",\"ended_by\":\"deadline\"", Some("ended, as its time was over")),
         ] {
             assert_eq!(end_line(&exchange(fields), "@sam", 0).as_deref(), line, "{fields}");
+        }
+    }
+
+    #[test]
+    fn bar_tells_every_state_of_the_servers() {
+        for (state, word) in [
+            ("pending", Some("NOT ALLOWED YET")),
+            ("open", None),
+            ("replied", Some("ANSWERED")),
+            ("expired", Some("EXPIRED")),
+            ("withdrawn", Some("TAKEN BACK")),
+            ("declined", Some("DECLINED")),
+            ("replaced", Some("REPLACED")),
+            ("ended", Some("ENDED")),
+            ("made-up", Some("CLOSED")),
+        ] {
+            assert_eq!(standing_word(&exchange(&format!("\"state\":\"{state}\""))), word, "{state}");
         }
     }
 

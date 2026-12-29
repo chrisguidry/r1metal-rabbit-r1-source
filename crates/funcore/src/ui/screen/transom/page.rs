@@ -61,6 +61,8 @@ const END_NOTE: &str = "it is over for everyone";
 const TRY_AGAIN: &str = "Try again";
 const CHOICE_MARK: &str = "\u{2022} ";
 const AFTER_LABEL: &str = ": ";
+// How long a draft that chose itself takes no click: one meant for what stood there before sends nothing unread.
+const UNREAD_NS: u64 = 1_000_000_000;
 // The letters of a sender's name a line in the theme that names its speakers has room for.
 const SPEAKER_LETTERS: usize = 10;
 
@@ -80,12 +82,12 @@ pub(super) struct Open {
     // The answer to it that was not taken, where the exchange is gone.
     lost: Option<Unused>,
     chosen: Option<Stop>,
+    // When the draft was chosen as it came, not by the wheel.
+    came_ns: Option<u64>,
     // The next click on the line that ends the exchange does.
     is_end_armed: bool,
     // It changed while the owner was about to answer.
     is_changed: bool,
-    // The revision that showed as the owner began to say an answer.
-    said_revision: Option<u64>,
 }
 
 // What a stop shows on the page: its rows, the dim ones behind the others.
@@ -143,9 +145,17 @@ impl Ui {
         self.can_answer() && self.transom.kept.as_ref().is_some_and(|kept| kept.exchange == self.transom.open.id)
     }
 
+    // A recording is tried again only while nothing is said or written down, which each try is paid for.
+    fn can_try_again(&self) -> bool {
+        self.has_kept() && !self.transom.voice.keeps_awake()
+    }
+
     pub(super) fn open_exchange(&mut self, id: String) {
         self.transom.open = Open { id, ..Open::default() };
-        (self.transom.is_typing, self.transom.pressed, self.transom.voice.phase) = (false, None, Phase::Idle);
+        (self.transom.is_typing, self.transom.pressed) = (false, None);
+        if !self.transom.voice.phase.is_working() {
+            self.transom.voice.phase = Phase::Idle;
+        }
         self.screen = Some(Screen::Transom(TransomPage::Exchange));
         self.transom.room.at = 0;
         self.lay_exchange();
@@ -188,16 +198,27 @@ impl Ui {
         if self.transom.voice.discard(&mut self.transom.bids) {
             self.hold_start = None;
         }
-        if core::mem::take(&mut self.transom.is_typing)
-            && let Some(words) = take_typed(&mut self.transom.keys)
-        {
-            let revision = self.transom.open.detail.as_ref().map_or(0, |detail| detail.exchange.revision);
-            self.keep_draft(self.transom.open.id.clone(), revision, words);
+        self.keep_typed();
+    }
+
+    // What is being typed stays as a draft, under the words of an earlier one. It is to the message as it shows, but for one that changed under it.
+    fn keep_typed(&mut self) {
+        if !core::mem::take(&mut self.transom.is_typing) {
+            return;
         }
+        let Some(typed) = take_typed(&mut self.transom.keys) else { return };
+        let row = self.transom.open.detail.as_ref().map(|detail| detail.exchange.revision);
+        let revision = row.filter(|_| !self.transom.open.is_changed).unwrap_or(0);
+        let (revision, words) = match self.draft() {
+            Some((words, is_stale)) => (if is_stale { 0 } else { revision }, format!("{words}\n{typed}")),
+            None => (revision, typed),
+        };
+        self.keep_draft(self.transom.open.id.clone(), revision, words);
     }
 
     fn clear_choice(&mut self) {
-        (self.transom.open.chosen, self.transom.open.is_end_armed, self.transom.pressed) = (None, false, None);
+        let open = &mut self.transom.open;
+        (open.chosen, open.came_ns, open.is_end_armed, self.transom.pressed) = (None, None, false, None);
     }
 
     fn lay_exchange(&mut self) {
@@ -343,7 +364,7 @@ impl Ui {
         if let Some((draft, _)) = self.draft().filter(|_| detail.can_answer) {
             self.push_stop(blocks, top, Stop::Draft, (draft, Some(DRAFT_NOTE)));
         }
-        if let Some(kept) = self.transom.kept.as_ref().filter(|_| self.has_kept()) {
+        if let Some(kept) = self.transom.kept.as_ref().filter(|_| self.can_try_again()) {
             let note = format!("what you said, {} s, is not written down", kept.seconds);
             self.push_stop(blocks, top, Stop::Retry, (TRY_AGAIN, Some(&note)));
         }
@@ -480,7 +501,7 @@ impl Ui {
             self.transom.room.scroll.speed -= swing;
             return;
         }
-        (self.transom.open.chosen, self.transom.room.at) = (chosen, at);
+        (self.transom.open.chosen, self.transom.open.came_ns, self.transom.room.at) = (chosen, None, at);
         if core::mem::take(&mut self.transom.open.is_end_armed) {
             self.lay_exchange();
         }
@@ -489,9 +510,11 @@ impl Ui {
 
     pub(in crate::ui::screen) fn press_exchange(&mut self, now_ns: u64) {
         self.hold_start = Some(now_ns);
-        self.transom.pressed = self.transom.open.chosen;
+        let is_unread = self.transom.open.came_ns.is_some_and(|came_ns| now_ns.saturating_sub(came_ns) < UNREAD_NS);
+        self.transom.pressed = self.transom.open.chosen.filter(|_| !is_unread);
         if self.does_exchange_hear() {
-            self.transom.open.said_revision = self.transom.open.detail.as_ref().map(|detail| detail.exchange.revision);
+            let revision = self.transom.open.detail.as_ref().map_or(0, |detail| detail.exchange.revision);
+            self.transom.saying = Some((self.transom.open.id.clone(), revision));
             self.transom.voice.listen(&mut self.transom.bids);
         }
     }
@@ -500,12 +523,16 @@ impl Ui {
         let hold_ns = self.hold_start.take().map(|start_ns| now_ns.saturating_sub(start_ns));
         let pressed = self.transom.pressed.take();
         if self.transom.is_typing {
-            if hold_ns.is_some() && self.transom.keys.ask_done() {
+            // A hold is meant to talk, which the keys do not hear.
+            if hold_ns.is_some_and(|hold_ns| hold_ns < HOLD_TO_TALK_NS) && self.transom.keys.ask_done() {
                 self.send_typed_answer(now_ns);
             }
             return;
         }
         if hold_ns.is_none_or(|hold_ns| hold_ns >= HOLD_TO_TALK_NS) {
+            if self.transom.voice.is_talking {
+                self.transom.said = self.transom.saying.take();
+            }
             self.transom.voice.send(&mut self.transom.bids);
             // What was said is the answer now, and is chosen once it is written down where the wheel has chosen nothing since.
             self.clear_choice();
@@ -543,7 +570,13 @@ impl Ui {
                     self.send_answer(Answer::Text(words), now_ns);
                 }
             }
-            Stop::Retry => self.transom.bids.push(Bid::Job(Chore::Retry)),
+            // It is chosen again if the try fails: a second click meanwhile pays for none.
+            Stop::Retry => {
+                self.transom.bids.push(Bid::Job(Chore::Retry));
+                self.clear_choice();
+                self.transom.room.plate.key = None;
+            }
+            Stop::End if self.transom.open.is_end_armed && !self.is_rearmed(now_ns) => {}
             Stop::End if self.transom.open.is_end_armed => {
                 self.transom.commands.push(Command::End(self.transom.open.id.clone()));
                 self.clear_choice();
@@ -554,7 +587,7 @@ impl Ui {
                 self.react(Reaction::Nod, now_ns);
             }
             Stop::End => {
-                self.transom.open.is_end_armed = true;
+                (self.transom.open.is_end_armed, self.transom.armed_ns) = (true, now_ns);
                 self.lay_exchange();
             }
         }
@@ -597,18 +630,16 @@ impl Ui {
 
     // The words typed go out, but as a draft where the message changed under them.
     pub(in crate::ui::screen) fn send_typed_answer(&mut self, now_ns: u64) {
+        if self.transom.open.is_changed {
+            self.keep_typed();
+            return self.lay_exchange();
+        }
         let Some(words) = take_typed(&mut self.transom.keys) else { return };
         self.transom.is_typing = false;
-        if self.transom.open.is_changed {
-            let revision = self.transom.open.detail.as_ref().map_or(0, |detail| detail.exchange.revision);
-            self.keep_draft(self.transom.open.id.clone(), revision, words);
-            self.lay_exchange();
-        } else {
-            self.send_answer(Answer::Text(words), now_ns);
-        }
+        self.send_answer(Answer::Text(words), now_ns);
     }
 
-    // The keys rise only where an answer is taken.
+    // The keys rise only where an answer is taken, to the message as it shows then; as they go, what was typed stays as a draft.
     pub(in crate::ui::screen) fn toggle_exchange_keys(&mut self, now_ns: u64) {
         if !self.transom.is_typing && !self.can_answer() {
             return;
@@ -617,8 +648,13 @@ impl Ui {
             self.hold_start = None;
         }
         self.clear_choice();
-        self.transom.is_typing = !self.transom.is_typing;
+        if self.transom.is_typing {
+            self.keep_typed();
+        } else {
+            (self.transom.is_typing, self.transom.open.is_changed) = (true, false);
+        }
         raise(&mut self.transom.keys, self.transom.is_typing, MAX_TEXT_CHARS);
+        self.lay_exchange();
         // The end of the message, which the answer is to, stays in view over the keys.
         let sight = self.exchange_view();
         self.transom.room.at = if self.transom.is_typing { sight.end } else { sight.at.min(sight.end) };
@@ -628,17 +664,18 @@ impl Ui {
 
     // Lets go of the draft that shows, else of the recording that waits for another try; true where there was one.
     pub(in crate::ui::screen) fn drop_answer(&mut self) -> bool {
-        if !self.does_exchange_show() || self.transom.is_typing || !self.can_answer() {
+        if !self.does_exchange_show() || self.transom.is_typing {
             return false;
         }
-        if self.draft().is_some() {
+        let can_answer = self.can_answer();
+        if self.kept_draft().is_some() || can_answer && self.draft().is_some() {
             let id = self.transom.open.id.clone();
             self.transom.drafts.retain(|draft| draft.id != id);
             // An answer that came back is let go of with it.
-            if self.draft().is_some() {
+            if can_answer && self.draft().is_some() {
                 self.let_go_unused();
             }
-        } else if self.has_kept() {
+        } else if self.can_try_again() {
             self.let_go_kept();
         } else {
             return false;
@@ -649,8 +686,6 @@ impl Ui {
 
     pub(in crate::ui) fn leave_exchange(&mut self) {
         if self.does_exchange_show() {
-            self.transom.keys.release();
-            self.transom.is_typing = false;
             self.let_go_answer();
         }
     }
@@ -662,10 +697,15 @@ impl Ui {
         }
     }
 
-    // A recording that runs is given up, and the button let go clicks nothing.
+    // A recording that runs is given up, the button let go clicks nothing, and what was being typed is a draft; nothing is chosen as the page shows again.
     pub(in crate::ui) fn let_go_answer(&mut self) {
         self.transom.voice.discard(&mut self.transom.bids);
         self.transom.pressed = None;
+        if self.transom.is_typing || self.transom.open.chosen.is_some() {
+            self.keep_typed();
+            self.clear_choice();
+            self.lay_exchange();
+        }
     }
 
     /// Takes a said answer's phase, its draft and the recording kept for another try; true if the screen changed.
@@ -674,13 +714,11 @@ impl Ui {
         let drafts::Report { phase, draft, kept } = report;
         let was_listening = self.transom.voice.is_listening();
         let has_new_phase = self.take_phase(VoiceId::Transom, phase, now_ns);
-        let mut has_changed = self.transom.voice.is_listening() != was_listening;
-        if kept != self.transom.kept {
-            self.transom.kept = kept;
-            has_changed = true;
-            if self.has_kept() && !self.transom.is_typing && self.transom.open.chosen.is_none() {
-                self.transom.open.chosen = Some(Stop::Retry);
-            }
+        let mut has_changed =
+            has_new_phase || self.transom.voice.is_listening() != was_listening || kept != self.transom.kept;
+        self.transom.kept = kept;
+        if has_changed && self.can_try_again() && !self.transom.is_typing && self.transom.open.chosen.is_none() {
+            self.transom.open.chosen = Some(Stop::Retry);
         }
         if let Some(draft) = draft {
             has_changed = true;
@@ -689,23 +727,28 @@ impl Ui {
         if has_changed && self.does_exchange_show() {
             self.lay_exchange();
         }
-        (has_new_phase || has_changed) && self.does_exchange_show()
+        has_changed && self.does_exchange_show()
     }
 
     // What was said waits for a click, chosen where its exchange shows as it stood when the owner began to speak.
     fn take_said(&mut self, draft: drafts::Draft, now_ns: u64) {
         let is_shown = self.does_exchange_show() && self.transom.open.id == draft.exchange;
         let row = self.transom.open.detail.as_ref().filter(|_| is_shown).map(|detail| detail.exchange.revision);
-        let revision = self.transom.open.said_revision.filter(|_| is_shown).or(row).unwrap_or(0);
+        let said = self.transom.said.as_ref().filter(|said| said.0 == draft.exchange);
+        let revision = said.map_or(0, |said| said.1);
         self.keep_draft(draft.exchange, revision, draft.words);
-        if is_shown {
-            // A choice the owner stands on is theirs: a click meant for it sends nothing else.
-            let is_free = matches!(self.transom.open.chosen, None | Some(Stop::Draft | Stop::Retry));
-            if is_free && row == Some(revision) && self.can_answer() && !self.transom.is_typing {
-                self.transom.open.chosen = Some(Stop::Draft);
-            }
-            self.react(Reaction::Nod, now_ns);
+        if !is_shown {
+            return;
         }
+        // A choice the owner stands on is theirs: a click meant for it sends nothing else, the new words in the place of the old no more than another answer.
+        match self.transom.open.chosen {
+            Some(Stop::Draft) => self.clear_choice(),
+            None | Some(Stop::Retry) if row == Some(revision) && self.can_answer() && !self.transom.is_typing => {
+                (self.transom.open.chosen, self.transom.open.came_ns) = (Some(Stop::Draft), Some(now_ns));
+            }
+            _ => {}
+        }
+        self.react(Reaction::Nod, now_ns);
     }
 
     pub(in crate::ui) fn land_exchange(&mut self) {
