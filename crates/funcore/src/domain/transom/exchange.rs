@@ -1,6 +1,6 @@
 //! An exchange as transom's server tells it: a message, and the reply to it where there is one.
 
-use super::service::is_id;
+use super::service::{is_id, is_plain_word};
 use super::time::parse_ms;
 use crate::base::json::{is_object, items, number_at, text_at, unescape, value_at, words_at};
 use crate::base::text::to_one_line;
@@ -76,6 +76,8 @@ impl Standing {
 pub struct Party {
     pub(crate) handle: String,
     pub(crate) name: Option<String>,
+    // The address of their picture, which names its version.
+    pub(crate) picture: Option<String>,
 }
 
 /// One of the answers a question offers.
@@ -221,7 +223,11 @@ fn to_link(document: &str) -> Option<Link> {
 
 pub(super) fn to_reply(document: &str) -> Option<Reply> {
     document.starts_with('{').then(|| Reply {
-        by: Party { handle: line_at(document, &["by"]).unwrap_or_default(), name: line_at(document, &["by_name"]) },
+        by: Party {
+            handle: line_at(document, &["by"]).unwrap_or_default(),
+            name: line_at(document, &["by_name"]),
+            picture: None,
+        },
         at_ms: time_at(document, &["at"]),
         choice: words_at(document, &["choice"]).map(|key| clip(key, MAX_LINE)),
         text: words_at(document, &["text"]).map(|text| clip(text, MAX_TEXT)),
@@ -235,9 +241,10 @@ impl Exchange {
             return None;
         }
         let id = text_at(document, &["id"]).filter(|id| is_id(id))?.into();
-        let party = |handle: &str, name: &str| Party {
+        let party = |handle: &str, name: &str, picture: &str| Party {
             handle: line_at(document, &[handle]).unwrap_or_default(),
             name: line_at(document, &[name]),
+            picture: text_at(document, &[picture]).map(unescape).filter(|address| is_plain_word(address)),
         };
         let message = |name: &str| words_at(document, &["message", name]);
         let created_ms = time_at(document, &["created"]).unwrap_or_default();
@@ -248,8 +255,8 @@ impl Exchange {
             standing: Standing::parse(text_at(document, &["state"]).unwrap_or_default()),
             is_question: is_true_at(document, &["question"]),
             is_ongoing: is_true_at(document, &["ongoing"]),
-            from: party("from", "from_name"),
-            to: party("to", "to_name"),
+            from: party("from", "from_name", "from_picture"),
+            to: party("to", "to_name", "to_picture"),
             is_to_group: is_true_at(document, &["to_group"]),
             summary: line_at(document, &["message", "summary"]).unwrap_or_default(),
             body: message("body").map(|body| clip(body, MAX_TEXT)).unwrap_or_default(),

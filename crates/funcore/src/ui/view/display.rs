@@ -4,7 +4,7 @@ use crate::ui::Ui;
 use crate::ui::bar::{LINE_END, WordLine, draw_small_line};
 use crate::ui::field::{cut, fit_name};
 use crate::ui::gauge::Gauge;
-use crate::ui::item::{Item, Role};
+use crate::ui::item::{Face, FaceSize, Item, Role};
 use crate::ui::robot::Seat;
 use crate::ui::screen::Screen;
 use crate::ui::screen::bar::BarWords;
@@ -33,6 +33,7 @@ struct Readout<'a> {
     is_opening: bool,
     is_faint: bool,
     is_named: bool,
+    face: Option<&'a Face>,
 }
 
 // A line as the display reads it out: of a word the figure tells, what stands `behind` the figure alone.
@@ -47,6 +48,7 @@ fn read_out<'a>(item: Option<&'a Item>, behind: Option<&'a str>) -> Readout<'a> 
         is_opening: item.role == Role::Entry,
         is_faint: item.is_faint,
         is_named: item.role == Role::Named,
+        face: item.face.as_deref(),
     }
 }
 
@@ -99,7 +101,14 @@ impl Ui {
         room: i32,
     ) {
         let (kit, ruler, roles) = (self.kit(), &self.ruler, self.roles);
-        let (inset, body) = (ruler.display_inset(), &ruler.body);
+        let (mut inset, mut room, body) = (ruler.display_inset(), room, &ruler.body);
+        if let Some(face) = read.face {
+            let (size, top) = (FaceSize::Line, ruler.readout_top());
+            let y = top + (ruler.held_top() + ruler.small() - top - size.side()) / 2;
+            pen.stamp(face.stamp(size), pen.bounds(), inset, y, roles.text);
+            inset += size.side() + ruler.gap;
+            room -= size.side() + ruler.gap;
+        }
         let mut text = self.bar_text.borrow_mut();
         text.clear();
         write_screen_word(words.status.or(words.silent_status), None, words.subject, &mut text);

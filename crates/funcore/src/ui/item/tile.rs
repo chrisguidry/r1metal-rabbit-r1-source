@@ -1,4 +1,4 @@
-use super::{CHEVRON, Item, SAMPLE_TIME, paint_name, paint_sample, paint_under, split_value};
+use super::{CHEVRON, FaceSize, Item, SAMPLE_TIME, paint_name, paint_sample, paint_under, split_value};
 use crate::gfx::palette::Roles;
 use crate::gfx::{Lettering, Rect, Surface};
 use crate::ui::field::{paint_field, paint_lines};
@@ -34,6 +34,10 @@ pub(super) fn paint_tile(kit: &Kit<'_>, plate: &mut Surface<'_>, item: &Item, ha
     if let Some(icon) = item.icon {
         let icon_side = ruler.card_icon(foot - inset, large).max(side);
         kit.paint_icon(plate, icon, (inset, foot - icon_side), icon_side, (ink, surface));
+    }
+    if let Some(face) = &item.face {
+        let size = FaceSize::Line;
+        face.paint(plate, size, (inset, inset + (foot - inset - size.side()) / 2), ink);
     }
     let mut room = width - 2 * inset;
     if has_chevron && item.has_lead {

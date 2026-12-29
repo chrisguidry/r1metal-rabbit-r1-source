@@ -75,7 +75,7 @@ impl Colour {
 
 /// The parsed chunks of a PNG file, its image data still zlib-compressed.
 pub struct Png {
-    pub(crate) width: usize,
+    pub width: usize,
     pub(crate) height: usize,
     colour: Colour,
     palette: Vec<[u8; 4]>,
@@ -154,11 +154,32 @@ impl Png {
     /// The picture over `ground`, fitted to `area`, from the inflated rows.
     pub fn picture(
         &self,
-        mut rows: Vec<u8>,
+        rows: Vec<u8>,
         ground: Color,
         area: (usize, usize),
         format: PixelFormat,
     ) -> Result<Picture, Error> {
+        let words = self.words(rows, |[r, g, b, a]| {
+            let pixel = Color(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b));
+            format.pack(ground.toward(pixel, u32::from(a), u32::from(OPAQUE)))
+        })?;
+        let (across, down) = to_fit((self.width, self.height), area);
+        if (across, down) == (self.width, self.height) {
+            return Ok(Picture { words, width: across });
+        }
+        let mut small = vec![0; across * down];
+        if let Some(mut surface) = Surface::new(&mut small, across as u32, down as u32, across, format) {
+            surface.shrink(Rect::new(0, 0, across as i32, down as i32), self.width, &words);
+        }
+        Ok(Picture { words: small, width: across })
+    }
+
+    /// The pixels as they are, each `0xAARRGGBB`, from the inflated rows.
+    pub fn pixels(&self, rows: Vec<u8>) -> Result<Vec<u32>, Error> {
+        self.words(rows, |[r, g, b, a]| u32::from_be_bytes([a, r, g, b]))
+    }
+
+    fn words(&self, mut rows: Vec<u8>, to_word: impl Fn([u8; 4]) -> u32) -> Result<Vec<u32>, Error> {
         if rows.len() != self.inflated_bytes() {
             return Err(Error::BadData);
         }
@@ -169,20 +190,10 @@ impl Png {
             let above = before.get(before.len().saturating_sub(line) + 1..).filter(|_| row > 0);
             unfilter(here[0], &mut here[1..line], above, step)?;
             for sample in here[1..line].chunks_exact(step) {
-                let [r, g, b, a] = self.rgba(sample)?;
-                let pixel = Color(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b));
-                words.push(format.pack(ground.toward(pixel, u32::from(a), u32::from(OPAQUE))));
+                words.push(to_word(self.rgba(sample)?));
             }
         }
-        let (across, down) = to_fit((self.width, self.height), area);
-        if (across, down) == (self.width, self.height) {
-            return Ok(Picture { words, width: across });
-        }
-        let mut small = vec![0; across * down];
-        if let Some(mut surface) = Surface::new(&mut small, across as u32, down as u32, across, format) {
-            surface.shrink(Rect::new(0, 0, across as i32, down as i32), self.width, &words);
-        }
-        Ok(Picture { words: small, width: across })
+        Ok(words)
     }
 
     fn rgba(&self, sample: &[u8]) -> Result<[u8; 4], Error> {

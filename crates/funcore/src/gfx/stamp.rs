@@ -19,9 +19,7 @@ impl Stamp {
     pub(crate) fn new(icon: &Icon, size: f32, rim: usize) -> Stamp {
         let pixels = size.max(0.0) as usize;
         let side = pixels + usize::from((pixels as f32) < size) + 2 * rim;
-        let cells = side * side;
-        let mut words = vec![0u32; cells];
-        if let Some(mut plate) = Surface::new(&mut words, side as u32, side as u32, side, PixelFormat::XRGB8888) {
+        let light = light_of(side, |plate| {
             let mut mask = Mask::new(side, side);
             let inset = (side as f32 - size) / 2.0;
             let place = |point: &Point| (inset + point.x * size, inset + point.y * size);
@@ -29,11 +27,9 @@ impl Stamp {
                 mask.outline(contour.iter().map(place));
             }
             plate.cover(0, 0, &mut mask, WHITE, BLACK);
-        }
-        // A channel of white over black is the covered share of the pixel, of 255.
-        let light: Vec<u16> = words.iter().map(|word| ((word & 0xFF) * u32::from(WHOLE) / 0xFF) as u16).collect();
+        });
         let reach = rim as i32;
-        let dark: Vec<u16> = (0..cells as i32)
+        let dark: Vec<u16> = (0..(side * side) as i32)
             .map(|at| {
                 let (x, y) = (at % side as i32, at / side as i32);
                 let near = (-reach..=reach).flat_map(|down| (-reach..=reach).map(move |across| (across, down)));
@@ -47,9 +43,23 @@ impl Stamp {
                     .unwrap_or(0)
             })
             .collect();
+        Stamp::from_weights(side, light, dark)
+    }
+
+    // A stamp without a rim, lit where `paint` leaves its black plate white.
+    pub(crate) fn paint(side: usize, paint: impl FnOnce(&mut Surface<'_>)) -> Stamp {
+        let light = light_of(side, paint);
+        Stamp::from_weights(side, light.clone(), light)
+    }
+
+    fn from_weights(side: usize, light: Vec<u16>, dark: Vec<u16>) -> Stamp {
         let weights = light.iter().chain(&dark);
         let id = weights.fold(Key::default().word(side as u64), |key, weight| key.word(u64::from(*weight))).value();
         Stamp { side, light, dark, id }
+    }
+
+    pub(crate) const fn id(&self) -> u64 {
+        self.id
     }
 
     pub(super) fn row(&self, y: usize) -> (&[u16], &[u16]) {
@@ -62,6 +72,16 @@ impl Stamp {
         let (light, dark) = self.row(y);
         (light[x], dark[x])
     }
+}
+
+// How much light a plate has at each pixel, of a whole.
+fn light_of(side: usize, paint: impl FnOnce(&mut Surface<'_>)) -> Vec<u16> {
+    let mut words = vec![0u32; side * side];
+    if let Some(mut plate) = Surface::new(&mut words, side as u32, side as u32, side, PixelFormat::XRGB8888) {
+        paint(&mut plate);
+    }
+    // A channel of white over black is the covered share of the pixel, of 255.
+    words.iter().map(|word| ((word & 0xFF) * u32::from(WHOLE) / 0xFF) as u16).collect()
 }
 
 #[cfg(test)]

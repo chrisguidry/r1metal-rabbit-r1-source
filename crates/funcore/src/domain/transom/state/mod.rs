@@ -6,7 +6,8 @@ use super::inbox::{self, Inbox};
 use super::notices::{Candidate, Notices};
 use super::outbox::{self, Deed, Item, Outbox, Parcel};
 use super::pairing::Pairing;
-use super::screens::{Command, Detail, Farewell, Link, Loss, Opened, Report, Status, Unused, View};
+use super::pictures::{Outcome, Pictures};
+use super::screens::{Command, Detail, Farewell, Link, Loss, Opened, Report, Row, Status, Unused, View};
 use super::service::{LISTS, Request, Response, Verdict};
 use super::session::{DEVICE_BYTES, Session};
 use super::settings::Interval;
@@ -16,6 +17,7 @@ use crate::domain::cause::Cause;
 use crate::openai::fault::Fault;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cmp::Reverse;
 use core::time::Duration;
 
 // How long after the alarm, or after the device went to sleep with something still to be sent, a last errand may begin; with the half minute that errand is given, the longest the sleep is held off.
@@ -28,15 +30,16 @@ const STANDING_MS: u64 = 60_000;
 pub const FETCH_LINE: &str = "transom: the alarm fetches";
 
 /// transom's files, in the order their texts are read and told.
-pub const FILES: [&str; 4] = ["session", "outbox", "notices", "settings"];
+pub const FILES: [&str; 5] = ["session", "outbox", "notices", "settings", "pictures"];
 const SESSION: usize = 0;
 const OUTBOX: usize = 1;
 const NOTICES: usize = 2;
 const SETTINGS: usize = 3;
+const PICTURES: usize = 4;
 /// The files without which nothing is known of a sign-in: one of them that cannot be read is no reason to begin anew over it.
 pub const FATAL: [&str; 2] = [FILES[SESSION], FILES[OUTBOX]];
 /// The files that go as the sign-in does: the settings are no part of it.
-pub const FORGOTTEN: [&str; 3] = [FILES[SESSION], FILES[OUTBOX], FILES[NOTICES]];
+pub const FORGOTTEN: [&str; 4] = [FILES[SESSION], FILES[OUTBOX], FILES[NOTICES], FILES[PICTURES]];
 
 /// The time as the threads read it: since the start, a sleep counted, and by the clock.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -128,6 +131,13 @@ struct Window {
     is_fetch_due: bool,
 }
 
+/// A picture to fetch.
+pub struct PictureErrand {
+    pub request: Request,
+    address: String,
+    generation: u64,
+}
+
 pub struct State {
     link: Link,
     session: Option<Session>,
@@ -152,6 +162,7 @@ pub struct State {
     is_listed: bool,
     outbox: Outbox,
     notices: Notices,
+    pictures: Pictures,
     interval: Interval,
     is_forget_due: bool,
     // The files that say something else than the state, by their places in `FILES`.
@@ -195,6 +206,7 @@ impl Default for State {
             is_listed: false,
             outbox: Outbox::default(),
             notices: Notices::default(),
+            pictures: Pictures::default(),
             interval: Interval::default(),
             is_forget_due: false,
             dirty: [false; FILES.len()],
@@ -235,12 +247,15 @@ impl State {
             Some(session) => {
                 self.outbox = Outbox::parse(text(OUTBOX), session);
                 self.notices = Notices::parse(text(NOTICES));
+                self.pictures = Pictures::parse(text(PICTURES));
                 self.link = Link::Pairing;
                 self.generation += 1;
             }
             None => {
                 self.farewell = outbox::parse_farewell(text(OUTBOX));
-                let is_left = texts[NOTICES].is_some() || texts[OUTBOX].is_some() && self.farewell.is_none();
+                let is_left = texts[NOTICES].is_some()
+                    || texts[PICTURES].is_some()
+                    || texts[OUTBOX].is_some() && self.farewell.is_none();
                 self.is_forget_due = is_left && !self.is_unreadable;
                 self.link = self.unpaired_link();
             }
@@ -363,10 +378,11 @@ impl State {
         self.generation += 1;
         (self.is_name_due, self.is_name_fresh, self.is_listed, self.is_connected) = (false, false, false, false);
         (self.inbox, self.outbox, self.notices) = (Inbox::default(), Outbox::default(), Notices::default());
+        self.pictures.clear();
         (self.reread, self.failure, self.has_notice, self.asked_handle) = (None, None, false, None);
         (self.sending, self.following) = (Backoff::default(), Backoff::default());
         // Once the files are gone, how many answers went with them is written in their place.
-        self.dirty = [false, self.outbox_farewell().is_some(), false, self.dirty[SETTINGS]];
+        self.dirty = [false, self.outbox_farewell().is_some(), false, self.dirty[SETTINGS], false];
         self.is_forget_due = true;
         self.note_changed();
         Some(session)
@@ -435,7 +451,7 @@ impl State {
     /// Takes the report for the screens.
     pub fn take_report(&mut self) -> Report {
         let me = self.me();
-        let rows = core::mem::take(&mut self.is_inbox_new).then(|| self.inbox.rows(&me, &self.outbox));
+        let rows = core::mem::take(&mut self.is_inbox_new).then(|| self.to_rows(&me));
         let opened = core::mem::take(&mut self.is_opened_new).then(|| self.to_opened(&me)).flatten();
         let account = self.session.as_ref().and_then(Session::to_account);
         let status = Status {
@@ -448,6 +464,14 @@ impl State {
             interval: self.interval,
         };
         Report { rows, opened, has_notice: core::mem::take(&mut self.has_notice), status }
+    }
+
+    fn to_rows(&self, me: &str) -> Vec<Row> {
+        let mut rows = self.inbox.rows(me, &self.outbox);
+        for row in &mut rows {
+            row.picture = row.party.picture.as_ref().and_then(|address| self.pictures.get(address));
+        }
+        rows
     }
 
     fn to_opened(&self, me: &str) -> Option<Opened> {
@@ -565,6 +589,7 @@ impl State {
             ),
             session.map(|_| self.notices.to_text()),
             Some(self.interval.to_text()),
+            session.map(|_| self.pictures.to_text()),
         ];
         let dirty = core::mem::take(&mut self.dirty);
         let texts: Vec<(usize, String)> = texts
@@ -726,7 +751,7 @@ impl State {
         match token {
             Some((token, device)) => {
                 self.session = Some(Session::new(pairing.server.clone(), token, device));
-                self.dirty = [true, true, true, self.dirty[SETTINGS]];
+                self.dirty = [true, true, true, self.dirty[SETTINGS], false];
                 (self.farewell, self.is_unreadable) = (None, false);
                 self.sending = Backoff::default();
                 self.failure = None;
@@ -1004,6 +1029,7 @@ impl State {
             return false;
         }
         (self.is_connected, self.opened_ms) = (true, now.up_ms);
+        self.pictures.retry();
         self.note_success();
         true
     }
@@ -1043,6 +1069,60 @@ impl State {
             self.asked_handle = Some(to.clone());
             self.is_name_due = true;
         }
+    }
+
+    // The addresses of the pictures the inbox shows, those of the newest exchanges first.
+    fn shown_pictures(&self) -> Vec<&str> {
+        let me = self.me();
+        let mut shown: Vec<(u64, &str)> = self
+            .inbox
+            .all()
+            .filter_map(|exchange| Some((exchange.updated_ms, inbox::party_of(exchange, &me).picture.as_deref()?)))
+            .collect();
+        shown.sort_by_key(|(at_ms, _)| Reverse(*at_ms));
+        shown.into_iter().map(|(_, address)| address).collect()
+    }
+
+    // The picture to fetch next, which only a device awake on its live feed does.
+    fn wanted_picture(&self) -> Option<PictureErrand> {
+        let session = self.session.as_ref().filter(|_| self.is_awake && self.is_connected)?;
+        let shown = self.shown_pictures();
+        let own = shown.iter().copied().filter(|address| Request::picture(session, address).is_some());
+        let address = self.pictures.next(own)?;
+        let request = Request::picture(session, address)?;
+        Some(PictureErrand { request, address: address.into(), generation: self.generation })
+    }
+
+    /// True where the pictures' thread is to be started, which is there only while some lack.
+    pub fn begin_pictures(&mut self) -> bool {
+        let is_wanted = self.wanted_picture().is_some();
+        self.pictures.begin(is_wanted)
+    }
+
+    /// The next picture that thread fetches; none where it ends.
+    pub fn next_picture(&mut self) -> Option<PictureErrand> {
+        let errand = self.wanted_picture();
+        if errand.is_none() {
+            self.end_pictures();
+        }
+        errand
+    }
+
+    /// Notes that the pictures' thread is gone: what it fetched is written.
+    pub fn end_pictures(&mut self) {
+        self.dirty[PICTURES] |= self.pictures.end();
+    }
+
+    /// Takes what came of a picture; true where the screens show it. What fails as the device goes to sleep is no fault.
+    pub fn take_picture(&mut self, errand: PictureErrand, outcome: Outcome) -> bool {
+        if errand.generation != self.generation || !self.is_awake && outcome == Outcome::Lost {
+            return false;
+        }
+        let shown: Vec<String> = self.shown_pictures().into_iter().map(String::from).collect();
+        let shown = shown.iter().map(String::as_str).collect();
+        let is_drawn = self.pictures.take(errand.address, outcome, &shown);
+        self.is_inbox_new |= is_drawn;
+        is_drawn
     }
 
     /// Notes a feed's end, or that none could be had: the next is tried after a wait, the shortest where this one had stood for a minute.

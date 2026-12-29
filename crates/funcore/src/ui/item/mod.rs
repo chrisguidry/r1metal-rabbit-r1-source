@@ -1,6 +1,7 @@
 mod band;
 mod cap;
 mod card;
+mod face;
 mod large;
 mod row;
 mod tile;
@@ -8,6 +9,7 @@ mod typed;
 
 pub(super) use band::band_blocks;
 pub(super) use cap::cap_sweep;
+pub(super) use face::{Face, FaceSize, Look};
 pub(super) use large::{entry_marked_height, large_height};
 pub(super) use row::{line_blocks, row_sweep};
 pub(super) use typed::{BUTTON_MARKS, Table, caret_of, typed_sweep};
@@ -24,6 +26,7 @@ use crate::gfx::palette::Roles;
 use crate::gfx::{Lettering, Rect, Surface};
 use crate::hw::sound::LOUDNESS_STEPS;
 use alloc::string::String;
+use alloc::sync::Arc;
 use core::hash::{Hash, Hasher};
 
 const PART_SEPARATOR: &str = ", ";
@@ -105,6 +108,8 @@ pub(super) enum Form {
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct Item {
     pub(super) icon: Option<&'static str>,
+    // Who the line is of, in place of an icon and in every theme.
+    pub(super) face: Option<Arc<Face>>,
     pub(super) mark: Option<&'static str>,
     pub(super) name: String,
     pub(super) word: String,
@@ -123,6 +128,7 @@ impl Item {
     pub(super) fn new(name: impl Into<String>, word: impl Into<String>) -> Item {
         Item {
             icon: None,
+            face: None,
             mark: None,
             name: name.into(),
             word: word.into(),
@@ -248,6 +254,13 @@ fn paint_name(
         Role::Named => write_name(kit.ruler, plate, at, name, room, colour),
         _ => paint_field(kit, plate, &kit.ruler.heading, at, name, room, colour),
     }
+}
+
+// Paints who a line is of in the middle of its height, and tells where what stands beside them begins.
+fn paint_face(kit: &Kit<'_>, plate: &mut Surface<'_>, item: &Item, size: FaceSize, left: i32, colour: Color) -> i32 {
+    let Some(face) = &item.face else { return left };
+    face.paint(plate, size, (left, (plate.height() - size.side()) / 2), colour);
+    left + size.side() + kit.ruler.gap
 }
 
 fn split_value(value: &str) -> (&str, &str) {

@@ -53,7 +53,7 @@ struct Owner {
 impl Owner {
     fn new(session: Option<&str>, outbox: Option<&str>) -> Owner {
         let mut state = State::default();
-        state.take_files(Some([session.map(String::from), outbox.map(String::from), None, None]));
+        state.take_files(Some([session.map(String::from), outbox.map(String::from), None, None, None]));
         let ui = Ui::new(480, 564, PixelFormat::XRGB8888, Vec::new());
         let mut owner = Owner { ui, state, generation: 0, now_ns: 0, asked: Vec::new(), bids: Vec::new() };
         owner.serve();
@@ -513,7 +513,8 @@ fn message_of_a_sender_not_allowed_yet_is_held() {
         ("declined", "DECLINED", "you did not allow @deployer"),
     ] {
         let mut owner = Owner::paired(None, &[standing(state)]);
-        assert_eq!(owner.ui.transom_item(0).map(|item| item.word), Some(format!("{mark}: Deploy?")));
+        let item = owner.ui.transom_item(0).expect("a line of its own");
+        assert!(item.name == "Deploy?" && item.word.starts_with(&format!("{mark} \u{B7} @deployer")));
         assert_eq!(home_word(&owner.ui.transom.status), "NONE WAITING", "its sender is what is asked about");
         owner.click();
         assert_eq!((owner.stops(), owner.word().as_str()), (vec![], mark));
@@ -584,7 +585,7 @@ fn window_pairs_and_tells_with_whom() {
     owner.serve();
     assert!(matches!(&owner.asked[..], [Command::Pair(_)]));
     owner.state = State::default();
-    owner.state.take_files(Some([Some(SESSION.into()), None, None, None]));
+    owner.state.take_files(Some([Some(SESSION.into()), None, None, None, None]));
     owner.serve();
     let told = [1, 2].map(|line| owner.ui.paired_item(line).map(|item| item.word));
     assert_eq!(told, [Some("transom.example.com".into()), Some("@sam".into())]);

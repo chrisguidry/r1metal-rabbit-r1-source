@@ -1,4 +1,7 @@
-use super::{CHEVRON, DISC, Item, Role, RowStyle, blocks_at, paint_blocks, paint_name, paint_sample, paint_under};
+use super::{
+    CHEVRON, DISC, FaceSize, Item, Role, RowStyle, blocks_at, paint_blocks, paint_face, paint_name, paint_sample,
+    paint_under,
+};
 use crate::base::math::round;
 use crate::gfx::icon::ROBOT;
 use crate::gfx::measures::PHI;
@@ -61,8 +64,9 @@ pub(super) fn paint_row(kit: &Kit<'_>, plate: &mut Surface<'_>, item: &Item, sty
         left += disc + ruler.gap;
     }
     let side = ruler.line_icon_side();
+    let mark = if style.is_led && !item.is_faint { roles.mark } else { ink };
+    left = paint_face(kit, plate, item, FaceSize::Line, left, mark);
     if let Some(icon) = item.icon.filter(|_| style.has_icons) {
-        let mark = if style.is_led && !item.is_faint { roles.mark } else { ink };
         kit.paint_icon(plate, icon, (left, (height - side) / 2), side, (mark, ground));
         left += side + ruler.gap;
     }

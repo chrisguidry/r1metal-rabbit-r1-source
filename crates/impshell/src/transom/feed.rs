@@ -1,4 +1,4 @@
-use super::{Shared, now, requests};
+use super::{Shared, now, pictures, requests};
 use crate::log;
 use crate::wifi::radio::Online;
 use r1_funcore::codec::http::READ_BYTES;
@@ -7,10 +7,11 @@ use r1_funcore::domain::transom::service::Response;
 use r1_funcore::domain::transom::state::{FeedStep, Following};
 use r1_funcore::openai::fault::Fault;
 use std::io::{self, Read};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Follows the live feed of the sign-in there is while the device is awake, and opens it again as it ends.
-pub(super) fn follow(shared: &Shared, online: &Online) -> ! {
+pub(super) fn follow(shared: &Arc<Shared>, online: &Online) -> ! {
     loop {
         let state = shared.board.lock();
         match state.next_feed_step(now()) {
@@ -32,7 +33,7 @@ pub(super) fn follow(shared: &Shared, online: &Online) -> ! {
 
 // Follows one feed to its end, which a longer silence than `silence` is too: the lists are read once it is open, so that no change is missed between the two.
 pub(super) fn follow_one(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     online: &Online,
     following: &Following,
     silence: Duration,
@@ -56,6 +57,7 @@ pub(super) fn follow_one(
         return Ok(());
     }
     log!("transom: the live feed is open");
+    pictures::begin(shared, online);
     let (mut feed, mut piece) = (Feed::default(), vec![0u8; READ_BYTES]);
     loop {
         let count = answer.read(&mut piece)?;
@@ -68,6 +70,7 @@ pub(super) fn follow_one(
         if has_events {
             shared.board.raise();
             shared.nudge();
+            pictures::begin(shared, online);
         }
         if !is_followed {
             return Ok(());

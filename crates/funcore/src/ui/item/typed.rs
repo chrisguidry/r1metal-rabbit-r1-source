@@ -1,10 +1,10 @@
-use super::{Form, Item, before_blocks, paint_blocks, paint_sample, split_room};
+use super::{FaceSize, Form, Item, before_blocks, paint_blocks, paint_face, paint_name, paint_sample, split_room};
 use crate::base::pixel::Color;
 use crate::gfx::font::Font;
 use crate::gfx::palette::{self, Roles};
 use crate::gfx::pen::Pen;
 use crate::gfx::{Lettering, Rect, Surface};
-use crate::ui::field::{cut, paint_field, write_name};
+use crate::ui::field::{cut, paint_field};
 use crate::ui::gauge::Sweep;
 use crate::ui::kit::Kit;
 use crate::ui::words::{LENGTH, UNWRITTEN_SMALL, WHAT, WHEN};
@@ -186,12 +186,12 @@ pub(super) fn paint_typed_figure(kit: &Kit<'_>, plate: &mut Surface<'_>, item: &
 pub(super) fn paint_typed_name(kit: &Kit<'_>, plate: &mut Surface<'_>, item: &Item, is_reversed: bool) {
     let (ruler, roles) = (kit.ruler, kit.roles);
     let (ink, dim, _) = paint_ground(plate, &roles, is_reversed, item.is_faint);
-    let (left, top) = (ruler.typed_left(), ruler.gap / 2);
+    let (left, top) = (paint_face(kit, plate, item, FaceSize::Line, ruler.typed_left(), ink), ruler.gap / 2);
     if item.has_lead {
         paint_lead(kit, plate, dim);
     }
     let room = typed_edge(kit, item, plate.width()) - left;
-    write_name(ruler, plate, (left, top), &item.name, room, ink);
+    paint_name(kit, plate, item, ((left, top), &item.name), room, ink);
     paint_field(kit, plate, &ruler.body, (left, top + ruler.large()), &item.word, room, dim);
 }
 
@@ -264,6 +264,7 @@ pub(in crate::ui) fn caret_of(
             caret_after(&ruler.body, left, &item.name, typed_edge(kit, item, width) - left, ruler.gap / 2)
         }
         Form::NameTyped => {
+            let left = left + item.face.as_ref().map_or(0, |_| FaceSize::Line.side() + ruler.gap);
             caret_after(&ruler.heading, left, &item.name, typed_edge(kit, item, width) - left, ruler.gap / 2)
         }
         Form::Button => {

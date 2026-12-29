@@ -7,6 +7,7 @@ mod inbox;
 mod notices;
 mod outbox;
 pub mod pairing;
+pub mod pictures;
 pub mod screens;
 pub mod service;
 mod session;
@@ -18,5 +19,7 @@ mod time;
 pub const DIRECTORY: &str = ".r1metal/transom";
 /// The names of transom's threads: the one that sends and fetches, and the one that follows the live feed.
 pub const THREADS: [&str; 2] = ["transom", "transom feed"];
+/// The name of the thread that fetches the senders' pictures, which is there while some lack.
+pub const PICTURE_THREAD: &str = "transom faces";
 /// The names of the threads that listen to an answer said and have it written down.
 pub const DICTATION_THREADS: [&str; 2] = ["transom ear", "transom words"];
