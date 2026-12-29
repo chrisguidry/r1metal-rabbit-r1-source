@@ -1,6 +1,6 @@
 use super::deepinfra::speech::SpeechStream;
 use super::{Account, Session};
-use crate::wifi::radio::NetworkDown;
+use crate::wifi::radio::{Hold, NetworkDown};
 use r1_funcore::openai::aloud;
 use r1_funcore::openai::fault::Fault;
 use r1_funcore::openai::ledger::Kind;
@@ -42,9 +42,9 @@ pub enum Voice {
 }
 
 impl Voice {
-    /// Opens what the owner's provider reads a passage of `task` over in the stay `down`; DeepInfra's voices take no task.
-    pub fn open(account: &Account, down: &NetworkDown, task: &str) -> Result<Voice, Fault> {
-        match account.provider_of(Job::Speech) {
+    /// Opens what the provider reads a passage of `task` over in the stay `down`; DeepInfra's voices take no task.
+    pub fn open(account: &Account, provider: Provider, down: &NetworkDown, task: &str) -> Result<Voice, Fault> {
+        match provider {
             Provider::OpenAi => ReadingSession::open(account, down, task).map(Voice::OpenAi),
             Provider::DeepInfra => SpeechStream::open(account, down).map(|stream| Voice::DeepInfra(Box::new(stream))),
         }
@@ -93,6 +93,21 @@ impl Voice {
     }
 }
 
+/// The provider whose voice reads what the owner has read aloud now.
+pub fn provider(account: &Account) -> Provider {
+    account.provider_of(Job::Speech)
+}
+
+/// Holds the network for a reading in the provider's voice, once its key is known to be stored; the clock need not be asked again for a stay that is not the reading's first.
+pub fn hold(account: &Account, provider: Provider, is_repeat: bool) -> Result<Hold, Fault> {
+    // The quiet hold asks for the key of the provider selected now.
+    if is_repeat && self::provider(account) == provider {
+        account.hold_quietly()
+    } else {
+        account.hold_for(provider.key())
+    }
+}
+
 /// Books a reading of that kind, all its passages together, at `micros` millionths of a dollar.
 pub fn book_reading(account: &Account, kind: Kind, micros: u64) {
     account.add(|ledger, year, month| {
@@ -118,16 +133,25 @@ mod tests {
     }
 
     #[test]
-    fn voice_of_the_owners_provider() {
+    fn voice_of_one_provider() {
         let root = crate::storage::scratch("voice");
         let account = Account::new(
             crate::storage::Data::with_root(&root),
             crate::wifi::radio::tests::without_networks().online(),
         );
-        let missing = || Voice::open(&account, &crate::wifi::radio::tests::up(), aloud::TASK).err();
-        assert_eq!(missing(), Some(Fault::NoKey(KeyKind::OpenAi)));
+        assert_eq!(provider(&account), Provider::OpenAi);
         account.set_terms(Terms { provider: Provider::DeepInfra, ..Terms::default() });
-        assert_eq!(missing(), Some(Fault::NoKey(KeyKind::DeepInfra)), "no other key is asked for");
+        assert_eq!(provider(&account), Provider::DeepInfra);
+        let down = crate::wifi::radio::tests::up();
+        for (provider, key) in [(Provider::OpenAi, KeyKind::OpenAi), (Provider::DeepInfra, KeyKind::DeepInfra)] {
+            let missing = Some(Fault::NoKey(key));
+            let faults = [
+                Voice::open(&account, provider, &down, aloud::TASK).err(),
+                hold(&account, provider, false).err(),
+                hold(&account, provider, true).err(),
+            ];
+            assert_eq!(faults, [missing.clone(), missing.clone(), missing], "whatever is selected by then");
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 }

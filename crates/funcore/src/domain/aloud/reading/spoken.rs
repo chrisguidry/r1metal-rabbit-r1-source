@@ -2,9 +2,10 @@
 
 use super::{InFlight, MessageOutcome, Reading};
 use crate::base::text::words;
-use crate::codec::http::SERVER_ERRORS;
+use crate::codec::http::{OK, SERVER_ERRORS};
 use crate::openai::deepinfra::speech::{Piece, part_at};
 use crate::openai::fault::Fault;
+use crate::openai::provider::Provider;
 use alloc::format;
 use alloc::string::String;
 use core::time::Duration;
@@ -17,6 +18,12 @@ impl Reading {
     pub fn mark_paid(&mut self, now: Duration, micros: u64) {
         self.in_flight = Some(InFlight { asked_at: now, micros: Some(micros), ..InFlight::default() });
         self.last_word_at = now;
+    }
+
+    /// Notes a connection made for the next passage in a stay that stood, which took `duration`.
+    pub fn mark_renewed(&mut self, duration: Duration) {
+        self.pace.add_renewal(duration);
+        self.is_renewal_due = false;
     }
 
     /// The words of the next passage that one request asks for.
@@ -32,10 +39,15 @@ impl Reading {
     /// Takes what came at `now` of the passage on its way, with the log line.
     pub fn take_piece(&mut self, piece: Piece, now: Duration) -> (MessageOutcome, Option<String>) {
         self.downlink.clear_voice();
+        self.is_renewal_due |= piece.is_last();
         match piece {
             Piece::Sound(bytes) => (self.take_sound(&bytes, now), None),
             Piece::End => self.end_sound(),
             Piece::Refused(status, refusal) => {
+                if status == OK {
+                    // It was made, though not as the reader plays it.
+                    self.micros = self.micros.saturating_add(self.price_in_flight());
+                }
                 self.in_flight = None;
                 let fault = Fault::from_refusal(Some(status), &refusal);
                 if SERVER_ERRORS.contains(&status) { self.ask_once_more(fault) } else { self.fail(fault) }
@@ -93,7 +105,27 @@ impl Reading {
         if self.downlink.voice().is_empty() { MessageOutcome::Nothing } else { self.count_voice(now) }
     }
 
-    // The part's sound is whole; one with no sound is read only where there was no word to say, as of a lone emoji.
+    // Passes over what DeepInfra's voices would say nothing of, such as a lone emoji.
+    pub(super) fn pass_over_wordless(&mut self) {
+        while self.provider == Provider::DeepInfra && !self.is_in_flight() && self.has_more() {
+            let (part, next_start) = self.part();
+            if words(part).next().is_some() {
+                return;
+            }
+            self.end_part(next_start);
+        }
+    }
+
+    // Goes on to the part that begins there, or to the next passage where none does.
+    fn end_part(&mut self, next_start: usize) {
+        if next_start < self.next_passage().1.len() {
+            (self.part_start, self.is_repeated) = (next_start, false);
+        } else {
+            self.end_passage();
+        }
+    }
+
+    // The part's sound is whole.
     fn end_sound(&mut self) -> (MessageOutcome, Option<String>) {
         let micros = self.price_in_flight();
         let Some(flight) = self.in_flight.take() else {
@@ -101,16 +133,11 @@ impl Reading {
         };
         self.micros = self.micros.saturating_add(micros);
         let (part, next_start) = self.part();
-        if !flight.has_begun && words(part).next().is_some() {
+        if !flight.has_begun {
             return self.fail(Fault::Refused(NO_SOUND.into()));
         }
         let line = self.to_passage_line(&flight, part, &format!("{micros} millionths of a dollar"));
-        (self.part_start, self.is_repeated) = (next_start, false);
-        if next_start == self.passages[self.next_index].len() {
-            self.part_start = 0;
-            self.next_index += 1;
-            self.passage_ends.push(self.queued_samples);
-        }
+        self.end_part(next_start);
         (MessageOutcome::Done, Some(line))
     }
 }
@@ -129,7 +156,8 @@ mod tests {
     }
 
     fn reading_of(passages: &[&str]) -> Reading {
-        Reading::new(passages.iter().map(|passage| String::from(*passage)).collect(), false, Duration::ZERO)
+        let passages = passages.iter().map(|passage| String::from(*passage)).collect();
+        Reading::new(passages, false, Duration::ZERO).read_by(Provider::DeepInfra)
     }
 
     fn booked(reading: &Reading) -> Option<u64> {
@@ -147,12 +175,73 @@ mod tests {
         assert!(!reading.is_in_flight());
     }
 
+    // The next step of a pass in a stay that stands, with that much voice left to play.
+    fn step_with(reading: &mut Reading, voice_left: Duration) -> Step {
+        let mut lane = Lane::default();
+        lane.add_voice(&alloc::vec![0; 48 * voice_left.as_millis() as usize]);
+        reading.begin_pass(Some(false), &mut lane);
+        reading.next_step(true, true, ms(0))
+    }
+
     #[test]
-    fn passage_without_a_word_is_passed_over() {
-        let mut reading = reading_of(&["👍", "Zwei."]);
-        reading.mark_paid(ms(0), 1);
-        assert_eq!(reading.take_piece(Piece::End, ms(1)).0, MessageOutcome::Done);
-        assert_eq!(reading.next_passage(), (1, "Zwei."));
+    fn what_has_no_word_is_not_asked_for() {
+        let long = format!("{}. • • •", "a".repeat(999));
+        let mut reading = reading_of(&["👍", "***", &long, "Zwei.", "👍"]);
+        assert_eq!((step_with(&mut reading, ms(0)), reading.next_part()), (Step::Ask, &long[..1_000]));
+        reading.mark_paid(ms(0), 5);
+        reading.take_piece(Piece::Sound([0; 4].into()), ms(1));
+        reading.take_piece(Piece::End, ms(2));
+        assert_eq!((step_with(&mut reading, ms(0)), reading.next_part()), (Step::Ask, "Zwei."));
+        assert_eq!(reading.heard_count(8), 3, "what says nothing is heard with what stands before it");
+        reading.mark_paid(ms(3), 5);
+        reading.take_piece(Piece::Sound([0; 4].into()), ms(4));
+        reading.take_piece(Piece::End, ms(5));
+        reading.begin_pass(Some(false), &mut Lane::default());
+        assert_eq!(reading.next_step(false, true, ms(6)), Step::End(Ending::Done));
+        let mut mute = reading_of(&["👍"]);
+        mute.begin_pass(Some(false), &mut Lane::default());
+        assert_eq!(mute.next_step(false, false, ms(0)), Step::End(Ending::Done), "nothing even connects for it");
+        let mut openai = reading_of(&["👍"]).read_by(Provider::OpenAi);
+        openai.begin_pass(Some(false), &mut Lane::default());
+        assert_eq!(openai.next_passage(), (0, "👍"), "OpenAI's voice is asked for it as ever");
+    }
+
+    #[test]
+    fn next_passage_asked_for_in_time_to_connect() {
+        let mut reading = reading_of(&["Eins."; 9]);
+        for _ in 0..5 {
+            reading.mark_paid(ms(0), 5);
+            reading.take_piece(Piece::Sound([0; 4].into()), ms(400));
+            reading.take_piece(Piece::End, ms(500));
+        }
+        assert_eq!(step_with(&mut reading, ms(3_000)), Step::Ask, "2424 ms to connect and twice 400 for the voice");
+        reading.mark_renewed(ms(300));
+        assert_eq!(step_with(&mut reading, ms(3_000)), Step::Wait(Some(ms(2_200))), "it stands ready");
+        reading.take_piece(Piece::Idle, ms(600));
+        reading.mark_renewed(ms(5_000));
+        reading.take_piece(Piece::Idle, ms(700));
+        assert_eq!(step_with(&mut reading, ms(5_700)), Step::Ask, "as slow as the slowest");
+    }
+
+    #[test]
+    fn unplayable_answer_is_paid_for() {
+        let mut reading = reading_of(&["Eins."]);
+        reading.mark_paid(ms(0), 5);
+        assert!(reading.take_piece(unwell(200), ms(1)).0.into_ending().is_some());
+        assert_eq!(booked(&reading), Some(5), "the service made it");
+    }
+
+    #[test]
+    fn passage_finished_otherwise_leaves_no_part() {
+        let long = format!("{}. Ende.", "a".repeat(999));
+        let mut reading = reading_of(&[&long, "Zwei."]);
+        reading.mark_paid(ms(0), 5);
+        reading.take_piece(Piece::Sound([0; 4].into()), ms(1));
+        reading.take_piece(Piece::End, ms(2));
+        assert_eq!(reading.next_part(), "Ende.");
+        reading.mark_asked(ms(3));
+        reading.take_message(Some(r#"{"type":"response.done","response":{}}"#), ms(4), true);
+        assert_eq!(reading.next_part(), "Zwei.");
     }
 
     #[test]

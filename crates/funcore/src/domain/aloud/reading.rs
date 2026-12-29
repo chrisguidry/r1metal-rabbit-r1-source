@@ -12,6 +12,7 @@ use crate::openai::aloud;
 use crate::openai::fault::{Ending, Fault};
 use crate::openai::models::reader;
 use crate::openai::money::dollars;
+use crate::openai::provider::Provider;
 use crate::openai::refusal::parse_refusal;
 use crate::openai::voice::Downlink;
 use alloc::collections::VecDeque;
@@ -230,12 +231,16 @@ struct InFlight {
 /// How a reading stands.
 #[derive(Default)]
 pub struct Reading {
+    // Whose voice reads all of it, whatever the owner selects meanwhile.
+    provider: Provider,
     passages: Vec<String>,
     is_growing: bool,
     next_index: usize,
     // Where in the next passage the part of it to ask for begins, and whether that was asked for before in vain.
     part_start: usize,
     is_repeated: bool,
+    // The connection of the passage before is gone, and the next passage waits for another.
+    is_renewal_due: bool,
     in_flight: Option<InFlight>,
     last_word_at: Duration,
     first_voice_delay: Duration,
@@ -263,12 +268,22 @@ impl Reading {
         Reading { passages, is_growing, is_link_due: is_growing, last_word_at: now, ..Reading::default() }
     }
 
+    /// The reading in that provider's voice.
+    pub fn read_by(self, provider: Provider) -> Reading {
+        Reading { provider, ..self }
+    }
+
+    pub const fn provider(&self) -> Provider {
+        self.provider
+    }
+
     /// Begins a pass, `hold` telling whether a reading still wanted is held; the log line where the hold changed.
     pub fn begin_pass(&mut self, hold: Option<bool>, lane: &mut Lane) -> Option<&'static str> {
         let Some(is_held) = hold else {
             self.stage = Stage::Unwanted;
             return None;
         };
+        self.pass_over_wordless();
         let line = self.set_held(is_held);
         (lane.is_held, lane.is_last) = (self.is_held, self.is_done());
         (self.stage, self.pending_samples) = (Stage::Speaker, lane.pending_samples());
@@ -431,7 +446,8 @@ impl Reading {
     // As `Pace::plan_wait`, the session kept too while a passage is on its way.
     fn plan_wait(&self, has_link: bool, voice_left: Duration) -> (bool, Duration) {
         let has_more = self.has_more() || self.is_growing;
-        let (should_keep_link, ask_in) = self.pace.plan_wait(has_link, voice_left, has_more, self.is_held);
+        let (should_keep_link, ask_in) =
+            self.pace.plan_wait(has_link && !self.is_renewal_due, voice_left, has_more, self.is_held);
         (should_keep_link || self.is_in_flight(), ask_in)
     }
 
@@ -443,7 +459,7 @@ impl Reading {
     /// Notes a session that took `duration` to open; the pass ends, so that the next asks whether the reading is still wanted before a passage is paid for.
     pub fn mark_connected(&mut self, duration: Duration) {
         self.pace.add_reconnect(duration);
-        self.retry_at = None;
+        (self.retry_at, self.is_renewal_due) = (None, false);
         self.stage = Stage::Pass;
     }
 
@@ -549,9 +565,15 @@ impl Reading {
         if let Some(reason) = failure {
             return (MessageOutcome::Refused(reason), Some(line));
         }
+        self.end_passage();
+        (MessageOutcome::Done, Some(line))
+    }
+
+    // Goes on to the next passage, this one heard once all the voice so far is played.
+    fn end_passage(&mut self) {
+        (self.part_start, self.is_repeated) = (0, false);
         self.next_index += 1;
         self.passage_ends.push(self.queued_samples);
-        (MessageOutcome::Done, Some(line))
     }
 
     // The log line of what was asked for of the next passage.

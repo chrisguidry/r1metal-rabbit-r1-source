@@ -13,6 +13,7 @@ use r1_funcore::domain::aloud::state::{ReadingRequest, Report, State};
 use r1_funcore::domain::aloud::{ReadingSource, Script};
 use r1_funcore::openai::deepinfra::speech::Piece;
 use r1_funcore::openai::fault::{self, Fault};
+use r1_funcore::openai::provider::Provider;
 use std::io;
 use std::mem;
 use std::ops::ControlFlow;
@@ -28,6 +29,10 @@ struct Shared {
 impl Shared {
     fn is_wanted(&self, reading: (u32, ReadingSource)) -> bool {
         self.mailbox.board.lock().is_wanted(reading)
+    }
+
+    fn should_sound(&self, reading: (u32, ReadingSource)) -> bool {
+        self.mailbox.board.lock().should_sound(reading)
     }
 
     fn set_owing(&self, is_owing: bool) {
@@ -48,11 +53,10 @@ impl Connection {
     }
 }
 
-fn connect(shared: &Shared, is_repeat: bool, task: &str) -> Result<Connection, Fault> {
+fn connect(shared: &Shared, provider: Provider, is_repeat: bool, task: &str) -> Result<Connection, Fault> {
     let start = Instant::now();
-    let result = if is_repeat { shared.account.hold_quietly() } else { shared.account.hold() };
-    let hold = result.inspect_err(|fault| log!("aloud: {fault}"))?;
-    let voice = Voice::open(&shared.account, hold.down(), task)
+    let hold = openai::aloud::hold(&shared.account, provider, is_repeat).inspect_err(|fault| log!("aloud: {fault}"))?;
+    let voice = Voice::open(&shared.account, provider, hold.down(), task)
         .inspect_err(|fault| log!("{}", reading::to_no_session_line(start.elapsed().as_millis(), fault)))?;
     log!("{}", reading::to_session_line(start.elapsed().as_millis()));
     Ok(Connection { voice, hold, start })
@@ -65,9 +69,17 @@ fn share_lane() -> io::Result<(Arc<PiMutex<Lane>>, Arc<Wake>)> {
     Ok((Arc::new(lane), Arc::new(speaker_end)))
 }
 
-fn speak(lane: &Arc<PiMutex<Lane>>, speaker_end: &Arc<Wake>) -> io::Result<SoundStream> {
-    let (lane, speaker_end) = (Arc::clone(lane), Arc::clone(speaker_end));
-    sound::play_live("aloud", move |block, _| lane.lock().fill_block(block), move || speaker_end.raise())
+// What the speaker of that reading plays, block after block; false once it is to go off. It looks for itself whether the voice is still to be heard, since the reader may be busy connecting, and waits for no lock the main loop holds.
+fn feed(
+    shared: &Arc<Shared>,
+    target: (u32, ReadingSource),
+    lane: &Arc<PiMutex<Lane>>,
+) -> impl FnMut(&mut [i16]) -> bool + Send + 'static {
+    let (shared, lane) = (Arc::clone(shared), Arc::clone(lane));
+    move |block| {
+        let should_sound = shared.mailbox.board.try_lock().is_none_or(|state| state.should_sound(target));
+        should_sound && lane.lock().fill_block(block)
+    }
 }
 
 fn take_message(reading: &mut Reading, message: Option<&str>, lane: Option<&PiMutex<Lane>>) -> MessageOutcome {
@@ -157,7 +169,7 @@ fn ask(
 }
 
 struct ReadingRun<'a> {
-    shared: &'a Shared,
+    shared: &'a Arc<Shared>,
     round: u32,
     source: ReadingSource,
     task: String,
@@ -182,7 +194,7 @@ impl ReadingRun<'_> {
             let (is_playing, has_link) = (self.speaker.is_some(), self.connection.is_some());
             match self.reading.next_step(is_playing, has_link, sys::monotonic()) {
                 Step::End(ending) => return ControlFlow::Break(ending),
-                Step::Speak => match speak(&self.lane, &self.speaker_end) {
+                Step::Speak => match self.speak() {
                     Ok(speaker) => self.speaker = Some(speaker),
                     Err(e) => {
                         log!("aloud: the speaker: {e}");
@@ -214,6 +226,12 @@ impl ReadingRun<'_> {
         }
     }
 
+    fn speak(&self) -> io::Result<SoundStream> {
+        let mut next = feed(self.shared, (self.round, self.source), &self.lane);
+        let speaker_end = Arc::clone(&self.speaker_end);
+        sound::play_live("aloud", move |block, _| next(block), move || speaker_end.raise())
+    }
+
     fn post_heard(&self) {
         let count = self.reading.heard_count(self.lane.lock().played_samples());
         self.shared.mailbox.board.tell(|state| state.set_heard((self.round, self.source), count));
@@ -221,7 +239,7 @@ impl ReadingRun<'_> {
 
     fn connect(&mut self) -> Result<(), Fault> {
         let start = Instant::now();
-        let connection = connect(self.shared, self.sessions.is_repeat(), &self.task)?;
+        let connection = connect(self.shared, self.reading.provider(), self.sessions.is_repeat(), &self.task)?;
         self.reading.mark_connected(start.elapsed());
         self.sessions.note_opened();
         self.connection = Some(connection);
@@ -233,10 +251,18 @@ impl ReadingRun<'_> {
         let Some(connection) = self.connection.as_mut() else {
             return ControlFlow::Continue(());
         };
+        let start = Instant::now();
         match connection.voice.renew() {
-            // It was let go of while the connection was made, before the passage is paid for.
-            Ok(true) if !self.shared.is_wanted((self.round, self.source)) => ControlFlow::Continue(()),
-            Ok(_) => ask(self.shared, &mut self.reading, &self.lane, connection),
+            Ok(false) => ask(self.shared, &mut self.reading, &self.lane, connection),
+            Ok(true) => {
+                self.reading.mark_renewed(start.elapsed());
+                // It may have been held or let go of while the connection was made, before the passage is paid for.
+                if self.shared.should_sound((self.round, self.source)) {
+                    ask(self.shared, &mut self.reading, &self.lane, connection)
+                } else {
+                    ControlFlow::Continue(())
+                }
+            }
             Err(e) => {
                 // The next pass connects anew, as for a first passage, and tries again while voice is left.
                 log!("aloud: no connection for the next passage: {e}");
@@ -360,8 +386,13 @@ impl ReadingRun<'_> {
     }
 }
 
-fn run_reading(shared: &Shared, (round, source): (u32, ReadingSource), script: Script) -> (fault::Ending, Option<u64>) {
+fn run_reading(
+    shared: &Arc<Shared>,
+    (round, source): (u32, ReadingSource),
+    script: Script,
+) -> (fault::Ending, Option<u64>) {
     // A reading that may not be paid for fails at once, before anything of it is begun.
+    let provider = openai::aloud::provider(&shared.account);
     if let Err(fault) = shared.account.check_paying() {
         log!("aloud: {fault}");
         return (fault::Ending::Failed(fault), None);
@@ -378,7 +409,7 @@ fn run_reading(shared: &Shared, (round, source): (u32, ReadingSource), script: S
         task,
         lane,
         speaker_end,
-        reading: Reading::new(passages, is_growing, sys::monotonic()),
+        reading: Reading::new(passages, is_growing, sys::monotonic()).read_by(provider),
         connection: None,
         speaker: None,
         sessions: SessionStats::default(),
@@ -392,7 +423,7 @@ fn run_reading(shared: &Shared, (round, source): (u32, ReadingSource), script: S
     run.finish(ending)
 }
 
-fn work(shared: &Shared) -> ! {
+fn work(shared: &Arc<Shared>) -> ! {
     let board = &shared.mailbox.board;
     loop {
         let ((round, source), script) = board.wait(State::next_reading);
@@ -642,8 +673,8 @@ mod tests {
     const FAKE_KEY: &str = "Fake0Fake0Fake0Fake0Fake0Fake0Fa";
     const REPLY: (u32, ReadingSource) = (4, ReadingSource::Reply);
 
-    fn shared_of(account: Account) -> Shared {
-        let shared = Shared { mailbox: Mailbox::new(State::default()).unwrap(), account };
+    fn shared_of(account: Account) -> Arc<Shared> {
+        let shared = Arc::new(Shared { mailbox: Mailbox::new(State::default()).unwrap(), account });
         want(&shared, true);
         shared
     }
@@ -654,7 +685,7 @@ mod tests {
     }
 
     // A reading whose speaker is the test.
-    fn run_of(shared: &Shared, passages: Vec<String>) -> ReadingRun<'_> {
+    fn run_of(shared: &Arc<Shared>, passages: Vec<String>) -> ReadingRun<'_> {
         let (lane, speaker_end) = share_lane().unwrap();
         ReadingRun {
             shared,
@@ -663,7 +694,7 @@ mod tests {
             task: TASK.into(),
             lane,
             speaker_end,
-            reading: Reading::new(passages, false, sys::monotonic()),
+            reading: Reading::new(passages, false, sys::monotonic()).read_by(Provider::DeepInfra),
             connection: None,
             speaker: Some(SoundStream::unplayed()),
             sessions: SessionStats::default(),
@@ -680,15 +711,14 @@ mod tests {
     // The test's speaker, which plays what has come at once: all it played, once it went off.
     fn listen(run: &ReadingRun<'_>) -> JoinHandle<Vec<i16>> {
         let (lane, speaker_end) = (Arc::clone(&run.lane), Arc::clone(&run.speaker_end));
+        let mut next = feed(run.shared, REPLY, &lane);
         thread::spawn(move || {
             let mut played = Vec::new();
             loop {
-                let mut lane = lane.lock();
-                let mut block = vec![0; lane.pending_samples()];
-                if !lane.fill_block(&mut block) {
+                let mut block = vec![0; lane.lock().pending_samples()];
+                if !next(&mut block) {
                     break;
                 }
-                drop(lane);
                 played.extend(block);
                 thread::sleep(Duration::from_millis(1));
             }
@@ -748,6 +778,26 @@ mod tests {
             bodies[0].contains("\"input\":\"First.\"") && bodies[1].contains("\"input\":\"Second.\""),
             "{bodies:?}"
         );
+    }
+
+    #[test]
+    fn speaker_silent_at_once() {
+        let shared = shared_of(crate::openai::tests::unusable());
+        let run = run_of(&shared, passages());
+        run.lane.lock().add_voice(&[7; 8]);
+        let (mut next, mut block) = (feed(&shared, REPLY, &run.lane), [0; 2]);
+        assert!(next(&mut block) && block == [7; 2]);
+        let held = ReadingRequest { round: REPLY.0, source: REPLY.1, is_held: true, words: None };
+        shared.mailbox.tell(|state| state.set_wanted(Some(held)));
+        assert!(!next(&mut block), "held, though the reader is busy connecting");
+        want(&shared, true);
+        assert!(next(&mut block));
+        let guard = shared.mailbox.board.lock();
+        assert!(next(&mut block), "the card waits for no lock of the drawing thread's");
+        drop(guard);
+        want(&shared, false);
+        assert!(!next(&mut block), "let go of");
+        assert_eq!(run.lane.lock().pending_samples(), 2);
     }
 
     #[test]
@@ -880,7 +930,7 @@ mod tests {
         let server = thread::spawn(move || drop(served::Connection::accept(&listener)));
         let (shared, down) = (shared_of(crate::openai::tests::unusable()), up());
         let mut run = run_of(&shared, Vec::new());
-        run.reading = Reading::new(Vec::new(), true, sys::monotonic());
+        run.reading = Reading::new(Vec::new(), true, sys::monotonic()).read_by(Provider::DeepInfra);
         let voice = Voice::to_server(&shared.account, &target, FAKE_KEY, &down);
         connect_to(&mut run, voice);
         server.join().unwrap();

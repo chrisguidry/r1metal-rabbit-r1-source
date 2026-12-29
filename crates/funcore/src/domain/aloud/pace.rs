@@ -31,6 +31,13 @@ impl Pace {
         push_sample(&mut self.reconnects, duration);
     }
 
+    // A connection made anew in a stay that stood: without the radio's part it is no measure of a stay's return, unless it took longer than any.
+    pub(super) fn add_renewal(&mut self, duration: Duration) {
+        if duration > self.reconnect() {
+            self.add_reconnect(duration);
+        }
+    }
+
     pub(super) fn add_first_voice(&mut self, duration: Duration) {
         push_sample(&mut self.first_voices, duration);
     }
@@ -82,6 +89,17 @@ mod tests {
         assert_eq!(pace.lead(true), ms(6000));
         pace.add_first_voice(ms(500));
         assert_eq!(pace.lead(true), ms(1000));
+    }
+
+    #[test]
+    fn renewals_only_lengthen_the_lead() {
+        let mut pace = Pace::default();
+        for _ in 0..WINDOW {
+            pace.add_renewal(ms(300));
+        }
+        assert_eq!(pace.reconnect(), RECONNECT, "a stay takes its longer time to come back");
+        pace.add_renewal(ms(3000));
+        assert_eq!(pace.reconnect(), ms(3000));
     }
 
     #[test]

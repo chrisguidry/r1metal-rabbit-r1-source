@@ -75,6 +75,11 @@ impl State {
         self.request.target == Some(target)
     }
 
+    /// True while the voice of that reading is to be heard: it is wanted and not held.
+    pub fn should_sound(&self, target: (u32, ReadingSource)) -> bool {
+        self.is_wanted(target) && !self.is_held
+    }
+
     /// Hands `reading` what it says so far; whether it is held while it is wanted, none once it is not.
     pub fn follow(&self, target: (u32, ReadingSource), reading: &mut Reading) -> Option<bool> {
         if let Some(script) = self.script_of(target) {
@@ -160,7 +165,9 @@ mod tests {
         assert_eq!(state.next_reading(), Some(((1, TEXT), Script::from_passages(first.to_vec()))));
         state.request.begin((1, TEXT));
         assert_eq!(state.next_reading(), None);
+        assert!(state.should_sound((1, TEXT)) && !state.should_sound((2, TEXT)));
         assert!(state.set_wanted(request(1, true, &other)) && state.is_held);
+        assert!(!state.should_sound((1, TEXT)), "held");
         assert!(state.set_wanted(None));
     }
 

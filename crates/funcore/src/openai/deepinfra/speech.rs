@@ -48,9 +48,9 @@ pub fn body(chosen: &Chosen, words: &str) -> String {
     )
 }
 
-/// The part of a passage's words from `start` on that one request asks for, and where the next begins.
+/// The part of a passage's words from `start` on that one request asks for, and where the next begins; nothing where no part begins there.
 pub fn part_at(words: &str, start: usize) -> (&str, usize) {
-    let rest = words[start..].trim_start();
+    let rest = words.get(start..).unwrap_or_default().trim_start();
     let part = &rest[..part_length(rest)];
     let next = words.len() - rest[part.len()..].trim_start().len();
     (part.trim_end(), next)
@@ -365,6 +365,13 @@ mod tests {
             assert_eq!(parts.iter().map(|part| part.chars().count()).collect::<Vec<_>>(), counts, "{reason}");
             let bare = |text: &str| text.split_whitespace().collect::<String>();
             assert_eq!(bare(&parts.concat()), bare(&passage), "{reason}: nothing is lost or said twice");
+        }
+    }
+
+    #[test]
+    fn no_part_from_nowhere() {
+        for start in [1, 2, 9] {
+            assert_eq!(part_at("ö", start), ("", 2), "{start}");
         }
     }
 
