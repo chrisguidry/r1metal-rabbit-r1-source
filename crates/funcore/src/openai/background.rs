@@ -145,10 +145,16 @@ pub struct Text {
 }
 
 impl Text {
+    // Who wrote it, as a log line begins: OpenAI's answers have no listed price.
+    const fn service(&self) -> &'static str {
+        if self.usage.listed.is_some() { "deepinfra" } else { "openai" }
+    }
+
     /// The log line of `work` written in `ms` milliseconds, after `polls` polls.
     pub fn to_written_line(&self, work: &str, ms: u128, polls: u32) -> String {
         format!(
-            "openai: {work} in {} characters in {ms} ms, asked after {polls} times, {}",
+            "{}: {work} in {} characters in {ms} ms, asked after {polls} times, {}",
+            self.service(),
             self.text.chars().count(),
             self.usage.to_log_line()
         )
@@ -157,7 +163,8 @@ impl Text {
     /// The log line of a day's rundown of that name, `seconds` after it was asked for.
     pub fn to_rundown_line(&self, topic: &str, seconds: u64) -> String {
         format!(
-            "openai: the day's {topic} written in {} characters, {seconds} s after it was asked for, {}",
+            "{}: the day's {topic} written in {} characters, {seconds} s after it was asked for, {}",
+            self.service(),
             self.text.chars().count(),
             self.usage.to_log_line()
         )
@@ -203,6 +210,15 @@ impl WorkStatus {
 
 fn is_awaited(start_ns: u64, now_ns: u64) -> bool {
     now_ns.saturating_sub(start_ns) < PATIENCE_SECONDS * NANOS_PER_SECOND
+}
+
+/// Fails where work asked for at `start_ns` is waited for no more at `now_ns`, so that nothing further is asked for it.
+pub fn check_awaited(start_ns: u64, now_ns: u64) -> Result<(), Fault> {
+    if is_awaited(start_ns, now_ns) { Ok(()) } else { Err(to_overdue()) }
+}
+
+fn to_overdue() -> Fault {
+    Fault::Temporary(format!("the model's work did not come in {PATIENCE_SECONDS} s"))
 }
 
 /// A background job a stay ended before it came: the digest of its request, its id, its start on a clock that runs through a suspend, and what the ledger books it as.
@@ -294,6 +310,8 @@ pub enum Cost {
     Done(u64),
     // Work that came to nothing: its usage, and its web searches in millionths of a dollar, as far as the service counted them.
     Failed(Usage, u64),
+    // An answer on the way to a text, which counts none of its kind.
+    Part(Usage),
 }
 
 impl Cost {
@@ -314,6 +332,7 @@ impl Cost {
                 true
             }
             Cost::Failed(usage, search_micros) => ledger.add_failed_work(year, month, entry, (usage, search_micros)),
+            Cost::Part(usage) => ledger.add_failed_work(year, month, entry.uncounted(), (usage, 0)),
         }
     }
 }
@@ -368,9 +387,7 @@ impl Watch {
             Poll::Done(text) => Some(End::Done(text, self.polls)),
             Poll::Failed(fault) => Some(End::Failed(fault)),
             Poll::Pending(_) | Poll::Retry(_) if is_awaited(self.start_ns, self.next().0) => None,
-            Poll::Pending(_) | Poll::Retry(_) => {
-                Some(End::Overdue(Fault::Temporary(format!("the model's work did not come in {PATIENCE_SECONDS} s"))))
-            }
+            Poll::Pending(_) | Poll::Retry(_) => Some(End::Overdue(to_overdue())),
         }
     }
 }
@@ -420,6 +437,7 @@ fn search_micros(body: &[u8]) -> u64 {
 mod tests {
     use super::*;
     use crate::base::json::unescape;
+    use crate::openai::deepinfra::price::TokenPrice;
     use crate::openai::models::{Effort, Model};
     use crate::openai::provider::KeyKind;
     use alloc::vec;
@@ -738,6 +756,21 @@ mod tests {
                 "openai: the day's news asked for from 3 characters in 12 ms, the answer was there at once"
             ]
         );
+    }
+
+    #[test]
+    fn log_lines_name_the_service() {
+        let usage = Usage::default().priced(TokenPrice { input: 1, cached: 1, output: 1 });
+        let text = Text { text: "x".into(), usage, writer: "example/Small-1".into() };
+        assert!(text.to_written_line("a day recollected", 9, 0).starts_with("deepinfra: a day recollected in 1 "));
+        assert!(text.to_rundown_line("news", 42).starts_with("deepinfra: the day's news written in 1 "));
+    }
+
+    #[test]
+    fn work_waited_for_no_more() {
+        let patience = PATIENCE_SECONDS * NANOS_PER_SECOND;
+        assert_eq!(check_awaited(7, 7 + patience - 1), Ok(()));
+        assert_eq!(check_awaited(7, 7 + patience), Err(to_overdue()));
     }
 
     #[test]

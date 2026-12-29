@@ -1,11 +1,12 @@
-use super::{Account, boundary};
+use super::{Account, boundary, deepinfra};
 use crate::log;
 use crate::wifi::radio::NetworkDown;
 use r1_funcore::codec::form;
 use r1_funcore::codec::http::POST;
+use r1_funcore::openai::deepinfra::ADDRESS_TRANSCRIPTIONS;
 use r1_funcore::openai::fault::Fault;
 use r1_funcore::openai::models::transcriber;
-use r1_funcore::openai::provider::KeyKind;
+use r1_funcore::openai::provider::{Job, KeyKind, Provider};
 use r1_funcore::openai::request::{finished_stream, parse_target};
 use r1_funcore::openai::transcript::{self, Stream, Subject};
 use std::io;
@@ -13,8 +14,12 @@ use std::time::Instant;
 
 /// Makes the connection a recording's words go over ahead, in the stay `down` ends, for an account that may pay for them: the words then wait for no handshake.
 pub fn prepare(account: &Account, down: &NetworkDown) {
-    let ready = account.paying_to(KeyKind::OpenAi).and_then(|_| {
-        let target = parse_target(transcriber::ADDRESS)?;
+    let provider = account.provider_of(Job::Transcription);
+    let ready = account.paying_to(provider.key()).and_then(|_| {
+        let target = match provider {
+            Provider::OpenAi => parse_target(transcriber::ADDRESS)?,
+            Provider::DeepInfra => parse_target(ADDRESS_TRANSCRIPTIONS)?,
+        };
         Ok(account.prepare_connection(&target, down)?)
     });
     if let Err(reason) = ready {
@@ -22,8 +27,21 @@ pub fn prepare(account: &Account, down: &NetworkDown) {
     }
 }
 
-/// Has a recording of `seconds` written down, prompted as `prompt` tells with `keywords` written as they are written, and books it as its subject's; `on_words` gets the words as they come, and `down` tells when the network is gone. Returns the words, empty where nothing was said.
+/// Has a recording of `seconds` written down, prompted as `prompt` tells with `keywords` written as they are written, and books it as its subject's; `on_words` gets the words as they come, at DeepInfra, whose models are told neither the prompt nor the keywords, all at once, and `down` tells when the network is gone. Returns the words, empty where nothing was said.
 pub fn transcribe(
+    account: &Account,
+    down: &NetworkDown,
+    sound: (&[u8], u64),
+    told: (Subject, &str, &[String]),
+    on_words: Option<&mut dyn FnMut(&str)>,
+) -> Result<String, Fault> {
+    match account.provider_of(Job::Transcription) {
+        Provider::OpenAi => transcribe_told(account, down, sound, told, on_words),
+        Provider::DeepInfra => deepinfra::transcript::transcribe(account, down, sound, told.0, on_words),
+    }
+}
+
+fn transcribe_told(
     account: &Account,
     down: &NetworkDown,
     (recording, seconds): (&[u8], u64),

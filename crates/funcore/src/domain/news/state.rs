@@ -1,7 +1,7 @@
 //! State shared by the editor's thread and the main loop.
 
 use super::Edition;
-use super::editor::EditionResult;
+use super::editor::{EditionResult, Lost};
 use super::rundowns::Rundowns;
 use super::silent::Silent;
 use super::topics::Topics;
@@ -68,6 +68,8 @@ pub struct State {
     pub roles: Roles,
     /// The pending rundowns, on loan while their file is written.
     pub pending: Loan<Rundowns>,
+    /// The rundowns lost with the network.
+    pub lost: Lost,
     pub report: Report,
 }
 

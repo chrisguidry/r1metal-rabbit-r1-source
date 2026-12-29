@@ -172,8 +172,9 @@ pub fn write_entry<F: Files, D: Desk>(mut files: F, desk: &mut D, entry: &Entry)
     let stay = desk.hold()?;
     let words = match (need, stored_words, &sound) {
         (Need::Words, _, Some((sound, extent))) => {
-            let writer = desk.transcriber();
             let transcript = transcribe(desk, sound, &stay, *extent)?;
+            // Asked for now: a model that is gone gives way to another as it is asked.
+            let writer = desk.transcriber();
             let file = sheet::to_words_file(stem, seconds, &transcript, &writer);
             if !files.has(&place, &source)? || !files.put_into(&place, &words_name, file.as_bytes())? {
                 return Ok(false);

@@ -11,7 +11,7 @@ use crate::wifi::radio::{self, NetworkDown};
 use crate::{log, pool};
 use r1_funcore::base::time::Moment;
 use r1_funcore::base::time::offset::to_local;
-use r1_funcore::domain::news::editor::{self, EditionResult, Outcome, Schedule, Step};
+use r1_funcore::domain::news::editor::{self, EditionResult, Lost, Outcome, Schedule, Step};
 use r1_funcore::domain::news::rundowns::{self, Rundown, Rundowns, Seen};
 use r1_funcore::domain::news::silent::{self, Silent};
 use r1_funcore::domain::news::state::{EditionRequest, Report, State};
@@ -25,6 +25,7 @@ use r1_funcore::gfx::palette::Roles;
 use r1_funcore::hw::power::alarm::Reason;
 use r1_funcore::openai::background::{Poll, Text, WorkStatus};
 use r1_funcore::openai::fault::Fault;
+use r1_funcore::openai::provider::KeyKind;
 use std::convert::identity;
 use std::io;
 use std::os::fd::RawFd;
@@ -223,8 +224,9 @@ impl Shared {
         self.begin();
         let (start, mut result, mut remaining) = (Instant::now(), EditionResult::default(), Rundowns::default());
         let mut overdue = Vec::new();
-        // The key is looked for before the network is held for the looks.
-        let poller = WorkPoller::new(&self.account).and_then(|poller| Ok((poller, self.account.hold()?)));
+        // The key is looked for before the network is held for the looks: OpenAI's, which alone works on them, whoever the owner has set since.
+        let poller =
+            WorkPoller::new(&self.account).and_then(|poller| Ok((poller, self.account.hold_for(KeyKind::OpenAi)?)));
         let entries: Vec<Rundown> = self.read_pending(|pending| pending.entries.clone());
         for entry in entries {
             let name = entry.topic.as_str();
@@ -288,6 +290,36 @@ impl Shared {
         self.end(&result, writing_day);
     }
 
+    // Asks anew for the rundowns lost with the network, where it is there again: each once a day.
+    fn retry_lost(&self, request: EditionRequest) {
+        let (now_s, start) = (sys::realtime_seconds(), Instant::now());
+        if !self.mailbox.board.lock().lost.is_look_due(now_s) {
+            return;
+        }
+        let now = to_local(now_s, request.offset);
+        let day = Moment::from_seconds(now).to_compact_date();
+        let missing = self.missing(now, request.edition, false).unwrap_or_default();
+        let lost = self.mailbox.board.lock().lost.take_look(&day, missing);
+        if lost.is_empty() {
+            return;
+        }
+        self.begin();
+        let mut result = EditionResult::default();
+        match self.account.hold() {
+            Ok(hold) => {
+                self.mailbox.board.lock().lost = Lost::default();
+                let mut anew = lost;
+                anew.retain(|topic| self.note(|text| editor::note_anew(text, &day, &topic.name)));
+                anew.iter().for_each(|topic| log!("{}", editor::to_lost_line(&topic.name)));
+                add_outcomes(&mut result, self.ask(&anew, (now, request.offset), hold.down()));
+            }
+            Err(fault) => log!("news: the rundowns lost with the network wait for it still: {fault}"),
+        }
+        log!("{}", result.to_made_line(start.elapsed().as_millis()));
+        let writing_day = self.read_pending(|pending| pending.first_day().map(String::from));
+        self.end(&result, writing_day);
+    }
+
     fn ask(&self, topics: &[Topic], (now, offset): (u64, i16), down: &NetworkDown) -> Vec<TopicOutcome> {
         let day = Moment::from_seconds(now).to_compact_date();
         self.set_stage(Some(&day), None);
@@ -339,7 +371,11 @@ impl Shared {
         self.begin();
         let (start, mut result) = (Instant::now(), EditionResult::default());
         match self.make_rundowns(request) {
-            Ok(outcomes) => add_outcomes(&mut result, outcomes),
+            Ok(outcomes) => {
+                let line = self.mailbox.board.lock().lost.note(&day, &outcomes, sys::realtime_seconds());
+                line.iter().for_each(|line| log!("{line}"));
+                add_outcomes(&mut result, outcomes);
+            }
             Err(fault) => {
                 log!("news: no edition is made: {fault}");
                 result.add_fault(&fault);
@@ -368,9 +404,14 @@ fn work(shared: &Shared, alarm: &Alarm, epoll: &mut Epoll) {
         loop {
             match schedule.next_step() {
                 Step::Try(request) => shared.run_edition(request),
-                Step::Look(request) => shared.collect_pending(request.offset),
+                Step::Look(request) => {
+                    shared.collect_pending(request.offset);
+                    shared.retry_lost(request);
+                }
                 Step::Arm(request) => {
-                    let look = shared.read_pending(Rundowns::next_look_s);
+                    let looks =
+                        [shared.read_pending(Rundowns::next_look_s), shared.mailbox.board.lock().lost.next_look_s()];
+                    let look = looks.into_iter().flatten().min();
                     let next = arm(alarm, (request.offset, request.edition), look).and_then(|(due, _)| due);
                     if let Some(due) = schedule.set_due(next) {
                         log!("{}", news::to_due_line(due, request.offset, alarm.can_wake));
@@ -465,6 +506,8 @@ mod tests {
     use r1_funcore::base::time::SECONDS_PER_DAY;
     use r1_funcore::domain::cause::Cause;
     use r1_funcore::domain::news::rundowns::FIRST_LOOK_S;
+    use r1_funcore::openai::account::Terms;
+    use r1_funcore::openai::provider::Provider;
     use std::thread;
     use std::time::Duration;
 
@@ -676,6 +719,68 @@ mod tests {
         shared.read_pending(|pending| {
             assert_eq!(pending.next_look_s(), Some(pending.entries[0].at_s + FIRST_LOOK_S));
         });
+    }
+
+    // An editor on a partition of its own, for whom DeepInfra writes, with a key of that kind alone.
+    fn deepinfra_editor(test: &str, kind: KeyKind) -> (Editor, Radio, Epoll, std::path::PathBuf) {
+        let (root, radio) = (crate::storage::scratch(test), without_networks());
+        let place = root.join(r1_funcore::storage::OPENAI);
+        std::fs::create_dir_all(&place).unwrap();
+        std::fs::write(place.join(kind.file()), "sk-proj-Fake0Key_-9Fake0Key\n").unwrap();
+        let account = Account::new(Data::with_root(&root), radio.online());
+        account.set_terms(Terms { provider: Provider::DeepInfra, ..Terms::default() });
+        // No thread of its own: the test alone works on the board.
+        let mailbox = Mailbox::new(State::default()).unwrap();
+        let editor = Editor { shared: Arc::new(Shared { mailbox, data: Data::with_root(&root), account }) };
+        let epoll = Epoll::with_fd(editor.fd());
+        (editor, radio, epoll, root)
+    }
+
+    fn run_granted(editor: &Editor, grant: &radio::Grant, epoll: &mut Epoll, run: impl FnOnce(&Shared) + Send) {
+        thread::scope(|scope| {
+            let thread = scope.spawn(|| run(&editor.shared));
+            while !thread.is_finished() {
+                let _ = epoll.wait(Some(Duration::from_millis(20))).unwrap();
+                editor.grant_radio(grant);
+            }
+        });
+    }
+
+    #[test]
+    fn pending_openai_rundown_collected_on_deepinfra() {
+        let (editor, radio, mut epoll, root) = deepinfra_editor("news_owed", KeyKind::OpenAi);
+        let grant = radio.set_resting(false).expect("awake the radio does not rest");
+        let asked = sys::realtime_seconds() - FIRST_LOOK_S - 1;
+        let day = Moment::from_seconds(to_local(asked, 120)).to_compact_date();
+        editor.shared.add_pending(Rundown::new("news", "resp_1".into(), asked, day, "Sources"));
+        run_granted(&editor, &grant, &mut epoll, |shared| shared.collect_pending(120));
+        assert_eq!(
+            editor.shared.read_pending(|pending| pending.entries.len()),
+            1,
+            "looked after with OpenAI's key, though DeepInfra has none: here without a network it is on its way still"
+        );
+        assert_eq!(editor.latest().cause, None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn lost_rundown_waits_for_the_network() {
+        let (editor, radio, mut epoll, root) = deepinfra_editor("news_lost", KeyKind::DeepInfra);
+        let grant = radio.set_resting(false).expect("awake the radio does not rest");
+        let request = EditionRequest { edition: Edition { hour: Some(0) }, ..request(false, false) };
+        let now = sys::realtime_seconds();
+        let day = Moment::from_seconds(to_local(now, request.offset)).to_compact_date();
+        let outcomes = [("news".to_string(), Err(Fault::Offline("the stay ended".into())))];
+        let next_look = || editor.shared.mailbox.board.lock().lost.next_look_s();
+        editor.shared.retry_lost(request);
+        assert!(editor.is_off() && next_look().is_none(), "nothing lost, nothing to look for");
+        let asked = now - FIRST_LOOK_S;
+        assert!(editor.shared.mailbox.board.lock().lost.note(&day, &outcomes, asked).is_some());
+        run_granted(&editor, &grant, &mut epoll, |shared| shared.retry_lost(request));
+        assert_eq!(next_look(), Some(asked + 2 * FIRST_LOOK_S), "no network, and it is looked for again");
+        let tried = editor.shared.data.text(news::STATE_DIR, editor::TRIED_FILE).unwrap();
+        assert_eq!(tried, None, "the day's one asking anew is still to come");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

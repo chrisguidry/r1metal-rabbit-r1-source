@@ -1,4 +1,4 @@
-use super::{Account, Key};
+use super::{Account, Key, deepinfra};
 use crate::sys::{self, lock};
 use crate::wifi::radio::{Hold, NetworkDown, Online};
 use crate::{crypto, log};
@@ -7,10 +7,11 @@ use r1_funcore::openai::background::{
     Cost, End, Job, Poll, RESUMED_LINE, RUNDOWN, Request, Text, UNFINISHED, Watch, Work, WorkStatus, cancel_target,
     parse_poll, parse_status, poll_target, status_cost, to_asked_line,
 };
+use r1_funcore::openai::deepinfra::text::to_lost;
 use r1_funcore::openai::fault::Fault;
 use r1_funcore::openai::ledger::Entry;
 use r1_funcore::openai::models::{Thinking, writer};
-use r1_funcore::openai::provider::KeyKind;
+use r1_funcore::openai::provider::{self, KeyKind, Provider};
 use r1_funcore::openai::request::{JSON, parse_target};
 use std::time::{Duration, Instant};
 
@@ -100,25 +101,41 @@ pub fn write_text(
     input: &str,
     to_request: impl FnOnce(Thinking, &str) -> Request,
 ) -> Result<Text, Fault> {
-    let (start, request) = (Instant::now(), to_request(account.thinking(work.task()), input).to_body());
-    let (text, polls) = ask_work(account, slot, &request, work.entry())?;
+    let (start, request) = (Instant::now(), to_request(account.thinking(work.task()), input));
+    let (text, polls) = match account.provider_of(provider::Job::Writing) {
+        Provider::OpenAi => ask_work(account, slot, &request.to_body(), work.entry())?,
+        Provider::DeepInfra => {
+            let keep = || account.0.online.keep(slot);
+            (deepinfra::text::write(account, (work.task(), work.entry()), request, keep)?, 0)
+        }
+    };
     log!("{}", text.to_written_line(&work.to_name(input), start.elapsed().as_millis(), polls));
     Ok(text)
 }
 
-/// Puts a day's rundown of that name, written of `report`, to the language model as `to_request` asks for it; returns the work's status, as a rule pending under the name to poll by. A rundown there at once is booked.
+/// Puts a day's rundown of that name, written of `report`, to the language model as `to_request` asks for it; returns the work's status, at OpenAI as a rule pending under the name to poll by, at DeepInfra done, or offline where the stay ended before the text was whole. A rundown there at once is booked.
 pub fn ask_rundown(
     account: &Account,
     down: &NetworkDown,
     (topic, report): (&str, &str),
     to_request: impl FnOnce(Thinking) -> Request,
 ) -> Result<WorkStatus, Fault> {
-    let (key, target, start) = (account.paying_to(KeyKind::OpenAi)?, parse_target(writer::ADDRESS)?, Instant::now());
     let (model_use, entry) = RUNDOWN;
-    let request = to_request(account.thinking(model_use)).to_body();
-    let work_status = ask_writer(&key, (&target, down), &request, entry)?;
-    log!("{}", to_asked_line(topic, report, start.elapsed().as_millis(), &work_status));
-    Ok(work_status)
+    match account.provider_of(provider::Job::Writing) {
+        Provider::OpenAi => {
+            let (key, target, start) =
+                (account.paying_to(KeyKind::OpenAi)?, parse_target(writer::ADDRESS)?, Instant::now());
+            let request = to_request(account.thinking(model_use)).to_body();
+            let work_status = ask_writer(&key, (&target, down), &request, entry)?;
+            log!("{}", to_asked_line(topic, report, start.elapsed().as_millis(), &work_status));
+            Ok(work_status)
+        }
+        Provider::DeepInfra => {
+            let request = to_request(account.thinking(model_use));
+            let text = deepinfra::text::write(account, RUNDOWN, request, || Ok(down.clone()));
+            text.map(WorkStatus::Done).map_err(|fault| to_lost(fault, down.is_raised()))
+        }
+    }
 }
 
 /// Polls the language model's work over the connection a stay keeps open, booking what it came to.
@@ -247,6 +264,17 @@ mod tests {
     fn digest_of_request() {
         assert_eq!(digest("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "FIPS 180");
         assert_ne!(digest("summarize a"), digest("summarize b"));
+    }
+
+    #[test]
+    fn rundown_lost_with_its_stay() {
+        let (account, root) = deepinfra::failure::tests::account("rundown_lost");
+        let down = up();
+        down.raise();
+        let asked =
+            ask_rundown(&account, &down, ("news", "stories"), |thinking| recollect::to_request(thinking, "stories"));
+        assert!(matches!(asked, Err(Fault::Offline(_))), "it may be asked for anew in another stay");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

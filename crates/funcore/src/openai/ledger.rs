@@ -87,6 +87,11 @@ impl Entry {
         Entry { kind, count }
     }
 
+    // The entry of what was paid on the way to it: the same kind, of which it counts none.
+    pub(super) const fn uncounted(self) -> Entry {
+        Entry::of(self.kind, 0)
+    }
+
     // A summary of that kind.
     pub(super) const fn summary(kind: SummaryKind) -> Entry {
         match kind {

@@ -1,10 +1,11 @@
-use super::{Account, boundary};
+use super::{Account, boundary, deepinfra};
 use crate::wifi::radio::NetworkDown;
 use r1_funcore::codec::form;
 use r1_funcore::codec::http::POST;
+use r1_funcore::openai::deepinfra::image::{drawing_body, redrawing_form};
 use r1_funcore::openai::fault::Fault;
 use r1_funcore::openai::image::{self, Subject};
-use r1_funcore::openai::provider::KeyKind;
+use r1_funcore::openai::provider::{Job, KeyKind, Provider};
 use r1_funcore::openai::request::{JSON, Step, parse_target};
 
 // Asks the image model for a picture of `subject` in the stay `down`, telling `on_step` how far the request has got, and books what the service counted; returns the JPEG picture and its cost for the log. Refused where asking again would come to the same at the same price.
@@ -41,13 +42,29 @@ pub fn redraw(
     on_step: impl FnMut(Step),
 ) -> Result<(Vec<u8>, String), Fault> {
     let boundary = boundary()?;
-    let form = (form::content_type(&boundary), image::request_form(&boundary, photo));
-    ask(account, down, Subject::Photo, (&form.0, &form.1), on_step)
+    let kind = form::content_type(&boundary);
+    match account.provider_of(Job::Redrawing) {
+        Provider::OpenAi => {
+            ask(account, down, Subject::Photo, (&kind, &image::request_form(&boundary, photo)), on_step)
+        }
+        Provider::DeepInfra => {
+            let to_form = |model: &str| redrawing_form(&boundary, model, photo);
+            deepinfra::image::ask(account, down, Subject::Photo, (&kind, to_form), on_step)
+        }
+    }
 }
 
 /// Has the image model draw a picture of `prompt` in the stay `down`; returns the picture and its cost for the log.
 pub fn draw(account: &Account, down: &NetworkDown, prompt: &str) -> Result<(Vec<u8>, String), Fault> {
-    ask(account, down, Subject::Drawing, (JSON, image::drawing_request(prompt).as_bytes()), |_| {})
+    match account.provider_of(Job::Drawing) {
+        Provider::OpenAi => {
+            ask(account, down, Subject::Drawing, (JSON, image::drawing_request(prompt).as_bytes()), |_| {})
+        }
+        Provider::DeepInfra => {
+            let to_body = |model: &str| drawing_body(model, prompt).into_bytes();
+            deepinfra::image::ask(account, down, Subject::Drawing, (JSON, to_body), |_| {})
+        }
+    }
 }
 
 #[cfg(test)]

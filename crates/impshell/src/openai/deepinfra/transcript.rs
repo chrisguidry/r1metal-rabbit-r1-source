@@ -1,1 +1,135 @@
-// Recordings written down at DeepInfra.
+use super::super::{Account, boundary};
+use crate::log;
+use crate::wifi::radio::NetworkDown;
+use r1_funcore::codec::form;
+use r1_funcore::codec::http::{POST, Target};
+use r1_funcore::openai::deepinfra::ADDRESS_TRANSCRIPTIONS;
+use r1_funcore::openai::deepinfra::choices::Slot;
+use r1_funcore::openai::deepinfra::failure::Chances;
+use r1_funcore::openai::deepinfra::transcript::{parse_answer, request_form, to_log_line};
+use r1_funcore::openai::fault::Fault;
+use r1_funcore::openai::provider::KeyKind;
+use r1_funcore::openai::request::parse_target;
+use r1_funcore::openai::transcript::Subject;
+use std::time::Instant;
+
+/// Has a recording of `seconds` written down by the owner's model, once more where the service fails by itself, and books it as its subject's by its seconds; `on_words` gets the words, which come all at once.
+pub fn transcribe(
+    account: &Account,
+    down: &NetworkDown,
+    sound: (&[u8], u64),
+    subject: Subject,
+    on_words: Option<&mut dyn FnMut(&str)>,
+) -> Result<String, Fault> {
+    transcribe_at(account, (&parse_target(ADDRESS_TRANSCRIPTIONS)?, down), sound, subject, on_words)
+}
+
+fn transcribe_at(
+    account: &Account,
+    (target, down): (&Target, &NetworkDown),
+    (recording, seconds): (&[u8], u64),
+    subject: Subject,
+    on_words: Option<&mut dyn FnMut(&str)>,
+) -> Result<String, Fault> {
+    let (boundary, start, mut chances) = (boundary()?, Instant::now(), Chances::default());
+    let kind = form::content_type(&boundary);
+    let (words, chosen) = loop {
+        let (key, chosen) = (account.paying_to(KeyKind::DeepInfra)?, account.chosen(Slot::Transcription));
+        let form = request_form(&boundary, &chosen.name, recording);
+        let (status, answer) = key.ask((target, down), POST, Some(&kind), &form, |_| {})?;
+        match parse_answer(status, &answer) {
+            Ok(words) => break (words, chosen),
+            Err(failure) => account.go_on((Slot::Transcription, &chosen), &mut chances, failure)?,
+        }
+    };
+    // What was written down was paid for, whatever becomes of it here.
+    let micros = chosen.price.micros(seconds);
+    account.add(|ledger, year, month| {
+        subject.book(ledger, (year, month), seconds, micros);
+        true
+    });
+    log!("{}", to_log_line(&words, recording.len(), subject, start.elapsed().as_millis(), (seconds, micros)));
+    if let Some(on_words) = on_words {
+        on_words(&words);
+    }
+    Ok(words)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::failure::tests::{account, answer, inference_error, ledger, no_model};
+    use super::*;
+    use crate::net::served::serve_answers;
+    use crate::wifi::radio::tests::up;
+    use r1_funcore::openai::account::Terms;
+
+    const PATH: &str = "/v1/audio/transcriptions";
+
+    fn write(account: &Account, target: &Target) -> Result<String, Fault> {
+        transcribe_at(account, (target, &up()), (b"sound", 600), Subject::Note, None)
+    }
+
+    #[test]
+    fn whole_text_at_once() {
+        let (account, root) = account("transcript");
+        let (target, requests) = serve_answers(PATH, vec![answer("200 OK", br#"{"text":" Buy milk. "}"#)]);
+        let mut heard = Vec::new();
+        let mut on_words = |words: &str| heard.push(words.to_string());
+        let sound = (&b"sound"[..], 600);
+        let words = transcribe_at(&account, (&target, &up()), sound, Subject::Note, Some(&mut on_words));
+        assert_eq!((words, heard), (Ok("Buy milk.".into()), vec!["Buy milk.".to_string()]));
+        let requests = requests.recv().unwrap();
+        assert!(
+            requests[0].1.contains("\r\nAuthorization: Bearer Fake0Fake0Fake0Fake0Fake0Fake0Fa\r\n")
+                && String::from_utf8_lossy(&requests[0].2).contains("Qwen/Qwen3-ASR-0.6B")
+        );
+        let expected = ledger(|ledger, year, month| Subject::Note.book(ledger, (year, month), 600, 1_998));
+        assert_eq!(account.ledger().unwrap(), expected, "ten minutes at the listed price");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn inference_error_asked_once_more() {
+        let (account, root) = account("transcript_again");
+        let good = answer("200 OK", br#"{"text":"Buy milk."}"#);
+        let (target, requests) = serve_answers(PATH, vec![inference_error(), good.clone()]);
+        assert_eq!(write(&account, &target), Ok("Buy milk.".into()));
+        assert_eq!(requests.recv().unwrap().len(), 2);
+        let (target, requests) = serve_answers(PATH, vec![inference_error(), inference_error(), good.clone()]);
+        assert!(matches!(write(&account, &target), Err(Fault::Temporary(_))), "the second stands");
+        assert!(requests.try_recv().is_err(), "and nothing more is asked");
+        let (target, _requests) = serve_answers(PATH, vec![no_model(), inference_error(), good]);
+        assert_eq!(write(&account, &target), Ok("Buy milk.".into()), "a model that is gone has a chance of its own");
+        let expected = ledger(|ledger, year, month| {
+            (0..2).for_each(|_| Subject::Note.book(ledger, (year, month), 600, 1_998));
+        });
+        assert_eq!(account.ledger().unwrap(), expected, "what failed cost nothing");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_transcription_has_no_words() {
+        let (account, root) = account("transcript_failed");
+        for (status, body) in [
+            ("200 OK", &b"{}"[..]),
+            ("200 OK", br#"{"text":"half"#),
+            ("400 Bad Request", br#"{"detail":"no sound"}"#),
+            ("401 Unauthorized", br#"{"detail":"User is not authorized to access this resource"}"#),
+            ("402 Payment Required", br#"{"detail":"No balance"}"#),
+            ("429 Too Many Requests", br#"{"text":""}"#),
+        ] {
+            let (target, _requests) = serve_answers(PATH, vec![answer(status, body)]);
+            assert!(write(&account, &target).is_err(), "{status}: the note stays to be written");
+        }
+        let cut = b"HTTP/1.1 200 OK\r\nContent-Length: 90\r\nConnection: close\r\n\r\n{\"text\":\"\"}".to_vec();
+        let (target, _requests) = serve_answers(PATH, vec![cut]);
+        assert!(
+            matches!(write(&account, &target), Err(Fault::Temporary(_))),
+            "nor is an answer cut short an empty one"
+        );
+        assert_eq!(account.ledger().unwrap(), Default::default());
+        account.set_terms(Terms { limit: Some(0), ..Terms::default() });
+        assert_eq!(write(&account, &target), Err(Fault::Limit), "at the month's limit nothing is asked");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

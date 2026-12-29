@@ -17,11 +17,11 @@ use alloc::vec::Vec;
 const MICROS_PER_MINUTE: u64 = 4500;
 pub(crate) const MAX_BYTES: u64 = 25_000_000;
 const MIN_SAMPLES: usize = aac::RATE as usize / 10;
-const FILE_NAME: &str = "note.m4a";
-const FILE_KIND: &str = "audio/mp4";
+pub(super) const FILE_NAME: &str = "note.m4a";
+pub(super) const FILE_KIND: &str = "audio/mp4";
 // The form's name of a word to write as it is written, a part each.
 const KEYWORD: &str = "keywords[]";
-const FORM_SLACK: usize = 512;
+pub(super) const FORM_SLACK: usize = 512;
 const DURATION: &str = "duration";
 const DELTA: &str = "transcript.text.delta";
 const DONE: &str = "transcript.text.done";
@@ -46,7 +46,7 @@ pub enum Subject {
 }
 
 impl Subject {
-    const fn to_name(self) -> &'static str {
+    pub(super) const fn to_name(self) -> &'static str {
         match self {
             Subject::Conversation => "the conversation's sound",
             Subject::Note => "sound",

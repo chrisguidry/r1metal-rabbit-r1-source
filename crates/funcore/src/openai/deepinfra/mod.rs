@@ -2,6 +2,7 @@
 
 pub mod catalog;
 pub mod choices;
+pub mod failure;
 pub mod image;
 pub mod price;
 pub mod speech;

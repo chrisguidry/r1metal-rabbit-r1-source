@@ -1,1 +1,163 @@
-// Texts written at DeepInfra.
+use super::super::{Account, brave};
+use crate::clock;
+use crate::log;
+use crate::sys;
+use crate::wifi::radio::NetworkDown;
+use r1_funcore::codec::http::Target;
+use r1_funcore::openai::background::{Request, Text, check_awaited};
+use r1_funcore::openai::brave::Found;
+use r1_funcore::openai::deepinfra::ADDRESS_RESPONSES;
+use r1_funcore::openai::deepinfra::choices::Slot;
+use r1_funcore::openai::deepinfra::text::{Step, Stream, Writing};
+use r1_funcore::openai::fault::Fault;
+use r1_funcore::openai::ledger::Entry;
+use r1_funcore::openai::models::Task;
+use r1_funcore::openai::provider::KeyKind;
+use r1_funcore::openai::request::parse_target;
+
+/// Has a text written by the owner's model for that use, over the stay `keep` gives for each request, and books what each answer counted; the web is searched at Brave where the request may and a key for it is stored.
+pub fn write(
+    account: &Account,
+    (task, entry): (Task, Entry),
+    request: Request,
+    keep: impl FnMut() -> Result<NetworkDown, Fault>,
+) -> Result<Text, Fault> {
+    let search = |down: &NetworkDown, query: &str| brave::search(account, down, query);
+    write_at(account, &parse_target(ADDRESS_RESPONSES)?, (task, entry), request, keep, search)
+}
+
+fn write_at(
+    account: &Account,
+    target: &Target,
+    (task, entry): (Task, Entry),
+    request: Request,
+    mut keep: impl FnMut() -> Result<NetworkDown, Fault>,
+    search: impl Fn(&NetworkDown, &str) -> Result<Found, Fault>,
+) -> Result<Text, Fault> {
+    let start_ns = sys::boottime_ns();
+    let mut writing = Writing::new(request, account.check_key_of(KeyKind::Brave).is_ok(), clock::local());
+    loop {
+        // The limit is asked of the ledger anew, which the answer before was booked in.
+        let (key, chosen) = (account.paying_to(KeyKind::DeepInfra)?, account.chosen(Slot::Use(task)));
+        check_awaited(start_ns, sys::boottime_ns())?;
+        let (down, mut stream) = (keep()?, Stream::default());
+        let result = key.ask_events(target, writing.to_body(&chosen).as_bytes(), &down, |data| stream.take(data));
+        let (cost, step) = writing.take(&chosen, stream.finish(result));
+        account.add(|ledger, year, month| cost.book(ledger, year, month, entry));
+        match step {
+            Step::Search(searches) => {
+                for asked in searches {
+                    let found = search(&down, &asked.query)
+                        .inspect_err(|fault| log!("deepinfra: a search of the model's found nothing: {fault}"));
+                    writing.add_found(&asked, &found);
+                }
+            }
+            Step::Again(line) => log!("{line}"),
+            Step::Withdraw => account.withdraw(Slot::Use(task), &chosen.name),
+            Step::Done(text) => return Ok(text),
+            Step::GiveUp(fault) => return Err(fault),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::failure::tests::{account, ledger, no_model};
+    use super::*;
+    use crate::net::served::{Request as Served, serve_answers};
+    use crate::wifi::radio::tests::up;
+    use r1_funcore::domain::web;
+    use r1_funcore::openai::account::Terms;
+    use r1_funcore::openai::ledger::Kind;
+    use r1_funcore::openai::provider::Provider;
+    use std::cell::RefCell;
+    use std::sync::mpsc::Receiver;
+
+    const SEARCH: &str =
+        r#"{"type":"function_call","name":"search_web","call_id":"call_1","arguments":"{\"query\":\"tides\"}"}"#;
+    const PAGE: &str = r##"{"type":"message","content":[{"type":"output_text","text":"# Tides"}]}"##;
+    const ENTRY: Entry = Entry::one(Kind::Web);
+
+    fn stream(output: &str, tokens: u64) -> Vec<u8> {
+        let event = format!(
+            "{{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",\"output\":[{output}],\"usage\":{{\"input_tokens\":0,\"output_tokens\":{tokens}}}}}}}"
+        );
+        streamed(&format!("data: {event}\n\n"))
+    }
+
+    fn streamed(events: &str) -> Vec<u8> {
+        format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{events}").into_bytes()
+    }
+
+    fn broken() -> Vec<u8> {
+        streamed("data: {\"type\":\"response.output_text.delta\",\"delta\":\"# Ti\"}\n\n")
+    }
+
+    // Has a page written of those answers; the searches made are told.
+    fn write_page(
+        account: &Account,
+        answers: Vec<Vec<u8>>,
+    ) -> (Result<String, Fault>, Vec<String>, Receiver<Vec<Served>>) {
+        // Not the services' own path, where a body goes packed.
+        let (target, requests) = serve_answers("/v1/written", answers);
+        let searches = RefCell::new(Vec::new());
+        let search = |_: &NetworkDown, query: &str| {
+            searches.borrow_mut().push(query.to_string());
+            Ok(Found { text: "Noon.".into(), sources: Vec::new() })
+        };
+        let request = web::to_request(account.thinking(Task::Web), "tides", None);
+        let text = write_at(account, &target, (Task::Web, ENTRY), request, || Ok(up()), search);
+        (text.map(|text| text.text), searches.into_inner(), requests)
+    }
+
+    #[test]
+    fn broken_stream_asked_once_more() {
+        let (account, root) = account("text");
+        let (text, _, requests) = write_page(&account, vec![broken(), stream(PAGE, 1_000)]);
+        assert_eq!(text, Ok("# Tides".into()));
+        let requests = requests.recv().unwrap();
+        assert_eq!(requests[0].2, requests[1].2, "the same request");
+        let expected = ledger(|ledger, year, month| ledger.add(year, month, ENTRY, 294));
+        assert_eq!(account.ledger().unwrap(), expected, "what broke off counted nothing");
+        let (text, ..) = write_page(&account, vec![broken(), broken(), stream(PAGE, 1_000)]);
+        assert!(matches!(text, Err(Fault::Temporary(_))), "a second break is the end");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn searched_text_booked_by_its_answers() {
+        let (account, root) = account("text_searched");
+        account.write_key(KeyKind::Brave, "Fake0BraveKey_-9").unwrap();
+        let (text, searches, requests) =
+            write_page(&account, vec![no_model(), stream(SEARCH, 2_000), stream(PAGE, 1_000)]);
+        assert_eq!((text, searches), (Ok("# Tides".into()), vec!["tides".to_string()]));
+        let requests = requests.recv().unwrap();
+        let last = String::from_utf8_lossy(&requests[2].2);
+        assert!(last.contains(SEARCH) && last.contains("\"output\":\"Noon.\""), "{last}");
+        let expected = ledger(|ledger, year, month| ledger.add(year, month, ENTRY, 588 + 294));
+        assert_eq!(account.ledger().unwrap(), expected, "both answers, as one page");
+        assert!(account.take_withdrawn().is_some());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn limit_between_searches() {
+        let (account, root) = account("text_limit");
+        account.write_key(KeyKind::Brave, "Fake0BraveKey_-9").unwrap();
+        account.set_terms(Terms { provider: Provider::DeepInfra, limit: Some(1), ..Terms::default() });
+        let (text, searches, requests) = write_page(&account, vec![stream(SEARCH, 4_000_000), stream(PAGE, 1)]);
+        assert_eq!((text, searches.len()), (Err(Fault::Limit), 1));
+        assert!(requests.try_recv().is_err(), "past the month's limit the model is asked no more");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn no_brave_key_no_search() {
+        let (account, root) = account("text_no_search");
+        let (text, searches, requests) = write_page(&account, vec![stream(PAGE, 1)]);
+        assert_eq!((text, searches.len()), (Ok("# Tides".into()), 0));
+        let body = String::from_utf8(requests.recv().unwrap().remove(0).2).unwrap();
+        assert!(!body.contains("\"tools\"") && body.contains("The web cannot be searched now"), "{body}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

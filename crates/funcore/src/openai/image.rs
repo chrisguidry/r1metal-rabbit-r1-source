@@ -14,8 +14,8 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-const PROMPT: &str = include_str!("../../assets/magic/prompt.txt");
-const FORM_SLACK: usize = 1024;
+pub(super) const PROMPT: &str = include_str!("../../assets/magic/prompt.txt");
+pub(super) const FORM_SLACK: usize = 1024;
 const MODERATION_BLOCKED: &str = "moderation_blocked";
 const JPEG_START: [u8; 2] = [0xFF, 0xD8];
 

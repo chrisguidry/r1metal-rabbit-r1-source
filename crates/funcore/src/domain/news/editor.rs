@@ -1,6 +1,8 @@
 //! The edition's schedule and the result of making one.
 
+use super::rundowns::FIRST_LOOK_S;
 use super::state::EditionRequest;
+use super::topics::Topic;
 use crate::domain::cause::Cause;
 use crate::domain::shelf::Shelf;
 use crate::openai::fault::Fault;
@@ -138,6 +140,58 @@ pub fn note_anew(text: Option<&str>, day: &str, topic: &str) -> Option<String> {
     note(text, day, &format!("{day} {topic}"))
 }
 
+/// The rundowns lost with the network they were asked for over, which the service has no work of to look after: each is asked for anew once the network is there again.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Lost {
+    day: String,
+    names: Vec<String>,
+    at_s: u64,
+    look_count: u32,
+}
+
+impl Lost {
+    /// Notes those of a day's `outcomes` at `now_s` of UTC that were lost, and returns the log line of them, none where none was.
+    pub fn note(&mut self, day: &str, outcomes: &[(String, Result<Outcome, Fault>)], now_s: u64) -> Option<String> {
+        let is_lost = |outcome: &Result<Outcome, Fault>| matches!(outcome, Err(Fault::Offline(_)));
+        let names: Vec<String> =
+            outcomes.iter().filter(|(_, outcome)| is_lost(outcome)).map(|(name, _)| name.clone()).collect();
+        if names.is_empty() {
+            return None;
+        }
+        let line = format!(
+            "news: {} lost with the network, asked for anew where it is there {FIRST_LOOK_S} s from now or later",
+            names.join(", ")
+        );
+        *self = Lost { day: day.into(), names, at_s: now_s, look_count: 0 };
+        Some(line)
+    }
+
+    /// When the network is looked for next, each time after twice the wait before; none where nothing was lost.
+    pub fn next_look_s(&self) -> Option<u64> {
+        let wait = FIRST_LOOK_S.checked_shl(self.look_count).unwrap_or(u64::MAX);
+        (!self.names.is_empty()).then(|| self.at_s.saturating_add(wait))
+    }
+
+    /// True once the network is to be looked for.
+    pub fn is_look_due(&self, now_s: u64) -> bool {
+        self.next_look_s().is_some_and(|look| look <= now_s)
+    }
+
+    /// Takes those of the rundowns `missing` on `day` that were lost and counts the look at the network; where there are none, nothing is lost any more.
+    pub fn take_look(&mut self, day: &str, missing: Vec<Topic>) -> Vec<Topic> {
+        let is_lost = |topic: &Topic| self.day == day && self.names.contains(&topic.name);
+        let lost: Vec<Topic> = missing.into_iter().filter(is_lost).collect();
+        self.names = lost.iter().map(|topic| topic.name.clone()).collect();
+        self.look_count = self.look_count.saturating_add(1);
+        lost
+    }
+}
+
+/// The log line of a lost rundown asked for anew.
+pub fn to_lost_line(topic: &str) -> String {
+    format!("news: the day's {topic}, lost with the network, is asked for anew")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,6 +244,34 @@ mod tests {
             Some("20261013 news\n20261013\n"),
             "a rundown asked anew before the day's own try leaves that try to make"
         );
+    }
+
+    #[test]
+    fn rundown_lost_to_the_network_asked_anew_once() {
+        let day = "20261228";
+        let offline = || Err(Fault::Offline("the stay ended".into()));
+        let outcomes = [
+            ("news".into(), offline()),
+            ("tech".into(), Err(Fault::Temporary("status 500".into()))),
+            ("finance".into(), Ok(Outcome::Kept)),
+            ("local".into(), offline()),
+        ];
+        let mut lost = Lost::default();
+        assert_eq!(lost.note(day, &outcomes[1..3], 1_000), None);
+        assert_eq!((lost.next_look_s(), lost.is_look_due(u64::MAX)), (None, false), "nothing lost, no look");
+        assert_eq!(
+            lost.note(day, &outcomes, 1_000).as_deref(),
+            Some("news: news, local lost with the network, asked for anew where it is there 120 s from now or later")
+        );
+        assert!(!lost.is_look_due(1_119) && lost.is_look_due(1_120));
+        let missing = || ["news", "tech"].map(|name| Topic::named(name, true)).to_vec();
+        assert_eq!(lost.take_look(day, missing()), [Topic::named("news", true)], "one made meanwhile is lost no more");
+        assert_eq!(lost.next_look_s(), Some(1_240), "without a network it is looked for later, and ever more seldom");
+        lost.take_look(day, missing());
+        assert_eq!(lost.next_look_s(), Some(1_480));
+        assert_eq!((lost.take_look("20261229", missing()), lost.next_look_s()), (Vec::new(), None), "its day is over");
+        let noted = note_anew(Some("20261228\n"), day, "news");
+        assert_eq!(note_anew(noted.as_deref(), day, "news"), None, "and is asked for anew once a day");
     }
 
     #[test]
