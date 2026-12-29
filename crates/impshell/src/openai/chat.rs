@@ -3,46 +3,80 @@ use crate::log;
 use crate::net::websocket::Incoming;
 use crate::wifi::radio::NetworkDown;
 use r1_funcore::openai::chat::answer::{Answer, End, Event, parse_event};
-use r1_funcore::openai::chat::turn::{Retry, SocketThread, decide_retry};
+use r1_funcore::openai::chat::turn::{Retry, SocketThread, decide_retry, readable};
+use r1_funcore::openai::deepinfra::ADDRESS_RESPONSES;
 use r1_funcore::openai::fault::Fault;
 use r1_funcore::openai::models::{TIMEOUT, Task, chat};
-use r1_funcore::openai::provider::KeyKind;
+use r1_funcore::openai::provider::{Job, KeyKind, Provider};
 use std::collections::VecDeque;
 use std::io;
 use std::time::Instant;
 
-type TurnRequest<'a> = (&'a str, &'a [&'a str], &'a str);
+pub(super) type TurnRequest<'a> = (&'a str, &'a [&'a str], &'a str);
 
-/// The conversation's requests to OpenAI in one stay in the network.
+/// The conversation's requests to the owner's provider in one stay in the network.
 pub struct Conversation {
-    account: Account,
-    down: NetworkDown,
+    pub(super) account: Account,
+    pub(super) down: NetworkDown,
+    // OpenAI's, which holds the thread between turns.
     socket: Option<TurnSocket>,
+    // Where DeepInfra is asked, which holds nothing.
+    pub(super) deepinfra: String,
 }
 
 impl Conversation {
     /// Requests with the account's key in the stay `down`; nothing connects before it is needed.
     pub fn new(account: &Account, down: &NetworkDown) -> Conversation {
-        Conversation { account: account.clone(), down: down.clone(), socket: None }
+        let (account, down, deepinfra) = (account.clone(), down.clone(), ADDRESS_RESPONSES.into());
+        Conversation { account, down, socket: None, deepinfra }
     }
 
-    /// Opens the turns' WebSocket, so that a turn waits for no handshake once a recorded message is handed over.
+    // As `new`, DeepInfra asked at a test's server.
+    #[cfg(test)]
+    pub fn at(account: &Account, down: &NetworkDown, target: &r1_funcore::codec::http::Target) -> Conversation {
+        let mut conversation = Conversation::new(account, down);
+        conversation.deepinfra = format!("https://{}:{}{}", target.host, target.port, target.path);
+        conversation
+    }
+
+    /// Opens the turns' connection, so that a turn waits for no handshake once a recorded message is handed over.
     pub fn prepare(&mut self) {
-        if let Err(reason) = self.socket() {
-            log!("openai: the conversation's WebSocket is not opened ahead: {reason}");
+        match self.account.provider_of(Job::Chat) {
+            Provider::OpenAi => {
+                if let Err(reason) = self.socket() {
+                    log!("openai: the conversation's WebSocket is not opened ahead: {reason}");
+                }
+            }
+            Provider::DeepInfra => self.prepare_deepinfra(),
         }
     }
 
-    /// Puts a turn to the language model over the WebSocket, handing `on_event` what its answer writes and searches, and books the answer as the conversation's, a turn of its own where `is_first`. A failed answer is booked as far as the service counted it.
+    /// Puts a turn to the provider's language model, handing `on_event` what its answer writes and searches, and books the answer as the conversation's, a turn of its own where `is_first`. A failed answer is booked as far as the service counted it.
     pub fn turn(
         &mut self,
         request: TurnRequest<'_>,
         is_first: bool,
         on_event: impl FnMut(Event),
     ) -> Result<Answer, Fault> {
+        match self.account.provider_of(Job::Chat) {
+            Provider::OpenAi => self.ask_openai(request, is_first, on_event),
+            Provider::DeepInfra => {
+                self.close_socket();
+                self.ask_deepinfra(request, is_first, on_event)
+            }
+        }
+    }
+
+    // Puts a turn to OpenAI's language model over the WebSocket.
+    fn ask_openai(
+        &mut self,
+        (instructions, items, tools): TurnRequest<'_>,
+        is_first: bool,
+        on_event: impl FnMut(Event),
+    ) -> Result<Answer, Fault> {
         let account = self.account.clone();
         let socket = self.socket()?;
-        let result = socket.turn(&account, request, is_first, on_event);
+        let result = socket.turn(&account, (instructions, &readable(items), tools), is_first, on_event);
         if socket.is_spent {
             self.close_socket();
         }
@@ -199,6 +233,7 @@ fn book_answer(
 mod tests {
     use super::*;
     use crate::net::served::{Peer, peer};
+    use r1_funcore::openai::account::Terms;
     use r1_funcore::openai::chat::request::{function_output, user_message};
     use r1_funcore::openai::request::parse_target;
     use std::io::Write;
@@ -394,7 +429,7 @@ mod tests {
     fn service_caches_turns_12_hours() {
         use crate::openai::Key;
         use r1_funcore::domain::chat::memory::Memory;
-        use r1_funcore::domain::chat::tools::functions;
+        use r1_funcore::domain::chat::tools::{Search, functions};
         use r1_funcore::domain::settings::Tools;
         use r1_funcore::openai::chat::request::build_tools;
         use r1_funcore::openai::key;
@@ -408,7 +443,12 @@ mod tests {
         let start = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let instructions = format!(
             "Begun at {start}.\n\n{}",
-            r1_funcore::domain::chat::instructions::to_instructions(&Memory::default(), None, &[], Tools::default())
+            r1_funcore::domain::chat::instructions::to_instructions(
+                &Memory::default(),
+                None,
+                &[],
+                (Tools::default(), &Search::Service)
+            )
         );
         let tools = build_tools(None, true, &functions(Tools::default()));
         let mut thread = vec![user_message("[Sunday 25 October 2026, 18:00, typed] Say only: ok.", &[])];
@@ -455,6 +495,18 @@ mod tests {
             third.usage
         );
         socket.session.close();
+    }
+
+    #[test]
+    fn switch_closes_the_socket() {
+        let account = account();
+        let (socket, server) = socket_to(|peer| peer.read_text());
+        let mut conversation = Conversation::new(&account, &crate::wifi::radio::tests::up());
+        conversation.socket = Some(socket);
+        account.set_terms(Terms { provider: Provider::DeepInfra, ..Terms::default() });
+        assert!(conversation.turn(("x", &[], TOOLS), true, |_| {}).is_err(), "no key can be read");
+        assert!(conversation.socket.is_none());
+        assert_eq!(server.join().unwrap(), None, "OpenAI got the close, and nothing of the turn");
     }
 
     #[test]

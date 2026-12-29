@@ -9,11 +9,14 @@ use crate::base::time::stamp::is_compact_day;
 use crate::domain::bell::{self, Change};
 use crate::domain::hue;
 use crate::domain::scene;
-use crate::domain::settings::{Setting, Tool, Tools, Value, to_change_description};
+use crate::domain::settings::{Setting, Settings, Tool, Tools, Value, to_change_description};
 use crate::domain::signal::robot::Question;
 use crate::domain::signal::spellings;
 use crate::gfx::palette;
 use crate::gfx::theme::Theme;
+use crate::openai::brave;
+use crate::openai::chat::request::{Location, build_tools};
+use crate::openai::provider::{Job, Provider, provider_of};
 use crate::signal::address::Peer;
 use alloc::format;
 use alloc::string::String;
@@ -112,6 +115,43 @@ pub fn functions(tools: Tools) -> String {
         list.push_str(&function);
     }
     format!("[{list}]")
+}
+
+/// Who searches the web for the language model.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Search {
+    // The service that answers, which is told where the device is.
+    Service,
+    // The device, at Brave's, which is not: the model is.
+    Brave(Option<Location>),
+    // The device would, but has no key to Brave.
+    NoKey,
+    // The user has switched the search off.
+    Off,
+}
+
+impl Search {
+    /// Who searches under what the owner has set, `place` being where the device is.
+    pub fn new(settings: &Settings, place: Option<&Location>, has_key: impl FnOnce() -> bool) -> Search {
+        if !settings.tools.is_on(Tool::Web) {
+            return Search::Off;
+        }
+        match provider_of(settings.terms.provider, Job::Chat) {
+            Provider::OpenAi => Search::Service,
+            Provider::DeepInfra if has_key() => Search::Brave(place.cloned()),
+            Provider::DeepInfra => Search::NoKey,
+        }
+    }
+}
+
+/// The tools of a turn's request: the functions of the tools that are on, and the search.
+pub fn request_tools(tools: Tools, search: &Search, place: Option<&Location>) -> String {
+    let functions = functions(tools);
+    match search {
+        Search::Service => build_tools(place, true, &functions),
+        Search::Brave(_) => format!("{},{}]", functions.trim_end_matches(']'), brave::FUNCTION),
+        Search::NoKey | Search::Off => build_tools(None, false, &functions),
+    }
 }
 
 /// The answer to a call of an unknown function, of a tool that is off, or with foreign arguments.
@@ -404,6 +444,8 @@ impl core::fmt::Debug for MemoryCall {
 pub enum ToolCall {
     Memory(MemoryCall),
     Search(String),
+    // The web is searched, where the device does it for the model.
+    Web(String),
     EndOnboarding,
     Forget(String),
     Read { target: ReadTarget, day: Option<String> },
@@ -426,6 +468,7 @@ impl core::fmt::Debug for ToolCall {
         f.write_str(match self {
             ToolCall::Memory(call) => return core::fmt::Debug::fmt(call, f),
             ToolCall::Search(_) => "Search",
+            ToolCall::Web(_) => "Web",
             ToolCall::EndOnboarding => "EndOnboarding",
             ToolCall::Forget(_) => "Forget",
             ToolCall::Read { .. } => "Read",
@@ -448,6 +491,7 @@ impl ToolCall {
         matches!(
             self,
             ToolCall::Search(_)
+                | ToolCall::Web(_)
                 | ToolCall::Read { .. }
                 | ToolCall::Forget(_)
                 | ToolCall::Bell(_)
@@ -463,6 +507,7 @@ impl ToolCall {
     // The tool a call needs on; none for the memory's.
     const fn tool(&self) -> Option<Tool> {
         match self {
+            ToolCall::Web(_) => Some(Tool::Web),
             ToolCall::Read { target, .. } => Some(target.tool()),
             ToolCall::Device(_) | ToolCall::Change(..) | ToolCall::Bell(_) | ToolCall::Spellings(_) => {
                 Some(Tool::Device)
@@ -508,6 +553,7 @@ pub fn parse_tool_call(name: &str, arguments: &str, tools: Tools) -> Option<Tool
             replaces: words_at(arguments, &["replaces"]),
         }),
         "search_memory" => ToolCall::Search(text_field(arguments, "query").unwrap_or_default()),
+        "search_web" => ToolCall::Web(words_at(arguments, &["query"])?),
         "profile" => ToolCall::Memory(MemoryCall::Profile {
             area: Area::parse(text_at(arguments, &["area"])?)?,
             entries: list_field(arguments, "entries"),
@@ -619,6 +665,58 @@ mod tests {
             parse_tool_call("forget", r#"{"which":" 20261016 "}"#, memory_only),
             Some(ToolCall::Forget("20261016".into()))
         );
+    }
+
+    fn place() -> Location {
+        let [country, region, city, zone] = ["AT", "Vienna", "Vienna", "Europe/Vienna"].map(String::from);
+        Location { country, region, city, zone }
+    }
+
+    fn on(provider: Provider) -> Settings {
+        Settings::default().with_value(Setting::Provider, Value::Provider(provider))
+    }
+
+    #[test]
+    fn search_offered_with_a_brave_key() {
+        let (settings, place) = (on(Provider::DeepInfra), place());
+        let search = Search::new(&settings, Some(&place), || true);
+        assert_eq!(search, Search::Brave(Some(place.clone())));
+        let tools = request_tools(settings.tools, &search, Some(&place));
+        assert_eq!(value_at(&tools, &[]).map(str::len), Some(tools.len()), "one JSON list");
+        assert_eq!(
+            items(&tools, &[]).last().map(str::trim),
+            Some(brave::FUNCTION),
+            "the device's own function, behind those that are always there"
+        );
+        assert!(!tools.contains("web_search"), "which the service would take and leave undone: {tools}");
+        let call = parse_tool_call("search_web", r#"{"query":"tea"}"#, settings.tools);
+        assert_eq!(call, Some(ToolCall::Web("tea".into())));
+        assert!(call.as_ref().is_some_and(ToolCall::needs_answer) && format!("{call:?}") == "Some(Web)");
+        assert_eq!(parse_tool_call("search_web", r#"{"query":" "}"#, settings.tools), None);
+        assert_eq!(parse_tool_call("search_web", r#"{"query":"x"}"#, settings.tools.with(Tool::Web, false)), None);
+    }
+
+    #[test]
+    fn no_search_without_a_key_or_switched_off() {
+        let settings = on(Provider::DeepInfra);
+        let off = Settings { tools: settings.tools.with(Tool::Web, false), ..settings };
+        for (settings, has_key, search) in [(settings, false, Search::NoKey), (off, true, Search::Off)] {
+            assert_eq!(Search::new(&settings, None, || has_key), search);
+            assert_eq!(request_tools(settings.tools, &search, Some(&place())), functions(settings.tools));
+        }
+    }
+
+    #[test]
+    fn openai_searches_by_itself() {
+        let (settings, place) = (on(Provider::OpenAi), place());
+        let search = Search::new(&settings, Some(&place), || panic!("its search takes no key of Brave's"));
+        assert_eq!(search, Search::Service);
+        assert_eq!(
+            request_tools(settings.tools, &search, Some(&place)),
+            build_tools(Some(&place), true, &functions(settings.tools))
+        );
+        let off = Settings { tools: settings.tools.with(Tool::Web, false), ..settings };
+        assert_eq!(Search::new(&off, None, || true), Search::Off);
     }
 
     #[test]

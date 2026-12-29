@@ -4,12 +4,13 @@ use super::memory::Memory;
 use super::onboarding::Progress;
 use super::picture;
 use super::state::{Lapse, Milestone};
-use super::tools::{Act, Asked, DONE, MemoryCall, ReadTarget, ToolCall, Words};
+use super::tools::{Act, Asked, DONE, MemoryCall, ReadTarget, ToolCall, UNKNOWN, Words};
 use crate::base::time::Moment;
 use crate::base::time::stamp::is_compact_day;
 use crate::domain::hue;
 use crate::domain::settings::{Setting, Settings, Tool, Value};
 use crate::domain::signal::robot::{Question, Reply};
+use crate::openai::provider::{Job, Provider, provider_of};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -24,6 +25,8 @@ const FORGET_OPENED: &str =
 const NO_FACT: &str = "No fact you keep holds that text.";
 const STAGED: &str =
     "It waits on its line for the user's click once your reply is over: say so, and never that it is set.";
+const OWNERS_MODELS: &str = "Not changed: on DeepInfra only the user picks the models, in the settings. Say so.";
+const OWNERS_PROVIDER: &str = "- AI service: DeepInfra, which only the user changes, as they do its models\n";
 
 /// What a call has its turn do before the model is answered.
 #[derive(Clone, PartialEq, Eq)]
@@ -39,6 +42,10 @@ pub enum Step<'a> {
     Forget(&'a str),
     // The memory takes it (`apply_to_memory`).
     Remember(&'a MemoryCall),
+    // Refused as it stands, which the model tells the user.
+    Refuse(&'static str),
+    // The web is searched for it.
+    Web(&'a str),
     // Answered as it stands, the device acting once the reply is over.
     Answer(&'static str, Act),
     // The turn runs the Hue bridge's errand (`hue::Errand`), whose end is the answer.
@@ -57,6 +64,8 @@ impl core::fmt::Debug for Step<'_> {
             Step::Effects(..) => "Effects",
             Step::Forget(_) => "Forget",
             Step::Remember(_) => "Remember",
+            Step::Refuse(_) => "Refuse",
+            Step::Web(_) => "Web",
             Step::Answer(..) => "Answer",
             Step::Hue(_) => "Hue",
             Step::Picture(_) => "Picture",
@@ -68,6 +77,11 @@ impl core::fmt::Debug for Step<'_> {
 pub fn to_step<'a>(call: &'a ToolCall, settings: &Settings) -> Step<'a> {
     match call {
         ToolCall::Search(query) => Step::Search { query, has_papers: settings.tools.is_on(Tool::Notes) },
+        // One the model knows from the thread alone, for it is not offered: OpenAI searches by itself.
+        ToolCall::Web(_) if provider_of(settings.terms.provider, Job::Chat) == Provider::OpenAi => {
+            Step::Refuse(UNKNOWN)
+        }
+        ToolCall::Web(query) => Step::Web(query),
         ToolCall::Read { target, day } => Step::Read { target: *target, day: day.as_deref() },
         ToolCall::ReadSignal(name) => Step::Ask(Asked::Signal(Question::Read(name.clone()))),
         ToolCall::DraftSignal { conversation, .. } => Step::Ask(Asked::Signal(Question::Draft(conversation.clone()))),
@@ -77,12 +91,30 @@ pub fn to_step<'a>(call: &'a ToolCall, settings: &Settings) -> Step<'a> {
         ToolCall::EndOnboarding => Step::Effects(ONBOARDING_ANSWER, vec![Effect::Onboarded, Effect::Stale]),
         ToolCall::Forget(which) => Step::Forget(which),
         ToolCall::Device(act) => Step::Answer(DONE, act.clone()),
+        // Another of DeepInfra's models would spend the owner's money at a price nobody looked at.
+        ToolCall::Change(Setting::Model(_), _) if settings.terms.provider == Provider::DeepInfra => {
+            Step::Refuse(OWNERS_MODELS)
+        }
         ToolCall::Change(setting, value) => {
             Step::Answer(to_change_answer(settings, *setting, *value), Act::Change(*setting, *value))
         }
         ToolCall::Memory(call) => Step::Remember(call),
         ToolCall::Hue(call) => Step::Hue(call),
         ToolCall::Picture(call) => Step::Picture(call),
+    }
+}
+
+/// The settings as the model reads them: while DeepInfra does the work that is told, and OpenAI's models, which then do none, are not.
+pub fn to_settings_answer(settings: &Settings) -> String {
+    let readout = settings.to_readout();
+    match settings.terms.provider {
+        Provider::OpenAi => readout,
+        Provider::DeepInfra => {
+            let models = Setting::ALL.into_iter().filter(|setting| matches!(setting, Setting::Model(_)));
+            let heads: Vec<String> = models.map(|setting| format!("- {}:", setting.to_name())).collect();
+            let is_told = |line: &&str| !heads.iter().any(|head| line.starts_with(head.as_str()));
+            readout.split_inclusive('\n').filter(is_told).fold(OWNERS_PROVIDER.into(), |text, line| text + line)
+        }
     }
 }
 
@@ -285,6 +317,33 @@ mod tests {
             [Step::Answer(DONE, Act::Change(limit.0, limit.1)), Step::Answer(STAGED, Act::Change(shown.0, shown.1))],
             "a change acts either way, and its answer says whether it waits for a click"
         );
+    }
+
+    #[test]
+    fn robot_picks_no_deepinfra_model() {
+        let openai = Settings::default();
+        let deepinfra = openai.with_value(Setting::Provider, Value::Provider(Provider::DeepInfra));
+        for setting in Setting::ALL {
+            let Setting::Model(task) = setting else { continue };
+            let call = ToolCall::Change(setting, openai.value(setting));
+            assert_eq!(to_step(&call, &deepinfra), Step::Refuse(OWNERS_MODELS), "{task:?}");
+            assert!(matches!(to_step(&call, &openai), Step::Answer(_, Act::Change(..))), "{task:?}");
+        }
+        let limit = ToolCall::Change(Setting::Limit, Value::Step(None));
+        assert_eq!(to_step(&limit, &deepinfra), to_step(&limit, &openai), "the other settings change as ever");
+        assert_eq!(to_settings_answer(&openai), openai.to_readout());
+        let told = to_settings_answer(&deepinfra);
+        assert!(told.starts_with(OWNERS_PROVIDER) && told.contains("\n- robot_reasoning: "), "{told}");
+        assert!(!told.contains("gpt-"), "no model of OpenAI's does anything now: {told}");
+    }
+
+    #[test]
+    fn web_searched_by_the_turn() {
+        let (call, openai) = (ToolCall::Web("tea".into()), Settings::default());
+        let deepinfra = openai.with_value(Setting::Provider, Value::Provider(Provider::DeepInfra));
+        let step = to_step(&call, &deepinfra);
+        assert_eq!((format!("{step:?}").as_str(), step), ("Web", Step::Web("tea")));
+        assert_eq!(to_step(&call, &openai), Step::Refuse(UNKNOWN), "OpenAI searches by itself, and Brave is not paid");
     }
 
     #[test]

@@ -8,15 +8,15 @@ use r1_funcore::domain::chat::calls::{self, Effect, Step};
 use r1_funcore::domain::chat::instructions::{self, Instructions};
 use r1_funcore::domain::chat::reply::{self, Reply, Update};
 use r1_funcore::domain::chat::state::{Input, Store, Turns, to_kind};
-use r1_funcore::domain::chat::thread::{RobotState, Shown, Thread};
-use r1_funcore::domain::chat::tools::{self, Asked, MemoryCall, UNKNOWN};
+use r1_funcore::domain::chat::thread::{RobotState, Shown, TRIMMED_LINE, Thread};
+use r1_funcore::domain::chat::tools::{self, Asked, MemoryCall, Search, UNKNOWN};
 use r1_funcore::domain::chat::transcript::{Entry, EntryKind};
 use r1_funcore::domain::chat::{InputKind, MET_LINE, message, recall};
-use r1_funcore::domain::settings::{Settings, Tool};
+use r1_funcore::domain::settings::{Settings, Tools};
 use r1_funcore::domain::signal::robot::Reply as Answered;
 use r1_funcore::domain::voice::Query;
 use r1_funcore::openai::chat::answer::{Answer, Call};
-use r1_funcore::openai::chat::request::{Location, build_tools, user_message};
+use r1_funcore::openai::chat::request::{Location, user_message};
 use r1_funcore::openai::fault::Fault;
 use r1_funcore::openai::transcript::Subject;
 use std::ffi::CStr;
@@ -50,15 +50,15 @@ impl Worker for Robot {
 }
 
 impl Shared<Robot> {
-    fn read_context(&self, instructions: &mut Option<Instructions>, settings: &Settings) -> (String, Thread) {
-        (self.instructions(instructions, settings), self.read_store(|store| store.thread.clone()))
+    fn read_context(&self, instructions: &mut Option<Instructions>, told: (Tools, &Search)) -> (String, Thread) {
+        (self.instructions(instructions, told), self.read_store(|store| store.thread.clone()))
     }
 
     fn settings(&self) -> Settings {
         self.board.lock().job.settings
     }
 
-    fn write_entry(&self, kind: EntryKind, text: &str) {
+    pub(super) fn write_entry(&self, kind: EntryKind, text: &str) {
         self.write_entry_at(clock::local(), kind, text);
     }
 
@@ -82,6 +82,22 @@ impl Shared<Robot> {
             files::write_item(&self.job.data, &change);
             change.is_folded()
         })
+    }
+
+    // Lets the thread's oldest turns go where the provider, which folds none, would be sent too much; the instructions then hold the newest recollections in their place. Before a turn's own items alone: a message with a photo is known by its place.
+    fn trim_thread(&self, instructions: &mut Option<Instructions>) {
+        let Some(most) = self.account.thread_bytes() else { return };
+        let change = self.change_store(|store| {
+            let change = store.thread.trim(most);
+            change.iter().for_each(|change| {
+                files::write_item(&self.job.data, change);
+            });
+            change
+        });
+        if change.is_some() {
+            log!("{TRIMMED_LINE}");
+            instructions::mark_stale(instructions);
+        }
     }
 
     fn add_output(&self, call: &str, output: &str) {
@@ -159,6 +175,7 @@ impl Shared<Robot> {
             self.set_idle();
             return;
         }
+        self.trim_thread(instructions);
         let mut shown = Vec::new();
         for (item, sent) in items {
             match sent {
@@ -171,17 +188,17 @@ impl Shared<Robot> {
         self.answer(instructions, (conversation, down), (place.as_ref(), &shown));
     }
 
-    fn instructions(&self, instructions: &mut Option<Instructions>, settings: &Settings) -> String {
-        let tools = settings.tools;
-        if let Some(text) = instructions::warm_text(instructions, sys::monotonic(), tools) {
+    fn instructions(&self, instructions: &mut Option<Instructions>, told: (Tools, &Search)) -> String {
+        if let Some(text) = instructions::warm_text(instructions, sys::monotonic(), told) {
             return text.into();
         }
         let (memory, plan) =
             self.read_store(|store| (store.memory.clone(), store.robot.as_ref().and_then(RobotState::plan)));
         let today = Moment::from_seconds(clock::local()).to_compact_date();
         let days = files::read_recall_days(&self.job.data, &today);
-        let text = instructions::to_instructions(&memory, plan.as_ref(), &days, tools);
-        instructions.insert(Instructions::new(text, tools, sys::monotonic())).text.clone()
+        let text = instructions::to_instructions(&memory, plan.as_ref(), &days, told);
+        let told = (told.0, told.1.clone());
+        instructions.insert(Instructions::new(text, told, sys::monotonic())).text.clone()
     }
 
     fn begin_voice(&self) -> bool {
@@ -223,8 +240,9 @@ impl Shared<Robot> {
         let ending = loop {
             // The tools of each round are those on as it begins, so a switch counts from the next request.
             let settings = self.settings();
-            let tools = build_tools(place, settings.tools.is_on(Tool::Web), &tools::functions(settings.tools));
-            let (text, thread) = self.read_context(instructions, &settings);
+            let search = Search::new(&settings, place, || self.account.has_search_key());
+            let tools = tools::request_tools(settings.tools, &search, place);
+            let (text, thread) = self.read_context(instructions, (settings.tools, &search));
             self.set_thinking();
             reply.begin_round(Moment::from_seconds(clock::local()).to_time_text());
             let items = thread.to_sent(shown);
@@ -314,6 +332,14 @@ impl Shared<Robot> {
                 reply.note_refusal(is_refused);
                 (answer, None)
             }
+            Step::Refuse(answer) => {
+                reply.note_refusal(true);
+                (answer.into(), None)
+            }
+            Step::Web(query) => {
+                let refusal = reply.take_search().map(String::from);
+                (refusal.unwrap_or_else(|| self.search_web(query, down)), None)
+            }
             Step::Answer(answer, act) => (answer.into(), Some(act)),
             Step::Hue(call) => (hue::run(&self.job.data, call.clone(), down), None),
             Step::Picture(call) => (self.show_picture(call.clone(), down), None),
@@ -365,5 +391,302 @@ impl Shared<Robot> {
         self.board.lock().job.ask_readout(asked);
         self.board.raise();
         self.board.wait(|state| state.job.readout_answer.take())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::served::{Connection, head, listen, serve_answers};
+    use crate::openai::Account;
+    use crate::storage::{Data, scratch};
+    use crate::sync::Board;
+    use crate::wifi::radio::tests::{up, without_networks};
+    use r1_funcore::base::json::{text_at, value_at};
+    use r1_funcore::codec::http::Target;
+    use r1_funcore::domain::camera::Shot;
+    use r1_funcore::domain::cause::Cause;
+    use r1_funcore::domain::chat::THREAD_FILE;
+    use r1_funcore::domain::voice::{Phase, Voice};
+    use r1_funcore::openai::account::Terms;
+    use r1_funcore::openai::provider::{KeyKind, Provider};
+    use r1_funcore::storage::{CHAT_PRIVATE, OPENAI};
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc;
+    use std::thread;
+
+    const STREAM_HEAD: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+
+    // The conversation with its files in a scratch directory, answered by that provider.
+    fn shared(name: &str, provider: Provider) -> (Shared<Robot>, PathBuf) {
+        let root = scratch(name);
+        let account = Account::new(Data::with_root(&root), without_networks().online());
+        let board = Board::new(Voice::new(true)).unwrap();
+        let shared = Shared { board, account, job: Robot { data: Data::with_root(&root) } };
+        let terms = Terms { provider, ..Terms::default() };
+        shared.account.set_terms(terms);
+        shared.board.lock().job.settings.terms = terms;
+        assert!(shared.is_ready());
+        (shared, root)
+    }
+
+    // The same with a key to DeepInfra, and none to Brave.
+    fn deepinfra(name: &str) -> (Shared<Robot>, PathBuf) {
+        let (shared, root) = shared(name, Provider::DeepInfra);
+        shared.job.data.put(OPENAI, KeyKind::DeepInfra.file(), b"Fake0DeepInfraKey_-9").unwrap();
+        (shared, root)
+    }
+
+    fn say(shared: &Shared<Robot>, conversation: &mut Conversation, words: &str, photo: Option<Shot>) {
+        let input = Input::Message { query: Query::Text(words.into()), cut_reply: None, photo };
+        shared.run_turn(&mut None, vec![input], (conversation, &up()));
+    }
+
+    fn at(shared: &Shared<Robot>, target: &Target) -> Conversation {
+        Conversation::at(&shared.account, &up(), target)
+    }
+
+    fn thread_of(shared: &Shared<Robot>) -> String {
+        let kept = shared.job.data.text(CHAT_PRIVATE, THREAD_FILE).unwrap().unwrap_or_default();
+        assert_eq!(kept, shared.read_store(|store| store.thread.to_text()), "the file holds what the turns go by");
+        kept
+    }
+
+    fn phase(shared: &Shared<Robot>) -> Phase {
+        shared.board.take(|state| state.take_report()).phase
+    }
+
+    fn message(text: &str) -> String {
+        format!(
+            "{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{text}\"}}]}}"
+        )
+    }
+
+    fn call(name: &str, id: &str, arguments: &str) -> String {
+        format!("{{\"type\":\"function_call\",\"name\":\"{name}\",\"call_id\":\"{id}\",\"arguments\":\"{arguments}\"}}")
+    }
+
+    fn delta(text: &str) -> String {
+        format!("data: {{\"type\":\"response.output_text.delta\",\"delta\":\"{text}\"}}\n\n")
+    }
+
+    fn done(output: &[String]) -> String {
+        format!(
+            "data: {{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",\"output\":[{}],\"usage\":{{\"input_tokens\":10,\"output_tokens\":2}}}}}}\n\n",
+            output.join(",")
+        )
+    }
+
+    fn answer(output: &[String]) -> Vec<u8> {
+        format!("{STREAM_HEAD}{}", done(output)).into_bytes()
+    }
+
+    #[test]
+    fn tool_loop_with_a_photo() {
+        let (shared, root) = deepinfra("chat-loop");
+        let thought =
+            "{\"type\":\"reasoning\",\"summary\":[],\"content\":[{\"type\":\"reasoning_text\",\"text\":\"Hm.\"}]}";
+        let first = [
+            thought.into(),
+            call("search_memory", "call_1", "{\\\"query\\\":\\\"tea\\\"}"),
+            call("search_web", "call_2", "{\\\"query\\\":\\\"tea\\\"}"),
+            call("change_setting", "call_3", "{\\\"setting\\\":\\\"robot_model\\\",\\\"value\\\":\\\"gpt-6-luna\\\"}"),
+        ];
+        let second = [call("read_device", "call_4", "{\\\"what\\\":\\\"settings\\\",\\\"day\\\":null}")];
+        let (target, requests) =
+            serve_answers("/deepinfra", vec![answer(&first), answer(&second), answer(&[message("A cup.")])]);
+        say(&shared, &mut at(&shared, &target), "What is this?", Some(Shot { jpeg: b"foo".to_vec() }));
+        let requests = requests.recv().unwrap();
+        let bodies: Vec<String> = requests.into_iter().map(|(_, _, body)| String::from_utf8(body).unwrap()).collect();
+        assert_eq!(bodies.len(), 3);
+        assert!(bodies.iter().all(|body| body.contains("base64,Zm9v")), "each round sees the photo");
+        assert!(
+            bodies.iter().all(|body| !body.contains("web_search") && !body.contains("\"name\":\"search_web\",\"desc")),
+            "without a key no search is offered"
+        );
+        assert!(bodies[0].contains("Web search: you have none now"), "and the model is told why");
+        let kept = thread_of(&shared);
+        assert!(!kept.contains("base64") && kept.contains(thought));
+        for (id, told) in [
+            ("call_1", ""),
+            ("call_2", "Not searched: the device holds no key to Brave."),
+            ("call_3", "Not changed: on DeepInfra only the user picks the models"),
+        ] {
+            let output = format!("{{\"type\":\"function_call_output\",\"call_id\":\"{id}\",\"output\":\"{told}");
+            assert!(bodies[1].contains(&output) && kept.contains(&output), "{id}: {kept}");
+        }
+        assert!(bodies[2].contains("- AI service: DeepInfra") && kept.ends_with(&format!("{}\n", message("A cup."))));
+        let report = shared.board.take(|state| state.take_report());
+        assert_eq!(report.phase, Phase::Idle);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn thread_keeps_no_id_of_deepinfras() {
+        let (shared, root) = deepinfra("chat-ids");
+        let with_id = |item: String, id: &str| item.replacen('{', &format!("{{\"id\":\"{id}\","), 1);
+        let arguments = "{\\\"query\\\":\\\"\\\\\\\"id\\\\\\\":7\\\"}";
+        let told = "It says \\\"id\\\": 7.";
+        let first = [with_id(call("search_memory", "call_1", arguments), "fc_1")];
+        let second = [with_id(message(told), "msg_1")];
+        let (target, requests) = serve_answers("/deepinfra", vec![answer(&first), answer(&second)]);
+        say(&shared, &mut at(&shared, &target), "Which?", None);
+        let kept = thread_of(&shared);
+        assert!(kept.lines().all(|item| value_at(item, &["id"]).is_none()), "{kept}");
+        assert!(kept.contains(arguments) && kept.contains(told), "what is said of an id stays: {kept}");
+        let calls: Vec<Option<&str>> = kept.lines().map(|item| text_at(item, &["call_id"])).collect();
+        assert_eq!(calls, [None, Some("call_1"), Some("call_1"), None], "the call and its output stay paired");
+        let body = String::from_utf8(requests.recv().unwrap()[1].2.clone()).unwrap();
+        assert!(!body.contains("fc_1") && body.contains(arguments), "nor does the next round send it");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn searches_of_a_turn_capped() {
+        let (shared, root) = deepinfra("chat-searches");
+        let search = |id: usize| call("search_web", &format!("call_{id}"), "{\\\"query\\\":\\\"tea\\\"}");
+        let first: Vec<String> = (1..=5).map(search).collect();
+        let second: Vec<String> = (6..=9).map(search).collect();
+        let done = || answer(&[message("Tea.")]);
+        let answers = vec![answer(&first), answer(&second), done(), answer(&[search(10)]), done()];
+        let (target, _requests) = serve_answers("/deepinfra", answers);
+        let mut conversation = at(&shared, &target);
+        say(&shared, &mut conversation, "Search.", None);
+        say(&shared, &mut conversation, "Again.", None);
+        let kept = thread_of(&shared);
+        // Without a key every search that is still tried comes to the same answer, and Brave is asked for none.
+        let is_tried: Vec<bool> = kept
+            .lines()
+            .filter_map(|item| text_at(item, &["output"]))
+            .map(|output| output.contains("the device holds no key"))
+            .collect();
+        assert_eq!(
+            is_tried,
+            [true, true, true, true, true, true, true, true, false, true],
+            "the ninth is not, though it comes a round later, and the next turn starts anew"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn broken_answer_leaves_a_thread_that_goes_on() {
+        let (shared, root) = deepinfra("chat-broken");
+        let broken = [STREAM_HEAD, &delta("Half an ans")].concat().into_bytes();
+        let (target, requests) = serve_answers("/deepinfra", vec![broken, answer(&[message("Whole.")])]);
+        let mut conversation = at(&shared, &target);
+        say(&shared, &mut conversation, "First?", None);
+        assert!(matches!(phase(&shared), Phase::Failed(_)));
+        let kept = thread_of(&shared);
+        assert!(kept.contains("First?") && !kept.contains("Half"), "{kept}");
+        say(&shared, &mut conversation, "Second?", None);
+        let body = String::from_utf8(requests.recv().unwrap()[1].2.clone()).unwrap();
+        assert!(body.contains("First?") && body.contains("Second?") && !body.contains("Half"));
+        assert!(thread_of(&shared).contains("Whole."));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hushed_reply_is_kept_and_said_no_more() {
+        let (shared, root) = deepinfra("chat-hushed");
+        let (target, listener) = listen("/deepinfra");
+        let (sender, receiver) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let mut connection = Connection::accept(&listener);
+            head(&mut connection).unwrap();
+            connection.write_all([STREAM_HEAD, &delta("One. ")].concat().as_bytes()).unwrap();
+            connection.flush().unwrap();
+            receiver.recv().unwrap();
+            connection.write_all([delta("Two."), done(&[message("One. Two.")])].concat().as_bytes()).unwrap();
+        });
+        thread::scope(|scope| {
+            scope.spawn(|| say(&shared, &mut at(&shared, &target), "Count.", None));
+            crate::sync::tests::wait_until(|| shared.board.lock().voice().is_some());
+            shared.hush();
+            sender.send(()).unwrap();
+        });
+        server.join().unwrap();
+        assert_eq!(shared.board.lock().voice(), None, "the voice stays silent for the rest");
+        assert!(thread_of(&shared).contains("One. Two."), "and the model knows what it wrote");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn missing_key_fails_the_turn_by_its_name() {
+        let (shared, root) = shared("chat-no-key", Provider::DeepInfra);
+        say(&shared, &mut Conversation::new(&shared.account, &up()), "Hi", None);
+        assert_eq!(phase(&shared), Phase::Failed(Cause::NoKey(KeyKind::DeepInfra)));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // Fills the thread past what is sent to DeepInfra's default model.
+    fn fill(shared: &Shared<Robot>) {
+        for at in 0..60 {
+            shared.add_item(user_message(&format!("Question {at}. {}", "x".repeat(10_000)), &[]));
+            shared.add_item(message(&format!("Answer {at}.")));
+        }
+    }
+
+    #[test]
+    fn long_thread_cut_before_a_deepinfra_turn() {
+        let (shared, root) = deepinfra("chat-long");
+        fill(&shared);
+        let (target, requests) = serve_answers("/deepinfra", vec![answer(&[message("Hi.")])]);
+        say(&shared, &mut at(&shared, &target), "And now?", None);
+        let body = String::from_utf8(requests.recv().unwrap()[0].2.clone()).unwrap();
+        for text in [body, thread_of(&shared)] {
+            assert!(!text.contains("Question 0.") && !text.contains("Answer 30."), "the older half goes");
+            assert!(text.contains("Question 59.") && text.contains("And now?"), "the newest stays");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn openai_thread_never_cut() {
+        let (shared, root) = shared("chat-uncut", Provider::OpenAi);
+        fill(&shared);
+        let kept = thread_of(&shared);
+        shared.trim_thread(&mut None);
+        assert_eq!(thread_of(&shared), kept, "OpenAI folds the thread itself");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // Lends the account a key of the environment's, which lies in memory alone and goes with the file returned.
+    fn lend_key(root: &Path, kind: KeyKind, variable: &str) -> std::fs::File {
+        use std::os::fd::AsRawFd;
+        let mut file = sys::memory_file(c"key").unwrap();
+        file.write_all(std::env::var(variable).unwrap_or_else(|_| panic!("a key in {variable}")).as_bytes()).unwrap();
+        let path = root.join(OPENAI).join(kind.file());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(format!("/proc/self/fd/{}", file.as_raw_fd()), path).unwrap();
+        file
+    }
+
+    // Two turns at the real services, one that needs a tool and one that needs a search; run by hand.
+    #[test]
+    #[ignore]
+    fn live_deepinfra_turns() {
+        let (shared, root) = shared("chat-live", Provider::DeepInfra);
+        let _keys = [
+            lend_key(&root, KeyKind::DeepInfra, "DEEPINFRA_API_KEY"),
+            lend_key(&root, KeyKind::Brave, "BRAVE_API_KEY"),
+        ];
+        let mut conversation = Conversation::new(&shared.account, &up());
+        for (words, function) in [
+            ("Read the device's settings: which theme is set, and which AI service does the work?", "read_device"),
+            ("Search the web: which version of the Rust compiler is the newest stable one?", "search_web"),
+        ] {
+            say(&shared, &mut conversation, words, None);
+            let kept = thread_of(&shared);
+            println!("{}", kept.lines().last().unwrap());
+            assert_eq!(phase(&shared), Phase::Idle);
+            assert!(kept.lines().any(|item| text_at(item, &["name"]) == Some(function)), "{kept}");
+            assert!(kept.lines().all(|item| value_at(item, &["id"]).is_none()), "{kept}");
+        }
+        let days = files::every_day(&shared.job.data);
+        let kinds: Vec<EntryKind> = days[0].1.iter().map(|entry| entry.kind).collect();
+        assert!(kinds.contains(&EntryKind::Searches) && kinds.contains(&EntryKind::Sources), "{kinds:?}");
+        println!("{:?}", shared.account.ledger().unwrap());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

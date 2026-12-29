@@ -85,7 +85,7 @@ pub fn user_message(text: &str, photos: &[&[u8]]) -> String {
     message("user", text, photos)
 }
 
-fn message(role: &str, text: &str, photos: &[&[u8]]) -> String {
+pub(in crate::openai) fn message(role: &str, text: &str, photos: &[&[u8]]) -> String {
     let mut item = format!(
         "{{\"type\":\"message\",\"role\":\"{role}\",\"content\":[{{\"type\":\"input_text\",\"text\":\"{}\"}}",
         escape(text)

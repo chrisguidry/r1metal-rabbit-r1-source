@@ -17,6 +17,7 @@ use alloc::vec::Vec;
 const FUNCTION_CALL: &str = "function_call";
 pub(super) const FUNCTION_OUTPUT: &str = "function_call_output";
 const COMPACTION: &str = "compaction";
+const REASONING: &str = "reasoning";
 const CITATION: &str = "url_citation";
 
 fn to_single_line(item: &str) -> String {
@@ -29,6 +30,11 @@ fn item_type(item: &str) -> &str {
 
 pub(crate) fn is_compaction(item: &str) -> bool {
     item_type(item) == COMPACTION
+}
+
+// Whether a model's thought is encrypted, as those of OpenAI's models are; none for an item of another kind.
+pub(in crate::openai) fn is_thought_encrypted(item: &str) -> Option<bool> {
+    (item_type(item) == REASONING).then(|| text_at(item, &["encrypted_content"]).is_some())
 }
 
 fn call_id_in<'a>(item: &'a str, kind: &str) -> Option<&'a str> {

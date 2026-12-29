@@ -760,12 +760,18 @@ mod tests {
     fn stale_while_lent() {
         let mut turns = Turns::default();
         let tools = crate::domain::settings::Tools::default();
-        turns.instructions.give(Some(Instructions::new("x".into(), tools, core::time::Duration::ZERO)));
+        let search = crate::domain::chat::tools::Search::Service;
+        let told = Instructions::new("x".into(), (tools, search.clone()), core::time::Duration::ZERO);
+        turns.instructions.give(Some(told));
         let held = turns.instructions.take().expect("not lent yet");
         turns.mark_stale();
         turns.give_instructions(held);
         let lent = turns.instructions.get_mut().expect("given back");
-        assert_eq!(instructions::warm_text(lent, core::time::Duration::ZERO, tools), None, "rebuilt all the same");
+        assert_eq!(
+            instructions::warm_text(lent, core::time::Duration::ZERO, (tools, &search)),
+            None,
+            "rebuilt all the same"
+        );
         turns.give_instructions(None);
     }
 

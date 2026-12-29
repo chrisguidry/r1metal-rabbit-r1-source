@@ -3,12 +3,23 @@
 use super::passage::Passages;
 use super::tools::{Act, ToolCall};
 use super::transcript::{Entry, EntryKind, to_source_line};
+use crate::base::text::to_one_line;
 use crate::domain::voice::Phase;
+use crate::openai::brave::Found;
 use crate::openai::chat::answer::{Answer, Call, Event};
+use crate::openai::fault::Fault;
 use crate::openai::output::strip_citations;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+
+const NO_SEARCH_KEY: &str = "Not searched: the device holds no key to Brave. Tell the user so.";
+const SEARCH_FAILED: &str = "Not searched: the web search failed. Tell the user so, and give no guess as an answer.";
+
+const NO_SEARCH_LEFT: &str =
+    "Not searched: no search is left in this turn. Answer from what you have, and say what you could not find out.";
+// The most searches the device makes in one turn: Brave gives the owner a fixed number a month.
+const MOST_SEARCHES: usize = 8;
 
 /// The entries an answer writes into the day's file, in order.
 pub fn to_entries(answer: &Answer) -> Vec<(EntryKind, String)> {
@@ -26,6 +37,22 @@ pub fn to_entries(answer: &Answer) -> Vec<(EntryKind, String)> {
         entries.push((EntryKind::Sources, sources.join("\n")));
     }
     entries
+}
+
+/// The entries a search the device made for the model writes into the day's file: what was searched for, and the pages found.
+pub fn to_search_entries(query: &str, found: &Found) -> Vec<(EntryKind, String)> {
+    let sources: Vec<String> = found.sources.iter().map(|(title, url)| to_source_line(title, url)).collect();
+    let sources = (!sources.is_empty()).then(|| (EntryKind::Sources, sources.join("\n")));
+    core::iter::once((EntryKind::Searches, to_one_line(query))).chain(sources).collect()
+}
+
+/// The model's answer to its search: what was found, or that nothing was searched and why.
+pub fn to_search_answer(result: Result<Found, Fault>) -> String {
+    match result {
+        Ok(found) => found.text,
+        Err(Fault::NoKey(_)) => NO_SEARCH_KEY.into(),
+        Err(_) => SEARCH_FAILED.into(),
+    }
 }
 
 /// The log line of an answer the model did not finish.
@@ -64,6 +91,7 @@ pub struct Reply {
     is_first: bool,
     needs_answer: bool,
     is_folded: bool,
+    searches: usize,
 }
 
 impl Reply {
@@ -79,6 +107,7 @@ impl Reply {
             is_first: true,
             needs_answer: false,
             is_folded: false,
+            searches: 0,
         }
     }
 
@@ -130,6 +159,12 @@ impl Reply {
         self.needs_answer |= is_refused;
     }
 
+    /// Counts a search the model asks the device for, whatever comes of it; the model's answer in its place once the turn has none left.
+    pub fn take_search(&mut self) -> Option<&'static str> {
+        self.searches += 1;
+        (self.searches > MOST_SEARCHES).then_some(NO_SEARCH_LEFT)
+    }
+
     /// Notes a stored item, which folded the thread where `is_folded`.
     pub fn note_item(&mut self, is_folded: bool) {
         self.is_folded |= is_folded;
@@ -160,6 +195,7 @@ impl Reply {
 mod tests {
     use super::*;
     use crate::domain::chat::tools::MemoryCall;
+    use crate::openai::provider::KeyKind;
     use alloc::vec;
 
     fn answer() -> Answer {
@@ -235,6 +271,38 @@ mod tests {
         );
         assert_eq!(to_entries(&answer(&[message])), [(EntryKind::Robot, "Regen.".into())], "words alone");
         assert!(to_entries(&Answer::default()).is_empty(), "an answer of calls alone writes nothing");
+    }
+
+    #[test]
+    fn eight_searches_a_turn() {
+        let mut reply = Reply::new(false);
+        let mut answers = Vec::new();
+        for round in 0..3 {
+            reply.begin_round(format!("10:0{round}"));
+            answers.extend([reply.take_search(), reply.take_search(), reply.take_search()]);
+        }
+        assert_eq!(answers[..8], [None; 8], "the eighth is made");
+        assert_eq!(answers[8..], [Some(NO_SEARCH_LEFT)], "the ninth is not, whichever round it comes in");
+        assert_eq!(Reply::new(false).take_search(), None, "the next turn starts anew");
+    }
+
+    #[test]
+    fn search_of_the_device() {
+        let page = |title: &str, url: &str| (title.into(), url.into());
+        let sources = vec![page("Tides [now]", "https://a.example/1"), page("", "https://a.example/2")];
+        let found = Found { text: "Results".into(), sources };
+        assert_eq!(
+            to_search_entries("high\ntide", &found),
+            [
+                (EntryKind::Searches, "high tide".into()),
+                (EntryKind::Sources, "[Tides now](https://a.example/1)\nhttps://a.example/2".into())
+            ]
+        );
+        let nothing = Found { text: "Nothing".into(), sources: Vec::new() };
+        assert_eq!(to_search_entries("x", &nothing), [(EntryKind::Searches, "x".into())]);
+        assert_eq!(to_search_answer(Ok(found)), "Results");
+        assert_eq!(to_search_answer(Err(Fault::NoKey(KeyKind::Brave))), NO_SEARCH_KEY);
+        assert_eq!(to_search_answer(Err(Fault::Temporary("reset".into()))), SEARCH_FAILED);
     }
 
     #[test]

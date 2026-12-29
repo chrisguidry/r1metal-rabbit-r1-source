@@ -2,6 +2,7 @@ use crate::openai::Account;
 use crate::storage::Data;
 use crate::{clock, log, sys};
 
+use r1_funcore::domain::chat::calls::to_settings_answer;
 use r1_funcore::domain::chat::read;
 use r1_funcore::domain::chat::recall::{self, Paper};
 use r1_funcore::domain::chat::tools::{ReadTarget, Readout};
@@ -29,7 +30,7 @@ pub(super) fn target(
         ReadTarget::About => {
             read::to_about(&device::to_lines(&device::public_facts(&sys::read_sources("chat", &|| data.room()))))
         }
-        ReadTarget::Settings => settings.to_readout(),
+        ReadTarget::Settings => to_settings_answer(settings),
     }
 }
 

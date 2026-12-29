@@ -2,7 +2,7 @@
 
 use super::onboarding::{Plan, SEED_BYTES};
 use crate::base::code::{hex, unhex};
-use crate::base::json::value_at;
+use crate::base::json::{text_at, value_at};
 use crate::openai::chat::answer::{answered_call_id, call_id, is_compaction};
 use crate::openai::chat::request::function_output;
 use alloc::format;
@@ -11,6 +11,9 @@ use alloc::vec::Vec;
 
 const WORD_ONBOARDED: &str = "onboarded";
 const WORD_MUTED: &str = "muted";
+/// The log line of a thread whose oldest turns were let go of.
+pub const TRIMMED_LINE: &str =
+    "chat: the thread's oldest turns are let go of, for it had grown past what the model is sent";
 const CUT_OFF: &str = "Cut off before its answer was kept: whether it was carried out is not known.";
 
 /// The conversation's stored switches.
@@ -87,6 +90,11 @@ fn is_item(line: &str) -> bool {
     line.starts_with('{') && value_at(line, &[]).is_some_and(|value| value.len() == line.len())
 }
 
+// True for the first item of a turn, before which a thread may be cut: a call and its output stand between two of them.
+fn is_user_message(item: &str) -> bool {
+    text_at(item, &["type"]) == Some("message") && text_at(item, &["role"]) == Some("user")
+}
+
 fn to_line(item: &str) -> String {
     format!("{item}\n")
 }
@@ -157,6 +165,28 @@ impl Thread {
         FileChange::Rewrite(self.to_text())
     }
 
+    /// Lets the oldest turns go where the items hold more than `most` bytes, until they hold half or less, and returns the file's change; none where they fit. A service's fold of what came before stays, uncounted: it alone reads it.
+    pub fn trim(&mut self, most: usize) -> Option<FileChange> {
+        let first = usize::from(self.items.first().is_some_and(|item| is_compaction(item)));
+        // An item with its line's end.
+        let size = |item: &String| item.len() + 1;
+        if self.items.iter().skip(first).map(size).sum::<usize>() <= most {
+            return None;
+        }
+        let (mut held, mut start) = (0, self.items.len());
+        for (at, item) in self.items.iter().enumerate().skip(first).rev() {
+            held += size(item);
+            if held > most / 2 {
+                break;
+            }
+            if is_user_message(item) {
+                start = at;
+            }
+        }
+        self.items.drain(first..start);
+        Some(FileChange::Rewrite(self.to_text()))
+    }
+
     /// The text of the thread's file.
     pub fn to_text(&self) -> String {
         self.items.iter().map(|item| to_line(item)).collect()
@@ -182,6 +212,7 @@ pub(super) fn to_log_line(thread: &Thread, fact_count: usize, state: Option<&Rob
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::openai::chat::request::user_message;
     use alloc::vec;
 
     #[test]
@@ -259,6 +290,101 @@ mod tests {
             "folded away, they are sent no more"
         );
         assert_eq!((thread.clear(), thread.items.len()), (FileChange::Rewrite(String::new()), 0), "an empty file");
+    }
+
+    fn turn(words: &str) -> Vec<String> {
+        let answer =
+            format!(r#"{{"type":"message","role":"assistant","content":[{{"type":"output_text","text":"{words}"}}]}}"#);
+        vec![user_message(words, &[]), answer]
+    }
+
+    fn size(items: &[String]) -> usize {
+        items.iter().map(|item| item.len() + 1).sum()
+    }
+
+    #[test]
+    fn short_thread_left_whole() {
+        let mut thread = Thread { items: [turn("a"), turn("b")].concat() };
+        let (whole, most) = (thread.clone(), size(&thread.items));
+        assert_eq!((thread.trim(most), &thread), (None, &whole), "as much as may be is not too much");
+        assert_eq!(Thread::default().trim(0), None);
+    }
+
+    #[test]
+    fn oldest_turns_go_first() {
+        let turns: Vec<Vec<String>> = ["a", "b", "c", "d"].map(turn).into();
+        let mut thread = Thread { items: turns.concat() };
+        let most = size(&thread.items) - 1;
+        let change = thread.trim(most);
+        assert_eq!(thread.items, turns[3], "the longest run of whole turns that holds half of it at most");
+        assert_eq!(change, Some(FileChange::Rewrite(thread.to_text())));
+        assert!(size(&thread.items) <= most / 2);
+    }
+
+    #[test]
+    fn calls_stay_with_their_outputs() {
+        let calls = ["1", "2", "3"].map(|id| {
+            [
+                format!(r#"{{"type":"function_call","name":"x","call_id":"{id}","arguments":"{{}}"}}"#),
+                function_output(id, "done"),
+            ]
+        });
+        let called = [turn("b"), calls.concat()].concat();
+        let last = turn("c");
+        let whole = Thread { items: [turn("a"), called.clone(), last.clone()].concat() };
+        // Every place the cut may fall at, within the calls among them.
+        for most in 0..size(&whole.items) {
+            let mut thread = whole.clone();
+            thread.trim(most).expect("too long");
+            let file = thread.to_text();
+            let parsed = Thread::parse(&file);
+            assert!(parsed == thread && !parsed.needs_rewrite(&file), "{most}: {file}");
+            assert!(thread.items.is_empty() || thread.items == last, "{most}: whole turns alone: {file}");
+        }
+        let mut thread = Thread { items: [turn("a"), turn("a"), called.clone(), last.clone()].concat() };
+        thread.items.splice(0..0, turn(&"a".repeat(size(&[called.clone(), last.clone()].concat()))));
+        thread.trim(size(&thread.items) - 1);
+        assert_eq!(thread.items[thread.items.len() - called.len() - last.len()..], [called, last].concat());
+    }
+
+    #[test]
+    fn last_turn_too_large_goes_too() {
+        let mut thread = Thread { items: [turn("a"), turn(&"b".repeat(1_000))].concat() };
+        assert_eq!(thread.trim(1_000), Some(FileChange::Rewrite(String::new())));
+        assert!(thread.items.is_empty());
+    }
+
+    #[test]
+    fn folded_item_survives_the_cut() {
+        let fold = format!(r#"{{"type":"compaction","encrypted_content":"{}"}}"#, "x".repeat(5_000));
+        let mut thread = Thread { items: [vec![fold.clone()], turn("a"), turn("b")].concat() };
+        let most = size(&thread.items[1..]);
+        assert_eq!(thread.trim(most), None, "what the service folded is not counted");
+        thread.trim(most - 1);
+        assert_eq!(thread.items[0], fold, "the service that wrote it reads it again");
+        assert!(size(&thread.items[1..]) <= most / 2);
+    }
+
+    #[test]
+    fn cut_thread_stays_cut() {
+        let mut thread = Thread { items: ["a", "b", "c", "d", "e"].map(turn).concat() };
+        let most = size(&thread.items) - 1;
+        assert!(thread.trim(most).is_some() && thread.trim(most).is_none());
+    }
+
+    #[test]
+    fn growing_thread_stays_bounded() {
+        let (most, mut thread, mut longest) = (20_000, Thread::default(), 0);
+        for at in 0..1_000usize {
+            thread.trim(most);
+            let next = turn(&"x".repeat(at * 7_919 % 3_000));
+            longest = longest.max(size(&next));
+            next.into_iter().for_each(|item| {
+                thread.add(item);
+            });
+            assert!(size(&thread.items) <= most + longest, "{at}: {}", size(&thread.items));
+            assert!(is_user_message(&thread.items[0]));
+        }
     }
 
     #[test]
