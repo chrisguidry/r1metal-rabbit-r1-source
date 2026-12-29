@@ -1,19 +1,30 @@
-use super::{Robot, files};
+use super::{Robot, files, fold};
 use crate::openai::write;
 use crate::voiced::Shared;
 use crate::wifi::radio::Hold;
 use crate::{clock, log};
 use r1_funcore::base::time::Moment;
 use r1_funcore::base::time::stamp::parse_compact_day;
+use r1_funcore::domain::chat::fold::Folding;
 use r1_funcore::domain::chat::recollect::{self, Recollection};
 use r1_funcore::domain::chat::transcript;
 use r1_funcore::openai::background::Work;
 use r1_funcore::storage::CHAT_TALK;
 
 pub(super) fn work(shared: &Shared<Robot>) -> ! {
+    let mut folding = Folding::default();
     loop {
-        shared.board.wait(|state| state.take_look_back().then_some(()));
+        let (is_look_back, is_fold) = shared.board.wait(|state| {
+            let due = (state.take_look_back(), state.take_fold_due());
+            (due.0 || due.1).then_some(due)
+        });
         if !shared.is_ready() {
+            continue;
+        }
+        if is_fold {
+            fold::run(shared, &mut folding);
+        }
+        if !is_look_back {
             continue;
         }
         let today = Moment::from_seconds(clock::local()).to_compact_date();

@@ -1,4 +1,5 @@
 mod files;
+mod fold;
 mod hue;
 mod picture;
 mod read;
@@ -292,6 +293,11 @@ impl Shared<Robot> {
         };
         if is_forgotten {
             log!("{}", to_forgotten_line(lapse));
+            self.change_store(|store| {
+                store.thread.note_forgotten().iter().for_each(|change| {
+                    files::write_item(data, change);
+                });
+            });
         }
         if let Err(e) = data.trim() {
             log!("chat: the free blocks are not handed back to the medium: {e}");

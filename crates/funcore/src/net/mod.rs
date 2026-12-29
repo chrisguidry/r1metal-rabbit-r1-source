@@ -9,6 +9,7 @@ pub mod ice;
 pub(crate) mod icmp;
 pub mod ipv6;
 pub(crate) mod nat;
+pub mod public;
 pub mod race;
 pub mod rtp;
 pub(crate) mod siit;

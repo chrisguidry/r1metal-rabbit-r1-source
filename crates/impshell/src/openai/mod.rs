@@ -6,6 +6,7 @@ mod deepinfra;
 pub mod image;
 pub mod keys;
 pub mod live;
+pub mod page;
 mod request;
 mod session;
 pub mod transcript;

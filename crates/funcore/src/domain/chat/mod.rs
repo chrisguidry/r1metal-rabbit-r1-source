@@ -1,10 +1,12 @@
 //! The robot's conversation: its days, memory, turns and functions.
 
 pub mod calls;
+pub mod fold;
 pub mod instructions;
 pub mod memory;
 pub mod message;
 pub mod onboarding;
+pub mod pages;
 mod passage;
 pub mod picture;
 pub mod read;

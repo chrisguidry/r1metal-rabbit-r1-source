@@ -14,6 +14,7 @@ pub mod live;
 pub mod models;
 pub(crate) mod money;
 pub(crate) mod output;
+pub mod page;
 pub mod provider;
 pub mod refusal;
 pub mod request;

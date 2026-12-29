@@ -2,6 +2,9 @@ use super::super::chat::{Conversation, TurnRequest};
 use crate::log;
 use crate::openai::Account;
 use crate::sys::lock;
+use crate::wifi::radio::NetworkDown;
+use r1_funcore::domain::chat::fold;
+use r1_funcore::openai::background::Work;
 use r1_funcore::openai::chat::answer::{Answer, Event, parse_event};
 use r1_funcore::openai::chat::turn::Round;
 use r1_funcore::openai::deepinfra::turn::{self, Outcome, SLOT};
@@ -15,6 +18,15 @@ impl Account {
     /// The most bytes of the thread the conversation's provider is sent; none where that provider folds the thread itself.
     pub fn thread_bytes(&self) -> Option<usize> {
         lock(&self.0.state).thread_bytes()
+    }
+
+    /// Has the conversation's model sum up those oldest turns of the thread, over the stay `keep` gives, and books it as the conversation's work that counts no turn.
+    pub fn sum_up(&self, turns: &str, keep: impl FnMut() -> Result<NetworkDown, Fault>) -> Result<String, Fault> {
+        let (start, request) = (Instant::now(), fold::to_request(self.thinking(Task::Chat), turns));
+        let work = (Task::Chat, Work::Recollection.entry());
+        let text = super::text::write(self, work, request, keep)?;
+        log!("{}", text.to_written_line(fold::NAME, start.elapsed().as_millis(), 0));
+        Ok(text.text)
     }
 
     /// True where a key to the web search is stored.
@@ -192,6 +204,19 @@ mod tests {
         assert_eq!(models, [true, false]);
         assert_eq!(account.take_withdrawn(), Some((SLOT, "example/Gone-1".into())), "and the owner is told");
         assert_eq!(account.ledger().unwrap(), one_turn(127), "at the price of the one that answered");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn no_summary_past_the_months_limit() {
+        let (account, root) = account("deepinfra-summary-limit");
+        account.add(|ledger, year, month| {
+            ledger.add(year, month, Entry::one(Kind::Chat), 2_000_000);
+            true
+        });
+        account.set_terms(Terms { provider: Provider::DeepInfra, limit: Some(2), ..Terms::default() });
+        assert_eq!(account.sum_up("User: Hallo", || panic!("the network is not held for it")), Err(Fault::Limit));
+        assert_eq!(account.ledger().unwrap(), one_turn(2_000_000), "nothing is asked, and nothing booked");
         std::fs::remove_dir_all(root).unwrap();
     }
 

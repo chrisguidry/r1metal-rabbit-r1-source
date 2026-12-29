@@ -1,4 +1,4 @@
-//! A text written at DeepInfra: its requests, one for each round of searches of the web, whose streams are read to their end.
+//! A text written at DeepInfra: its requests, one for each round of looking things up on the web, whose streams are read to their end.
 
 use super::choices::{Chosen, Slot};
 use super::failure::{Chances, Failure, Next};
@@ -7,23 +7,27 @@ use super::turn::NO_CALLS;
 use crate::base::json::{escape, text_at, unescape};
 use crate::base::text::has_words;
 use crate::base::time::Moment;
-use crate::codec::http::OK;
+use crate::codec::http::{OK, Target};
 use crate::openai::background::{Cost, Request, Text};
 use crate::openai::brave::{self, Found};
 use crate::openai::chat::answer::{Answer, Call, End, Event, parse_event};
 use crate::openai::chat::request::{Location, function_output, user_message};
 use crate::openai::fault::Fault;
 use crate::openai::models::Effort;
+use crate::openai::page::{self, Known, MOST_PAGES, NONE_LEFT, NOT_GIVEN, Opened, UNREAD};
 use crate::openai::tokens::Usage;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 const MOST_SEARCHES: usize = 6;
-const SEARCH_NOTE: &str = "The web is searched with the function search_web, a few times at most: where your task says to search, call it, then write your answer.";
+// The calls answered at most, whatever they ask for, so that they come to an end.
+const MOST_CALLS: usize = MOST_SEARCHES + MOST_PAGES;
+const SEARCH_NOTE: &str = "The web is searched with the function search_web, and a page is opened with open_page, each a few times at most: where your task says to search, call them, open the pages that hold what you need, then write your answer.";
 const NO_SEARCH_NOTE: &str = "The web cannot be searched now: the device has no key for a web search. Where your task says to search, work from what you are given and what you know for certain, and make nothing up.";
-const NO_SEARCH_LEFT: &str = "No search is left. Write your answer from what you have.";
-const NO_QUERY: &str = "Nothing was searched: only search_web can be called, with a query.";
+const NO_SEARCH_LEFT: &str = "Nothing was searched: no search is left.";
+const SPENT: &str = "Nothing more can be looked up. Write your answer from what you have.";
+const NO_QUERY: &str = "Nothing was done: only search_web can be called, with a query, and open_page, with an address.";
 const SEARCH_FAILED: &str = "The web search failed.";
 
 /// The end of an answer's stream, once it has come.
@@ -65,18 +69,37 @@ pub struct Reply {
     outcome: Result<Answer, Failure>,
 }
 
-/// A search the model asks for, by its call's id.
+/// What the model asks to have looked up.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Wish {
+    // The web is searched for the words, and what is found handed to `Writing::add_found`.
+    Search(String),
+    // The page there is opened, and handed to `Writing::add_page`.
+    Open(Target),
+}
+
+// Without its words, which are the owner's.
+impl core::fmt::Debug for Wish {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Wish::Search(_) => "Search",
+            Wish::Open(_) => "Open",
+        })
+    }
+}
+
+/// A call of the model's, by its id, with what it asks for.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Search {
+pub struct Lookup {
     call: String,
-    pub query: String,
+    pub wish: Wish,
 }
 
 /// What follows an answer.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Step {
-    // Each search is made and its results handed to `Writing::add_found`; then the model is asked again.
-    Search(Vec<Search>),
+    // Each is looked up and handed to the writing; then the model is asked again.
+    LookUp(Vec<Lookup>),
     // The same is asked again, as the log line says.
     Again(String),
     // The model is gone: it is let go of, and the one in its place is asked.
@@ -91,6 +114,9 @@ pub struct Writing {
     has_search: bool,
     items: Vec<String>,
     search_count: usize,
+    page_count: usize,
+    call_count: usize,
+    known: Known,
     usage: Usage,
     chances: Chances,
 }
@@ -102,9 +128,9 @@ fn to_place_note(place: &Location) -> String {
     match (names.is_empty(), has_words(&place.zone)) {
         (true, false) => String::new(),
         (true, true) => format!(" The device's time zone is {}.", place.zone.trim()),
-        (false, false) => format!(" The device is in {}, which the search does not know.", names.join(", ")),
+        (false, false) => format!(" The device is in {}, which the search is told.", names.join(", ")),
         (false, true) => format!(
-            " The device is in {}, in the time zone {}, which the search does not know.",
+            " The device is in {}, which the search is told, in the time zone {}.",
             names.join(", "),
             place.zone.trim()
         ),
@@ -126,16 +152,16 @@ fn to_query(call: &Call) -> Option<String> {
     query.filter(|query| has_words(query))
 }
 
-// How a request offers the web search.
+// How a request offers the web.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Offer {
     Nothing,
     Search,
-    // None is left: the function is told of as before, so that the cache of what precedes serves the request too, and may not be called.
+    // Nothing is left: the functions are told of as before, so that the cache of what precedes serves the request too, and may not be called.
     Spent,
 }
 
-// The body of a request that has `chosen` answer: the instructions, the input, the items exchanged since, and the web search as offered.
+// The body of a request that has `chosen` answer: the instructions, the input, the items exchanged since, and the web as offered.
 fn body(chosen: &Chosen, effort: Effort, texts: (&str, &str), items: &[String], offer: Offer) -> String {
     let (instructions, input) = texts;
     let reasoning = chosen
@@ -143,8 +169,8 @@ fn body(chosen: &Chosen, effort: Effort, texts: (&str, &str), items: &[String], 
         .map_or_else(String::new, |effort| format!(",\"reasoning\":{{\"effort\":\"{}\"}}", effort.to_word()));
     let tools = match offer {
         Offer::Nothing => String::new(),
-        Offer::Search => format!(",\"tools\":[{}]", brave::FUNCTION),
-        Offer::Spent => format!(",\"tools\":[{}]{NO_CALLS}", brave::FUNCTION),
+        Offer::Search => format!(",\"tools\":[{},{}]", brave::FUNCTION, page::FUNCTION),
+        Offer::Spent => format!(",\"tools\":[{},{}]{NO_CALLS}", brave::FUNCTION, page::FUNCTION),
     };
     let mut list = user_message(input, &[]);
     for item in items {
@@ -168,18 +194,19 @@ impl Writing {
             request.instructions = format!("{}\n\nToday is {day}. {note}{place}", request.instructions);
         }
         let has_search = can_search && request.search.is_some();
-        let (usage, chances) = (Usage::default(), Chances::new(slot));
-        Writing { request, has_search, items: Vec::new(), search_count: 0, usage, chances }
+        let (known, usage, chances) = (Known::of_input(&request.input), Usage::default(), Chances::new(slot));
+        let (search_count, page_count, call_count) = (0, 0, 0);
+        Writing { request, has_search, items: Vec::new(), search_count, page_count, call_count, known, usage, chances }
     }
 
-    const fn may_search(&self) -> bool {
-        self.has_search && self.search_count < MOST_SEARCHES
+    const fn may_look_up(&self) -> bool {
+        self.has_search && self.call_count < MOST_CALLS
     }
 
     /// The body of the next request, to `chosen`.
     pub fn to_body(&self, chosen: &Chosen) -> String {
         let Request { thinking, instructions, input, .. } = &self.request;
-        let offer = match self.may_search() {
+        let offer = match self.may_look_up() {
             true => Offer::Search,
             false if self.has_search => Offer::Spent,
             false => Offer::Nothing,
@@ -214,9 +241,9 @@ impl Writing {
             return (Cost::Failed(usage, 0), Step::GiveUp(fault));
         }
         let calls = answer.calls();
-        if self.may_search() && !calls.is_empty() {
+        if self.may_look_up() && !calls.is_empty() {
             self.items.extend(answer.output.iter().cloned());
-            return (Cost::Part(usage), Step::Search(self.take_calls(&calls)));
+            return (Cost::Part(usage), Step::LookUp(self.take_calls(&calls)));
         }
         let text = answer.text();
         if text.is_empty() {
@@ -228,28 +255,50 @@ impl Writing {
         (Cost::Done(usage.micros()), Step::Done(text))
     }
 
-    // Every call is answered, and counts as a search, so that they come to an end: one that searches nothing at once, the others by what is found.
-    fn take_calls(&mut self, calls: &[Call]) -> Vec<Search> {
-        let mut searches = Vec::new();
+    // Every call is answered: one that looks nothing up at once, the others by what is found.
+    fn take_calls(&mut self, calls: &[Call]) -> Vec<Lookup> {
+        let mut lookups = Vec::new();
         for call in calls {
-            let may_search = self.may_search();
-            self.search_count += 1;
-            match to_query(call).filter(|_| may_search) {
-                Some(query) => searches.push(Search { call: call.id.clone(), query }),
-                None => {
-                    let answer = if may_search { NO_QUERY } else { NO_SEARCH_LEFT };
-                    self.items.push(function_output(&call.id, answer));
-                }
+            let wish = if self.may_look_up() { self.take_call(call) } else { Err(SPENT) };
+            self.call_count += 1;
+            match wish {
+                Ok(wish) => lookups.push(Lookup { call: call.id.clone(), wish }),
+                Err(answer) => self.add_answer(&call.id, answer),
             }
         }
-        searches
+        lookups
     }
 
-    /// Hands the model what one of its searches found, and tells it where no other is left; one that failed is no end of the text.
-    pub fn add_found(&mut self, search: &Search, found: &Result<Found, Fault>) {
-        let text = found.as_ref().map_or(SEARCH_FAILED, |found| &found.text);
-        let output = if self.may_search() { text.into() } else { format!("{text}\n\n{NO_SEARCH_LEFT}") };
-        self.items.push(function_output(&search.call, &output));
+    // What a call has looked up, or its answer where that is nothing.
+    fn take_call(&mut self, call: &Call) -> Result<Wish, &'static str> {
+        if let Some(query) = to_query(call) {
+            self.search_count += 1;
+            return if self.search_count > MOST_SEARCHES { Err(NO_SEARCH_LEFT) } else { Ok(Wish::Search(query)) };
+        }
+        let address = page::asked_address(&call.name, &call.arguments).ok_or(NO_QUERY)?;
+        self.page_count += 1;
+        if self.page_count > MOST_PAGES {
+            return Err(NONE_LEFT);
+        }
+        self.known.target(&address).map(Wish::Open).ok_or(NOT_GIVEN)
+    }
+
+    // The answer to a call, which tells where nothing more can be looked up.
+    fn add_answer(&mut self, call: &str, text: &str) {
+        let output = if self.may_look_up() || text == SPENT { text.into() } else { format!("{text}\n\n{SPENT}") };
+        self.items.push(function_output(call, &output));
+    }
+
+    /// Hands the model what one of its searches found; one that failed is no end of the text.
+    pub fn add_found(&mut self, lookup: &Lookup, found: &Result<Found, Fault>) {
+        found.iter().for_each(|found| self.known.add_found(found));
+        self.add_answer(&lookup.call, found.as_ref().map_or(SEARCH_FAILED, |found| &found.text));
+    }
+
+    /// Hands the model a page it asked for, or that it could not be read.
+    pub fn add_page(&mut self, lookup: &Lookup, page: Option<&Opened>) {
+        page.iter().for_each(|page| self.known.add_links(&page.text));
+        self.add_answer(&lookup.call, page.map_or(UNREAD, |page| &page.text));
     }
 }
 
@@ -356,13 +405,12 @@ mod tests {
         let body = searching(true).to_body(&chosen());
         let instructions = text_at(&body, &["instructions"]).map(unescape).unwrap();
         assert!(
-            instructions.ends_with(
-                " The device is in Vienna, AT, in the time zone Europe/Vienna, which the search does not know."
-            ),
+            instructions
+                .ends_with(" The device is in Vienna, AT, which the search is told, in the time zone Europe/Vienna."),
             "{instructions}"
         );
         assert!(instructions.contains("\n\nToday is 2026-12-28. The web is searched"), "{instructions}");
-        assert_eq!(items(&body, &["tools"]).collect::<Vec<_>>(), [brave::FUNCTION]);
+        assert_eq!(items(&body, &["tools"]).collect::<Vec<_>>(), [brave::FUNCTION, page::FUNCTION]);
         let nowhere = Location { country: String::new(), region: " ".into(), city: String::new(), zone: String::new() };
         assert_eq!(to_place_note(&nowhere), "");
         let zone = Location { zone: "Europe/Vienna".into(), ..nowhere };
@@ -381,14 +429,12 @@ mod tests {
         let mut writing = searching(true);
         let thought = "{\"type\":\"reasoning\",\"summary\":[]}";
         let output =
-            [thought.into(), asked("call_1"), call("call_2", "open_page", "{\"query\":\"x\"}"), asked("call_3")];
+            [thought.into(), asked("call_1"), call("call_2", "web_search", "{\"query\":\"x\"}"), asked("call_3")];
         let (cost, step) = writing.take(&chosen(), reply("completed", &output.join(",")));
         assert!(matches!(cost, Cost::Part(_)));
-        let Step::Search(searches) = step else { panic!("{step:?}") };
-        assert_eq!(
-            searches.iter().map(|search| search.query.as_str()).collect::<Vec<_>>(),
-            ["high \"tides\"", "high \"tides\""]
-        );
+        let Step::LookUp(searches) = step else { panic!("{step:?}") };
+        let wish = Wish::Search("high \"tides\"".into());
+        assert_eq!(searches.iter().map(|search| &search.wish).collect::<Vec<_>>(), [&wish, &wish]);
         writing.add_found(&searches[0], &Ok(Found { text: "Noon.".into(), sources: Vec::new() }));
         writing.add_found(&searches[1], &Err(Fault::Temporary("status 429".into())));
         let body = writing.to_body(&chosen());
@@ -414,10 +460,10 @@ mod tests {
         let mut writing = searching(true);
         let head = |body: &str| ["instructions", "tools"].map(|name| value_at(body, &[name]).map(String::from));
         let first = writing.to_body(&chosen());
-        for round in 0..MOST_SEARCHES {
+        for round in 0..MOST_CALLS {
             assert!(!writing.to_body(&chosen()).contains("tool_choice"), "round {round}");
             let (_, step) = writing.take(&chosen(), reply("completed", &asked("call_1")));
-            assert!(matches!(step, Step::Search(searches) if searches.len() == 1));
+            assert!(matches!(step, Step::LookUp(searches) if searches.len() == usize::from(round < MOST_SEARCHES)));
         }
         let last = writing.to_body(&chosen());
         assert!(last.contains(",\"tool_choice\":\"none\""), "{last}");
@@ -428,16 +474,22 @@ mod tests {
     #[test]
     fn searches_end() {
         let mut writing = searching(true);
-        let many: Vec<String> = (0..8).map(|at| asked(&format!("call_{at}"))).collect();
+        let many: Vec<String> = (0..MOST_CALLS + 1).map(|at| asked(&format!("call_{at}"))).collect();
         let (_, step) = writing.take(&chosen(), reply("completed", &many.join(",")));
-        assert!(matches!(step, Step::Search(searches) if searches.len() == MOST_SEARCHES));
-        assert!(
-            writing
-                .items
-                .ends_with(&[function_output("call_6", NO_SEARCH_LEFT), function_output("call_7", NO_SEARCH_LEFT)])
+        assert!(matches!(step, Step::LookUp(searches) if searches.len() == MOST_SEARCHES));
+        assert_eq!(
+            writing.items[many.len()..],
+            [
+                function_output("call_6", NO_SEARCH_LEFT),
+                function_output("call_7", NO_SEARCH_LEFT),
+                function_output("call_8", NO_SEARCH_LEFT),
+                function_output("call_9", &format!("{NO_SEARCH_LEFT}\n\n{SPENT}")),
+                function_output("call_10", SPENT)
+            ]
         );
-        writing.add_found(&Search { call: "call_5".into(), query: "tides".into() }, &Err(Fault::Limit));
-        let told = format!("{SEARCH_FAILED}\n\n{NO_SEARCH_LEFT}");
+        let last = Lookup { call: "call_5".into(), wish: Wish::Search("tides".into()) };
+        writing.add_found(&last, &Err(Fault::Limit));
+        let told = format!("{SEARCH_FAILED}\n\n{SPENT}");
         assert_eq!(
             writing.items.last(),
             Some(&function_output("call_5", &told)),
@@ -447,10 +499,53 @@ mod tests {
         assert!(matches!(ask(), (Cost::Part(_), Step::Again(_))), "a call is no text, which is asked for once more");
         assert!(matches!(ask(), (Cost::Failed(..), Step::GiveUp(Fault::Temporary(_)))));
         let mut astray = searching(true);
-        for _ in 0..MOST_SEARCHES {
-            astray.take(&chosen(), reply("completed", &call("call_1", "open_page", "{}")));
+        for _ in 0..MOST_CALLS {
+            astray.take(&chosen(), reply("completed", &call("call_1", "web_search", "{}")));
         }
-        assert!(!astray.may_search(), "calls that search nothing come to an end too");
+        assert!(!astray.may_look_up(), "calls that look nothing up come to an end too");
+    }
+
+    fn opening(address: &str) -> String {
+        call("call_2", "open_page", &format!("{{\"address\":\"{address}\"}}"))
+    }
+
+    fn found(address: &str) -> Result<Found, Fault> {
+        Ok(Found { text: "Noon.".into(), sources: vec![("Tides".into(), address.into())] })
+    }
+
+    #[test]
+    fn only_given_pages_opened() {
+        let mut writing = searching(true);
+        let address = "https://a.example/tides";
+        let (_, step) = writing.take(&chosen(), reply("completed", &opening(address)));
+        assert_eq!(step, Step::LookUp(Vec::new()), "nobody gave it yet");
+        assert_eq!(writing.items.last(), Some(&function_output("call_2", NOT_GIVEN)));
+        let search = Lookup { call: "call_1".into(), wish: Wish::Search("tides".into()) };
+        writing.add_found(&search, &found(address));
+        let (_, step) = writing.take(&chosen(), reply("completed", &opening(&format!("{address}?place=Vienna"))));
+        assert_eq!(step, Step::LookUp(Vec::new()), "an address of the model's own making");
+        let (_, step) = writing.take(&chosen(), reply("completed", &opening(address)));
+        let Step::LookUp(pages) = step else { panic!("{step:?}") };
+        assert_eq!(pages[0].wish, Wish::Open(Target::parse(address).unwrap()));
+        let page = Opened::new(("Tides", address), "Low **\\[1]**", &["https://b.example/low".into()]);
+        writing.add_page(&pages[0], Some(&page));
+        assert_eq!(writing.items.last(), Some(&function_output("call_2", &page.text)));
+        let (_, step) = writing.take(&chosen(), reply("completed", &opening("https://b.example/low")));
+        assert!(matches!(&step, Step::LookUp(pages) if pages.len() == 1), "a link of the page: {step:?}");
+    }
+
+    #[test]
+    fn pages_end() {
+        let (mut writing, address) = (searching(true), "https://a.example/tides");
+        writing.known.add_words(address);
+        let many = vec![opening(address); MOST_PAGES + 1];
+        let (_, step) = writing.take(&chosen(), reply("completed", &many.join(",")));
+        let Step::LookUp(pages) = step else { panic!("{step:?}") };
+        assert_eq!(pages.len(), MOST_PAGES);
+        assert_eq!(writing.items.last(), Some(&function_output("call_2", NONE_LEFT)));
+        writing.add_page(&pages[0], None);
+        assert_eq!(writing.items.last(), Some(&function_output("call_2", UNREAD)));
+        assert!(writing.may_look_up(), "a search is still to be had");
     }
 
     #[test]
@@ -483,7 +578,7 @@ mod tests {
             assert!(cost.book(&mut ledger, 2026, 12, Entry::one(Kind::Web)));
             steps.push(step);
         }
-        assert!(matches!(&steps[..], [Step::Again(_), Step::Search(_), Step::Done(_)]), "{steps:?}");
+        assert!(matches!(&steps[..], [Step::Again(_), Step::LookUp(_), Step::Done(_)]), "{steps:?}");
         let paid = ledger.months[0].paid[Kind::Web as usize];
         assert_eq!((paid.count, paid.micros), (1, 3 * MICROS), "one page, at the price of the model asked for");
         let (cost, step) = searching(true).take(&chosen(), replies[1].clone());

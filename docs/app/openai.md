@@ -14,7 +14,7 @@ OpenAI does r1metal's paid work unless the owner selects [DeepInfra](deepinfra.m
 | `live.rs` | translator sessions |
 | `aloud.rs` | reader sessions |
 | `keys.rs` | the `keys` thread, which checks and stores the keys |
-| `brave.rs`, `catalog.rs`, `deepinfra/` | DeepInfra's side: its requests, its list of models and the web search ([DeepInfra](deepinfra.md)) |
+| `brave.rs`, `page.rs`, `catalog.rs`, `deepinfra/` | DeepInfra's side: its requests, its list of models, the web search and the pages opened ([DeepInfra](deepinfra.md)) |
 
 ## The key
 

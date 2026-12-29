@@ -12,6 +12,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
+// How the note of a reply cut short begins, and how the robot's words quoted in it end.
+const CUT: &str = "[The user cut your last reply short";
+const HEARD_END: &str = "\".] ";
+
 /// A message whose words are known, with the heard part of the reply cut short for it and the photo that goes with it.
 pub struct Said {
     pub(super) kind: InputKind,
@@ -50,12 +54,20 @@ fn to_message(stamp: &str, heard: Option<&str>, words: &str) -> String {
     let words = words.trim();
     match heard.map(str::trim) {
         None => format!("{stamp} {words}"),
-        Some("") => format!("{stamp} [The user cut your last reply short before a word of it was heard.] {words}"),
-        Some(heard) => format!(
-            "{stamp} [The user cut your last reply short: the last they heard of it was \"{}\".] {words}",
-            last_sentence(heard)
-        ),
+        Some("") => format!("{stamp} {CUT} before a word of it was heard.] {words}"),
+        Some(heard) => {
+            format!("{stamp} {CUT}: the last they heard of it was \"{}{HEARD_END}{words}", last_sentence(heard))
+        }
     }
+}
+
+// The user's own words in a message as `to_message` makes it: what stands behind its stamp and, where it cut a reply short, behind the robot's words it quotes, whose end is the last thing that looks like one; none of a message without a stamp.
+pub(super) fn to_own_words(message: &str) -> &str {
+    let words = message.strip_prefix('[').and_then(|message| message.split_once("] ")).map_or("", |(_, words)| words);
+    if !words.starts_with(CUT) {
+        return words;
+    }
+    words.rsplit_once(HEARD_END).or_else(|| words.split_once("] ")).map_or("", |(_, words)| words)
 }
 
 /// The message of the robot's first wake.

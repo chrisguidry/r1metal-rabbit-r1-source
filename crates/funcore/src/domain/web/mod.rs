@@ -1,5 +1,6 @@
 //! The voice browser: what was asked resolved to where it leads, and the language model's step for what the device cannot resolve or open itself.
 
+pub mod open;
 pub mod page;
 pub mod state;
 pub mod visit;

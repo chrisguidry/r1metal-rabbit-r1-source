@@ -80,7 +80,7 @@ AWS-LC's C code is compiled against the headers of musl 1.2.5 (`MIT`) and of our
 ## Services
 
 - **OpenAI**, with the owner's API key: the image, speech, language, live and realtime models ([OpenAI](app/openai.md)).
-- **DeepInfra**, where the owner selects it, with their DeepInfra key: language, speech and image models and its public list of them ([DeepInfra](app/deepinfra.md)). **Brave Search**, with their Brave key, searches the web for those language models.
+- **DeepInfra**, where the owner selects it, with their DeepInfra key: language, speech and image models and its public list of them ([DeepInfra](app/deepinfra.md)). **Brave Search**, with their Brave key, searches the web for those language models, told the device's city, region and country.
 - **News**: the 47 feeds of the two rundowns a new device has, one of them a Google News search of a publisher's site; their URLs are in `crates/funcore/assets/news/news.feeds` and `finance.feeds`. The feeds of a rundown the owner adds are those the language model finds with a web search and the device then reads ([News](app/news.md#requests)). The device fetches every feed directly.
 - **Web**: the sites of the pages the owner asks the browser for. The device fetches a page directly and stores none of it; one it cannot read is written by the language model with a web search ([Interface](app/interface.md#web)).
 - **Pictures**: the sites of the pictures the robot takes from the web for the conversation, a picture's file or the page that names one. The device fetches them directly and keeps the picture with the day's conversation; a picture the robot draws is made by the provider's image model ([Chat](app/chat.md#pictures)).

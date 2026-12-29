@@ -1,4 +1,4 @@
-use super::super::{Account, brave};
+use super::super::{Account, brave, page};
 use crate::clock;
 use crate::log;
 use crate::sys;
@@ -8,22 +8,25 @@ use r1_funcore::openai::background::{Request, Text, check_awaited};
 use r1_funcore::openai::brave::Found;
 use r1_funcore::openai::deepinfra::ADDRESS_RESPONSES;
 use r1_funcore::openai::deepinfra::choices::Slot;
-use r1_funcore::openai::deepinfra::text::{Step, Stream, Writing};
+use r1_funcore::openai::deepinfra::text::{Step, Stream, Wish, Writing};
 use r1_funcore::openai::fault::Fault;
 use r1_funcore::openai::ledger::Entry;
 use r1_funcore::openai::models::Task;
+use r1_funcore::openai::page::Opened;
 use r1_funcore::openai::provider::KeyKind;
 use r1_funcore::openai::request::parse_target;
 
-/// Has a text written by the owner's model for that use, over the stay `keep` gives for each request, and books what each answer counted; the web is searched at Brave where the request may and a key for it is stored.
+/// Has a text written by the owner's model for that use, over the stay `keep` gives for each request, and books what each answer counted; the web is searched at Brave, from where the request says, and pages are opened, where it may and a key for that is stored.
 pub fn write(
     account: &Account,
     (task, entry): (Task, Entry),
     request: Request,
     keep: impl FnMut() -> Result<NetworkDown, Fault>,
 ) -> Result<Text, Fault> {
-    let search = |down: &NetworkDown, query: &str| brave::search(account, down, query);
-    write_at(account, &parse_target(ADDRESS_RESPONSES)?, (task, entry), request, keep, search)
+    let place = request.location().cloned();
+    let search = |down: &NetworkDown, query: &str| brave::search(account, down, (query, place.as_ref()));
+    let open = |down: &NetworkDown, target: Target| page::open(target, down);
+    write_at(account, &parse_target(ADDRESS_RESPONSES)?, (task, entry), request, keep, (search, open))
 }
 
 fn write_at(
@@ -32,7 +35,10 @@ fn write_at(
     (task, entry): (Task, Entry),
     request: Request,
     mut keep: impl FnMut() -> Result<NetworkDown, Fault>,
-    search: impl Fn(&NetworkDown, &str) -> Result<Found, Fault>,
+    (search, open): (
+        impl Fn(&NetworkDown, &str) -> Result<Found, Fault>,
+        impl Fn(&NetworkDown, Target) -> Option<Opened>,
+    ),
 ) -> Result<Text, Fault> {
     let start_ns = sys::boottime_ns();
     let mut writing =
@@ -46,11 +52,16 @@ fn write_at(
         let (cost, step) = writing.take(&chosen, stream.finish(result));
         account.add(|ledger, year, month| cost.book(ledger, year, month, entry));
         match step {
-            Step::Search(searches) => {
-                for asked in searches {
-                    let found = search(&down, &asked.query)
-                        .inspect_err(|fault| log!("deepinfra: a search of the model's found nothing: {fault}"));
-                    writing.add_found(&asked, &found);
+            Step::LookUp(lookups) => {
+                for asked in lookups {
+                    match &asked.wish {
+                        Wish::Search(query) => {
+                            let found = search(&down, query)
+                                .inspect_err(|fault| log!("deepinfra: a search of the model's found nothing: {fault}"));
+                            writing.add_found(&asked, &found);
+                        }
+                        Wish::Open(target) => writing.add_page(&asked, open(&down, target.clone()).as_ref()),
+                    }
                 }
             }
             Step::Again(line) => log!("{line}"),
@@ -110,10 +121,14 @@ mod tests {
         let searches = RefCell::new(Vec::new());
         let search = |_: &NetworkDown, query: &str| {
             searches.borrow_mut().push(query.to_string());
-            Ok(Found { text: "Noon.".into(), sources: Vec::new() })
+            Ok(Found { text: "Noon.".into(), sources: vec![("Tides".into(), "https://a.example/tides".into())] })
+        };
+        let open = |_: &NetworkDown, target: Target| {
+            searches.borrow_mut().push(target.path);
+            None
         };
         let request = web::to_request(account.thinking(Task::Web), "tides", None);
-        let text = write_at(account, &target, (Task::Web, ENTRY), request, || Ok(up()), search);
+        let text = write_at(account, &target, (Task::Web, ENTRY), request, || Ok(up()), (search, open));
         (text.map(|text| text.text), searches.into_inner(), requests)
     }
 
@@ -151,6 +166,28 @@ mod tests {
         let expected = ledger(|ledger, year, month| ledger.add(year, month, ENTRY, 588 + 294));
         assert_eq!(account.ledger().unwrap(), expected, "both answers, as one page");
         assert_eq!(account.take_withdrawn(), Some((SLOT, "example/Small-1".into())));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn found_page_opened_and_no_other() {
+        let (account, root) = account("text_opened");
+        account.write_key(KeyKind::Brave, "Fake0BraveKey_-9").unwrap();
+        let open = |address: &str| {
+            SEARCH.replace("search_web", "open_page").replace("query", "address").replace("tides", address)
+        };
+        let answers = vec![
+            stream(&open("https://a.example/tides"), 1),
+            stream(SEARCH, 1),
+            stream(&open("https://a.example/tides?place=Vienna"), 1),
+            stream(&open("https://a.example/tides"), 1),
+            stream(PAGE, 1),
+        ];
+        let (text, looked_up, requests) = write_page(&account, answers);
+        assert_eq!((text, looked_up), (Ok("# Tides".into()), vec!["tides".to_string(), "/tides".into()]));
+        let last = String::from_utf8(requests.recv().unwrap().remove(4).2).unwrap();
+        assert_eq!(last.matches("Not opened: open_page takes only an address").count(), 2, "{last}");
+        assert_eq!(last.matches("Not opened: the page could not be read").count(), 1, "the one that was tried");
         std::fs::remove_dir_all(root).unwrap();
     }
 

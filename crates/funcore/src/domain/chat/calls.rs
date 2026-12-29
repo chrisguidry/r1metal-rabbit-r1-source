@@ -46,6 +46,8 @@ pub enum Step<'a> {
     Refuse(&'static str),
     // The web is searched for it.
     Web(&'a str),
+    // The page at that address is opened, where the thread gives it (`pages::to_open`).
+    Page(&'a str),
     // Answered as it stands, the device acting once the reply is over.
     Answer(&'static str, Act),
     // The turn runs the Hue bridge's errand (`hue::Errand`), whose end is the answer.
@@ -66,6 +68,7 @@ impl core::fmt::Debug for Step<'_> {
             Step::Remember(_) => "Remember",
             Step::Refuse(_) => "Refuse",
             Step::Web(_) => "Web",
+            Step::Page(_) => "Page",
             Step::Answer(..) => "Answer",
             Step::Hue(_) => "Hue",
             Step::Picture(_) => "Picture",
@@ -77,11 +80,12 @@ impl core::fmt::Debug for Step<'_> {
 pub fn to_step<'a>(call: &'a ToolCall, settings: &Settings) -> Step<'a> {
     match call {
         ToolCall::Search(query) => Step::Search { query, has_papers: settings.tools.is_on(Tool::Notes) },
-        // One the model knows from the thread alone, for it is not offered: OpenAI searches by itself.
-        ToolCall::Web(_) if provider_of(settings.terms.provider, Job::Chat) == Provider::OpenAi => {
+        // One the model knows from the thread alone, for it is not offered: OpenAI searches and opens pages by itself.
+        ToolCall::Web(_) | ToolCall::Page(_) if provider_of(settings.terms.provider, Job::Chat) == Provider::OpenAi => {
             Step::Refuse(UNKNOWN)
         }
         ToolCall::Web(query) => Step::Web(query),
+        ToolCall::Page(address) => Step::Page(address),
         ToolCall::Read { target, day } => Step::Read { target: *target, day: day.as_deref() },
         ToolCall::ReadSignal(name) => Step::Ask(Asked::Signal(Question::Read(name.clone()))),
         ToolCall::DraftSignal { conversation, .. } => Step::Ask(Asked::Signal(Question::Draft(conversation.clone()))),
@@ -344,6 +348,10 @@ mod tests {
         let step = to_step(&call, &deepinfra);
         assert_eq!((format!("{step:?}").as_str(), step), ("Web", Step::Web("tea")));
         assert_eq!(to_step(&call, &openai), Step::Refuse(UNKNOWN), "OpenAI searches by itself, and Brave is not paid");
+        let call = ToolCall::Page("https://a.example".into());
+        let step = to_step(&call, &deepinfra);
+        assert_eq!((format!("{step:?}").as_str(), step), ("Page", Step::Page("https://a.example")));
+        assert_eq!(to_step(&call, &openai), Step::Refuse(UNKNOWN), "nor does the device open its pages");
     }
 
     #[test]

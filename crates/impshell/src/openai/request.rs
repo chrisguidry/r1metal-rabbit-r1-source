@@ -25,6 +25,8 @@ struct Request<'a> {
     accept: &'a str,
     kind: Option<&'a str>,
     body: &'a [u8],
+    // Headers behind those every request under its key has.
+    more: &'a [(&'static str, String)],
 }
 
 fn reach(target: &Target, down: &NetworkDown) -> io::Result<Stream> {
@@ -68,9 +70,10 @@ impl Account {
         mut on_step: impl FnMut(Step),
         mut read_body: impl FnMut(&mut Answer<'_>) -> io::Result<Vec<u8>>,
     ) -> io::Result<(u16, Vec<u8>)> {
-        let Request { target, down, method, accept, kind, body } = request;
+        let Request { target, down, method, accept, kind, body, more } = request;
         let packed_body = compress_body(target, method, kind, body);
-        let headers = headers_under(key, credential, accept, kind, packed_body.is_some());
+        let mut headers = headers_under(key, credential, accept, kind, packed_body.is_some());
+        headers.extend(more.iter().map(|(name, value)| (*name, value.as_str())));
         let body = packed_body.as_deref().unwrap_or(body);
         let (mut stream, mut is_reused) = self.connection(target, down)?;
         loop {
@@ -114,7 +117,7 @@ impl Account {
         down: &NetworkDown,
     ) -> io::Result<(u16, Vec<u8>)> {
         let credential = to_credential(kind, key);
-        let request = Request { target, down, method: GET, accept: JSON, kind: None, body: &[] };
+        let request = Request { target, down, method: GET, accept: JSON, kind: None, body: &[], more: &[] };
         self.exchange((kind, &credential, false), request, |_| {}, read_whole)
     }
 }
@@ -137,8 +140,18 @@ impl Key {
         body: &[u8],
         on_step: impl FnMut(Step),
     ) -> io::Result<(u16, Vec<u8>)> {
-        let request = Request { target, down, method, accept: JSON, kind, body };
+        let request = Request { target, down, method, accept: JSON, kind, body, more: &[] };
         self.account.exchange((self.kind, &self.credential, true), request, on_step, read_whole)
+    }
+
+    // Asks with a GET that has those headers too, and reads the answer whole.
+    pub(super) fn ask_told(
+        &self,
+        (target, down): (&Target, &NetworkDown),
+        more: &[(&'static str, String)],
+    ) -> io::Result<(u16, Vec<u8>)> {
+        let request = Request { target, down, method: GET, accept: JSON, kind: None, body: &[], more };
+        self.account.exchange((self.kind, &self.credential, true), request, |_| {}, read_whole)
     }
 
     pub(super) fn ask_stream(
@@ -148,7 +161,7 @@ impl Key {
         body: &[u8],
         mut on_data: impl FnMut(&str),
     ) -> io::Result<(u16, Vec<u8>)> {
-        let request = Request { target, down, method: POST, accept: EVENTS, kind: Some(kind), body };
+        let request = Request { target, down, method: POST, accept: EVENTS, kind: Some(kind), body, more: &[] };
         self.account.exchange(
             (self.kind, &self.credential, true),
             request,

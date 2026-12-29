@@ -10,6 +10,7 @@ use crate::openai::chat::answer::{Answer, Call, Event};
 use crate::openai::chat::turn::Round;
 use crate::openai::fault::Fault;
 use crate::openai::output::strip_citations;
+use crate::openai::page::{MOST_PAGES, NONE_LEFT, Opened, UNREAD};
 use crate::openai::provider::Provider;
 use alloc::format;
 use alloc::string::String;
@@ -63,6 +64,16 @@ pub fn to_search_answer(result: Result<Found, Fault>) -> String {
     }
 }
 
+/// The entries a page the device opened for the model writes into the day's file, as a search does: the site `host` it was asked for at, and the page.
+pub fn to_page_entries(host: &str, page: &Opened) -> [(EntryKind, String); 2] {
+    [(EntryKind::Searches, to_one_line(host)), (EntryKind::Sources, to_source_line(&page.title, &page.address))]
+}
+
+/// The model's answer to a page it asked for: its words, or that it could not be read.
+pub fn to_page_answer(opened: Option<Opened>) -> String {
+    opened.map_or_else(|| UNREAD.into(), |page| page.text)
+}
+
 /// The log line of an answer the model did not finish.
 pub fn to_cut_line(answer: &Answer) -> Option<String> {
     answer.cut_reason().map(|reason| format!("chat: the answer was cut short: {reason}"))
@@ -100,6 +111,7 @@ pub struct Reply {
     needs_answer: bool,
     is_folded: bool,
     searches: usize,
+    pages: usize,
     rounds: usize,
     // Whose model the round asks.
     provider: Provider,
@@ -123,6 +135,7 @@ impl Reply {
             needs_answer: false,
             is_folded: false,
             searches: 0,
+            pages: 0,
             rounds: 0,
             provider: Provider::default(),
             is_last: false,
@@ -206,6 +219,12 @@ impl Reply {
     pub fn take_search(&mut self) -> Option<&'static str> {
         self.searches += 1;
         (self.searches > MOST_SEARCHES).then_some(NO_SEARCH_LEFT)
+    }
+
+    /// Counts a page the model asks the device for, as `take_search` counts a search.
+    pub fn take_page(&mut self) -> Option<&'static str> {
+        self.pages += 1;
+        (self.pages > MOST_PAGES).then_some(NONE_LEFT)
     }
 
     /// Notes a stored item, which folded the thread where `is_folded`.
@@ -344,6 +363,29 @@ mod tests {
         assert_eq!(answers[..8], [None; 8], "the eighth is made");
         assert_eq!(answers[8..], [Some(NO_SEARCH_LEFT)], "the ninth is not, whichever round it comes in");
         assert_eq!(Reply::new(false).take_search(), None, "the next turn starts anew");
+    }
+
+    #[test]
+    fn pages_of_a_turn_bounded() {
+        let mut reply = Reply::new(false);
+        let answers: Vec<Option<&str>> = (0..MOST_PAGES + 2).map(|_| reply.take_page()).collect();
+        assert!(answers[..MOST_PAGES].iter().all(Option::is_none), "four are opened");
+        assert_eq!(answers[MOST_PAGES..], [Some(NONE_LEFT); 2]);
+        assert_eq!(reply.take_search(), None, "a page is no search");
+    }
+
+    #[test]
+    fn opened_page_kept_and_answered() {
+        let page = Opened::new(("High\ntide", "https://a.example/x"), "Noon.", &[]);
+        assert_eq!(
+            to_page_entries("a.example", &page),
+            [
+                (EntryKind::Searches, "a.example".into()),
+                (EntryKind::Sources, to_source_line("High\ntide", "https://a.example/x"))
+            ]
+        );
+        assert_eq!(to_page_answer(Some(page.clone())), page.text);
+        assert_eq!(to_page_answer(None), UNREAD);
     }
 
     fn answer_with(text: &str) -> Answer {

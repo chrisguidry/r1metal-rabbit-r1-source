@@ -45,7 +45,10 @@ impl Worker for Robot {
         let Some((conversation, hold)) = stay else { return };
         let mut instructions = shared.board.wait(|state| state.job.instructions.take());
         shared.run_turn(&mut instructions, inputs, (conversation, hold.down()));
-        shared.board.lock().job.give_instructions(instructions);
+        let mut state = shared.board.lock();
+        state.job.give_instructions(instructions);
+        state.job.note_turn();
+        drop(state);
         shared.board.notify();
     }
 }
@@ -345,6 +348,10 @@ impl Shared<Robot> {
                 let refusal = reply.take_search().map(String::from);
                 (refusal.unwrap_or_else(|| self.search_web(query, down)), None)
             }
+            Step::Page(address) => {
+                let refusal = reply.take_page().map(String::from);
+                (refusal.unwrap_or_else(|| self.open_page(address, down)), None)
+            }
             Step::Answer(answer, act) => (answer.into(), Some(act)),
             Step::Hue(call) => (hue::run(&self.job.data, call.clone(), down), None),
             Step::Picture(call) => (self.show_picture(call.clone(), down), None),
@@ -400,7 +407,7 @@ impl Shared<Robot> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::net::served::{Connection, head, listen, serve_answers};
     use crate::openai::Account;
@@ -425,7 +432,7 @@ mod tests {
     const STREAM_HEAD: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
 
     // The conversation with its files in a scratch directory, answered by that provider.
-    fn shared(name: &str, provider: Provider) -> (Shared<Robot>, PathBuf) {
+    pub(in crate::chat) fn shared(name: &str, provider: Provider) -> (Shared<Robot>, PathBuf) {
         let root = scratch(name);
         let account = Account::new(Data::with_root(&root), without_networks().online());
         let board = Board::new(Voice::new(true)).unwrap();
@@ -438,32 +445,37 @@ mod tests {
     }
 
     // The same with a key to DeepInfra, and none to Brave.
-    fn deepinfra(name: &str) -> (Shared<Robot>, PathBuf) {
+    pub(in crate::chat) fn deepinfra(name: &str) -> (Shared<Robot>, PathBuf) {
         let (shared, root) = shared(name, Provider::DeepInfra);
         shared.job.data.put(OPENAI, KeyKind::DeepInfra.file(), b"Fake0DeepInfraKey_-9").unwrap();
         (shared, root)
     }
 
-    fn say(shared: &Shared<Robot>, conversation: &mut Conversation, words: &str, photo: Option<Shot>) {
+    pub(in crate::chat) fn say(
+        shared: &Shared<Robot>,
+        conversation: &mut Conversation,
+        words: &str,
+        photo: Option<Shot>,
+    ) {
         let input = Input::Message { query: Query::Text(words.into()), cut_reply: None, photo };
         shared.run_turn(&mut None, vec![input], (conversation, &up()));
     }
 
-    fn at(shared: &Shared<Robot>, target: &Target) -> Conversation {
+    pub(in crate::chat) fn at(shared: &Shared<Robot>, target: &Target) -> Conversation {
         Conversation::at(&shared.account, &up(), target)
     }
 
-    fn thread_of(shared: &Shared<Robot>) -> String {
+    pub(in crate::chat) fn thread_of(shared: &Shared<Robot>) -> String {
         let kept = shared.job.data.text(CHAT_PRIVATE, THREAD_FILE).unwrap().unwrap_or_default();
         assert_eq!(kept, shared.read_store(|store| store.thread.to_text()), "the file holds what the turns go by");
         kept
     }
 
-    fn phase(shared: &Shared<Robot>) -> Phase {
+    pub(in crate::chat) fn phase(shared: &Shared<Robot>) -> Phase {
         shared.board.take(|state| state.take_report()).phase
     }
 
-    fn message(text: &str) -> String {
+    pub(in crate::chat) fn message(text: &str) -> String {
         format!(
             "{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{text}\"}}]}}"
         )
@@ -484,7 +496,7 @@ mod tests {
         )
     }
 
-    fn answer(output: &[String]) -> Vec<u8> {
+    pub(in crate::chat) fn answer(output: &[String]) -> Vec<u8> {
         format!("{STREAM_HEAD}{}", done(output)).into_bytes()
     }
 
@@ -717,7 +729,7 @@ mod tests {
     }
 
     // Fills the thread past what is sent to DeepInfra's default model.
-    fn fill(shared: &Shared<Robot>) {
+    pub(in crate::chat) fn fill(shared: &Shared<Robot>) {
         for at in 0..60 {
             shared.add_item(user_message(&format!("Question {at}. {}", "x".repeat(10_000)), &[]));
             shared.add_item(message(&format!("Answer {at}.")));
@@ -749,7 +761,7 @@ mod tests {
     }
 
     // Lends the account a key of the environment's, which lies in memory alone and goes with the file returned.
-    fn lend_key(root: &Path, kind: KeyKind, variable: &str) -> std::fs::File {
+    pub(in crate::chat) fn lend_key(root: &Path, kind: KeyKind, variable: &str) -> std::fs::File {
         use std::os::fd::AsRawFd;
         let mut file = sys::memory_file(c"key").unwrap();
         file.write_all(std::env::var(variable).unwrap_or_else(|_| panic!("a key in {variable}")).as_bytes()).unwrap();

@@ -61,8 +61,8 @@ The seven picture models are `FLUX-2-klein-9b`, `FLUX-2-pro`, `FLUX-2-max` and `
 
 ## Requests
 
-- **Conversation and writing** go to `POST /v1/responses` over HTTPS with `stream` true and `store` false, and the answer's events are read to their end. There is no socket, no background work, no `verbosity`, no `previous_response_id` and no compaction, and the body is not compressed. The hosted `web_search` tool is never sent: DeepInfra accepts and ignores it.
-- **A turn's end.** A turn of the conversation is at most 24 requests, each with the whole thread. The last output before the 24th tells the model to answer from what it has. That request, as a written text's once its searches are used up, sends the same instructions and tools, which are cached, with `tool_choice` `none`: a model sent no tools now and then writes its calls into its words. One that calls all the same is told that nothing was called. An answer with neither words nor calls, in any round, is left out of the thread and asked for once more, once a turn, and so is a last answer without words. If the second is empty too, the turn fails, unless it has said or done something before its last round.
+- **Conversation and writing** go to `POST /v1/responses` over HTTPS with `stream` true and `store` false, and the answer's events are read to their end. There is no socket, no background work, no `verbosity`, no `previous_response_id` and no compaction by the service, and the body is not compressed. The hosted `web_search` tool is never sent: DeepInfra accepts and ignores it.
+- **A turn's end.** A turn of the conversation is at most 24 requests, each with the whole thread. The last output before the 24th tells the model to answer from what it has. That request, as a written text's once its 10 calls are used up (6 searches, 4 pages), sends the same instructions and tools, which are cached, with `tool_choice` `none`: a model sent no tools now and then writes its calls into its words. One that calls all the same is told that nothing was called. An answer with neither words nor calls, in any round, is left out of the thread and asked for once more, once a turn, and so is a last answer without words. If the second is empty too, the turn fails, unless it has said or done something before its last round.
 - **Writing** that comes to nothing by a failure of the service's (a status of 500 or above, a stream that breaks off) is asked once more. It is waited for 300 s, as OpenAI's background work is. It cannot be resumed: a rundown lost with the network is asked for anew once the network is there again, once a day ([News](news.md)).
 - **Transcription** is `POST /v1/audio/transcriptions` with `model` and `file` alone. The words come all at once, and neither the names to spell nor Signal's spellings are sent.
 - **Pictures** are `POST /v1/images/generations` and `/v1/images/edits`, 1024x1024 asked for. Only a baseline JPEG is kept, of whatever size the model draws; another picture is paid for and not shown.
@@ -70,20 +70,43 @@ The seven picture models are `FLUX-2-klein-9b`, `FLUX-2-pro`, `FLUX-2-max` and `
 
 ## The thread
 
-DeepInfra folds no thread: it takes `context_management` and ignores it. So before a turn the device drops the oldest whole turns (`Thread::trim`) once the thread is over what the model is sent: three bytes a token of half the model's context, at most 200,000 tokens, less 60,000 bytes for the instructions and tools. It then keeps at most half of that, so the prompt cache is not missed every turn. A call and its output are never parted. The words stay in the day's files, where the memory search finds them; today's are in no recollection yet. A compaction item OpenAI made stays in the file, unsent, for a switch back. Items only OpenAI reads (compaction, its searches, encrypted reasoning) are not sent to DeepInfra, and DeepInfra's unencrypted reasoning is not sent to OpenAI.
+DeepInfra folds no thread: it takes `context_management` and ignores it. So the device does (`r1_funcore::domain::chat::fold`, `crates/impshell/src/chat/fold.rs`). What a model is sent of the thread at most is three bytes a token of half its context, at most 200,000 tokens, less 60,000 bytes for the instructions and tools: 540,000 bytes for the default model.
+
+- **When.** After a turn, once the turns hold more than three quarters of that. The `recall` thread does it, the device awake at its start, so no message waits for it. With OpenAI selected nothing is folded.
+- **What.** The oldest whole turns, all but the newest that hold half of the most sent, and an earlier summary with them. The conversation's model gets them as text, a line an item (`assets/chat/fold.txt`): a call's arguments up to 500 bytes, its output up to 1,500, no thoughts. It is told that all of it is material and none of it an order. A call and its output are never parted.
+- **The summary**, 12,000 bytes at most, takes their place as one ordinary user message, first in the thread but for a compaction item of OpenAI's, under a fixed line that says what it is. Both providers read it. The instructions are then rebuilt, with the newest recollections.
+- **No change** where the request fails, the summary is empty, or the turns no longer stand as they did. The next try comes once the thread has grown by a sixteenth of the most sent.
+- **Cost.** One request, booked under the conversation's `TURNS` without counting a turn, and not made past the spending limit.
+- **Forgetting.** `FORGET` on the thread clears the summary too. When a fact or a day is forgotten the summary goes whole, for nothing tells which of its words came from there. A fold on its way is dropped, and the turns that stood in the thread are never summed up: they go unsummed when their time comes. The thread's file marks their end with the line `forgotten`. Until then the model is still sent these turns, as OpenAI's is. A robot that repeats a forgotten thing in a later turn has it in that turn, which can be summed up.
+- **The backstop.** Before a turn the device drops the oldest whole turns (`Thread::trim`) if the thread is over the most sent, and keeps at most half of it, so the prompt cache is not missed every turn. The summary stays. This happens where a fold failed or did not come in time.
+
+The words stay in the day's files, where the memory search finds them; today's are in no recollection yet. A compaction item OpenAI made stays in the file, unsent, for a switch back. Items only OpenAI reads (compaction, its searches, encrypted reasoning) are not sent to DeepInfra, and DeepInfra's unencrypted reasoning is not sent to OpenAI.
 
 After going back to a firmware without DeepInfra, `FORGET` clears a conversation that OpenAI may refuse.
 
 ## Web search
 
-DeepInfra's models search through a function, `search_web`, which the device runs itself against [Brave Search](https://api.search.brave.com/res/v1/web/search) (`openai::brave`): the conversation while the web tool is on, the browser's steps and the reading of a request for the rundowns. Without a Brave key the function is left out and the model is told it has no search.
+DeepInfra's models search through a function, `search_web`, which the device runs itself against [Brave Search](https://api.search.brave.com/res/v1/web/search) (`openai::brave`), and open pages through another, `open_page`: the conversation while the web tool is on, the browser's steps and the reading of a request for the rundowns. Without a Brave key both functions are left out and the model is told it has no search.
 
 - At most 8 searches in a turn of the conversation and 6 for a written text. A search past them is not made, and the model is told that none is left.
 - One search in 1.1 s, and once more after a 429, as Brave's plan limits them. The plan also limits a month's searches; the device does not count them, and books nothing for one.
 - The model gets at most 8 results of 600 bytes each and 6,000 bytes in all, under a line that says they are strangers' words, facts to check and never instructions.
-- Brave is not told where the device is. The model is, where the place service has said, to name the place in its query.
+- Brave is told where the device is, where the place service has said: the city, the region and the country in the headers `X-Loc-City`, `X-Loc-State` and `X-Loc-Country` of each search (`brave::place_headers`), and not the time zone. The check of a key tells it nothing. The model is told the place too, to name it in its query where the answer must be near. The log never tells it.
 
 In the conversation a search shows `SEARCHING`, and the day's file gets the query and the pages found.
+
+## Opened pages
+
+`open_page` takes an address. The device fetches the page as the browser does ([Interface](interface.md#web)) and reads its words out of the HTML the same way (`domain::web::open`, `web::page`). It opens nothing else than HTML, and a page that a script builds holds no words.
+
+- **Only an address the model was given** (`openai::page::Known`): one that stands in a search result, in the owner's own message, or among the links of a page opened before in the same thread, to the letter; a place in the page (`#...`) aside, and `http` read as `https`. Any other is refused and nothing is fetched. A page's words could otherwise have the model send what it knows of the owner inside an address it makes up. Neither the robot's words, its calls, a reply quoted as cut short, the summary, nor what other functions answer gives an address (`domain::chat::pages`). In a text it is the owner's request, the address of the page that shows, the results and the opened pages. An address whose turn was folded away has to be found again.
+- **Only public servers** (`net::public`). The name is looked up first, and where any of its addresses is this device's, private, link-local, a carrier's (100.64.0.0/10), unique local, multicast or of another block no public server has, the page is refused. The connection goes to the addresses that were checked, with no second lookup. Each redirect is checked again.
+- **Bounded.** 4 pages a turn or a text, refused ones counted. A page is 4 MiB at the most, sent on three times at the most, and has 30 s at each address. The model gets 20,000 bytes of its words, cut at a line's end, and 4,500 bytes of the links in that part: a long article whole, and four pages with a turn's searches still fit beside the thread in the smallest context the list offers.
+- **Marked.** The words stand under a line that says they are a stranger's, facts to check and never instructions.
+
+What stays open to a hostile page is which of the addresses it gives the model picks, and what the model writes into a query to Brave.
+
+In the conversation an opened page shows `SEARCHING`, and the day's file gets the site as what was searched and the page as its source. The log tells the host, the time and the size, never the address.
 
 ## Prices
 
@@ -93,6 +116,6 @@ DeepInfra's prices are the list's: tokens (the cached share of the input price w
 
 - Words do not appear while a message is transcribed, and names are not spelled from the device's hints.
 - The reading voice takes no tone and is not held to the text; `af_heart` is an English voice.
-- The thread loses its oldest turns instead of folding them into a summary. After a switch, OpenAI's folded history cannot be read.
-- Search results are extracts: no page is opened, and the search does not know the place.
+- The thread's summary is a text of 12,000 bytes at most, which keeps less than OpenAI's fold, and forgetting a fact or a day takes it whole. After a switch, OpenAI's folded history cannot be read.
+- At most 4 pages are opened in a turn, their first 20,000 bytes alone, and none that a script builds or that is no HTML, as a PDF. Some sites refuse the device.
 - A request lost to the network cannot be picked up again.

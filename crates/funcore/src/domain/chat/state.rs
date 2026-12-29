@@ -173,6 +173,7 @@ struct Speech {
 pub struct Turns {
     is_recalling: bool,
     has_look_back_due: bool,
+    has_fold_due: bool,
     speeches: Vec<Speech>,
     voice: Option<u32>,
     voice_phase: Option<(u32, Phase)>,
@@ -262,6 +263,11 @@ impl Turns {
             Some(instructions) => instructions::mark_stale(instructions),
             None => self.is_stale_due = true,
         }
+    }
+
+    /// Notes the end of a turn, after which the thread may be due a fold.
+    pub fn note_turn(&mut self) {
+        self.has_fold_due = true;
     }
 
     /// Takes back the instructions a turn held.
@@ -494,7 +500,14 @@ impl State {
         is_due
     }
 
-    /// Sets whether a day is being settled; a start needs the device awake.
+    /// True once after a turn, for the thread's fold, while the device is awake.
+    pub fn take_fold_due(&mut self) -> bool {
+        let is_due = self.job.has_fold_due && self.is_wanted;
+        self.job.has_fold_due &= !is_due;
+        is_due
+    }
+
+    /// Sets whether a day is being settled or the thread folded; a start needs the device awake.
     pub fn set_recalling(&mut self, is_recalling: bool) -> bool {
         let is_allowed = !is_recalling || self.is_wanted;
         if is_allowed {
@@ -647,6 +660,16 @@ mod tests {
         assert!(!state.set_thinking());
         state.phase = Phase::Failed(Cause::NoKey(KeyKind::OpenAi));
         assert!(!state.set_idle());
+    }
+
+    #[test]
+    fn fold_due_after_a_turn() {
+        let mut state = State::new(false);
+        assert!(!state.take_fold_due());
+        state.job.note_turn();
+        assert!(!state.take_fold_due(), "not while the device sleeps");
+        state.set_wanted(true);
+        assert!(state.take_fold_due() && !state.take_fold_due(), "once a turn");
     }
 
     #[test]

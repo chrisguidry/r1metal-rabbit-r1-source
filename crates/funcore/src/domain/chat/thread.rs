@@ -8,12 +8,15 @@ use crate::openai::chat::request::function_output;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 const WORD_ONBOARDED: &str = "onboarded";
 const WORD_MUTED: &str = "muted";
 /// The log line of a thread whose oldest turns were let go of.
 pub const TRIMMED_LINE: &str =
     "chat: the thread's oldest turns are let go of, for it had grown past what the model is sent";
+// The line of the thread's file behind the items that stood when something was last forgotten.
+const FORGOTTEN: &str = "forgotten";
 const CUT_OFF: &str = "Cut off before its answer was kept: whether it was carried out is not known.";
 
 /// The conversation's stored switches.
@@ -61,6 +64,8 @@ impl RobotState {
 pub struct Thread {
     // The items, oldest first, one line each.
     pub(crate) items: Vec<String>,
+    // How many of them stood when a fact or a day was last forgotten, which no summary may bring back.
+    pub(super) forgotten: usize,
 }
 
 /// The change of the thread's file after a new item.
@@ -91,7 +96,7 @@ fn is_item(line: &str) -> bool {
 }
 
 // True for the first item of a turn, before which a thread may be cut: a call and its output stand between two of them.
-fn is_user_message(item: &str) -> bool {
+pub(super) fn is_user_message(item: &str) -> bool {
     text_at(item, &["type"]) == Some("message") && text_at(item, &["role"]) == Some("user")
 }
 
@@ -103,8 +108,10 @@ impl Thread {
     /// Parses the file, skipping a line a cut write left, so it costs its own item and no later turn: the service refuses a thread with an output of no call, which is skipped too, or a call of no output, which is answered as cut off.
     pub fn parse(file: &str) -> Thread {
         let mut thread = Thread::default();
-        for line in file.lines().map(str::trim).filter(|line| is_item(line)) {
-            if answered_call_id(line).is_none_or(|call| thread.has_call(call)) {
+        for line in file.lines().map(str::trim).filter(|line| is_item(line) || *line == FORGOTTEN) {
+            if line == FORGOTTEN {
+                thread.forgotten = thread.items.len();
+            } else if answered_call_id(line).is_none_or(|call| thread.has_call(call)) {
                 thread.push(line.into());
             }
         }
@@ -122,6 +129,7 @@ impl Thread {
             if !self.items[at + 1..].iter().any(|item| answered_call_id(item) == Some(call)) {
                 let output = function_output(call, CUT_OFF);
                 self.items.insert(at + 1, output);
+                self.forgotten += usize::from(at < self.forgotten);
             }
         }
     }
@@ -135,7 +143,7 @@ impl Thread {
     fn push(&mut self, item: String) -> bool {
         let is_fold = is_compaction(&item);
         if is_fold {
-            self.items.clear();
+            self.replace(0..self.items.len(), None);
         }
         self.items.push(item);
         is_fold
@@ -161,35 +169,53 @@ impl Thread {
 
     /// Lets every item go and returns the file's change.
     pub fn clear(&mut self) -> FileChange {
-        self.items.clear();
+        self.replace(0..self.items.len(), None);
         FileChange::Rewrite(self.to_text())
     }
 
-    /// Lets the oldest turns go where the items hold more than `most` bytes, until they hold half or less, and returns the file's change; none where they fit. A service's fold of what came before stays, uncounted: it alone reads it.
+    /// Lets the oldest turns go where the items hold more than `most` bytes, until they hold half or less, and returns the file's change; none where they fit. A service's fold of what came before stays, uncounted: it alone reads it; so does the device's own summary, which is short.
     pub fn trim(&mut self, most: usize) -> Option<FileChange> {
-        let first = usize::from(self.items.first().is_some_and(|item| is_compaction(item)));
-        // An item with its line's end.
-        let size = |item: &String| item.len() + 1;
-        if self.items.iter().skip(first).map(size).sum::<usize>() <= most {
+        let first = self.head_count();
+        if self.size_from(first) <= most {
             return None;
         }
+        self.replace(first..self.start_of_newest(first, most / 2), None);
+        Some(FileChange::Rewrite(self.to_text()))
+    }
+
+    // The bytes of the items from that one on, each with its line's end.
+    pub(super) fn size_from(&self, first: usize) -> usize {
+        self.items.iter().skip(first).map(|item| item.len() + 1).sum()
+    }
+
+    // Where the newest whole turns begin that hold `most` bytes or less, behind the first items; the thread's end where the last one holds more.
+    pub(super) fn start_of_newest(&self, first: usize, most: usize) -> usize {
         let (mut held, mut start) = (0, self.items.len());
         for (at, item) in self.items.iter().enumerate().skip(first).rev() {
-            held += size(item);
-            if held > most / 2 {
+            held += item.len() + 1;
+            if held > most {
                 break;
             }
             if is_user_message(item) {
                 start = at;
             }
         }
-        self.items.drain(first..start);
-        Some(FileChange::Rewrite(self.to_text()))
+        start
+    }
+
+    // Puts `item`, or none, in the place of those items; what was forgotten is still told by the items that stay.
+    pub(super) fn replace(&mut self, range: Range<usize>, item: Option<String>) {
+        let gone = self.forgotten.clamp(range.start, range.end) - range.start;
+        let has_later = self.forgotten > range.end;
+        self.forgotten = self.forgotten - gone + usize::from(has_later && item.is_some());
+        self.items.splice(range, item);
     }
 
     /// The text of the thread's file.
     pub fn to_text(&self) -> String {
-        self.items.iter().map(|item| to_line(item)).collect()
+        let (before, since) = self.items.split_at(self.forgotten.min(self.items.len()));
+        let mark = (!before.is_empty()).then(|| to_line(FORGOTTEN));
+        before.iter().map(|item| to_line(item)).chain(mark).chain(since.iter().map(|item| to_line(item))).collect()
     }
 
     /// True where the file it was parsed from holds more than items.
@@ -304,7 +330,7 @@ mod tests {
 
     #[test]
     fn short_thread_left_whole() {
-        let mut thread = Thread { items: [turn("a"), turn("b")].concat() };
+        let mut thread = Thread { items: [turn("a"), turn("b")].concat(), ..Thread::default() };
         let (whole, most) = (thread.clone(), size(&thread.items));
         assert_eq!((thread.trim(most), &thread), (None, &whole), "as much as may be is not too much");
         assert_eq!(Thread::default().trim(0), None);
@@ -313,7 +339,7 @@ mod tests {
     #[test]
     fn oldest_turns_go_first() {
         let turns: Vec<Vec<String>> = ["a", "b", "c", "d"].map(turn).into();
-        let mut thread = Thread { items: turns.concat() };
+        let mut thread = Thread { items: turns.concat(), ..Thread::default() };
         let most = size(&thread.items) - 1;
         let change = thread.trim(most);
         assert_eq!(thread.items, turns[3], "the longest run of whole turns that holds half of it at most");
@@ -331,7 +357,7 @@ mod tests {
         });
         let called = [turn("b"), calls.concat()].concat();
         let last = turn("c");
-        let whole = Thread { items: [turn("a"), called.clone(), last.clone()].concat() };
+        let whole = Thread { items: [turn("a"), called.clone(), last.clone()].concat(), ..Thread::default() };
         // Every place the cut may fall at, within the calls among them.
         for most in 0..size(&whole.items) {
             let mut thread = whole.clone();
@@ -341,7 +367,8 @@ mod tests {
             assert!(parsed == thread && !parsed.needs_rewrite(&file), "{most}: {file}");
             assert!(thread.items.is_empty() || thread.items == last, "{most}: whole turns alone: {file}");
         }
-        let mut thread = Thread { items: [turn("a"), turn("a"), called.clone(), last.clone()].concat() };
+        let mut thread =
+            Thread { items: [turn("a"), turn("a"), called.clone(), last.clone()].concat(), ..Thread::default() };
         thread.items.splice(0..0, turn(&"a".repeat(size(&[called.clone(), last.clone()].concat()))));
         thread.trim(size(&thread.items) - 1);
         assert_eq!(thread.items[thread.items.len() - called.len() - last.len()..], [called, last].concat());
@@ -349,7 +376,7 @@ mod tests {
 
     #[test]
     fn last_turn_too_large_goes_too() {
-        let mut thread = Thread { items: [turn("a"), turn(&"b".repeat(1_000))].concat() };
+        let mut thread = Thread { items: [turn("a"), turn(&"b".repeat(1_000))].concat(), ..Thread::default() };
         assert_eq!(thread.trim(1_000), Some(FileChange::Rewrite(String::new())));
         assert!(thread.items.is_empty());
     }
@@ -357,7 +384,7 @@ mod tests {
     #[test]
     fn folded_item_survives_the_cut() {
         let fold = format!(r#"{{"type":"compaction","encrypted_content":"{}"}}"#, "x".repeat(5_000));
-        let mut thread = Thread { items: [vec![fold.clone()], turn("a"), turn("b")].concat() };
+        let mut thread = Thread { items: [vec![fold.clone()], turn("a"), turn("b")].concat(), ..Thread::default() };
         let most = size(&thread.items[1..]);
         assert_eq!(thread.trim(most), None, "what the service folded is not counted");
         thread.trim(most - 1);
@@ -367,7 +394,7 @@ mod tests {
 
     #[test]
     fn cut_thread_stays_cut() {
-        let mut thread = Thread { items: ["a", "b", "c", "d", "e"].map(turn).concat() };
+        let mut thread = Thread { items: ["a", "b", "c", "d", "e"].map(turn).concat(), ..Thread::default() };
         let most = size(&thread.items) - 1;
         assert!(thread.trim(most).is_some() && thread.trim(most).is_none());
     }
@@ -389,7 +416,7 @@ mod tests {
 
     #[test]
     fn never_held_and_log_text() {
-        let thread = Thread { items: vec!["{}".into()] };
+        let thread = Thread { items: vec!["{}".into()], ..Thread::default() };
         let state = RobotState::new([1; SEED_BYTES]);
         assert!(is_never_held(Some(&state), &Thread::default()));
         assert!(!is_never_held(Some(&state), &thread) && !is_never_held(None, &Thread::default()));

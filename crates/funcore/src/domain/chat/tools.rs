@@ -14,9 +14,9 @@ use crate::domain::signal::robot::Question;
 use crate::domain::signal::spellings;
 use crate::gfx::palette;
 use crate::gfx::theme::Theme;
-use crate::openai::brave;
 use crate::openai::chat::request::{Location, build_tools};
 use crate::openai::provider::{Job, Provider, provider_of};
+use crate::openai::{brave, page};
 use crate::signal::address::Peer;
 use alloc::format;
 use alloc::string::String;
@@ -122,7 +122,7 @@ pub fn functions(tools: Tools) -> String {
 pub enum Search {
     // The service that answers, which is told where the device is.
     Service,
-    // The device, at Brave's, which is not: the model is.
+    // The device, at Brave's, which is told so too, as the model is; it opens the pages.
     Brave(Option<Location>),
     // The device would, but has no key to Brave.
     NoKey,
@@ -149,7 +149,7 @@ pub fn request_tools(tools: Tools, search: &Search, place: Option<&Location>) ->
     let functions = functions(tools);
     match search {
         Search::Service => build_tools(place, true, &functions),
-        Search::Brave(_) => format!("{},{}]", functions.trim_end_matches(']'), brave::FUNCTION),
+        Search::Brave(_) => format!("{},{},{}]", functions.trim_end_matches(']'), brave::FUNCTION, page::FUNCTION),
         Search::NoKey | Search::Off => build_tools(None, false, &functions),
     }
 }
@@ -446,6 +446,8 @@ pub enum ToolCall {
     Search(String),
     // The web is searched, where the device does it for the model.
     Web(String),
+    // A page of the web is opened, by its address.
+    Page(String),
     EndOnboarding,
     Forget(String),
     Read { target: ReadTarget, day: Option<String> },
@@ -469,6 +471,7 @@ impl core::fmt::Debug for ToolCall {
             ToolCall::Memory(call) => return core::fmt::Debug::fmt(call, f),
             ToolCall::Search(_) => "Search",
             ToolCall::Web(_) => "Web",
+            ToolCall::Page(_) => "Page",
             ToolCall::EndOnboarding => "EndOnboarding",
             ToolCall::Forget(_) => "Forget",
             ToolCall::Read { .. } => "Read",
@@ -492,6 +495,7 @@ impl ToolCall {
             self,
             ToolCall::Search(_)
                 | ToolCall::Web(_)
+                | ToolCall::Page(_)
                 | ToolCall::Read { .. }
                 | ToolCall::Forget(_)
                 | ToolCall::Bell(_)
@@ -507,7 +511,7 @@ impl ToolCall {
     // The tool a call needs on; none for the memory's.
     const fn tool(&self) -> Option<Tool> {
         match self {
-            ToolCall::Web(_) => Some(Tool::Web),
+            ToolCall::Web(_) | ToolCall::Page(_) => Some(Tool::Web),
             ToolCall::Read { target, .. } => Some(target.tool()),
             ToolCall::Device(_) | ToolCall::Change(..) | ToolCall::Bell(_) | ToolCall::Spellings(_) => {
                 Some(Tool::Device)
@@ -554,6 +558,7 @@ pub fn parse_tool_call(name: &str, arguments: &str, tools: Tools) -> Option<Tool
         }),
         "search_memory" => ToolCall::Search(text_field(arguments, "query").unwrap_or_default()),
         "search_web" => ToolCall::Web(words_at(arguments, &["query"])?),
+        "open_page" => ToolCall::Page(page::asked_address(name, arguments)?),
         "profile" => ToolCall::Memory(MemoryCall::Profile {
             area: Area::parse(text_at(arguments, &["area"])?)?,
             entries: list_field(arguments, "entries"),
@@ -683,10 +688,11 @@ mod tests {
         assert_eq!(search, Search::Brave(Some(place.clone())));
         let tools = request_tools(settings.tools, &search, Some(&place));
         assert_eq!(value_at(&tools, &[]).map(str::len), Some(tools.len()), "one JSON list");
+        let last = items(&tools, &[]).skip(items(&functions(settings.tools), &[]).count()).map(str::trim);
         assert_eq!(
-            items(&tools, &[]).last().map(str::trim),
-            Some(brave::FUNCTION),
-            "the device's own function, behind those that are always there"
+            last.collect::<Vec<_>>(),
+            [brave::FUNCTION, page::FUNCTION],
+            "the device's own functions, behind those that are always there"
         );
         assert!(!tools.contains("web_search"), "which the service would take and leave undone: {tools}");
         let call = parse_tool_call("search_web", r#"{"query":"tea"}"#, settings.tools);
@@ -694,6 +700,17 @@ mod tests {
         assert!(call.as_ref().is_some_and(ToolCall::needs_answer) && format!("{call:?}") == "Some(Web)");
         assert_eq!(parse_tool_call("search_web", r#"{"query":" "}"#, settings.tools), None);
         assert_eq!(parse_tool_call("search_web", r#"{"query":"x"}"#, settings.tools.with(Tool::Web, false)), None);
+    }
+
+    #[test]
+    fn page_opened_where_the_web_is_searched() {
+        let tools = on(Provider::DeepInfra).tools;
+        let arguments = r#"{"address":"https://a.example/?q=ada"}"#;
+        let call = parse_tool_call("open_page", arguments, tools);
+        assert_eq!(call, Some(ToolCall::Page("https://a.example/?q=ada".into())));
+        assert!(call.as_ref().is_some_and(ToolCall::needs_answer) && format!("{call:?}") == "Some(Page)");
+        assert_eq!(parse_tool_call("open_page", r#"{"query":"x"}"#, tools), None);
+        assert_eq!(parse_tool_call("open_page", arguments, tools.with(Tool::Web, false)), None);
     }
 
     #[test]

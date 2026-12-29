@@ -102,6 +102,11 @@ pub struct Request {
 }
 
 impl Request {
+    /// Where the device is, as far as the request's search is told.
+    pub fn location(&self) -> Option<&Location> {
+        self.search.as_ref()?.as_ref()
+    }
+
     /// The body OpenAI takes: the model and its effort, the verbosity, the instructions, the input and the search; stored by the service only while it works.
     pub fn to_body(&self) -> String {
         let search = self.search.as_ref().map(|location| build_tools(location.as_ref(), true, ""));
