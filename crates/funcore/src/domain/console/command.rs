@@ -309,8 +309,9 @@ impl Command {
             "chat" => path().map(Command::Chat),
             "record" => next_switch(rest).map(Command::Record),
             "key" if rest.is_empty() => Ok(Command::Key(None)),
-            "key" => crate::openai::key::parse_key(rest)
-                .map(|key| Command::Key(Some(key.to_string())))
+            // The text goes on whole, as the keys' keeper reads whose key it is.
+            "key" => crate::openai::key::parse_scan(rest)
+                .map(|_| Command::Key(Some(rest.trim().to_string())))
                 .ok_or(ParseError::UnexpectedArgument),
             "log" if rest.is_empty() => Err(ParseError::MissingArgument),
             "log" => Logging::parse(rest).map(Command::Log).ok_or(ParseError::UnexpectedArgument),
@@ -568,6 +569,18 @@ mod tests {
         }
         for verb in VERBS.iter().chain(&SHELL_VERBS) {
             assert_ne!(Command::parse(verb), Err(ParseError::UnknownVerb), "{verb}");
+        }
+    }
+
+    #[test]
+    fn console_takes_each_key() {
+        for text in ["sk-proj-Fake0Key_-9", "deepinfra:Fake0Key1Fake2Key3", "brave:Fake0Key1Fake2Key3"] {
+            let command = Command::parse(&format!("key {text}"));
+            assert_eq!(command, Ok(Command::Key(Some(text.into()))));
+            assert_eq!(command.map(|command| format!("{command:?}")), Ok("key (given)".into()), "and tells none");
+        }
+        for text in ["deepinfra:short", "brave:", "example:Fake0Key1Fake2Key3", "Fake0Key1Fake2Key3"] {
+            assert_eq!(Command::parse(&format!("key {text}")), Err(ParseError::UnexpectedArgument), "{text}");
         }
     }
 

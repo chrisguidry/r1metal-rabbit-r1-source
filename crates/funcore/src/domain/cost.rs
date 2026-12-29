@@ -1,4 +1,4 @@
-//! What OpenAI's services were paid, as lines: each app in all and a line a month, with their pages.
+//! What the AI services were paid, as lines: each app in all and a line a month, with their pages.
 
 use super::device::HAS_EXTRAS;
 use super::scene::{AUDIO_NOTE, BELL, CAMERA, CHAT, NEWS, POKEDEX, SIGNAL, TRANSLATOR, WEB};
@@ -10,7 +10,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::iter;
 
-const OPENAI: &str = "OPENAI";
+const SERVICES: &str = "AI SERVICES";
 const UNKNOWN: &str = "UNKNOWN";
 pub(crate) const MONTH: &str = "MONTH";
 const SUMMARIES: &str = "SUMMARIES";
@@ -71,7 +71,7 @@ impl Figure {
 
     /// The first line alone, for a ledger that cannot be read.
     pub fn unknown() -> Figure {
-        Figure::new(OPENAI, UNKNOWN)
+        Figure::new(SERVICES, UNKNOWN)
     }
 
     // The total's value in two: the amount it begins with, and the words after it.
@@ -136,7 +136,7 @@ fn add_up(ledger: &Ledger) -> ([Paid; KINDS], u64) {
 /// Every line of the cost out of a ledger, as told at `local_s`, in seconds of the clock on screen.
 pub fn to_figures(ledger: &Ledger, local_s: u64) -> Vec<Figure> {
     let now = Moment::from_seconds(local_s);
-    let total = Figure::new(OPENAI, to_summary(ledger, now.year, now.month));
+    let total = Figure::new(SERVICES, to_summary(ledger, now.year, now.month));
     let (paid, seconds) = add_up(ledger);
     let apps: Vec<&App> = APPS.iter().filter(|app| is_listed(app, &paid)).collect();
     let app_figures = apps.iter().map(|app| app_figure(app, &paid, seconds));
@@ -178,7 +178,7 @@ mod tests {
         assert_eq!(
             figures.iter().map(|figure| figure.name.as_str()).collect::<Vec<_>>(),
             [
-                OPENAI, CHAT, SIGNAL, CAMERA, AUDIO_NOTE, TRANSLATOR, NEWS, WEB, BELL, POKEDEX, "2026-10", "2026-09",
+                SERVICES, CHAT, SIGNAL, CAMERA, AUDIO_NOTE, TRANSLATOR, NEWS, WEB, BELL, POKEDEX, "2026-10", "2026-09",
                 "2026-08"
             ],
             "the total, every app in the tree's order, the Pokedex once something was paid for it, then the months, the newest first"
@@ -206,7 +206,7 @@ mod tests {
             !is_listed(&pokedex, &[Paid::default(); KINDS]) && is_listed(&pokedex, &add_up(&ledger()).0),
             "without the extras the Pokedex is listed once something was paid for it, and not before"
         );
-        assert_eq!(Figure::unknown(), Figure { name: OPENAI.into(), value: UNKNOWN.into(), page: None });
+        assert_eq!(Figure::unknown(), Figure { name: SERVICES.into(), value: UNKNOWN.into(), page: None });
     }
 
     #[test]

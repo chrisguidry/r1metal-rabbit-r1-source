@@ -8,7 +8,7 @@ use crate::ui::field::sentence_count;
 use crate::ui::gauge::Gauge;
 use crate::ui::kit::find_glyph;
 use crate::ui::ruler::SENTENCE_LINES;
-use crate::ui::speech::push_lowercase;
+use crate::ui::speech::write_name;
 use crate::ui::view::lines::List;
 use alloc::string::String;
 use core::fmt::Write;
@@ -51,7 +51,7 @@ fn write_menu_speech(ui: &Ui, text: &mut String) {
                         _ if name_count == count && at + 1 == count => OR,
                         _ => ", ",
                     });
-                    push_lowercase(text, menu.nodes[*place].name);
+                    write_name(menu.nodes[*place].name, text);
                 }
                 text.push_str(if name_count == count { "?" } else { OR_MORE });
                 if text[start..].chars().count() <= room {

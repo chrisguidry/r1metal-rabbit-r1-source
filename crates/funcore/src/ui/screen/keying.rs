@@ -1,5 +1,6 @@
 use super::action::Action;
 use super::bar::BarWords;
+use super::tree::Content;
 use super::{BACKWARD, View, WindowContent};
 use crate::domain::camera::Viewfinder;
 use crate::domain::cause::Cause;
@@ -11,11 +12,11 @@ use crate::domain::uses::Use;
 use crate::gfx::Rect;
 use crate::net::wireguard::config::Flaw;
 use crate::openai::key::{self, CheckResult, Report, SCAN_COMMAND};
-use crate::openai::provider::{Kept, KeyKind};
+use crate::openai::provider::{Kept, KeyKind, Provider};
 use crate::ui::Ui;
 use crate::ui::corner::WIFI_ICON;
 use crate::ui::grid::Grid;
-use crate::ui::item::Item;
+use crate::ui::item::{Item, Role};
 use crate::ui::robot::Reaction;
 use crate::ui::screen::Screen;
 use crate::ui::view::lines::List;
@@ -27,13 +28,14 @@ use alloc::vec::Vec;
 
 const SCAN_ICON: &str = icon!("qr_code_scanner");
 const DONE_ICON: &str = icon!("check_circle");
-const KEY_ICON: &str = icon!("key");
+pub(super) const KEY_ICON: &str = icon!("key");
 const FORGET_ICON: &str = icon!("delete");
 pub(super) const ICONS: [&str; 4] = [SCAN_ICON, DONE_ICON, KEY_ICON, FORGET_ICON];
-const NAME: &str = "OPENAI KEY";
-const SET_KEY: &str = "SET OPENAI API KEY";
+const NAME: &str = "AI KEY";
+pub(super) const SET_KEY: &str = "SET API KEY";
 const NONE_YET: &str = "NONE YET";
 const KEPT: &str = "KEPT";
+const ALL_KEPT: &str = "ALL THREE";
 const KEY_SET: &str = "KEY SET";
 const CONFIG_SET: &str = "CONFIG SET";
 const NOT_A_KEY: &str = "NOT A KEY";
@@ -43,6 +45,25 @@ const SCAN_CODE: &str = "SCAN QR CODE";
 // The window's lines while it asks: the scan's, then the one that opens the networks or forgets the config.
 const SCAN_LINE: usize = 0;
 const OTHER_LINE: usize = 1;
+
+// What a key set is told as: a provider's is the one asked for, and any other names its company.
+const fn set_word(kind: KeyKind) -> &'static str {
+    match kind {
+        KeyKind::OpenAi | KeyKind::DeepInfra => KEY_SET,
+        KeyKind::Brave => "BRAVE KEY SET",
+    }
+}
+
+// The companies whose keys are kept, by their names; none where no key is.
+fn kept_names(kept: Kept) -> Option<String> {
+    let names: Vec<&str> = KeyKind::ALL.into_iter().filter(|kind| kept.has(*kind)).map(KeyKind::name).collect();
+    (!names.is_empty()).then(|| names.join(", "))
+}
+
+// Whose key a scanned text holds.
+fn scanned_kind(text: &str) -> Option<KeyKind> {
+    key::parse_scan(text).map(|(kind, _)| kind)
+}
 
 const fn check_word(result: CheckResult) -> &'static str {
     match result {
@@ -69,20 +90,22 @@ const fn flaw_word(flaw: Flaw) -> &'static str {
 enum Step {
     Asking,
     Scanning,
+    // With the code's text, which tells whose the key is.
     Checking(String),
     // A config read off a code is with the router's thread, which keeps it.
     Keeping,
     Done,
 }
 
-// The window that takes by a scanned code what the device keeps: the key to OpenAI's services, or a tunnel's config.
+// The window that takes by a scanned code what the device keeps: a key to one of the services, or a tunnel's config.
 pub(crate) struct Keying {
     subject: Scan,
     step: Step,
     pub(crate) window: Window,
     pub(crate) grid: Grid,
     check: u32,
-    failure: Option<&'static str>,
+    // What the last try came to.
+    told: Option<&'static str>,
     last_scan: Option<Vec<u8>>,
     // What the window asks of the router, until the main loop takes it.
     order: Option<Order>,
@@ -96,7 +119,7 @@ impl Keying {
             window: Window::new(NAME),
             grid: Grid::empty(),
             check: 0,
-            failure: None,
+            told: None,
             last_scan: None,
             order: None,
         }
@@ -123,12 +146,16 @@ impl Keying {
 
 fn write_speech(ui: &Ui, text: &mut String) {
     text.push_str(match (ui.keying.subject, &ui.keying.step) {
-        (Scan::Key, Step::Asking) if ui.is_keyed() == Some(true) => "My OpenAI key works.",
-        (Scan::Key, Step::Asking) => "I need an OpenAI key.",
+        (Scan::Key, Step::Asking) if ui.is_keyed() == Some(true) => "My AI key works.",
+        (Scan::Key, Step::Asking) => "I need an AI key.",
         (Scan::Tunnel, Step::Asking) if ui.has_tunnel == Some(true) => "I keep a tunnel's config.",
         (Scan::Tunnel, Step::Asking) => "I keep no tunnel's config.",
         (_, Step::Scanning) => "Show me the code.",
-        (_, Step::Checking(_)) => "I ask OpenAI.",
+        (_, Step::Checking(text)) => match scanned_kind(text) {
+            Some(KeyKind::DeepInfra) => "I ask DeepInfra.",
+            Some(KeyKind::Brave) => "I ask Brave.",
+            Some(KeyKind::OpenAi) | None => "I ask OpenAI.",
+        },
         (_, Step::Keeping) => "I keep it.",
         (Scan::Key, Step::Done) => "The key works.",
         (Scan::Tunnel, Step::Done) => "The config is kept.",
@@ -159,27 +186,52 @@ impl Ui {
         self.screen == Some(Screen::Key) && self.keying.subject == subject && !self.keying.window.is_closing
     }
 
+    // The first and only provider's key, scanned or handed over, has its provider do the work; beside another's the owner chooses, in the settings. True where one was selected.
+    fn select_first_provider(&mut self, before: Option<Kept>, kept: Kept) -> bool {
+        let mut keyed = Provider::ALL.into_iter().filter(|provider| kept.has(provider.key()));
+        let (Some(provider), None) = (keyed.next(), keyed.next()) else {
+            return false;
+        };
+        // The keys kept at the start are no news, and one that stays where another went is not the first.
+        if before.is_none_or(Kept::has_ai) {
+            return false;
+        }
+        self.settings.terms.provider = provider;
+        self.reveal();
+        true
+    }
+
     fn set_keyed(&mut self, kept: Kept) -> bool {
-        let has_changed = self.kept_keys.replace(kept) != Some(kept);
+        let before = self.kept_keys.replace(kept);
+        let is_selected = self.select_first_provider(before, kept);
+        let has_changed = before != Some(kept);
         if !kept.has_ai() {
             return self.keep_asking();
         }
         if self.does_window_ask(Scan::Key) && !matches!(self.keying.step, Step::Done | Step::Checking(_)) {
-            self.finish_key();
+            // One of several keys that went is no key set.
+            if before.is_none_or(|before| KeyKind::ALL.into_iter().all(|kind| kept.has(kind) || !before.has(kind))) {
+                self.finish_key();
+            } else if self.keying.step == Step::Asking {
+                self.lay_key();
+            }
             return true;
         }
         if has_changed && self.screen == Some(Screen::Cost) && !self.cost.is_counting {
             self.deal_cost();
             return true;
         }
-        false
+        if has_changed {
+            self.deal_menu();
+        }
+        is_selected || has_changed && self.does_line_show(Content::tells_keys)
     }
 
     fn note_key_refused(&mut self, now_ns: u64) -> bool {
         if !self.does_window_ask(Scan::Key) || self.keying.step != Step::Asking {
             return false;
         }
-        self.keying.failure = Some(check_word(CheckResult::Refused));
+        self.keying.told = Some(check_word(CheckResult::Refused));
         self.react(Reaction::Slump, now_ns);
         true
     }
@@ -208,7 +260,7 @@ impl Ui {
     fn open_keying(&mut self, subject: Scan, name: &'static str, beneath: Option<Screen>) {
         (self.keying.subject, self.keying.window.name) = (subject, name);
         self.keying.window.rise_over(beneath, self.ruler.height);
-        (self.screen, self.keying.last_scan, self.keying.failure) = (Some(Screen::Key), None, None);
+        (self.screen, self.keying.last_scan, self.keying.told) = (Some(Screen::Key), None, None);
         self.ask_key();
     }
 
@@ -226,7 +278,7 @@ impl Ui {
     }
 
     fn finish_key(&mut self) {
-        (self.keying.step, self.keying.failure, self.keying.last_scan) = (Step::Done, None, None);
+        (self.keying.step, self.keying.told, self.keying.last_scan) = (Step::Done, None, None);
         self.lay_key();
     }
 
@@ -237,11 +289,17 @@ impl Ui {
 
     pub(crate) fn key_item(&self, index: usize) -> Option<Item> {
         match (self.keying.subject, &self.keying.step, index) {
-            (Scan::Key, Step::Done, 0) => Some(Item::new("DONE", "THE KEY WORKS").with_icon(DONE_ICON)),
+            (Scan::Key, Step::Done, 0) => {
+                Some(Item::new("DONE", self.kept_word().unwrap_or_default()).with_icon(DONE_ICON))
+            }
             (Scan::Tunnel, Step::Done, 0) => Some(Item::new("DONE", "THE CONFIG IS KEPT").with_icon(DONE_ICON)),
             (_, Step::Done, _) => None,
             (Scan::Key, _, SCAN_LINE) => {
-                Some(Item::lead(SCAN_CODE, format!("MADE BY {SCAN_COMMAND}")).with_icon(SCAN_ICON))
+                let word = self.kept_word().unwrap_or_else(|| format!("MADE BY {SCAN_COMMAND}"));
+                // The names of more keys than one need a line of their own in the narrowest theme.
+                let count = |kept: Kept| KeyKind::ALL.into_iter().filter(|kind| kept.has(*kind)).count();
+                let role = if self.kept_keys.map_or(0, count) > 1 { Role::Named } else { Role::Plain };
+                Some(Item { role, ..Item::lead(SCAN_CODE, word) }.with_icon(SCAN_ICON))
             }
             (Scan::Key, _, OTHER_LINE) => {
                 let known = self.networks.first_known();
@@ -255,8 +313,21 @@ impl Ui {
         }
     }
 
+    // The keys kept, as the window's own lines tell them.
+    fn kept_word(&self) -> Option<String> {
+        self.kept_keys.and_then(kept_names)
+    }
+
+    // What the lines that open the window tell: whose keys are kept.
+    pub(super) fn keys_word(&self) -> String {
+        if self.kept_keys.is_some_and(|kept| KeyKind::ALL.into_iter().all(|kind| kept.has(kind))) {
+            return ALL_KEPT.into();
+        }
+        self.kept_keys.and_then(kept_names).unwrap_or_else(|| NONE_YET.into())
+    }
+
     pub(super) fn set_key_item(&self) -> Item {
-        Item::lead(SET_KEY, if self.is_keyed() == Some(true) { KEPT } else { NONE_YET }).with_icon(KEY_ICON)
+        Item::lead(SET_KEY, self.keys_word()).with_icon(KEY_ICON)
     }
 
     // What the tunnel's line tells: whether a config is kept.
@@ -282,7 +353,7 @@ impl Ui {
             self.finish_key();
             self.react(Reaction::Nod, now_ns);
         } else {
-            (self.keying.failure, self.keying.last_scan) = (Some(NOT_KEPT), None);
+            (self.keying.told, self.keying.last_scan) = (Some(NOT_KEPT), None);
             self.ask_key();
             self.react(Reaction::Slump, now_ns);
         }
@@ -314,7 +385,7 @@ impl Ui {
         if self.keying.window.is_closing {
             return None;
         }
-        self.keying.failure = None;
+        self.keying.told = None;
         match (&self.keying.step, self.keying.subject) {
             (Step::Asking, _) if self.keying.grid.selection == SCAN_LINE => self.scan_key(),
             (Step::Asking, Scan::Key) => return self.run_action(Use::Open(Destination::Wifi), now_ns),
@@ -332,7 +403,7 @@ impl Ui {
         }
         match self.keying.step {
             Step::Asking | Step::Done => {
-                self.keying.failure = None;
+                self.keying.told = None;
                 self.wheel_lines(List::Key, detents);
             }
             Step::Scanning => self.turn_camera(detents),
@@ -346,7 +417,7 @@ impl Ui {
         }
         match self.keying.step {
             Step::Scanning => {
-                self.keying.failure = None;
+                self.keying.told = None;
                 self.ask_key();
             }
             Step::Checking(_) | Step::Keeping => {}
@@ -380,13 +451,13 @@ impl Ui {
     }
 
     fn take_key_scan(&mut self, code: &[u8], now_ns: u64) {
-        match core::str::from_utf8(code).ok().and_then(key::parse_key) {
-            Some(key) => {
+        match core::str::from_utf8(code).ok().filter(|text| scanned_kind(text).is_some()) {
+            Some(text) => {
                 self.keying.check = self.keying.check.wrapping_add(1);
-                (self.keying.step, self.keying.failure) = (Step::Checking(key.into()), None);
+                (self.keying.step, self.keying.told) = (Step::Checking(text.trim().into()), None);
             }
             None => {
-                self.keying.failure = Some(NOT_A_KEY);
+                self.keying.told = Some(NOT_A_KEY);
                 self.react(Reaction::Shake, now_ns);
             }
         }
@@ -397,10 +468,10 @@ impl Ui {
         match read {
             Ok(config) => {
                 self.keying.order = Some(Order::Keep(config, Asker::Window));
-                (self.keying.step, self.keying.failure) = (Step::Keeping, None);
+                (self.keying.step, self.keying.told) = (Step::Keeping, None);
             }
             Err(flaw) => {
-                self.keying.failure = Some(flaw_word(flaw));
+                self.keying.told = Some(flaw_word(flaw));
                 self.react(Reaction::Shake, now_ns);
             }
         }
@@ -420,7 +491,7 @@ impl Ui {
         Some(self.keying.subject)
     }
 
-    /// The number of the window's pending check, with the scanned key.
+    /// The number of the window's pending check, with the scanned code's text.
     pub fn key_check(&self) -> Option<(u32, &str)> {
         match (&self.keying.step, self.screen) {
             (Step::Checking(key), Some(Screen::Key)) => Some((self.keying.check, key.as_str())),
@@ -429,15 +500,21 @@ impl Ui {
     }
 
     fn note_key_checked(&mut self, check: u32, result: CheckResult, now_ns: u64) -> bool {
-        if self.key_check().map(|pending| pending.0) != Some(check) {
+        let Some((_, text)) = self.key_check().filter(|(pending, _)| *pending == check) else {
             return false;
-        }
+        };
+        let kind = scanned_kind(text);
         if result == CheckResult::Stored {
             self.finish_key();
+            // Another company's key alone does not let the window go.
+            if self.is_key_held() {
+                (self.keying.told, self.keying.step) = (kind.map(set_word), Step::Asking);
+                self.lay_key();
+            }
             self.react(Reaction::Nod, now_ns);
             return true;
         }
-        self.keying.failure = Some(check_word(result));
+        self.keying.told = Some(check_word(result));
         if result == CheckResult::Refused {
             self.scan_key();
         } else {
@@ -500,12 +577,175 @@ impl Ui {
             (Step::Done, Scan::Tunnel) => CONFIG_SET,
         };
         let words = BarWords {
-            status: self.keying.failure,
+            status: self.keying.told,
             silent_status: Some(silent_status),
             speech: Some(write_speech),
             ..BarWords::default()
         };
         let content = if self.keying.is_listed() { WindowContent::Lines(List::Key) } else { WindowContent::Scan };
         View::Window { words, content }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::base::pixel::PixelFormat;
+    use crate::domain::settings::Settings;
+
+    // Keys as the companies' look, made up.
+    const OPENAI: &[u8] = b"sk-proj-Fake0Key_-9";
+    const DEEPINFRA: &[u8] = b"deepinfra:Fake0Key1Fake2Key3Fake4Key5";
+    const BRAVE: &[u8] = b" brave:Fake0Key1Fake2Key3Fake4Key5\n";
+
+    fn keys(kinds: &[KeyKind]) -> Kept {
+        kinds.iter().fold(Kept::default(), |kept, kind| kept.with(*kind, true))
+    }
+
+    // An R1 that starts with the keys of those kinds.
+    fn started(kinds: &[KeyKind]) -> Ui {
+        let mut ui = Ui::new(480, 564, PixelFormat::XRGB8888, Vec::new());
+        let _ = ui.take_key_report(&Report::with_start(Some(keys(kinds)), false), 0);
+        ui
+    }
+
+    // Shows the open window a code, and has its check come to `result` with the keys of `kinds` kept then.
+    fn scan(ui: &mut Ui, code: &[u8], result: CheckResult, kinds: &[KeyKind]) {
+        if ui.keying.step == Step::Asking {
+            assert_eq!(ui.click_key(0), None);
+        }
+        assert_eq!(ui.take_scan(code, 0), Some(Scan::Key));
+        let (check, _) = ui.key_check().expect("a key to check");
+        assert!(ui.take_key_report(&Report::from_check(check, result, Some(keys(kinds))), 0));
+    }
+
+    fn word(ui: &Ui, line: usize) -> String {
+        ui.key_item(line).expect("a line").word
+    }
+
+    #[test]
+    fn deepinfra_key_opens_the_window() {
+        let mut ui = started(&[]);
+        assert!(ui.is_key_held(), "without a key there is nothing else to do");
+        assert_eq!(word(&ui, SCAN_LINE), "MADE BY r1 key --qr");
+        scan(&mut ui, DEEPINFRA, CheckResult::Stored, &[KeyKind::DeepInfra]);
+        assert!(!ui.is_key_held() && ui.keying.step == Step::Done);
+        assert_eq!(word(&ui, 0), "DEEPINFRA");
+        assert_eq!(ui.click_key(0), None);
+        assert!(ui.keying.window.is_closing, "and the owner goes on, with no other key");
+    }
+
+    #[test]
+    fn check_told_whose_key_it_is() {
+        for (code, text) in [(OPENAI, "sk-proj-Fake0Key_-9"), (BRAVE, "brave:Fake0Key1Fake2Key3Fake4Key5")] {
+            let mut ui = started(&[]);
+            assert_eq!(ui.click_key(0), None);
+            let _ = ui.take_scan(code, 0);
+            assert_eq!(ui.key_check().map(|(_, text)| text), Some(text));
+        }
+    }
+
+    #[test]
+    fn brave_key_does_not() {
+        let mut ui = started(&[]);
+        scan(&mut ui, BRAVE, CheckResult::Stored, &[KeyKind::Brave]);
+        assert!(ui.is_key_held() && ui.keying.step == Step::Asking);
+        assert_eq!((ui.keying.told, word(&ui, SCAN_LINE)), (Some("BRAVE KEY SET"), "BRAVE".into()));
+        scan(&mut ui, DEEPINFRA, CheckResult::Stored, &[KeyKind::Brave, KeyKind::DeepInfra]);
+        assert!(!ui.is_key_held() && ui.keying.step == Step::Done);
+        assert_eq!(word(&ui, 0), "DEEPINFRA, BRAVE");
+    }
+
+    #[test]
+    fn refused_key_leaves_the_window_open() {
+        let mut ui = started(&[]);
+        scan(&mut ui, DEEPINFRA, CheckResult::Refused, &[]);
+        assert!(ui.is_key_held() && ui.keying.step == Step::Scanning, "the next code is read at once");
+        assert_eq!(ui.keying.told, Some("KEY REFUSED"));
+        assert_eq!(ui.settings.terms.provider, Provider::OpenAi, "and nothing was selected");
+        assert_eq!(ui.take_scan(b"deepinfra:short", 0), Some(Scan::Key));
+        assert_eq!(ui.keying.told, Some(NOT_A_KEY));
+        scan(&mut ui, DEEPINFRA, CheckResult::Stored, &[KeyKind::DeepInfra]);
+        assert!(ui.keying.step == Step::Done);
+    }
+
+    #[test]
+    fn unanswered_check_may_be_tried_again() {
+        let mut ui = started(&[]);
+        for _ in 0..2 {
+            scan(&mut ui, DEEPINFRA, CheckResult::Offline, &[]);
+            assert!(ui.is_key_held() && ui.keying.step == Step::Asking);
+        }
+    }
+
+    #[test]
+    fn first_key_selects_its_service() {
+        let mut ui = started(&[]);
+        scan(&mut ui, DEEPINFRA, CheckResult::Stored, &[KeyKind::DeepInfra]);
+        assert_eq!(ui.settings.terms.provider, Provider::DeepInfra);
+        let _ = ui.recall(Settings::default());
+        assert_eq!(ui.settings.terms.provider, Provider::DeepInfra, "though the settings kept are read after it");
+        let kept = ui.take_changed_settings(false).expect("the choice is kept");
+        assert_eq!(kept.terms.provider, Provider::DeepInfra);
+        let mut ui = started(&[KeyKind::OpenAi]);
+        ui.open_key(Some(Screen::Cost));
+        scan(&mut ui, DEEPINFRA, CheckResult::Stored, &[KeyKind::OpenAi, KeyKind::DeepInfra]);
+        assert_eq!(ui.settings.terms.provider, Provider::OpenAi, "with two the owner chooses");
+        let mut ui = started(&[KeyKind::DeepInfra]);
+        ui.settings.terms.provider = Provider::DeepInfra;
+        ui.open_key(Some(Screen::Cost));
+        scan(&mut ui, BRAVE, CheckResult::Stored, &[KeyKind::DeepInfra, KeyKind::Brave]);
+        assert_eq!(ui.settings.terms.provider, Provider::DeepInfra, "a search's key is no provider's");
+        assert!(ui.keying.step == Step::Done);
+        let _ = ui.take_key_report(&Report::from_recheck(KeyKind::DeepInfra, true, keys(&KeyKind::ALL)), 0);
+        assert_eq!(ui.settings.terms.provider, Provider::DeepInfra, "nor does a refusal turn to another company");
+    }
+
+    // Has the console hand over a key, with the keys of `kinds` kept then.
+    fn hand_over(ui: &mut Ui, result: Result<(), String>, kinds: &[KeyKind]) {
+        let _ = ui.take_key_report(&Report::from_handover(result, Some(keys(kinds))), 0);
+    }
+
+    #[test]
+    fn first_key_of_the_cable_selects_its_service() {
+        let mut ui = started(&[]);
+        hand_over(&mut ui, Err("full".into()), &[]);
+        hand_over(&mut ui, Ok(()), &[KeyKind::Brave]);
+        assert_eq!(ui.settings.terms.provider, Provider::OpenAi, "neither one not kept nor a search's selects");
+        hand_over(&mut ui, Ok(()), &[KeyKind::Brave, KeyKind::DeepInfra]);
+        assert_eq!(ui.settings.terms.provider, Provider::DeepInfra);
+        assert!(ui.keying.step == Step::Done && !ui.is_key_held());
+        hand_over(&mut ui, Ok(()), &KeyKind::ALL);
+        assert_eq!(ui.settings.terms.provider, Provider::DeepInfra, "a second leaves the choice to the owner");
+    }
+
+    #[test]
+    fn choice_stays_with_a_key_kept_before() {
+        for kinds in [&[KeyKind::DeepInfra][..], &[KeyKind::OpenAi, KeyKind::DeepInfra]] {
+            let mut ui = started(kinds);
+            assert_eq!(ui.settings.terms.provider, Provider::OpenAi, "nor do the keys kept at the start select");
+            hand_over(&mut ui, Ok(()), kinds);
+            assert_eq!(ui.settings.terms.provider, Provider::OpenAi, "the same key again");
+            let _ = ui.take_key_report(&Report::from_recheck(KeyKind::OpenAi, true, keys(kinds)), 0);
+            assert_eq!(ui.settings.terms.provider, Provider::OpenAi, "the one a refusal leaves");
+        }
+    }
+
+    #[test]
+    fn refused_key_of_two_is_no_key_set() {
+        let mut ui = started(&[KeyKind::OpenAi, KeyKind::DeepInfra]);
+        ui.open_key(Some(Screen::Cost));
+        let kept = keys(&[KeyKind::OpenAi, KeyKind::DeepInfra]);
+        assert!(ui.take_key_report(&Report::from_recheck(KeyKind::DeepInfra, true, kept), 0));
+        assert!(ui.keying.step == Step::Asking);
+        assert_eq!((ui.keying.told, word(&ui, SCAN_LINE)), (Some("KEY REFUSED"), "OPENAI".into()));
+    }
+
+    #[test]
+    fn key_line_names_the_keys() {
+        assert_eq!(started(&[]).set_key_item().word, NONE_YET);
+        assert_eq!(started(&KeyKind::ALL).set_key_item().word, ALL_KEPT);
+        let two = started(&[KeyKind::DeepInfra, KeyKind::Brave]);
+        assert_eq!(two.set_key_item().word, "DEEPINFRA, BRAVE");
     }
 }

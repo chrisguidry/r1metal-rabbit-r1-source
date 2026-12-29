@@ -12,7 +12,7 @@ pub(super) use large::{entry_marked_height, large_height};
 pub(super) use row::{line_blocks, row_sweep};
 pub(super) use typed::{BUTTON_MARKS, Table, caret_of, typed_sweep};
 
-use super::field::{cut, paint_field};
+use super::field::{cut, paint_field, write_name};
 use super::gauge::BlockRow;
 use super::kit::Kit;
 use super::words::PALETTE_NAMES;
@@ -61,6 +61,8 @@ pub(super) enum Role {
     Figure,
     Action,
     Entry,
+    // A line told apart by its name, which shows its end and wins the room over what the line holds.
+    Named,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -85,6 +87,8 @@ pub(super) enum Form {
     EntryTable,
     Row(RowStyle),
     Typed,
+    // A typed line's name with what it holds below it.
+    NameTyped,
     Hero(i32),
     MenuTile,
     PaletteCard(usize),
@@ -148,6 +152,10 @@ impl Item {
 
     pub(super) fn action(name: impl Into<String>, word: impl Into<String>, icon: &'static str) -> Item {
         Item { role: Role::Action, icon: Some(icon), ..Item::new(name, word) }
+    }
+
+    pub(super) fn named(name: impl Into<String>, word: impl Into<String>) -> Item {
+        Item { role: Role::Named, ..Item::new(name, word) }
     }
 
     pub(super) fn entry(name: String, brief: String, length: String, text: String) -> Item {
@@ -214,6 +222,7 @@ impl Item {
             Form::EntryTable => typed::paint_entry_typed(kit, plate, self, table, is_reversed),
             Form::Row(style) => row::paint_row(kit, plate, self, style),
             Form::Typed => typed::paint_typed(kit, plate, self, is_reversed),
+            Form::NameTyped => typed::paint_typed_name(kit, plate, self, is_reversed),
             Form::Hero(side) => tile::paint_hero(kit, plate, self, side),
             Form::MenuTile => tile::paint_tile(kit, plate, self, false),
             Form::PaletteCard(at) => tile::paint_palette_card(kit, plate, at),
@@ -223,6 +232,21 @@ impl Item {
             Form::Cap => cap::paint_cap(kit, plate, self, is_reversed),
             Form::Band => band::paint_band(kit, plate, self),
         }
+    }
+}
+
+// Writes a line's name in large letters, or where the line is told apart by it as its room lets it show whole.
+fn paint_name(
+    kit: &Kit<'_>,
+    plate: &mut Surface<'_>,
+    item: &Item,
+    (at, name): ((i32, i32), &str),
+    room: i32,
+    colour: Color,
+) -> i32 {
+    match item.role {
+        Role::Named => write_name(kit.ruler, plate, at, name, room, colour),
+        _ => paint_field(kit, plate, &kit.ruler.heading, at, name, room, colour),
     }
 }
 

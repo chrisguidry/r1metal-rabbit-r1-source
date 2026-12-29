@@ -2,7 +2,7 @@ use super::lines::List;
 use crate::gfx::pen::Pen;
 use crate::ui::Ui;
 use crate::ui::bar::{LINE_END, WordLine, draw_small_line};
-use crate::ui::field::cut;
+use crate::ui::field::{cut, fit_name};
 use crate::ui::gauge::Gauge;
 use crate::ui::item::{Item, Role};
 use crate::ui::robot::Seat;
@@ -32,6 +32,7 @@ struct Readout<'a> {
     held: [&'a str; 2],
     is_opening: bool,
     is_faint: bool,
+    is_named: bool,
 }
 
 // A line as the display reads it out: of a word the figure tells, what stands `behind` the figure alone.
@@ -45,6 +46,7 @@ fn read_out<'a>(item: Option<&'a Item>, behind: Option<&'a str>) -> Readout<'a> 
         held: [word, &item.text],
         is_opening: item.role == Role::Entry,
         is_faint: item.is_faint,
+        is_named: item.role == Role::Named,
     }
 }
 
@@ -102,7 +104,9 @@ impl Ui {
         text.clear();
         write_screen_word(words.status.or(words.silent_status), None, words.subject, &mut text);
         text.push(LINE_END);
-        text.push_str(read.name);
+        let (name_font, parts) =
+            if read.is_named { fit_name(ruler, read.name, room) } else { (&ruler.heading, [read.name, "", ""]) };
+        parts.iter().for_each(|part| text.push_str(part));
         text.push(LINE_END);
         let [word, rest] = read.held;
         text.push_str(word);
@@ -115,7 +119,7 @@ impl Ui {
         let name_colour = if read.is_faint { roles.text_dim } else { roles.text };
         let lines = [
             WordLine { font: body, at: (left, ruler.display_top()), room: right - left, colour: roles.text_dim },
-            WordLine { font: &ruler.heading, at: (inset, ruler.readout_top()), room, colour: name_colour },
+            WordLine { font: name_font, at: (inset, ruler.readout_top()), room, colour: name_colour },
             WordLine { font: body, at: (inset, ruler.held_top()), room, colour: roles.text_dim },
         ];
         self.bar_word.draw(pen, &kit, &lines, &text, self.word_place());

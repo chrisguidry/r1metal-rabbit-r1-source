@@ -77,7 +77,8 @@ impl ListStyle {
             (Role::Primary(_) | Role::Figure, _) => self.forms.figure,
             (Role::Action, _) => self.forms.action,
             (Role::Entry, _) => self.forms.entry,
-            (Role::Plain, _) => self.forms.plain,
+            (Role::Named, _) if matches!(self.form, ListForm::Typed) => Form::NameTyped,
+            (Role::Plain | Role::Named, _) => self.forms.plain,
         }
     }
 
@@ -126,7 +127,7 @@ impl ListStyle {
             Form::PrimaryCard(_) => (1, self.board_height(ruler, CARD_ROWS)),
             Form::PrimaryLarge(_) => (1, large_height(kit, item, ruler.under_bar().w) as f32),
             Form::FigureTile | Form::ActionTile => (BOARD_COLUMNS, band),
-            Form::FigureTyped => (1, small + large + gap),
+            Form::FigureTyped | Form::NameTyped => (1, small + large + gap),
             Form::Columns => (1, small + 2.0 * gap),
             Form::Button => (ACTION_COLUMNS, band),
             Form::EntryMarked => (1, even_height(ruler, entry_marked_height(kit, item))),

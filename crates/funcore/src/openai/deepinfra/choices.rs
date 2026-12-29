@@ -122,14 +122,14 @@ impl Chosen {
         }
     }
 
-    fn to_words(&self) -> String {
+    pub(super) fn to_words(&self) -> String {
         let Traits { sees_photos, reasons, can_skip_reasoning } = self.traits;
         let flags = [(sees_photos, SEES_PHOTOS), (reasons, REASONS), (can_skip_reasoning, CAN_SKIP_REASONING)];
         let head = format!("{} {} {}", self.name, self.price.to_words(), self.context);
         flags.iter().filter(|(is_set, _)| *is_set).fold(head, |line, (_, flag)| line + " " + flag)
     }
 
-    fn take<'a>(words: &mut impl Iterator<Item = &'a str>) -> Option<Chosen> {
+    pub(super) fn take<'a>(words: &mut impl Iterator<Item = &'a str>) -> Option<Chosen> {
         let name = words.next()?.into();
         let price = Price::take(words)?;
         let context = words.next()?.parse().ok()?;
@@ -163,6 +163,11 @@ impl Choices {
     pub fn choose(&mut self, slot: Slot, chosen: Chosen) {
         self.kept[slot.index()] = Some(chosen);
         self.withdrawn[slot.index()] = None;
+    }
+
+    // Takes what the list tells anew of the slot's model, of which nobody need be told.
+    pub(super) fn reprice(&mut self, slot: Slot, listed: Chosen) {
+        self.kept[slot.index()] = Some(listed);
     }
 
     /// Lets the slot's model go, which the service has no more, for `next` or else the default.

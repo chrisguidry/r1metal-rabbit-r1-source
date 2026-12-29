@@ -3,7 +3,7 @@ use super::{Aside, DISC, Item, Role, paint_blocks, split_room, split_value};
 use crate::base::pixel::Color;
 use crate::gfx::palette::{self, Roles};
 use crate::gfx::{Lettering, Surface};
-use crate::ui::field::{cut, paint_field};
+use crate::ui::field::{cut, fit_name, paint_field, write_name};
 use crate::ui::gauge::Sweep;
 use crate::ui::kit::{Kit, draw_card};
 use alloc::string::String;
@@ -82,19 +82,34 @@ pub(super) fn paint_cap(kit: &Kit<'_>, plate: &mut Surface<'_>, item: &Item, is_
     // A figure's label is small, its value large and what follows from the value small; any other line's name is large and what it holds small.
     let is_figure = matches!(item.role, Role::Figure | Role::Primary(_));
     let (heading, body) = (&ruler.heading, &ruler.body);
+    let is_named = item.role == Role::Named;
+    let (mut held, is_preview) = item.detail();
+    if is_named {
+        let (font, parts) = fit_name(ruler, &item.name, right - left);
+        let name_width: i32 = parts.iter().map(|part| font.text_width(part)).sum();
+        // What does not fit whole behind the name is left to the display: a price cut short would tell another.
+        if name_width + 2 * cell + body.text_width(held) > right - left {
+            held = "";
+        }
+    }
     let name_font = if is_figure { body } else { heading };
-    let (held, is_preview) = item.detail();
     let (value, held) = if is_figure { split_value(held) } else { ("", held) };
     let space = if value.is_empty() || held.is_empty() { 0 } else { ruler.small_cell() };
     let behind = heading.text_width(value) + space + body.text_width(held);
     let room = (right - left - if behind == 0 { 0 } else { 2 * cell }).max(0);
-    let (name_room, behind_room) = split_room(room, (name_font.text_width(&item.name), behind));
+    let (name_room, behind_room) =
+        if is_named { (room - behind, behind) } else { split_room(room, (name_font.text_width(&item.name), behind)) };
     let value_room = heading.text_width(value).min(behind_room);
     let held_room = (behind_room - value_room - space).max(0);
     let held = if is_preview { cut(held, body.cells(held_room)) } else { held };
     let held_left = right - body.text_width(held).min(held_room);
     let top = |line: u32| (height - line as i32) / 2;
-    paint_field(kit, plate, name_font, (left, top(name_font.height)), &item.name, name_room, ink);
+    let name_at = (left, top(name_font.height));
+    if is_named {
+        write_name(ruler, plate, name_at, &item.name, name_room, ink);
+    } else {
+        paint_field(kit, plate, name_font, name_at, &item.name, name_room, ink);
+    }
     paint_field(kit, plate, heading, (held_left - space - value_room, top(heading.height)), value, value_room, ink);
     paint_field(kit, plate, body, (held_left, top(body.height)), held, right - held_left, ink);
 }

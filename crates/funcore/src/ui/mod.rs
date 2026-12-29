@@ -456,6 +456,7 @@ impl Ui {
         self.is_awaited = false;
         let is_redesigned = self.settings.theme != settings.theme;
         let is_offset_new = self.settings.offset != settings.offset;
+        let is_provider_new = self.settings.terms.provider != settings.terms.provider;
         let has_changed =
             core::mem::replace(&mut self.settings, settings) != settings || self.does_robot_live() != was_alive;
         self.recolour();
@@ -463,6 +464,9 @@ impl Ui {
         if is_redesigned {
             self.relayout();
             self.theme_home();
+        }
+        if is_provider_new {
+            self.reveal();
         }
         self.deal_menu();
         self.deal_settings();

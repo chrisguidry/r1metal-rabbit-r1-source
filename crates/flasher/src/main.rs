@@ -17,6 +17,7 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use r1_funcore::base::code;
 use r1_funcore::domain::console::command::{SHELL_VERBS, VERBS};
 use r1_funcore::logs::Logging;
+use r1_funcore::openai::provider::KeyKind;
 use release::{Holds, Stock, checked};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -89,9 +90,14 @@ enum Task {
         /// The file `r1 backup` wrote
         file: PathBuf,
     },
-    /// Give a running R1 an OpenAI key, checked with OpenAI first
+    /// Give a running R1 a key to one of the services, checked with that service first
+    ///
+    /// The key is asked for and not shown. OpenAI's and DeepInfra's do the R1's work, and Brave's searches the web while DeepInfra does it.
     Key {
-        /// Show the key as a QR code instead, for the R1's OPENAI KEY window to scan
+        /// Whose key it is: openai, deepinfra or brave
+        #[arg(long, default_value = "openai", value_parser = key::service)]
+        service: KeyKind,
+        /// Show the key as a QR code instead, for the R1's AI KEY window to scan
         #[arg(long)]
         qr: bool,
     },
@@ -244,7 +250,7 @@ fn run(task: Task, choice: &link::Choice) -> Result<()> {
         }
         Task::Backup { file } => backup::backup(choice, &file),
         Task::Restore { file } => backup::restore(choice, &file),
-        Task::Key { qr } => key::set(choice, qr),
+        Task::Key { service, qr } => key::set(choice, service, qr),
         Task::Devices => link::devices(),
         Task::Build { stock, out, overlay, enable_extras, profile } => build::build(
             &given_or(stock, r1_image::STOCK),
@@ -318,6 +324,7 @@ mod tests {
     #[test]
     fn command_lines() {
         let flash = |log| Task::Flash { image: None, overlay: None, both: false, wipe: false, log };
+        let key = |service, qr| Task::Key { service, qr };
         let logs = |follow| Task::Logs { local: None, follow };
         let pull = Task::Pull { remote: "/dev/mmcblk0p6".into(), local: "nvdata.img".into() };
         let push = Task::Push { local: "loops".into(), remote: "/loops".into() };
@@ -342,6 +349,12 @@ mod tests {
             ("r1 flash --log on", Some((None, flash(Logging::On)))),
             ("r1 flash --log debug", Some((None, flash(Logging::Debug)))),
             ("r1 flash --log loud", None),
+            ("r1 key", Some((None, key(KeyKind::OpenAi, false)))),
+            ("r1 key --service openai --qr", Some((None, key(KeyKind::OpenAi, true)))),
+            ("r1 key --service deepinfra --qr", Some((None, key(KeyKind::DeepInfra, true)))),
+            ("r1 key --service brave", Some((None, key(KeyKind::Brave, false)))),
+            ("r1 key --service example", None),
+            ("r1 key sk-proj-Fake0Key_-9", None),
             ("r1 backup r1.age", Some((None, Task::Backup { file: "r1.age".into() }))),
             ("r1 restore r1.age", Some((None, Task::Restore { file: "r1.age".into() }))),
             ("r1 backup", None),

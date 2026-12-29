@@ -10,6 +10,8 @@ use crate::domain::device::Part;
 use crate::domain::router::{Report, Standing};
 use crate::domain::settings::{Setting, Settings, Tool, Value};
 use crate::domain::uses::Use;
+use crate::openai::deepinfra::choices::Slot;
+use crate::openai::provider::{KeyKind, Provider};
 use crate::ui::Ui;
 use crate::ui::view::lines::List;
 use crate::ui::words::{CONNECTING, OFF, STARTING};
@@ -17,9 +19,9 @@ use alloc::string::String;
 use core::fmt::Write;
 
 const CLICK_TO_SET: &str = "CLICK TO SET";
-const READ_ON: &str = "WHAT COMES, BY OPENAI";
+const READ_ON: &str = "WHAT COMES, BY";
 const READ_OFF: &str = "OFF, ONLY SHOWN";
-const SAID_AS_TEXT: &str = "AS TEXT, BY OPENAI";
+const SAID_AS_TEXT: &str = "AS TEXT, BY";
 const SAID_AS_VOICE: &str = "AS VOICE NOTES";
 const TEXT_ALONE: &str = "PHOTOS, VOICE NOTES AS WORDS";
 const NO_LIMIT: &str = "NONE";
@@ -28,6 +30,9 @@ const PIN_TYPED: &str = "TYPED AT EACH START";
 const DRIVE_SHOWN: &str = "SHOWS THE FILES TO A COMPUTER";
 const TUNNEL_ALONE: &str = "MODEM THROUGH THE TUNNEL";
 const ONLINE: &str = "ONLINE";
+const NO_KEY: &str = ", NO KEY";
+const SEARCHES: &str = "SEARCHES THE WEB, BY";
+const NO_SEARCH_KEY: &str = "NEEDS A BRAVE KEY";
 
 // What the modem lent to a computer on the cable is at, in as many letters as a line of the narrowest theme holds beside its name.
 const fn router_word(standing: Option<Standing>) -> &'static str {
@@ -52,9 +57,10 @@ fn listed_on(setting: Setting) -> Option<Destination> {
     LISTED.into_iter().find(|(_, nodes)| holds(nodes, setting)).map(|(destination, _)| destination)
 }
 
+// What a tool that is on does; the web's also tells who searches.
 const fn tool_word(tool: Tool) -> &'static str {
     match tool {
-        Tool::Web => "SEARCHES THE WEB, BY OPENAI",
+        Tool::Web => SEARCHES,
         Tool::Device => "OPENS SCREENS, CHANGES SETTINGS",
         Tool::Notes => "READS NOTES AND TRANSLATIONS",
         Tool::News => "READS THE EDITIONS",
@@ -95,7 +101,7 @@ fn write_modem(status: Status, text: &mut String) -> core::fmt::Result {
     text.write_str(word)
 }
 
-fn push_capitals(text: &mut String, word: &str) {
+pub(super) fn push_capitals(text: &mut String, word: &str) {
     text.extend(word.chars().map(|character| character.to_ascii_uppercase()));
 }
 
@@ -109,6 +115,25 @@ fn write_gap(text: &mut String, seconds: u16) -> core::fmt::Result {
 }
 
 impl Ui {
+    // True while DeepInfra does the work it has models for.
+    pub(super) fn is_on_deepinfra(&self) -> bool {
+        self.settings.terms.provider == Provider::DeepInfra
+    }
+
+    // True where the keys kept are known and that one is not among them.
+    fn lacks_key(&self, kind: KeyKind) -> bool {
+        self.kept_keys().is_some_and(|kept| !kept.has(kind))
+    }
+
+    // Who searches the web: OpenAI for its own models, Brave for DeepInfra's.
+    fn write_search(&self, text: &mut String) -> core::fmt::Result {
+        match self.settings.terms.provider {
+            Provider::OpenAi => write!(text, "{SEARCHES} {}", KeyKind::OpenAi.name()),
+            Provider::DeepInfra if self.lacks_key(KeyKind::Brave) => text.write_str(NO_SEARCH_KEY),
+            Provider::DeepInfra => write!(text, "{SEARCHES} {}", KeyKind::Brave.name()),
+        }
+    }
+
     // What the line of a setting shows: the value being set where it is staged, else the one set.
     fn shown_settings(&self, setting: Setting) -> Settings {
         let staged = self.staged.filter(|(staged, _)| *staged == setting);
@@ -117,8 +142,14 @@ impl Ui {
 
     pub(super) fn write_setting(&self, setting: Setting, text: &mut String) {
         let settings = self.shown_settings(setting);
+        let service = settings.terms.provider.key();
         let _ = match setting {
+            Setting::Tool(Tool::Web) if settings.tools.is_on(Tool::Web) => self.write_search(text),
             Setting::Tool(tool) => text.write_str(if settings.tools.is_on(tool) { tool_word(tool) } else { OFF }),
+            Setting::Model(task) if self.is_on_deepinfra() => {
+                self.write_model(Slot::Use(task), text);
+                Ok(())
+            }
             Setting::Model(task) => {
                 push_capitals(text, settings.terms.thinking(task).model().to_word());
                 Ok(())
@@ -131,8 +162,14 @@ impl Ui {
                 0 => text.write_str(OFF),
                 minutes => write!(text, "EVERY {minutes} MIN"),
             },
-            Setting::SignalAloud => text.write_str(if settings.is_signal_aloud { READ_ON } else { READ_OFF }),
-            Setting::SaidVoice => text.write_str(if settings.is_said_voice { SAID_AS_VOICE } else { SAID_AS_TEXT }),
+            Setting::SignalAloud => match settings.is_signal_aloud {
+                true => write!(text, "{READ_ON} {}", service.name()),
+                false => text.write_str(READ_OFF),
+            },
+            Setting::SaidVoice => match settings.is_said_voice {
+                true => text.write_str(SAID_AS_VOICE),
+                false => write!(text, "{SAID_AS_TEXT} {}", service.name()),
+            },
             Setting::TextOnly => text.write_str(if settings.is_text_only { TEXT_ALONE } else { OFF }),
             Setting::AutoReplies => write!(text, "AFTER {} REPLIES", settings.auto_replies),
             Setting::AutoGap => write_gap(text, settings.auto_gap).and_then(|()| text.write_str(" BETWEEN REPLIES")),
@@ -155,7 +192,9 @@ impl Ui {
             Setting::Drive => text.write_str(if settings.is_drive_shown { DRIVE_SHOWN } else { OFF }),
             Setting::Modem => text.write_str(if settings.is_modem { router_word(self.router) } else { OFF }),
             Setting::Tunnel => text.write_str(if settings.uses_tunnel { TUNNEL_ALONE } else { OFF }),
-            Setting::Provider => text.write_str(settings.terms.provider.key().name()),
+            Setting::Provider => text
+                .write_str(service.name())
+                .and_then(|()| text.write_str(if self.lacks_key(service) { NO_KEY } else { "" })),
         };
     }
 
@@ -232,7 +271,10 @@ impl Ui {
         let Some(setting) = chosen else {
             return false;
         };
-        self.set_here(setting);
+        match setting {
+            Setting::Model(task) if self.is_on_deepinfra() => self.open_models(Slot::Use(task)),
+            _ => self.set_here(setting),
+        }
         true
     }
 
@@ -247,7 +289,11 @@ impl Ui {
             }
         };
         if let Some(next) = next {
+            let is_provider_new = next.terms.provider != self.settings.terms.provider;
             self.settings = next;
+            if is_provider_new {
+                self.reveal();
+            }
         }
         self.deal_shown();
     }
@@ -260,6 +306,10 @@ impl Ui {
         is_held: bool,
         now_ns: u64,
     ) -> Option<Action> {
+        // A model of OpenAI's is nothing to choose while DeepInfra does the work.
+        if matches!(setting, Setting::Model(_)) && self.is_on_deepinfra() {
+            return None;
+        }
         let next = self.settings.with_value(setting, value);
         if self.settings.is_eased(setting, &next) {
             self.settings = next;
@@ -318,5 +368,104 @@ impl Ui {
         if let Some(grid) = self.visible_grid_mut() {
             grid.swing(1.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::base::pixel::PixelFormat;
+    use crate::base::time::NANOS_PER_MS;
+    use crate::domain::scene::{KeyStep, Scene};
+    use crate::openai::key::Report as KeyReport;
+    use crate::openai::models::{Model, Task};
+    use crate::openai::provider::Kept;
+    use alloc::vec::Vec;
+
+    fn ui(kinds: &[KeyKind]) -> Ui {
+        let mut ui = Ui::new(240, 282, PixelFormat::XRGB8888, Vec::new());
+        let kept = kinds.iter().fold(Kept::default(), |kept, kind| kept.with(*kind, true));
+        let _ = ui.take_key_report(&KeyReport::with_start(Some(kept), false), 0);
+        ui
+    }
+
+    fn word(ui: &Ui, setting: Setting) -> String {
+        let mut text = String::new();
+        ui.write_setting(setting, &mut text);
+        text
+    }
+
+    // The words of the lines the level shows.
+    fn names(ui: &Ui) -> Vec<&'static str> {
+        let level = ui.tree.level();
+        (0..).map_while(|item| level.node(item)).map(|node| node.name).collect()
+    }
+
+    #[test]
+    fn service_set_by_a_second_click() {
+        let mut ui = ui(&[KeyKind::OpenAi, KeyKind::DeepInfra]);
+        let _ = ui.reach(&|content| content.sets(Setting::Provider), false, 0);
+        assert_eq!(names(&ui), ["AI SERVICE", "SET API KEY"]);
+        let _ = ui.open(0);
+        ui.step_staged(-1);
+        assert_eq!(word(&ui, Setting::Provider), "DEEPINFRA");
+        assert_eq!(ui.settings.terms.provider, Provider::OpenAi, "until it is clicked");
+        let _ = ui.open(0);
+        assert_eq!(ui.settings.terms.provider, Provider::DeepInfra);
+        assert_eq!(
+            names(&ui),
+            ["AI SERVICE", "SET API KEY", "TRANSCRIPTION MODEL", "PICTURE MODEL", "VOICE MODEL"],
+            "and its lines are there at once"
+        );
+    }
+
+    #[test]
+    fn settings_taken_bring_their_lines() {
+        let mut ui = ui(&[KeyKind::DeepInfra]);
+        let mut settings = ui.settings();
+        settings.terms.provider = Provider::DeepInfra;
+        let _ = ui.recall(settings);
+        assert!(ui.route_to(&|content| matches!(content, Content::Slot(_))).is_some());
+    }
+
+    #[test]
+    fn key_window_opens_of_its_line() {
+        let mut ui = ui(&[KeyKind::DeepInfra]);
+        let _ = ui.reach(&|content| matches!(content, Content::Keys), true, 0);
+        assert_eq!(ui.scene(), Scene::Key(KeyStep::Asking));
+        ui.go_back(0);
+        for frame in 0..200 {
+            let _ = ui.tick(frame * 16 * NANOS_PER_MS);
+        }
+        assert_eq!(ui.screen, None);
+        assert!(matches!(ui.selected_content(), Some(Content::Keys)), "back leads to its line again");
+    }
+
+    #[test]
+    fn words_name_who_does_the_work() {
+        let settings = [Setting::Provider, Setting::Tool(Tool::Web), Setting::SaidVoice];
+        let mut ui = ui(&[KeyKind::DeepInfra]);
+        assert_eq!(
+            settings.map(|setting| word(&ui, setting)),
+            ["OPENAI, NO KEY", "SEARCHES THE WEB, BY OPENAI", "AS TEXT, BY OPENAI"]
+        );
+        ui.settings.terms.provider = Provider::DeepInfra;
+        assert_eq!(
+            settings.map(|setting| word(&ui, setting)),
+            ["DEEPINFRA", "NEEDS A BRAVE KEY", "AS TEXT, BY DEEPINFRA"]
+        );
+        let _ = ui.take_key_report(&KeyReport::with_start(Some(Kept::default().with(KeyKind::Brave, true)), false), 0);
+        assert_eq!(word(&ui, Setting::Tool(Tool::Web)), "SEARCHES THE WEB, BY BRAVE");
+    }
+
+    #[test]
+    fn robot_stages_no_model_on_deepinfra() {
+        let mut ui = ui(&[KeyKind::DeepInfra]);
+        ui.settings.terms.provider = Provider::DeepInfra;
+        let before = ui.settings;
+        for model in Model::ALL {
+            let _ = ui.change_setting(Setting::Model(Task::Chat), Value::Model(model), false, 0);
+        }
+        assert_eq!((ui.settings, ui.staged), (before, None));
     }
 }

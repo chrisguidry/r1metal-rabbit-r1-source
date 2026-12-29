@@ -53,7 +53,10 @@ use r1_funcore::hw::power::battery::{Cell, Charger, Figures, Sample, Supply};
 use r1_funcore::input::Event;
 use r1_funcore::input::pose::G;
 use r1_funcore::logs::writer;
+use r1_funcore::openai::deepinfra::catalog::Catalog;
+use r1_funcore::openai::key::Report as KeyReport;
 use r1_funcore::openai::ledger::Ledger;
+use r1_funcore::openai::provider::{Kept, KeyKind, Provider};
 use r1_funcore::signal::address::{Peer, ServiceId};
 use r1_funcore::signal::call::Kind as CallKind;
 use r1_funcore::signal::conversation::{Entry as Message, Reaction as MessageReaction, Status};
@@ -198,6 +201,12 @@ enum Stock {
     Spellings,
     Calls,
     Day(&'static [(EntryKind, &'static str)]),
+    // DeepInfra does the work, with its key and OpenAI's and none to search the web with.
+    DeepInfra,
+    // Every service's key is kept.
+    Keyed,
+    // No key is kept, as at the first start.
+    Keyless,
 }
 
 // What comes to the screen the walk led to, or is done on it.
@@ -291,7 +300,11 @@ const KEY_ROWS: usize = 4;
 // A call's ending and a note show for a second: what is rendered of them stands half of that.
 const ENDING_FRAMES: u64 = NANOS_PER_SECOND / 2 / FRAME_NS;
 
-const SCREENS: [Shot; 109] = [
+const TO_AI: [Step; 2] = [Open("SETTINGS"), Open("AI")];
+// Entries of DeepInfra's list.
+const MODELS: &str = include_str!("../assets/openai/deepinfra-list.json");
+
+const SCREENS: [Shot; 118] = [
     shot("home", &[]),
     shot("home alarm", &[]).with(Stock::Alarm(Some(Way::Wifi))),
     shot("home alarm offline", &[]).with(Stock::Alarm(None)),
@@ -307,6 +320,16 @@ const SCREENS: [Shot; 109] = [
     shot("rundown", &[TO_RUNDOWNS[0], TO_RUNDOWNS[1], TO_RUNDOWNS[2], TO_RUNDOWNS[3], Lines(3)]).with(Stock::Rundowns),
     shot("rundown deletion", &TO_RUNDOWNS).with(Stock::Rundowns).then(&[Act::Deletion]),
     shot("settings", &[Open("SETTINGS")]),
+    shot("ai", &TO_AI),
+    shot("ai deepinfra", &TO_AI).with(Stock::DeepInfra),
+    shot("ai key first", &[]).with(Stock::Keyless),
+    shot("ai key", &[TO_AI[0], TO_AI[1], Open("SET API KEY")]).with(Stock::DeepInfra),
+    shot("ai keyed", &TO_AI).with(Stock::Keyed),
+    shot("ai key keyed", &[TO_AI[0], TO_AI[1], Open("SET API KEY")]).with(Stock::Keyed),
+    shot("features robot deepinfra", &[Open("SETTINGS"), Open("FEATURES"), Open("ROBOT")]).with(Stock::DeepInfra),
+    shot("models chat", &[Open("SETTINGS"), Open("FEATURES"), Open("ROBOT"), Open("CHAT MODEL")])
+        .with(Stock::DeepInfra),
+    shot("models voice", &[TO_AI[0], TO_AI[1], Open("VOICE MODEL")]).with(Stock::DeepInfra),
     shot("notes", &[Open("MIC"), Open("AUDIO NOTE")]),
     shot("note", &[Open("MIC"), Open("AUDIO NOTE"), Lines(1)]),
     shot("power", &[Open("SETTINGS"), Open("POWER")]),
@@ -1108,6 +1131,9 @@ fn serve_all(ui: &mut Ui, now: u64) {
     if let Some(number) = ui.cost_request() {
         ui.set_cost(number, figures());
     }
+    if let Some(number) = ui.models_request() {
+        ui.set_models(number, Catalog::from_answer(200, MODELS.as_bytes(), SAMPLE_TIME));
+    }
     if ui.is_about_wanted() {
         let sources = device::Sources {
             version: Some(format!("Linux version {RELEASE} (r1metal@r1metal) #197 SMP PREEMPT")),
@@ -1468,6 +1494,18 @@ impl Stock {
             Stock::Spellings => drop(ui.recall_spellings(Spellings::parse(SPELLINGS))),
             Stock::Calls => drop(ui.take_call_log(Some(fake_log()), Some(fake_callees()))),
             Stock::Day(day) => drop(ui.set_chat_day(NEWS_DAY, to_entries(day))),
+            Stock::DeepInfra => {
+                let mut settings = ui.settings();
+                settings.terms.provider = Provider::DeepInfra;
+                ui.set_settings(settings);
+                let kept = Kept::default().with(KeyKind::OpenAi, true).with(KeyKind::DeepInfra, true);
+                ui.take_key_report(&KeyReport::with_start(Some(kept), false), 0);
+            }
+            Stock::Keyed => {
+                let kept = KeyKind::ALL.into_iter().fold(Kept::default(), |kept, kind| kept.with(kind, true));
+                ui.take_key_report(&KeyReport::with_start(Some(kept), false), 0);
+            }
+            Stock::Keyless => drop(ui.take_key_report(&KeyReport::with_start(Some(Kept::default()), false), 0)),
         }
     }
 }

@@ -4,7 +4,7 @@ use crate::gfx::font::Font;
 use crate::gfx::palette::{self, Roles};
 use crate::gfx::pen::Pen;
 use crate::gfx::{Lettering, Rect, Surface};
-use crate::ui::field::{cut, paint_field};
+use crate::ui::field::{cut, paint_field, write_name};
 use crate::ui::gauge::Sweep;
 use crate::ui::kit::Kit;
 use crate::ui::words::{LENGTH, UNWRITTEN_SMALL, WHAT, WHEN};
@@ -183,6 +183,18 @@ pub(super) fn paint_typed_figure(kit: &Kit<'_>, plate: &mut Surface<'_>, item: &
     paint_field(kit, plate, &ruler.heading, (left, top + small), &value, room, ink);
 }
 
+pub(super) fn paint_typed_name(kit: &Kit<'_>, plate: &mut Surface<'_>, item: &Item, is_reversed: bool) {
+    let (ruler, roles) = (kit.ruler, kit.roles);
+    let (ink, dim, _) = paint_ground(plate, &roles, is_reversed, item.is_faint);
+    let (left, top) = (ruler.typed_left(), ruler.gap / 2);
+    if item.has_lead {
+        paint_lead(kit, plate, dim);
+    }
+    let room = typed_edge(kit, item, plate.width()) - left;
+    write_name(ruler, plate, (left, top), &item.name, room, ink);
+    paint_field(kit, plate, &ruler.body, (left, top + ruler.large()), &item.word, room, dim);
+}
+
 fn button_room(kit: &Kit<'_>, item: &Item, width: i32) -> i32 {
     let ruler = kit.ruler;
     let marks = BUTTON_MARKS as i32 * ruler.small_cell();
@@ -250,6 +262,9 @@ pub(in crate::ui) fn caret_of(
         Form::PaletteTyped | Form::PaletteCard(_) | Form::Pad(_) | Form::Cap => return None,
         Form::FigureTyped => {
             caret_after(&ruler.body, left, &item.name, typed_edge(kit, item, width) - left, ruler.gap / 2)
+        }
+        Form::NameTyped => {
+            caret_after(&ruler.heading, left, &item.name, typed_edge(kit, item, width) - left, ruler.gap / 2)
         }
         Form::Button => {
             let x = left + button_room(kit, item, width) + BUTTON_MARKS as i32 * small_cell;

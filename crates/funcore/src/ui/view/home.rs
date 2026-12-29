@@ -135,7 +135,7 @@ impl Ui {
         for node in nodes {
             let child = match node.content {
                 Content::Level(nodes) => Some(self.grow(levels, nodes, depth + 1)),
-                Content::Action(_) | Content::Setting(_) | Content::Note(_) => None,
+                Content::Action(_) | Content::Setting(_) | Content::Note(_) | Content::Slot(_) | Content::Keys => None,
             };
             levels[level].children.push(child);
         }

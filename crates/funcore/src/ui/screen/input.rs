@@ -280,7 +280,7 @@ impl Ui {
             Some(Screen::Networks) => self.pick_network(),
             Some(Screen::Known) => self.act_on_known(now_ns),
             Some(Screen::Cost) => self.pick_cost(),
-            Some(Screen::Models) => self.pick_model(),
+            Some(Screen::Models) => self.pick_model(now_ns),
             Some(Screen::Spending) => self.pick_spending(),
             Some(Screen::Share) => self.pick_share(),
             Some(Screen::Power) => return self.pick_power(now_ns),

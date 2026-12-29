@@ -1,4 +1,4 @@
-use super::{CHEVRON, Item, SAMPLE_TIME, paint_sample, paint_under, split_value};
+use super::{CHEVRON, Item, SAMPLE_TIME, paint_name, paint_sample, paint_under, split_value};
 use crate::gfx::palette::Roles;
 use crate::gfx::{Lettering, Rect, Surface};
 use crate::ui::field::{paint_field, paint_lines};
@@ -41,7 +41,7 @@ pub(super) fn paint_tile(kit: &Kit<'_>, plate: &mut Surface<'_>, item: &Item, ha
         kit.paint_icon(plate, CHEVRON, at, side, (roles.text_dim, surface));
         room -= side + ruler.gap;
     }
-    paint_field(kit, plate, &ruler.heading, (inset, foot), &item.name, room, ink);
+    paint_name(kit, plate, item, ((inset, foot), &item.name), room, ink);
     paint_under(kit, plate, item, (inset, foot + large), room, roles.text_dim);
 }
 

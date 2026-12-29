@@ -2,7 +2,7 @@ use crate::base::text::{SENTENCE_ENDS, capitalize_at};
 use alloc::string::String;
 use core::fmt::Write;
 
-const ACRONYMS: [&str; 10] = ["UTC", "MB", "MAH", "MA", "MV", "GIB", "CPU", "RAM", "IMEI", "PDF"];
+const ACRONYMS: [&str; 12] = ["AI", "API", "UTC", "MB", "MAH", "MA", "MV", "GIB", "CPU", "RAM", "IMEI", "PDF"];
 const RESPELLINGS: [(&str, &str); 3] = [("WIFI", "WiFi"), ("OPENAI", "OpenAI"), ("DEEPINFRA", "DeepInfra")];
 const ELLIPSIS: char = '\u{2026}';
 const PARTICLES: [&str; 6] = ["UP", "OFF", "ON", "OUT", "IN", "DOWN"];
@@ -82,6 +82,14 @@ fn write_word(part: &str, text: &mut String) {
     }
 }
 
+// Writes a line's name as it stands inside a sentence.
+pub(super) fn write_name(name: &str, text: &mut String) {
+    for (at, part) in name.split(' ').enumerate() {
+        text.push_str(if at == 0 { "" } else { " " });
+        write_word(part, text);
+    }
+}
+
 pub(super) fn write_robot_words(word: &str, text: &mut String, is_start: bool) {
     let (start, mut is_start) = (text.len(), is_start);
     for (at, part) in word.split(' ').enumerate() {
@@ -108,6 +116,15 @@ pub(super) fn write_robot_sentence(word: &str, text: &mut String) {
 mod tests {
     use super::*;
     use alloc::format;
+
+    #[test]
+    fn name_inside_a_sentence() {
+        for (name, written) in [("SET API KEY", "set API key"), ("AI SERVICE", "AI service"), ("PHOTO", "photo")] {
+            let mut text = String::new();
+            write_name(name, &mut text);
+            assert_eq!(text, written);
+        }
+    }
 
     #[test]
     fn robot_sentences() {

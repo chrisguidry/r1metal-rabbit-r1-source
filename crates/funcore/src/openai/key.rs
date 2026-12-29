@@ -297,9 +297,14 @@ const fn is_key_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
 }
 
+/// True for a key that begins as OpenAI's and others' do, given as one of a company whose keys do not: it is never sent there.
+pub fn is_of_another(kind: KeyKind, key: &str) -> bool {
+    kind != KeyKind::OpenAi && key.starts_with(PREFIX)
+}
+
 // True for what may be a key of a company that begins its keys with no word of its own.
 fn is_token(key: &str) -> bool {
-    LENGTHS.contains(&key.len()) && key.bytes().all(is_key_byte)
+    !key.starts_with(PREFIX) && LENGTHS.contains(&key.len()) && key.bytes().all(is_key_byte)
 }
 
 /// The trimmed key of a text, if it looks like one of OpenAI's: the prefix, then letters, digits, hyphens and underscores alone.
@@ -565,6 +570,19 @@ mod tests {
         assert_eq!(parse_scan(&format!("anthropic:{DEEPINFRA_KEY}")), None);
         assert_eq!(parse_scan("openai:sk-proj-Fake0Key_-9"), None);
         assert_eq!((parse_kept(KeyKind::Brave, "x y"), parse_kept(KeyKind::DeepInfra, "\n")), (None, None));
+    }
+
+    #[test]
+    fn key_of_another_company() {
+        for kind in [KeyKind::DeepInfra, KeyKind::Brave] {
+            for key in ["sk-proj-Fake0Key1Fake2Key3", "sk-ant-Fake0Key1Fake2Key3"] {
+                assert_eq!(parse_scan(&to_scan(kind, key)), None, "{key} is not {}'s", kind.to_word());
+                assert_eq!(parse_kept(kind, key), None, "nor is it asked with where a file holds it");
+                assert!(is_of_another(kind, key));
+            }
+        }
+        assert!(!is_of_another(KeyKind::OpenAi, "sk-proj-Fake0Key_-9"));
+        assert!(!is_of_another(KeyKind::DeepInfra, DEEPINFRA_KEY));
     }
 
     #[test]

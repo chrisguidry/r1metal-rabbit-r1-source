@@ -63,6 +63,8 @@ pub(super) fn room_for(side: usize) -> Result<()> {
 mod tests {
     use super::*;
     use r1_funcore::base::pixel::PixelFormat;
+    use r1_funcore::openai::key::{parse_scan, to_scan};
+    use r1_funcore::openai::provider::KeyKind;
 
     // A key as OpenAI's look, made up.
     const KEY: &str = "sk-proj-Fake0Key_-9abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
@@ -107,6 +109,19 @@ mod tests {
         let modules = (0..side * side).map(|at| dark(QUIET_ZONE + at % side, QUIET_ZONE + at / side)).collect();
         let symbol = qr::Symbol::new(side, modules).expect("a symbol of a version's side");
         assert_eq!(qr::read(&symbol).as_deref(), Some(KEY.as_bytes()));
+    }
+
+    #[test]
+    fn code_of_each_service_reads_back() {
+        for kind in KeyKind::ALL {
+            let key = if kind == KeyKind::OpenAi { KEY } else { "Fake0Key1Fake2Key3Fake4Key5Fake6Key" };
+            let (drawn, whole) = code(&to_scan(kind, key)).expect("a code");
+            let (rows, side) = (characters(&drawn), whole - 2 * QUIET_ZONE);
+            let dark = |at: usize| rows[QUIET_ZONE + at / side][(QUIET_ZONE + at % side) * ACROSS_MODULE];
+            let symbol = qr::Symbol::new(side, (0..side * side).map(dark).collect()).expect("a symbol");
+            let read = qr::read(&symbol).expect("a text");
+            assert_eq!(parse_scan(std::str::from_utf8(&read).expect("words")), Some((kind, key)));
+        }
     }
 
     #[test]

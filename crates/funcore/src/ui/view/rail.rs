@@ -27,7 +27,9 @@ pub(in crate::ui) struct Stand {
 
 // A level stands on the rail where each of its lines opens something, none setting a value or only telling.
 pub(super) fn is_rail_level(nodes: &[Node]) -> bool {
-    !nodes.iter().any(|node| matches!(node.content, Content::Setting(_) | Content::Note(_)))
+    !nodes
+        .iter()
+        .any(|node| matches!(node.content, Content::Setting(_) | Content::Note(_) | Content::Slot(_) | Content::Keys))
 }
 
 // What the pane opens of a line: a screen, but for those that open on a click alone: the viewfinders, which take the panel and power the camera, the passphrase's window, the PIN's keys, the tunnel's window and the debug screen.

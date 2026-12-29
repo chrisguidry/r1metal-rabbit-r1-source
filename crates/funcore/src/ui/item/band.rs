@@ -1,5 +1,6 @@
 use super::{
-    Aside, CHEVRON, DISC, FIGURE_SCALE, Item, Role, SAMPLE_TIME, paint_blocks, paint_sample, paint_under, split_value,
+    Aside, CHEVRON, DISC, FIGURE_SCALE, Item, Role, SAMPLE_TIME, paint_blocks, paint_name, paint_sample, paint_under,
+    split_value,
 };
 use crate::base::math::round;
 use crate::gfx::palette::{self, Roles};
@@ -92,7 +93,7 @@ fn paint_plain(
         let end = plate.text(whole, font, (x, top), letter.encode_utf8(&mut [0u8; 4]), roles.text, 1, plain);
         x = end + font.width as i32;
     }
-    paint_field(kit, plate, font, (x, top), &item.name, right - x, item.ink(roles));
+    paint_name(kit, plate, item, ((x, top), &item.name), right - x, item.ink(roles));
     if item.palette.is_some() {
         paint_steps_back(kit, plate, roles, (left, top + large));
         paint_sample(kit, plate, roles, (left, top + large + small), right - left, false);
@@ -133,6 +134,6 @@ pub(super) fn paint_band(kit: &Kit<'_>, plate: &mut Surface<'_>, item: &Item) {
     match item.role {
         Role::Entry => paint_entry(kit, plate, item, (left, right - left), height, &roles),
         Role::Figure | Role::Primary(_) => paint_figure(kit, plate, item, (left, right - left), height, &roles),
-        Role::Plain | Role::Action => paint_plain(kit, plate, item, (left, right), height, &roles),
+        Role::Plain | Role::Action | Role::Named => paint_plain(kit, plate, item, (left, right), height, &roles),
     }
 }

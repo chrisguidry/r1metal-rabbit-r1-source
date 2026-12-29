@@ -6,8 +6,8 @@ use crate::gfx::motion::Edge;
 use crate::gfx::palette::{self, Roles};
 use crate::gfx::pen::Pen;
 use crate::gfx::store::{Placement, SOLE, SoleSpot, Store};
-use crate::ui::field::{draw_field, draw_tickers};
-use crate::ui::item::{FIGURE_SCALE, Form, Item, Table};
+use crate::ui::field::{draw_field, draw_tickers, write_name};
+use crate::ui::item::{FIGURE_SCALE, Form, Item, Role, Table};
 use crate::ui::kit::{IconPlace, Kit, draw_rule, find_glyph, mix_colour};
 use crate::ui::ruler::Ruler;
 use alloc::borrow::Cow;
@@ -64,7 +64,11 @@ fn draw_roll_line(
     if let Some(letter) = item.palette.map(palette::letter) {
         x = pen.text(None, &ruler.heading, (x, y), letter.encode_utf8(&mut [0u8; 4]), colour, 1) + cell;
     }
-    draw_field(kit, pen, &ruler.heading, (x, y), &item.name, right - x, colour);
+    if item.role == Role::Named {
+        write_name(ruler, pen, (x, y), &item.name, right - x, colour);
+    } else {
+        draw_field(kit, pen, &ruler.heading, (x, y), &item.name, right - x, colour);
+    }
 }
 
 pub(in crate::ui) struct Dial<L> {

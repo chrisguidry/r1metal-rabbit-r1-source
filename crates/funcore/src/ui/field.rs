@@ -35,6 +35,35 @@ pub(super) fn cut(text: &str, room: usize) -> &str {
     }
 }
 
+// The middle of a name that is cut out of it.
+const CUT_MARK: &str = "\u{2026}";
+
+// A name in the letters that hold it: large, else small, else small with its middle cut out, so that its start and its end both show.
+pub(super) fn fit_name<'r, 'n>(ruler: &'r Ruler, name: &'n str, room: i32) -> (&'r Font, [&'n str; 3]) {
+    let fits = |font: &&Font| font.text_width(name) <= room;
+    if let Some(font) = [&ruler.heading, &ruler.body].into_iter().find(fits) {
+        return (font, [name, "", ""]);
+    }
+    let kept = ruler.body.cells(room).saturating_sub(1);
+    let end = kept / 2;
+    let at = |letter: usize| name.char_indices().nth(letter).map_or(name.len(), |(at, _)| at);
+    (&ruler.body, [&name[..at(kept - end)], CUT_MARK, &name[at(name.chars().count().saturating_sub(end))..]])
+}
+
+// Writes a name as `fit_name` fits it, in the middle of a line of large letters.
+pub(super) fn write_name<T: Target>(
+    ruler: &Ruler,
+    target: &mut T,
+    (x, y): (i32, i32),
+    name: &str,
+    room: i32,
+    colour: Color,
+) -> i32 {
+    let (font, parts) = fit_name(ruler, name, room);
+    let y = y + (ruler.large() - font.height as i32) / 2;
+    parts.iter().fold(x, |x, part| target.write(None, font, (x, y), part, colour, 1))
+}
+
 pub(super) fn sentence_lines(text: &str, room: usize, mut line: impl FnMut(usize, &str)) {
     let shape = Rows { width: room.max(1), first_indent: 0, indent: 0, is_empty_word_text: true };
     let mut run: Option<(usize, usize)> = None;
@@ -314,6 +343,16 @@ pub(super) fn add_ticking_key(ticking: &TickerClock, key: Key, font: &Font, text
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn name_cut_in_its_middle() {
+        let ruler = Ruler::new(480, 640, (1.0, 1.0));
+        let fitted = |cells: i32| fit_name(&ruler, "ONE-TWO-1214", cells * ruler.body.width as i32).1.concat();
+        assert_eq!(fitted(12), "ONE-TWO-1214", "what fits stays whole");
+        assert_eq!(fitted(11), "ONE-T\u{2026}-1214");
+        assert_eq!(fitted(4), "ON\u{2026}4");
+        assert_eq!(fitted(0), "\u{2026}", "no room, no letters");
+    }
 
     #[test]
     fn cut_at_words() {

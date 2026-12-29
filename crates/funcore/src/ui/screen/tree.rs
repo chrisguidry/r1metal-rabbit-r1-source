@@ -1,6 +1,7 @@
 use super::Screen;
 use super::bell::NONE_SET;
 use super::calls::CALL_ICON;
+use super::keying::{KEY_ICON, SET_KEY};
 use super::levels::{SOUNDS, SPEAKER_ICON, SUN_ICON};
 use super::voice::PageId;
 use crate::base::time::offset;
@@ -13,6 +14,7 @@ use crate::domain::settings::{Setting, Tool};
 use crate::domain::shelf::Shelf;
 use crate::domain::uses::Use;
 use crate::gfx::icon::{Icon, ROBOT};
+use crate::openai::deepinfra::choices::Slot;
 use crate::openai::models::Task;
 use crate::ui::corner::{CELL_ICON, WIFI_ICON};
 use crate::ui::grid::Grid;
@@ -45,6 +47,10 @@ pub(in crate::ui) enum Content {
     Setting(Setting),
     // A line that only tells its word.
     Note(&'static str),
+    // Opens the list a model of DeepInfra's is chosen from.
+    Slot(Slot),
+    // Opens the window that takes a key.
+    Keys,
 }
 
 impl Content {
@@ -66,7 +72,7 @@ impl Content {
             Content::Level(nodes) => holds(nodes, Setting::Cellular),
             Content::Setting(setting) => setting == Setting::Cellular,
             Content::Action(action) => action == Use::Open(Destination::SimPin),
-            Content::Note(_) => false,
+            Content::Note(_) | Content::Slot(_) | Content::Keys => false,
         }
     }
 
@@ -75,7 +81,26 @@ impl Content {
         match self {
             Content::Setting(setting) => matches!(setting, Setting::Modem | Setting::Tunnel),
             Content::Action(action) => action == Use::Open(Destination::Tunnel),
-            Content::Level(_) | Content::Note(_) => false,
+            Content::Level(_) | Content::Note(_) | Content::Slot(_) | Content::Keys => false,
+        }
+    }
+
+    // True for a line whose word tells of the keys kept: their window's, the provider's and its level's, and the web search's.
+    pub(in crate::ui) fn tells_keys(self) -> bool {
+        match self {
+            Content::Level(nodes) => holds(nodes, Setting::Provider),
+            Content::Setting(setting) => matches!(setting, Setting::Provider | Setting::Tool(Tool::Web)),
+            Content::Keys => true,
+            Content::Action(_) | Content::Note(_) | Content::Slot(_) => false,
+        }
+    }
+
+    // The slot whose model of DeepInfra's the line tells while that company does the work.
+    pub(in crate::ui) const fn slot(self) -> Option<Slot> {
+        match self {
+            Content::Slot(slot) => Some(slot),
+            Content::Setting(Setting::Model(task)) => Some(Slot::Use(task)),
+            _ => None,
         }
     }
 }
@@ -86,14 +111,17 @@ pub(in crate::ui) enum Presence {
     Unlocked,
     // While the R1 is a linked device of Signal's.
     Linked,
+    // While DeepInfra does the work.
+    DeepInfra,
     Never,
 }
 
-// What decides whether a node shows: the debug screen unlocked, and Signal linked.
+// What decides whether a node shows: the debug screen unlocked, Signal linked, and who does the work.
 #[derive(Clone, Copy)]
 pub(in crate::ui) struct Gate {
     is_unlocked: bool,
     is_linked: bool,
+    is_on_deepinfra: bool,
 }
 
 impl Presence {
@@ -102,6 +130,7 @@ impl Presence {
             Presence::Always => true,
             Presence::Unlocked => gate.is_unlocked,
             Presence::Linked => gate.is_linked,
+            Presence::DeepInfra => gate.is_on_deepinfra,
             Presence::Never => false,
         }
     }
@@ -139,6 +168,10 @@ const fn note(name: &'static str, icon: &'static str, word: &'static str) -> Nod
     Node { name, icon, content: Content::Note(word), presence: Presence::Always }
 }
 
+const fn slot(slot: Slot, icon: &'static str) -> Node {
+    Node { name: scene::model_name(slot), icon, content: Content::Slot(slot), presence: Presence::DeepInfra }
+}
+
 const fn extra(node: Node) -> Node {
     if HAS_EXTRAS { node } else { Node { presence: Presence::Never, ..node } }
 }
@@ -173,7 +206,9 @@ const PASSPHRASE: Node = screen(scene::PASSPHRASE, icon!("lock"), Destination::P
 const COST: Node = screen(scene::COST, COST_ICON, Destination::Cost);
 const POWER: Node = screen(scene::POWER, POWER_ICON, Destination::Power);
 const ABOUT: Node = screen(scene::ABOUT, icon!("info"), Destination::About);
-const MODEL_ICON: &str = icon!("neurology");
+pub(super) const MODEL_ICON: &str = icon!("neurology");
+const PICTURES_ICON: &str = icon!("brush");
+const READING_ICON: &str = icon!("record_voice_over");
 const EFFORT_ICON: &str = icon!("psychology");
 pub(super) const NOTES_ICON: &str = icon!("speech_to_text");
 pub(super) const TRANSLATE_ICON: &str = icon!("translate");
@@ -192,7 +227,7 @@ const TOOLS: [Node; 8] = [
     setting(scene::CAMERA, CAMERA_ICON, Setting::Tool(Tool::Camera)),
     setting(scene::SIGNAL, SIGNAL_ICON, Setting::Tool(Tool::Signal)),
     setting(scene::HUE, icon!("lightbulb"), Setting::Tool(Tool::Hue)),
-    setting(scene::PICTURES, icon!("brush"), Setting::Tool(Tool::Pictures)),
+    setting(scene::PICTURES, PICTURES_ICON, Setting::Tool(Tool::Pictures)),
 ];
 pub(super) const MEMORY_ICON: &str = icon!("person_book");
 pub(super) const DAYS_ICON: &str = icon!("calendar_month");
@@ -208,7 +243,7 @@ const ROBOT_SETTINGS: [Node; 8] = [
 ];
 const SIGNAL_SETTINGS: [Node; 11] = [
     setting(scene::FETCH, CLOCK_ICON, Setting::SignalWake),
-    setting(scene::READ_ALOUD, icon!("record_voice_over"), Setting::SignalAloud),
+    setting(scene::READ_ALOUD, READING_ICON, Setting::SignalAloud),
     setting(scene::SAID, MIC_ICON, Setting::SaidVoice),
     screen(scene::SPELLINGS, icon!("spellcheck"), Destination::Spellings),
     setting(scene::TEXT_ONLY, icon!("text_fields"), Setting::TextOnly),
@@ -244,6 +279,13 @@ const BELL_SETTINGS: [Node; 2] = [
     setting(scene::MODEL, MODEL_ICON, Setting::Model(Task::Bell)),
     setting(scene::REASONING, EFFORT_ICON, Setting::Effort(Task::Bell)),
 ];
+const AI_SETTINGS: [Node; 5] = [
+    setting(scene::AI_SERVICE, icon!("cloud"), Setting::Provider),
+    Node { name: SET_KEY, icon: KEY_ICON, content: Content::Keys, presence: Presence::Always },
+    slot(Slot::Transcription, NOTES_ICON),
+    slot(Slot::Picture, PICTURES_ICON),
+    slot(Slot::Voice, READING_ICON),
+];
 const DRIVE_ICON: &str = icon!("usb");
 const DRIVE_SETTINGS: [Node; 1] = [setting(scene::DRIVE, DRIVE_ICON, Setting::Drive)];
 const FEATURES: [Node; 7] = [
@@ -255,8 +297,9 @@ const FEATURES: [Node; 7] = [
     menu(Menu::Bell, BELL_ICON, &BELL_SETTINGS),
     extra(menu(Menu::Pokedex, POKEDEX_ICON, &POKEDEX_SETTINGS)),
 ];
-const SETTINGS: [Node; 14] = [
+const SETTINGS: [Node; 15] = [
     menu(Menu::Features, icon!("widgets"), &FEATURES),
+    menu(Menu::Ai, MODEL_ICON, &AI_SETTINGS),
     WIFI,
     menu(Menu::MobileData, CELL_ICON, &MOBILE_DATA_SETTINGS),
     BRIGHTNESS,
@@ -307,9 +350,9 @@ pub(super) fn holds(nodes: &[Node], setting: Setting) -> bool {
     nodes.iter().any(|node| node.content.sets(setting))
 }
 
-// The switch a level is for, which its line in its parent tells: the modem's and the drive's.
-fn switch_of(nodes: &[Node]) -> Option<Setting> {
-    [Setting::Cellular, Setting::Drive].into_iter().find(|setting| holds(nodes, *setting))
+// The setting a level is for, which its line in its parent tells: the modem's switch, the drive's and who does the work.
+fn main_setting(nodes: &[Node]) -> Option<Setting> {
+    [Setting::Cellular, Setting::Drive, Setting::Provider].into_iter().find(|setting| holds(nodes, *setting))
 }
 
 fn route(nodes: &'static [Node], is_target: &dyn Fn(&Node) -> bool, gate: Gate) -> Option<Vec<usize>> {
@@ -481,6 +524,15 @@ impl Ui {
                 self.swing_line();
                 None
             }
+            (Content::Slot(slot), _) => {
+                self.open_models(slot);
+                None
+            }
+            (Content::Keys, _) => {
+                self.depart(FORWARD);
+                self.open_key(None);
+                None
+            }
             (Content::Action(action), _) => {
                 if action == Use::Chat {
                     self.tree.level_mut().press(false, now_ns);
@@ -530,10 +582,10 @@ impl Ui {
     }
 
     pub(in crate::ui) fn gate(&self) -> Gate {
-        Gate { is_unlocked: self.is_unlocked, is_linked: self.is_linked() }
+        Gate { is_unlocked: self.is_unlocked, is_linked: self.is_linked(), is_on_deepinfra: self.is_on_deepinfra() }
     }
 
-    // What each level shows, reckoned anew from what decides it; the unlock and the link's change come here. A line that stays stands on its node, one that goes leaves its place to the next.
+    // What each level shows, reckoned anew from what decides it; the unlock, the link's change and the provider's come here. A line that stays stands on its node, one that goes leaves its place to the next.
     pub(in crate::ui) fn reveal(&mut self) {
         let gate = self.gate();
         for at in 0..self.tree.levels.len() {
@@ -846,15 +898,17 @@ impl Ui {
         let mut word = String::new();
         self.write_node_word(node, &mut word);
         let item = match node.content {
+            // On DeepInfra a use's model is chosen from a list.
+            Content::Setting(Setting::Model(_)) if self.is_on_deepinfra() => Item::lead(node.name, word),
             Content::Setting(_) | Content::Note(_) | Content::Action(Use::Forget) => Item::new(node.name, word),
-            Content::Level(_) | Content::Action(_) => Item::lead(node.name, word),
+            Content::Level(_) | Content::Action(_) | Content::Slot(_) | Content::Keys => Item::lead(node.name, word),
         };
         item.with_icon(node.icon)
     }
 
     pub(in crate::ui) fn write_node_word(&self, node: &Node, text: &mut String) {
-        let switch = if let Content::Level(nodes) = node.content { switch_of(nodes) } else { None };
-        if let Some(setting) = switch {
+        let main = if let Content::Level(nodes) = node.content { main_setting(nodes) } else { None };
+        if let Some(setting) = main {
             return self.write_setting(setting, text);
         }
         let action = match node.content {
@@ -872,6 +926,8 @@ impl Ui {
             Content::Level(_) => return,
             Content::Setting(setting) => return self.write_setting(setting, text),
             Content::Note(word) => return text.push_str(word),
+            Content::Slot(slot) => return self.write_model(slot, text),
+            Content::Keys => return text.push_str(&self.keys_word()),
             Content::Action(action) => action,
         };
         let (rolls, shelves) = (self.tally.rolls, self.tally.shelves);

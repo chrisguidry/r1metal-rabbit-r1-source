@@ -302,7 +302,8 @@ impl Ui {
 
     fn line_form(&self, list: List, index: usize, item: &Item) -> Form {
         let style = self.look().list;
-        let is_tile = item.role == Role::Plain && item.icon.is_some() && item.aside == Aside::Nothing;
+        let is_tile =
+            matches!(item.role, Role::Plain | Role::Named) && item.icon.is_some() && item.aside == Aside::Nothing;
         match list {
             _ if self.is_padded(list) => Form::Pad(index + usize::from(!self.is_robot_place(list, HOME))),
             _ if self.is_hero(list, index) => Form::Hero(self.ruler.home_side()),

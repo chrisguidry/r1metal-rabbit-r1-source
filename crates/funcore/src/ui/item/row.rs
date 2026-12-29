@@ -1,4 +1,4 @@
-use super::{CHEVRON, DISC, Item, Role, RowStyle, blocks_at, paint_blocks, paint_sample, paint_under};
+use super::{CHEVRON, DISC, Item, Role, RowStyle, blocks_at, paint_blocks, paint_name, paint_sample, paint_under};
 use crate::base::math::round;
 use crate::gfx::icon::ROBOT;
 use crate::gfx::measures::PHI;
@@ -94,10 +94,10 @@ pub(super) fn paint_row(kit: &Kit<'_>, plate: &mut Surface<'_>, item: &Item, sty
             let (under, plain) = (cut(text.trim(), ruler.body.cells(room)), Lettering::default());
             plate.text(plate.bounds(), &ruler.body, (left, top + large), under, roles.text_dim, 1, plain);
         }
-        Role::Plain | Role::Action => {
+        Role::Plain | Role::Action | Role::Named => {
             let is_alone = item.word.is_empty() && item.text.is_empty() && item.palette.is_none();
             let top = if is_alone { (height - large) / 2 } else { top };
-            paint_field(kit, plate, &ruler.heading, (left, top), &to_row_name(item), room, ink);
+            paint_name(kit, plate, item, ((left, top), &to_row_name(item)), room, ink);
             if item.palette.is_some() {
                 paint_sample(kit, plate, &roles, (left, top + large), room, !has_robot);
             } else {
