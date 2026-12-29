@@ -92,7 +92,7 @@ const fn no_key(service: KeyKind) -> &'static str {
 pub(super) fn refused(given: &str, service: KeyKind) -> Option<String> {
     let name = company(service);
     if key::is_of_another(service, given.trim()) {
-        return Some(format!("that looks like another company's key: none of {name}'s begins with sk-"));
+        return Some(format!("that looks like another company's key, not {name}'s; --service names whose it is"));
     }
     let scan = key::to_scan(service, given.trim());
     // The R1 has to read the same key from it.
@@ -135,9 +135,13 @@ mod tests {
                 assert_eq!(refused(given, service).as_deref(), Some(no_key(service)), "{given:?}");
             }
         }
-        for (service, name) in [(KeyKind::DeepInfra, "DeepInfra"), (KeyKind::Brave, "Brave")] {
-            let why = format!("that looks like another company's key: none of {name}'s begins with sk-");
-            assert_eq!(refused(" sk-proj-Fake0Key1Fake2Key3\n", service), Some(why), "and nobody is asked");
+        for (service, name, given) in [
+            (KeyKind::OpenAi, "OpenAI", "sk-di-Fake0Key1Fake2Key3"),
+            (KeyKind::DeepInfra, "DeepInfra", " sk-proj-Fake0Key1Fake2Key3\n"),
+            (KeyKind::Brave, "Brave", "sk-proj-Fake0Key1Fake2Key3"),
+        ] {
+            let why = format!("that looks like another company's key, not {name}'s; --service names whose it is");
+            assert_eq!(refused(given, service), Some(why), "and nobody is asked");
         }
         let other = refused("brave:Fake0Key1Fake2Key3", KeyKind::OpenAi);
         assert_eq!(other.as_deref(), Some(no_key(KeyKind::OpenAi)), "nor is one company's taken for another's");

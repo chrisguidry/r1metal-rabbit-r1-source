@@ -15,6 +15,8 @@ use alloc::string::String;
 use core::ops::RangeInclusive;
 
 const PREFIX: &str = "sk-";
+// What DeepInfra's keys begin with now; its older ones begin with no mark.
+const DEEPINFRA_PREFIX: &str = "sk-di-";
 // What parts the company's word from its key in a scanned code; OpenAI's key goes alone.
 const SEPARATOR: char = ':';
 // The characters a key behind a company's word may have.
@@ -80,7 +82,7 @@ pub fn check_target(kind: KeyKind) -> Result<Target, Fault> {
 
 /// The key of that kind a file's text holds; none for a file that holds none.
 pub fn parse_kept(kind: KeyKind, text: &str) -> Option<&str> {
-    parse_file(text).filter(|key| kind == KeyKind::OpenAi || is_token(key))
+    parse_file(text).filter(|key| kind == KeyKind::OpenAi || is_token(kind, key))
 }
 
 // The trimmed key of a file's text; none for a file that holds none.
@@ -279,7 +281,7 @@ pub fn parse_scan(text: &str) -> Option<(KeyKind, &str)> {
         Some((kind, key))
     });
     match named {
-        Some((_, key)) if !is_token(key) => None,
+        Some((kind, key)) if !is_token(kind, key) => None,
         Some(named) => Some(named),
         None => parse_key(text).map(|key| (KeyKind::OpenAi, key)),
     }
@@ -297,19 +299,23 @@ const fn is_key_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
 }
 
-/// True for a key that begins as OpenAI's and others' do, given as one of a company whose keys do not: it is never sent there.
+/// True for a key that begins as another company's do, given as one of that kind: it is never sent there.
 pub fn is_of_another(kind: KeyKind, key: &str) -> bool {
-    kind != KeyKind::OpenAi && key.starts_with(PREFIX)
+    match kind {
+        KeyKind::OpenAi => key.starts_with(DEEPINFRA_PREFIX),
+        KeyKind::DeepInfra => key.starts_with(PREFIX) && !key.starts_with(DEEPINFRA_PREFIX),
+        KeyKind::Brave => key.starts_with(PREFIX),
+    }
 }
 
-// True for what may be a key of a company that begins its keys with no word of its own.
-fn is_token(key: &str) -> bool {
-    !key.starts_with(PREFIX) && LENGTHS.contains(&key.len()) && key.bytes().all(is_key_byte)
+// True for what may be the key behind a company's word.
+fn is_token(kind: KeyKind, key: &str) -> bool {
+    !is_of_another(kind, key) && LENGTHS.contains(&key.len()) && key.bytes().all(is_key_byte)
 }
 
-/// The trimmed key of a text, if it looks like one of OpenAI's: the prefix, then letters, digits, hyphens and underscores alone.
+/// The trimmed key of a text, if it looks like one of OpenAI's: the prefix, but not DeepInfra's, then letters, digits, hyphens and underscores alone.
 pub(crate) fn parse_key(text: &str) -> Option<&str> {
-    let key = text.trim();
+    let key = Some(text.trim()).filter(|key| !is_of_another(KeyKind::OpenAi, key))?;
     let rest = key.strip_prefix(PREFIX)?;
     (!rest.is_empty() && rest.bytes().all(is_key_byte)).then_some(key)
 }
@@ -539,6 +545,8 @@ mod tests {
     }
 
     const DEEPINFRA_KEY: &str = "Fake0Fake0Fake0Fake0Fake0Fake0Fa";
+    // As DeepInfra issues them now.
+    const DEEPINFRA_MARKED_KEY: &str = "sk-di-Fake0Fake0Fake0Fake0Fake0Fake0Fa";
     const BRAVE_KEY: &str = "Fake_1Fake-1Fake_1Fake-1";
 
     #[test]
@@ -546,6 +554,7 @@ mod tests {
         let keys = [
             (KeyKind::OpenAi, "sk-proj-Fake0Key_-9"),
             (KeyKind::DeepInfra, DEEPINFRA_KEY),
+            (KeyKind::DeepInfra, DEEPINFRA_MARKED_KEY),
             (KeyKind::Brave, BRAVE_KEY),
         ];
         for (kind, key) in keys {
@@ -583,6 +592,11 @@ mod tests {
         }
         assert!(!is_of_another(KeyKind::OpenAi, "sk-proj-Fake0Key_-9"));
         assert!(!is_of_another(KeyKind::DeepInfra, DEEPINFRA_KEY));
+        assert!(!is_of_another(KeyKind::DeepInfra, DEEPINFRA_MARKED_KEY));
+        for kind in [KeyKind::OpenAi, KeyKind::Brave] {
+            assert!(is_of_another(kind, DEEPINFRA_MARKED_KEY));
+            assert_eq!(parse_scan(&to_scan(kind, DEEPINFRA_MARKED_KEY)), None, "{} is not asked", kind.to_word());
+        }
     }
 
     #[test]

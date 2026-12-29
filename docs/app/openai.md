@@ -20,7 +20,7 @@ OpenAI does r1metal's paid work unless the owner selects [DeepInfra](deepinfra.m
 
 There are three keys, a file each in `.r1metal/openai/` (`KeyKind` in `r1_funcore::openai::provider`): OpenAI's `key`, `deepinfra_key` and `brave_key`. This section describes OpenAI's; the other two are given and stored the same ways, and [DeepInfra](deepinfra.md#keys) says how they are checked. A scanned or handed-over text of `deepinfra:KEY` or `brave:KEY` is that company's key, and a key alone is OpenAI's (`key::parse_scan`).
 
-The key file holds one line: the key as OpenAI issued it. Only a string shaped like a key is checked: `sk-` followed by letters, digits, `-` and `_` (`parse_key` in `r1_funcore::openai::key`). The check is `GET /v1/models` (`models::check::ADDRESS`) with the key as bearer token, which costs nothing; `parse_verdict` reads the response:
+The key file holds one line: the key as OpenAI issued it. Only a string shaped like a key is checked: `sk-` followed by letters, digits, `-` and `_` (`parse_key` in `r1_funcore::openai::key`), and not `sk-di-`, which begins DeepInfra's. The check is `GET /v1/models` (`models::check::ADDRESS`) with the key as bearer token, which costs nothing; `parse_verdict` reads the response:
 
 | Response | Meaning | Key |
 |---|---|---|

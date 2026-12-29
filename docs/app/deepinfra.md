@@ -24,7 +24,7 @@ The translator needs an OpenAI key: without one it shows `NO OPENAI KEY`, and no
 | DeepInfra | `deepinfra:KEY` | `GET /v1/models` with the key; any 401 rejects it |
 | Brave | `brave:KEY` | one search, which counts against the plan; 422 with `SUBSCRIPTION_TOKEN_INVALID` rejects it, 429 accepts it |
 
-`r1 key --service deepinfra` and `--service brave` add the word themselves ([OpenAI](openai.md#the-key), which also says how a key is stored and removed). A key after its word is 16 to 256 letters, digits, `-` and `_`, and never begins with `sk-`.
+`r1 key --service deepinfra` and `--service brave` add the word themselves ([OpenAI](openai.md#the-key), which also says how a key is stored and removed). A key after its word is 16 to 256 letters, digits, `-` and `_`, and one that begins as another company's do is refused and sent nowhere: DeepInfra's begin with `sk-di-`, its older ones with no mark, and no Brave key begins with `sk-`.
 
 A DeepInfra or an OpenAI key is enough to use the device: a Brave key alone does not let the first key window go. A provider's key that is the device's only one, given where it had none, selects its provider. With a second one, the owner chooses in the settings. A rejected Brave key is removed without a window: the web is then not searched until another is given.
 
