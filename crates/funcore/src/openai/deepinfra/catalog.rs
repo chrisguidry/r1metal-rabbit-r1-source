@@ -2,7 +2,7 @@
 
 use super::choices::{Choices, Chosen, Slot, Traits};
 use super::price::{Price, TokenPrice, from_cents};
-use crate::base::json::{items, number_at, text_at, unescape, value_at};
+use crate::base::json::{is_array, items, number_at, text_at, unescape, value_at};
 use crate::base::time::SECONDS_PER_DAY;
 use crate::codec::http::{OK, USER_AGENT};
 use crate::openai::fault::Fault;
@@ -182,6 +182,25 @@ fn parse_price(kind: ListKind, entry: &str) -> Option<Price> {
     }
 }
 
+// What a price is made of, one of a single part with zeros for the others.
+const fn to_parts(price: Price) -> [u64; 3] {
+    match price {
+        Price::Tokens(TokenPrice { input, cached, output }) => [input, cached, output],
+        Price::Second(each) | Price::Character(each) | Price::Image(each) => [each, 0, 0],
+    }
+}
+
+// True where no part of a price is higher than that of another of its kind.
+fn is_within(price: Price, held: Price) -> bool {
+    to_parts(price).into_iter().zip(to_parts(held)).all(|(part, held)| part <= held)
+}
+
+// True for a model of a kind that is listed again at a higher price, its parts taken together.
+fn is_dearer(model: &Listed, other: &Listed) -> bool {
+    let sum = |listed: &Listed| to_parts(listed.chosen.price).into_iter().fold(0, u64::saturating_add);
+    sum(model) > sum(other)
+}
+
 // True for a model that can do the work of its kind here.
 fn is_offered(kind: ListKind, name: &str, entry: &str) -> bool {
     let is_able = match kind {
@@ -244,8 +263,11 @@ impl Catalog {
         core::str::from_utf8(body).ok().and_then(|text| Catalog::parse(text, now)).ok_or_else(no_list)
     }
 
-    // The models of DeepInfra's own list that may be chosen, those put forward first, then by their makers and names; none for a text that offers no model at all.
+    // The models of DeepInfra's own list that may be chosen, those put forward first, then by their makers and names, one listed twice once at its dearer price; none for a text that is not one whole list, as one cut short would tell of models gone, or that offers no model at all.
     fn parse(json: &str, now: u64) -> Option<Catalog> {
+        if !is_array(json) {
+            return None;
+        }
         let mut catalog = Catalog { fetched: now, ..Catalog::default() };
         for entry in items(json, &[]) {
             if is_told(entry, &["private"]) {
@@ -254,13 +276,23 @@ impl Catalog {
             if is_told(entry, &["deprecated"]) {
                 let pair = name_at(entry, &["model_name"]).zip(name_at(entry, &["replaced_by"]));
                 catalog.replaced.extend(pair.filter(|_| catalog.replaced.len() < MOST_REPLACED));
-            } else if catalog.listed.len() < MOST_LISTED {
-                catalog.listed.extend(parse_listed(entry));
+            } else if let Some((kind, model)) = parse_listed(entry) {
+                catalog.add(kind, model);
             }
         }
         let to_key = |name: &str| name.to_ascii_lowercase();
         catalog.listed.sort_by_cached_key(|(_, Listed { chosen, is_featured })| (!is_featured, to_key(&chosen.name)));
         Some(catalog).filter(|catalog| !catalog.listed.is_empty())
+    }
+
+    fn add(&mut self, kind: ListKind, model: Listed) {
+        let is_same = |(of, other): &&mut (ListKind, Listed)| *of == kind && other.chosen.name == model.chosen.name;
+        let has_room = self.listed.len() < MOST_LISTED;
+        match self.listed.iter_mut().find(is_same) {
+            Some((_, other)) if is_dearer(&model, other) => *other = model,
+            None if has_room => self.listed.push((kind, model)),
+            _ => {}
+        }
     }
 
     /// The kept list's text: when it came, a line for each model on offer and one for each withdrawn.
@@ -328,7 +360,7 @@ impl Catalog {
     }
 }
 
-// Has the choices follow the list: a model still on offer takes its price and what it can do, one withdrawn goes for its successor or the default; true where a choice changed.
+// Has the choices follow the list: a model still on offer takes its price and what it can do, one withdrawn goes for its successor, where no part of that costs more than the owner agreed to, or the default; true where a choice changed.
 pub(crate) fn refresh(choices: &mut Choices, catalog: &Catalog) -> bool {
     let mut has_changed = false;
     for slot in Slot::ALL {
@@ -337,7 +369,9 @@ pub(crate) fn refresh(choices: &mut Choices, catalog: &Catalog) -> bool {
         if catalog.of(kind).next().is_none() {
             continue;
         }
-        match (catalog.find(kind, &chosen.name), catalog.successor(kind, &chosen.name)) {
+        let successor =
+            catalog.successor(kind, &chosen.name).filter(|successor| is_within(successor.price, chosen.price));
+        match (catalog.find(kind, &chosen.name), successor) {
             (Some(listed), _) if *listed == chosen => continue,
             (Some(listed), _) => choices.reprice(slot, listed.clone()),
             // There is nothing to put in the default's place.
@@ -385,6 +419,12 @@ mod tests {
     }
 
     const PRICED: &str = r#""full": null, "cents_per_input_token": 1e-05, "cents_per_output_token": 2e-05"#;
+
+    // A list whose first model is withdrawn for the second, which costs so many cents a character.
+    fn succeeded(gone: &str, next: &str, cents: &str) -> Catalog {
+        let gone = format!(r#"{{"model_name": "{gone}", "deprecated": 1, "replaced_by": "{next}"}}"#);
+        Catalog::parse(&format!("[{gone}, {{{}}}]", voice(next, cents)), NOW).expect("a list")
+    }
 
     fn with_choice(slot: Slot, name: &str) -> Choices {
         let mut choices = Choices::default();
@@ -576,11 +616,72 @@ mod tests {
 
     #[test]
     fn gone_model_goes_to_its_successor() {
-        let mut choices = with_choice(CHAT, "inclusionAI/Ling-3.0-flash");
+        let price = Price::Tokens(TokenPrice { input: 300_000, cached: 60_000, output: 900_000 });
+        let mut choices = Choices::default();
+        choices.choose(CHAT, Chosen { name: "inclusionAI/Ling-3.0-flash".into(), price, ..Chosen::standard(CHAT) });
         assert!(refresh(&mut choices, &catalog()));
         assert_eq!(choices.chosen(CHAT).name, "inclusionAI/Ling-3.3-flash", "past one that is withdrawn itself");
         assert_eq!(choices.withdrawn(CHAT), Some("inclusionAI/Ling-3.0-flash"));
         assert!(!refresh(&mut choices, &catalog()), "and stays there");
+    }
+
+    #[test]
+    fn dearer_successor_not_taken() {
+        let standard = Chosen::standard(Slot::Voice);
+        for (cents, next) in [("0.000099", "a/2"), ("0.00005", "a/2"), ("0.0001", standard.name.as_str())] {
+            let mut choices = with_choice(Slot::Voice, "a/1");
+            assert!(refresh(&mut choices, &succeeded("a/1", "a/2", cents)));
+            assert_eq!(choices.chosen(Slot::Voice).name, next, "{cents} cents after 0.000099");
+            assert_eq!(choices.withdrawn(Slot::Voice), Some("a/1"));
+        }
+        let mut choices = Choices::default();
+        assert!(!refresh(&mut choices, &succeeded(&standard.name, "a/2", "1")), "nor for the default, which stays");
+        assert_eq!(choices, Choices::default());
+    }
+
+    #[test]
+    fn successor_dearer_in_one_part() {
+        for (part, next) in [("1e-05", "a/2"), ("3e-05", "deepseek-ai/DeepSeek-V4.1-Flash-1214")] {
+            let priced =
+                PRICED.replace("\"cents_per_output_token\": 2e-05", &format!("\"cents_per_output_token\": {part}"));
+            let gone = r#"{"model_name": "a/1", "deprecated": 1, "replaced_by": "a/2"}"#;
+            let list = Catalog::parse(&format!("[{gone}, {{{}}}]", text("a/2", &priced, "")), NOW).expect("a list");
+            let price = Price::Tokens(TokenPrice { input: 100_000, cached: 100_000, output: 200_000 });
+            let mut choices = Choices::default();
+            choices.choose(CHAT, Chosen { name: "a/1".into(), price, ..Chosen::standard(CHAT) });
+            assert!(refresh(&mut choices, &list));
+            assert_eq!(choices.chosen(CHAT).name, next, "what comes out at {part}");
+        }
+    }
+
+    #[test]
+    fn repeated_name_at_its_dearer_price() {
+        for [first, second] in [["1", "0.0001"], ["0.0001", "1"]] {
+            let list =
+                format!("[{{{}}}, {{{}}}, {{{}}}]", voice("a/b", first), voice("a/c", "2"), voice("a/b", second));
+            let catalog = Catalog::parse(&list, NOW).expect("a list");
+            assert_eq!(names(&catalog, ListKind::Voice), ["a/b", "a/c"], "a line each");
+            let price = catalog.find(ListKind::Voice, "a/b").map(|chosen| chosen.price);
+            assert_eq!(price, Some(Price::Character(10_000_000_000)), "so that no more is spent than is booked");
+        }
+    }
+
+    #[test]
+    fn cut_list_refused() {
+        for tenth in 1..10 {
+            let cut = &LIST.as_bytes()[..LIST.len() * tenth / 10];
+            assert!(matches!(Catalog::from_answer(200, cut, NOW), Err(Fault::Temporary(_))), "{tenth} tenths");
+        }
+    }
+
+    #[test]
+    fn damaged_list_refused() {
+        let [first, last] = ["a/1", "a/2"].map(|name| format!("{{{}}}", voice(name, "1")));
+        assert!(Catalog::parse(&format!("[{first}, {last}]\n"), NOW).is_some());
+        for damage in ["{\"a\": }", "}", "]", "{\"a\": \"b}", "", "\0", "{\"a\" 1}", "[1}"] {
+            assert_eq!(Catalog::parse(&format!("[{first}, {damage}, {last}]"), NOW), None, "{damage:?}");
+        }
+        assert_eq!(Catalog::parse(&format!("[{first}] {last}"), NOW), None, "nor one with more behind it");
     }
 
     #[test]

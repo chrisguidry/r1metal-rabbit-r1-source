@@ -34,7 +34,7 @@ On DeepInfra each use that has a model of its own (`Task`, [OpenAI](openai.md#la
 
 The choices are kept with their prices and what each model can do in `.r1metal/interface/deepinfra_models` (`deepinfra::choices`), so no job waits for the list of models. A slot without a choice has the default.
 
-**The list** is `GET https://api.deepinfra.com/models/list`, public and fetched without a key. It is fetched when a model's list is opened and the kept copy (`.r1metal/openai/deepinfra_list`) is over a day old, never at boot and never for a job. Where the fetch fails the old copy serves; with none, the list holds the default and the chosen model, and the bar says `NO LIST CAME`. A line has the model's name, its maker, and its price: per million tokens in and out, a minute of sound, a million characters, or a picture, or `FREE`. In the conversation's list a model that cannot see photos says `NO PHOTOS`. The default stands first, then those DeepInfra features, then the rest by maker and name.
+**The list** is `GET https://api.deepinfra.com/models/list`, public and fetched without a key. It is fetched when a model's list is opened and the kept copy (`.r1metal/openai/deepinfra_list`) is over a day old, never at boot and never for a job. An answer that is not one whole JSON array is no list, and a model listed twice is offered once, at the dearer price. Where the fetch fails the old copy serves; with none, the list holds the default and the chosen model, and the bar says `NO LIST CAME`. A line has the model's name, its maker, and its price: per million tokens in and out, a minute of sound, a million characters, or a picture, or `FREE`. In the conversation's list a model that cannot see photos says `NO PHOTOS`. The default stands first, then those DeepInfra features, then the rest by maker and name.
 
 Left out (`deepinfra::catalog`):
 
@@ -57,7 +57,7 @@ Left out (`deepinfra::catalog`):
 
 The seven picture models are `FLUX-2-klein-9b`, `FLUX-2-pro`, `FLUX-2-max` and `FLUX-1.1-pro` of `black-forest-labs`, `ByteDance/Seedream-4`, and `PrunaAI/p-image` and `p-image-2`. A new model for transcription or voice is offered as soon as the list has it.
 
-**A model that goes.** A list that is fetched updates each choice's price and abilities. A chosen model it marks as deprecated gives way to its `replaced_by`, followed at most three times, else to the default. A 404 `model_not_found` puts the default in its place and asks once more. The model's line says `WAS WITHDRAWN` with its name until its list is opened. DeepInfra answers some retired names with a successor without saying so; the cost is booked at the price held for the model that was asked for.
+**A model that goes.** A list that is fetched updates each choice's price and abilities. A chosen model it marks as deprecated gives way to its `replaced_by`, followed at most three times, where no part of that one's price is higher than the price held, else to the default. A 404 `model_not_found` puts the default in its place and asks once more. The default itself stays. The slot's line says `NOW` with the model in use and `WITHDRAWN` with the one gone until its list is opened. DeepInfra answers some retired names with a successor without saying so; the cost is booked at the price held for the model that was asked for.
 
 ## Requests
 
@@ -70,6 +70,8 @@ The seven picture models are `FLUX-2-klein-9b`, `FLUX-2-pro`, `FLUX-2-max` and `
 ## The thread
 
 DeepInfra folds no thread: it takes `context_management` and ignores it. So before a turn the device drops the oldest whole turns (`Thread::trim`) once the thread is over what the model is sent: three bytes a token of half the model's context, at most 200,000 tokens, less 60,000 bytes for the instructions and tools. It then keeps at most half of that, so the prompt cache is not missed every turn. A call and its output are never parted. The words stay in the day's files, where the memory search finds them; today's are in no recollection yet. A compaction item OpenAI made stays in the file, unsent, for a switch back. Items only OpenAI reads (compaction, its searches, encrypted reasoning) are not sent to DeepInfra, and DeepInfra's unencrypted reasoning is not sent to OpenAI.
+
+After going back to a firmware without DeepInfra, `FORGET` clears a conversation that OpenAI may refuse.
 
 ## Web search
 

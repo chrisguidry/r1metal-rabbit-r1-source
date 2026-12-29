@@ -126,6 +126,10 @@ mod tests {
         assert_eq!(list(&account, offline), Ok(old.clone()));
         let (target, _requests) = serve_answers("/models/list", vec![answer("<html>")]);
         assert_eq!(list(&account, || fetch(&target, &up())), Ok(old.clone()), "nor is what is no list kept over it");
+        let whole = format!("[{},{}", &VOICE[1..VOICE.len() - 1], &VOICE[1..]);
+        let cut = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}", &whole[..whole.len() - 9]).into_bytes();
+        let (target, _requests) = serve_answers("/models/list", vec![cut]);
+        assert_eq!(list(&account, || fetch(&target, &up())), Ok(old.clone()), "nor one that was cut short");
         assert_eq!(read_kept(&account), Some(old));
     }
 

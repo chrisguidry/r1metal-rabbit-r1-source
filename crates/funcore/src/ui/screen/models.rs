@@ -21,7 +21,8 @@ use alloc::vec::Vec;
 const FETCHING: &str = "FETCHING";
 const NO_LIST: &str = "NO LIST CAME";
 const CHOSEN: &str = "CHOSEN";
-const WITHDRAWN: &str = "WAS WITHDRAWN: ";
+const IN_USE: &str = "NOW ";
+const WITHDRAWN: &str = ", WITHDRAWN: ";
 const NO_PHOTOS: &str = "NO PHOTOS";
 const FREE: &str = "FREE";
 const CHOSEN_ICON: &str = icon!("check_circle");
@@ -136,10 +137,10 @@ impl Ui {
         take_changed(&self.models.choices, &mut self.models.is_changed, is_settled)
     }
 
-    /// Lets the model of that name go, which the service has no more, where the slot still has it; true if the screen changed.
+    /// Lets the model of that name go, which the service has no more, where the slot still has it; the default stays, as nothing takes its place; true if the screen changed.
     #[must_use]
     pub fn withdraw_model(&mut self, slot: Slot, name: &str) -> bool {
-        if self.models.choices.chosen(slot).name != name {
+        if self.models.choices.chosen(slot).name != name || Chosen::standard(slot).name == name {
             return false;
         }
         self.models.choices.withdraw(slot, None);
@@ -154,13 +155,15 @@ impl Ui {
             || self.is_on_deepinfra() && self.does_line_show(|content| content.slot().is_some())
     }
 
-    // What a slot's line tells: its model, or until its list is opened the one the service withdrew.
+    // What a slot's line tells: its model, and until its list is opened the one the service withdrew before it.
     pub(super) fn write_model(&self, slot: Slot, text: &mut String) {
-        if let Some(name) = self.models.choices.withdrawn(slot) {
-            text.push_str(WITHDRAWN);
-            return push_capitals(text, short_name(name));
-        }
+        let withdrawn = self.models.choices.withdrawn(slot);
+        text.push_str(if withdrawn.is_some() { IN_USE } else { "" });
         push_capitals(text, self.models.choices.chosen(slot).short_name());
+        if let Some(name) = withdrawn {
+            text.push_str(WITHDRAWN);
+            push_capitals(text, short_name(name));
+        }
     }
 
     // Opens the list a slot's model is chosen from, which tells the owner of one withdrawn, and has it fetched.
@@ -439,10 +442,16 @@ mod tests {
     #[test]
     fn withdrawn_model_told_until_its_list_is_opened() {
         let mut ui = on_line(Provider::DeepInfra, CHAT);
-        ui.models.choices.choose(CHAT, Chosen { name: "inclusionAI/Ling-3.0-flash".into(), ..Chosen::standard(CHAT) });
+        let price = Price::Tokens(TokenPrice { input: 300_000, cached: 60_000, output: 900_000 });
+        let gone = Chosen { name: "inclusionAI/Ling-3.0-flash".into(), price, ..Chosen::standard(CHAT) };
+        ui.models.choices.choose(CHAT, gone);
         let _ = ui.reach(&|content| content.slot() == Some(Slot::Voice), false, 0);
         open_list(&mut ui);
-        assert_eq!(word(&ui, CHAT), "WAS WITHDRAWN: LING-3.0-FLASH", "any slot's list tells of them all");
+        assert_eq!(
+            word(&ui, CHAT),
+            "NOW LING-3.3-FLASH, WITHDRAWN: LING-3.0-FLASH",
+            "any slot's list tells of them all, and what does the work now"
+        );
         ui.go_back(0);
         let _ = ui.reach(&|content| content.slot() == Some(CHAT), false, 0);
         open_list(&mut ui);
@@ -507,5 +516,16 @@ mod tests {
         let changed = ui.take_changed_choices().expect("the change is to be kept");
         assert_eq!((changed.chosen(slot), changed.withdrawn(slot)), (Chosen::standard(slot), Some("example/Gone-1")));
         assert_eq!(ui.take_changed_choices(), None, "once");
+        assert_eq!(word(&ui, slot), "NOW KOKORO-82M, WITHDRAWN: GONE-1");
+    }
+
+    #[test]
+    fn default_never_withdrawn_for_itself() {
+        let mut ui = ui();
+        let _ = ui.recall_choices(Choices::default());
+        for slot in Slot::ALL {
+            assert!(!ui.withdraw_model(slot, &Chosen::standard(slot).name), "{slot:?}");
+        }
+        assert_eq!(ui.take_changed_choices(), None);
     }
 }
