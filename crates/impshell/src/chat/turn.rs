@@ -629,6 +629,19 @@ mod tests {
     }
 
     #[test]
+    fn empty_answer_after_a_call_asked_once_more() {
+        let remember = || answer(&[call("search_memory", "call_1", "{\\\"query\\\":\\\"tea\\\"}")]);
+        let empty = || answer(&[message("")]);
+        let (bodies, phase, kept) =
+            turn_of("chat-early-rescued", vec![remember(), empty(), answer(&[message("Here.")])]);
+        assert_eq!((bodies.len(), phase), (3, Phase::Idle));
+        assert_eq!(bodies[2], bodies[1], "the same is asked");
+        assert!(kept.contains(&message("Here.")) && !kept.contains(&message("")), "{kept}");
+        let (bodies, phase, _) = turn_of("chat-early-empty", vec![remember(), empty(), empty()]);
+        assert!(bodies.len() == 3 && matches!(phase, Phase::Failed(_)), "no silence that looks like an end");
+    }
+
+    #[test]
     fn empty_last_answer_leaves_nothing() {
         let answers = [&endless("")[..23], &[answer(&[message("")]), answer(&[message("Here.")])]].concat();
         let (bodies, _, kept) = turn_of("chat-empty", answers);

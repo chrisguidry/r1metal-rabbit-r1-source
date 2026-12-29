@@ -27,7 +27,7 @@ const MOST_ROUNDS: usize = 24;
 const ANSWER_NOW: &str =
     "No function can be called any more in this turn: answer the user now from what you have, and say what stays open.";
 const NOT_CALLED: &str = "Not called.";
-const WORDLESS: &str = "the model wrote no answer in the turn's last round, nor when asked once more";
+const WORDLESS: &str = "the model wrote no answer, nor when asked once more";
 
 /// The entries an answer writes into the day's file, in order.
 pub fn to_entries(answer: &Answer) -> Vec<(EntryKind, String)> {
@@ -105,7 +105,7 @@ pub struct Reply {
     provider: Provider,
     // True in the round in which no function can be called any more.
     is_last: bool,
-    // True once the last round was asked for again.
+    // True once a round was asked for again, for an answer without words.
     is_repeated: bool,
 }
 
@@ -144,9 +144,14 @@ impl Reply {
         Round { is_first: self.is_first, is_last: self.is_last }
     }
 
-    /// True where the thread keeps the answer: not one of the last round with neither words nor calls, for which the same is asked again.
+    // True for an answer with neither words nor calls, which DeepInfra's models give now and then.
+    fn is_empty(&self, answer: &Answer, calls: &[Call]) -> bool {
+        self.provider == Provider::DeepInfra && calls.is_empty() && !has_words(&answer.text())
+    }
+
+    /// True where the thread keeps the answer: not an empty one, for which the same is asked again.
     pub fn is_kept(&self, answer: &Answer, calls: &[Call]) -> bool {
-        !self.is_last || !calls.is_empty() || has_words(&answer.text())
+        !self.is_empty(answer, calls)
     }
 
     /// The answer to a call of the last round, which nothing is done for: the thread holds no call without one.
@@ -213,11 +218,13 @@ impl Reply {
         core::mem::replace(&mut self.is_folded, false)
     }
 
-    /// Takes an answer and its handled calls; true where the model is asked again, which it is once more for a last round without words.
+    /// Takes an answer and its handled calls; true where the model is asked again, which it is once a turn for an empty answer or a last round without words.
     pub fn next_round(&mut self, answer: &Answer, calls: &[Call]) -> bool {
-        let has_words = has_words(&answer.text());
-        let is_continued = if self.is_last {
-            !has_words && !core::mem::replace(&mut self.is_repeated, true)
+        let is_wordless = self.is_last && !has_words(&answer.text());
+        let is_continued = if is_wordless || self.is_empty(answer, calls) {
+            !core::mem::replace(&mut self.is_repeated, true)
+        } else if self.is_last {
+            false
         } else {
             self.needs_answer || (!calls.is_empty() && answer.text().is_empty())
         };
@@ -228,9 +235,11 @@ impl Reply {
         is_continued
     }
 
-    /// How the turn ended whose last answer that was: a fault where its last round wrote no words.
+    /// How the turn ended whose last answer that was: a fault where its last round wrote no words, or where an empty answer ends a turn that has neither said nor done anything.
     pub fn to_ending(&self, answer: &Answer) -> Result<(), Fault> {
-        if self.is_last && !has_words(&answer.text()) {
+        let has_nothing = !has_words(&self.text) && self.acts.is_empty();
+        let is_fruitless = has_nothing && self.is_empty(answer, &answer.calls());
+        if is_fruitless || (self.is_last && !has_words(&answer.text())) {
             return Err(Fault::Temporary(WORDLESS.into()));
         }
         Ok(())
@@ -348,7 +357,7 @@ mod tests {
         for _ in 1..rounds {
             reply.begin_round("10:00".into(), provider);
             assert_eq!(reply.refuse_call(), None);
-            assert!(reply.next_round(&answer(), &[call()]) && reply.to_ending(&answer()).is_ok());
+            assert!(reply.next_round(&answer(), &[call()]));
         }
         reply.begin_round("10:00".into(), provider);
         reply
@@ -384,10 +393,37 @@ mod tests {
     }
 
     #[test]
+    fn empty_answer_asked_once_more_in_any_round() {
+        for empty in [answer(), answer_with(" ")] {
+            let mut reply = calling(Provider::DeepInfra, 3);
+            assert!(!reply.is_kept(&empty, &[]) && reply.next_round(&empty, &[]));
+            reply.begin_round("10:01".into(), Provider::DeepInfra);
+            assert!(!reply.round().is_last && !reply.next_round(&empty, &[]), "once a turn");
+            assert_eq!(reply.to_ending(&empty), Err(Fault::Temporary(WORDLESS.into())), "the owner hears of it");
+        }
+    }
+
+    #[test]
+    fn empty_answer_after_words_or_an_act_is_no_failure() {
+        let ended = |prepare: fn(&mut Reply)| {
+            let mut reply = calling(Provider::DeepInfra, 2);
+            prepare(&mut reply);
+            assert!(reply.next_round(&answer(), &[]) && !reply.next_round(&answer(), &[]));
+            reply.to_ending(&answer())
+        };
+        assert_eq!(ended(|reply| drop(reply.take_event(Event::Text("Tea.".into())))), Ok(()));
+        assert_eq!(ended(|reply| reply.add_act(Act::Home)), Ok(()));
+    }
+
+    #[test]
     fn openai_turn_has_no_last_round() {
         let mut reply = calling(Provider::OpenAi, 5 * MOST_ROUNDS);
         assert_eq!(reply.round(), Round { is_first: false, is_last: false });
-        assert!(reply.is_kept(&answer(), &[]));
+        assert!(
+            reply.is_kept(&answer(), &[]) && !reply.next_round(&answer(), &[]),
+            "nor is an empty answer asked again"
+        );
+        assert_eq!(reply.to_ending(&answer()), Ok(()));
         assert_eq!(calling(Provider::OpenAi, MOST_ROUNDS - 1).to_output("Noon.".into(), 0), "Noon.");
         assert!(reply.next_round(&answer(), &[call()]));
         reply.begin_round("10:00".into(), Provider::DeepInfra);
