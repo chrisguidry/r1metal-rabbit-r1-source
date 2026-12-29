@@ -1,6 +1,6 @@
 //! A text written at DeepInfra: its requests, one for each round of searches of the web, whose streams are read to their end.
 
-use super::choices::Chosen;
+use super::choices::{Chosen, Slot};
 use super::failure::{Chances, Failure, Next};
 use super::price::Price;
 use crate::base::json::{escape, text_at, unescape};
@@ -145,8 +145,8 @@ pub(crate) fn body(chosen: &Chosen, effort: Effort, texts: (&str, &str), items: 
 }
 
 impl Writing {
-    /// The writing `request` asks for, the web searched where it may be and the device can: `can_search` tells that it has a key for that. The model is told the day at `now`, in seconds of local time, by which it knows old results from new ones.
-    pub fn new(mut request: Request, can_search: bool, now: u64) -> Writing {
+    /// The writing `request` asks of the slot's model, the web searched where it may be and the device can: `can_search` tells that it has a key for that. The model is told the day at `now`, in seconds of local time, by which it knows old results from new ones.
+    pub fn new(slot: Slot, mut request: Request, can_search: bool, now: u64) -> Writing {
         if let Some(place) = &request.search {
             let note = if can_search { SEARCH_NOTE } else { NO_SEARCH_NOTE };
             let place = place.as_ref().filter(|_| can_search).map(to_place_note).unwrap_or_default();
@@ -154,7 +154,7 @@ impl Writing {
             request.instructions = format!("{}\n\nToday is {day}. {note}{place}", request.instructions);
         }
         let has_search = can_search && request.search.is_some();
-        let (usage, chances) = (Usage::default(), Chances::default());
+        let (usage, chances) = (Usage::default(), Chances::new(slot));
         Writing { request, has_search, items: Vec::new(), search_count: 0, usage, chances }
     }
 
@@ -177,12 +177,12 @@ impl Writing {
         self.usage = add(self.usage, usage);
         match reply.outcome {
             Ok(answer) => self.take_answer(chosen, usage, &answer),
-            Err(failure) => self.take_failure(usage, failure),
+            Err(failure) => self.take_failure(chosen, usage, failure),
         }
     }
 
-    fn take_failure(&mut self, usage: Usage, failure: Failure) -> (Cost, Step) {
-        match self.chances.take(failure) {
+    fn take_failure(&mut self, chosen: &Chosen, usage: Usage, failure: Failure) -> (Cost, Step) {
+        match self.chances.take(&chosen.name, failure) {
             Next::Again(line) => (Cost::Part(usage), Step::Again(line)),
             Next::Withdraw => (Cost::Part(usage), Step::Withdraw),
             Next::GiveUp(fault) => (Cost::Failed(usage, 0), Step::GiveUp(fault)),
@@ -203,7 +203,7 @@ impl Writing {
         if text.is_empty() {
             // It happens now and then once the searches are at their end, and the same asked again is answered.
             let fault = Fault::Temporary("nothing written in the answer".into());
-            return self.take_failure(usage, Failure::Passing(fault));
+            return self.take_failure(chosen, usage, Failure::Passing(fault));
         }
         let text = Text { text, usage: self.usage, writer: chosen.name.clone() };
         (Cost::Done(usage.micros()), Step::Done(text))
@@ -247,7 +247,7 @@ mod tests {
     use super::*;
     use crate::base::json::items;
     use crate::openai::background::{request, search_request};
-    use crate::openai::deepinfra::choices::{Slot, Traits};
+    use crate::openai::deepinfra::choices::Traits;
     use crate::openai::ledger::{Entry, Kind, Ledger};
     use crate::openai::models::{Model, Task, Thinking};
     use alloc::vec;
@@ -271,7 +271,12 @@ mod tests {
     }
 
     fn searching(can_search: bool) -> Writing {
-        Writing::new(search_request(thinking(), "Write a page.", "tides", Some(&place())), can_search, NOW)
+        Writing::new(
+            Slot::Use(Task::Web),
+            search_request(thinking(), "Write a page.", "tides", Some(&place())),
+            can_search,
+            NOW,
+        )
     }
 
     fn reply(kind: &str, output: &str) -> Reply {
@@ -306,7 +311,8 @@ mod tests {
 
     #[test]
     fn writing_body_of_deepinfra() {
-        let writing = Writing::new(request(thinking(), "Sum it \"up\".", "He said\nyes."), true, NOW);
+        let writing =
+            Writing::new(Slot::Use(Task::Web), request(thinking(), "Sum it \"up\".", "He said\nyes."), true, NOW);
         let body = writing.to_body(&chosen());
         assert!(
             body.starts_with("{\"model\":\"deepseek-ai/DeepSeek-V4.1-Flash-1214\",\"reasoning\":{\"effort\":\"medium\"},\"instructions\":\"Sum it \\\"up\\\"."),

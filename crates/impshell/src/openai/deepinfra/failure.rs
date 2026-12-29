@@ -5,14 +5,14 @@ use r1_funcore::openai::deepinfra::failure::{Chances, Failure, Next};
 use r1_funcore::openai::fault::Fault;
 
 impl Account {
-    // Makes ready for the next asking after one of the slot's model failed, that model let go of where the service has it no more; or gives up.
+    // Makes ready for the next asking after one of the slot's model failed, that model let go of where the service has it no more and another can take its place; or gives up.
     pub(super) fn go_on(
         &self,
         (slot, chosen): (Slot, &Chosen),
         chances: &mut Chances,
         failure: Failure,
     ) -> Result<(), Fault> {
-        match chances.take(failure) {
+        match chances.take(&chosen.name, failure) {
             Next::Again(line) => log!("{line}"),
             Next::Withdraw => self.withdraw(slot, &chosen.name),
             Next::GiveUp(fault) => return Err(fault),
@@ -41,6 +41,13 @@ pub(in crate::openai) mod tests {
         (account, root)
     }
 
+    // Has the owner's model of that name in the slot, else as the default.
+    pub(in crate::openai) fn choose(account: &Account, slot: Slot, name: &str) -> Chosen {
+        let chosen = Chosen { name: name.into(), ..account.chosen(slot) };
+        lock(&account.0.state).choices.choose(slot, chosen.clone());
+        chosen
+    }
+
     pub(in crate::openai) fn answer(status: &str, body: &[u8]) -> Vec<u8> {
         let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n", body.len());
         [head.as_bytes(), body].concat()
@@ -65,16 +72,18 @@ pub(in crate::openai) mod tests {
     #[test]
     fn gone_model_gives_way_once() {
         let (account, root) = account("failure");
-        let small = Chosen { name: "example/Ear-1".into(), ..account.chosen(Slot::Transcription) };
-        lock(&account.0.state).choices.choose(Slot::Transcription, small.clone());
+        let small = choose(&account, Slot::Transcription, "example/Ear-1");
         let gone = || Failure::Gone(Fault::Refused("gone".into()));
-        let mut chances = Chances::default();
+        let mut chances = Chances::new(Slot::Transcription);
         assert_eq!(account.go_on((Slot::Transcription, &small), &mut chances, gone()), Ok(()));
         let standard = account.chosen(Slot::Transcription);
         assert_ne!(standard.name, small.name, "the default takes its place at once");
         assert_eq!(account.take_withdrawn(), Some((Slot::Transcription, small.name)), "and the owner is told");
-        let result = account.go_on((Slot::Transcription, &standard), &mut chances, gone());
-        assert_eq!(result, Err(Fault::Refused("gone".into())));
+        for mut chances in [chances, Chances::new(Slot::Transcription)] {
+            let result = account.go_on((Slot::Transcription, &standard), &mut chances, gone());
+            assert_eq!(result, Err(Fault::Refused("gone".into())), "with nothing in its place the work ends");
+            assert_eq!(account.take_withdrawn(), None, "and nobody is told that it goes, as it stays");
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 }

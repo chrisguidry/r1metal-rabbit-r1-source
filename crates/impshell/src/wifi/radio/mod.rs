@@ -663,6 +663,13 @@ pub(crate) mod tests {
         Hold(Arc::new(Held { asker: online.0.clone(), down: up() }))
     }
 
+    // A way to the network that is there the first `times` it is asked for.
+    pub(crate) fn there(times: u64) -> Online {
+        let online = unanswered();
+        (1..=times).for_each(|number| online.0.shared.board.lock().answer(number, Ok(up())));
+        online
+    }
+
     // A way to the network no radio's thread answers on.
     pub(crate) fn unanswered() -> Online {
         let shared = Arc::new(Mailbox::new(State::default()).unwrap());

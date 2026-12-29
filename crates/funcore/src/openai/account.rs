@@ -2,7 +2,8 @@
 
 use super::background::Jobs;
 use super::brave::Pace;
-use super::deepinfra::choices::{Choices, Slot};
+use super::deepinfra::choices::{Choices, Chosen, Slot};
+use super::deepinfra::failure::has_stand_in;
 use super::fault::Fault;
 use super::ledger::Ledger;
 use super::models::{Task, Thinking, transcriber};
@@ -70,11 +71,17 @@ impl State {
         KeyKind::ALL.into_iter().find(|kind| core::mem::take(&mut self.is_refused[*kind as usize]))
     }
 
-    /// Lets a model go that the service has no more, where the slot still has it, so that the next question takes the default.
+    /// Lets a model go that the service has no more, where the slot still has it, so that the next question takes the default; the default itself stays, and nobody is told.
     pub fn withdraw(&mut self, slot: Slot, name: &str) {
-        if self.choices.chosen(slot).name == name {
+        if self.choices.chosen(slot).name != name {
+            return;
+        }
+        if has_stand_in(slot, name) {
             self.choices.withdraw(slot, None);
             self.withdrawn.push((slot, String::from(name)));
+        } else {
+            // As the device knows it, not as the owner's list had it: by that whoever asks next tells that there is no other.
+            self.choices.choose(slot, Chosen::standard(slot));
         }
     }
 
@@ -95,7 +102,6 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::openai::deepinfra::choices::Chosen;
     use crate::openai::ledger::{Entry, Kind};
     use crate::openai::models::{Effort, Model};
 
@@ -152,6 +158,28 @@ mod tests {
         assert_eq!(state.choices.chosen(Slot::Voice).name, name, "the default takes its place at once");
         assert_eq!(state.take_withdrawn(), Some((Slot::Voice, "example/Gone-1".into())));
         assert_eq!(state.take_withdrawn(), None);
+    }
+
+    #[test]
+    fn default_that_is_gone_told_nobody() {
+        for slot in [Slot::Voice, Slot::Picture] {
+            let mut state = State::default();
+            let standard = Chosen::standard(slot);
+            state.withdraw(slot, &standard.name);
+            assert_eq!(
+                (state.take_withdrawn(), state.choices.withdrawn(slot)),
+                (None, None),
+                "nothing takes its place"
+            );
+            state.choices.choose(slot, Chosen { context: 7, ..standard.clone() });
+            state.withdraw(slot, &standard.name);
+            assert_eq!(
+                (state.take_withdrawn(), state.choices.withdrawn(slot)),
+                (None, None),
+                "nor where it was chosen"
+            );
+            assert_eq!(state.choices.chosen(slot), standard, "which the device then has its own word of");
+        }
     }
 
     #[test]

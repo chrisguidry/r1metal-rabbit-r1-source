@@ -31,7 +31,7 @@ fn transcribe_at(
     subject: Subject,
     on_words: Option<&mut dyn FnMut(&str)>,
 ) -> Result<String, Fault> {
-    let (boundary, start, mut chances) = (boundary()?, Instant::now(), Chances::default());
+    let (boundary, start, mut chances) = (boundary()?, Instant::now(), Chances::new(Slot::Transcription));
     let kind = form::content_type(&boundary);
     let (words, chosen) = loop {
         let (key, chosen) = (account.paying_to(KeyKind::DeepInfra)?, account.chosen(Slot::Transcription));
@@ -57,7 +57,7 @@ fn transcribe_at(
 
 #[cfg(test)]
 mod tests {
-    use super::super::failure::tests::{account, answer, inference_error, ledger, no_model};
+    use super::super::failure::tests::{account, answer, choose, inference_error, ledger, no_model};
     use super::*;
     use crate::net::served::serve_answers;
     use crate::wifi::radio::tests::up;
@@ -98,12 +98,33 @@ mod tests {
         let (target, requests) = serve_answers(PATH, vec![inference_error(), inference_error(), good.clone()]);
         assert!(matches!(write(&account, &target), Err(Fault::Temporary(_))), "the second stands");
         assert!(requests.try_recv().is_err(), "and nothing more is asked");
-        let (target, _requests) = serve_answers(PATH, vec![no_model(), inference_error(), good]);
+        choose(&account, Slot::Transcription, "example/Ear-1");
+        let (target, requests) = serve_answers(PATH, vec![no_model(), inference_error(), good]);
         assert_eq!(write(&account, &target), Ok("Buy milk.".into()), "a model that is gone has a chance of its own");
+        let standard = account.chosen(Slot::Transcription).name;
+        let requests = requests.recv().unwrap();
+        let names = |at: usize, name: &str| String::from_utf8_lossy(&requests[at].2).contains(name);
+        assert!(names(0, "example/Ear-1") && names(1, &standard) && names(2, &standard));
+        assert!(account.take_withdrawn().is_some());
         let expected = ledger(|ledger, year, month| {
             (0..2).for_each(|_| Subject::Note.book(ledger, (year, month), 600, 1_998));
         });
         assert_eq!(account.ledger().unwrap(), expected, "what failed cost nothing");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn default_that_is_gone_asked_once() {
+        let (account, root) = account("transcript_gone");
+        for _ in 0..2 {
+            let (target, requests) = serve_answers(PATH, vec![no_model()]);
+            let words = write(&account, &target);
+            assert!(
+                matches!(&words, Err(Fault::Refused(reason)) if reason.contains("404")),
+                "{words:?}: it stays to do"
+            );
+            assert_eq!((requests.recv().unwrap().len(), account.take_withdrawn()), (1, None));
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

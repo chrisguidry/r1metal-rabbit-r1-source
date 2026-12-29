@@ -1,5 +1,6 @@
 //! A request to DeepInfra that came to nothing, and what is done about it: asked once more, asked of the default model, or given up.
 
+use super::choices::{Chosen, Slot};
 use super::is_model_gone;
 use crate::codec::http::SERVER_ERROR;
 use crate::openai::fault::Fault;
@@ -35,6 +36,11 @@ impl Failure {
     }
 }
 
+/// True where the default can take the place of the slot's model of that name, once the service has it no more: not where it is the default itself.
+pub(crate) fn has_stand_in(slot: Slot, name: &str) -> bool {
+    Chosen::standard(slot).name != name
+}
+
 /// What follows a failure.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Next {
@@ -45,21 +51,29 @@ pub enum Next {
     GiveUp(Fault),
 }
 
-/// The second chances of one piece of work: one for a failure in passing, and one for a model that is gone.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+/// The second chances of one piece of work for a slot: one for a failure in passing, and one for a model that is gone where another can take its place.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Chances {
+    slot: Slot,
     is_repeated: bool,
     is_withdrawn: bool,
 }
 
 impl Chances {
-    /// What follows the failure, which takes the chance it has.
-    pub fn take(&mut self, failure: Failure) -> Next {
+    /// Every chance there is, for the work of `slot`.
+    pub const fn new(slot: Slot) -> Chances {
+        Chances { slot, is_repeated: false, is_withdrawn: false }
+    }
+
+    /// What follows the failure of the model of that name, which takes the chance it has.
+    pub fn take(&mut self, name: &str, failure: Failure) -> Next {
         match failure {
             Failure::Passing(fault) if !core::mem::replace(&mut self.is_repeated, true) => {
                 Next::Again(format!("deepinfra: asked once more: {fault}"))
             }
-            Failure::Gone(_) if !core::mem::replace(&mut self.is_withdrawn, true) => Next::Withdraw,
+            Failure::Gone(_) if has_stand_in(self.slot, name) && !core::mem::replace(&mut self.is_withdrawn, true) => {
+                Next::Withdraw
+            }
             Failure::Passing(fault) | Failure::Gone(fault) | Failure::Lasting(fault) => Next::GiveUp(fault),
         }
     }
@@ -94,15 +108,24 @@ mod tests {
     #[test]
     fn each_chance_taken_once() {
         let (passing, gone) = (Failure::from_answer(500, INFERENCE_ERROR), Failure::from_answer(404, NO_MODEL));
-        let mut chances = Chances::default();
+        let own = "example/Small-1";
+        let mut chances = Chances::new(Slot::Voice);
         assert_eq!(
-            chances.take(passing.clone()),
+            chances.take(own, passing.clone()),
             Next::Again("deepinfra: asked once more: status 500, : inference error".into())
         );
-        assert_eq!(chances.take(gone.clone()), Next::Withdraw, "the other's chance stands");
-        assert!(matches!(chances.take(passing), Next::GiveUp(Fault::Temporary(_))));
-        assert!(matches!(chances.take(gone), Next::GiveUp(Fault::Refused(_))), "the default is gone too");
+        assert_eq!(chances.take(own, gone.clone()), Next::Withdraw, "the other's chance stands");
+        assert!(matches!(chances.take(own, passing), Next::GiveUp(Fault::Temporary(_))));
+        assert!(
+            matches!(chances.take(own, gone.clone()), Next::GiveUp(Fault::Refused(_))),
+            "nor is that one taken twice"
+        );
+        let standard = Chosen::standard(Slot::Voice).name;
+        assert!(
+            matches!(Chances::new(Slot::Voice).take(&standard, gone), Next::GiveUp(Fault::Refused(_))),
+            "nothing takes the default's place"
+        );
         let lasting = Failure::Lasting(Fault::Refused("no".into()));
-        assert_eq!(Chances::default().take(lasting), Next::GiveUp(Fault::Refused("no".into())));
+        assert_eq!(Chances::new(Slot::Voice).take(own, lasting), Next::GiveUp(Fault::Refused("no".into())));
     }
 }

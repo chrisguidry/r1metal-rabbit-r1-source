@@ -168,8 +168,8 @@ impl Lost {
 
     /// When the network is looked for next, each time after twice the wait before; none where nothing was lost.
     pub fn next_look_s(&self) -> Option<u64> {
-        let wait = FIRST_LOOK_S.checked_shl(self.look_count).unwrap_or(u64::MAX);
-        (!self.names.is_empty()).then(|| self.at_s.saturating_add(wait))
+        let waits = 1_u64.checked_shl(self.look_count).unwrap_or(u64::MAX);
+        (!self.names.is_empty()).then(|| self.at_s.saturating_add(FIRST_LOOK_S.saturating_mul(waits)))
     }
 
     /// True once the network is to be looked for.
@@ -177,12 +177,13 @@ impl Lost {
         self.next_look_s().is_some_and(|look| look <= now_s)
     }
 
-    /// Takes those of the rundowns `missing` on `day` that were lost and counts the look at the network; where there are none, nothing is lost any more.
-    pub fn take_look(&mut self, day: &str, missing: Vec<Topic>) -> Vec<Topic> {
+    /// Takes those of the rundowns `missing` on `day` that were lost and counts the look at the network at `now_s`, with those missed before it; where there are none, nothing is lost any more.
+    pub fn take_look(&mut self, day: &str, missing: Vec<Topic>, now_s: u64) -> Vec<Topic> {
         let is_lost = |topic: &Topic| self.day == day && self.names.contains(&topic.name);
         let lost: Vec<Topic> = missing.into_iter().filter(is_lost).collect();
         self.names = lost.iter().map(|topic| topic.name.clone()).collect();
-        self.look_count = self.look_count.saturating_add(1);
+        let due_count = (now_s.saturating_sub(self.at_s) / FIRST_LOOK_S).checked_ilog2().map_or(0, |count| count + 1);
+        self.look_count = self.look_count.saturating_add(1).max(due_count);
         lost
     }
 }
@@ -265,13 +266,34 @@ mod tests {
         );
         assert!(!lost.is_look_due(1_119) && lost.is_look_due(1_120));
         let missing = || ["news", "tech"].map(|name| Topic::named(name, true)).to_vec();
-        assert_eq!(lost.take_look(day, missing()), [Topic::named("news", true)], "one made meanwhile is lost no more");
+        assert_eq!(
+            lost.take_look(day, missing(), 1_120),
+            [Topic::named("news", true)],
+            "one made meanwhile is lost no more"
+        );
         assert_eq!(lost.next_look_s(), Some(1_240), "without a network it is looked for later, and ever more seldom");
-        lost.take_look(day, missing());
+        lost.take_look(day, missing(), 1_240);
         assert_eq!(lost.next_look_s(), Some(1_480));
-        assert_eq!((lost.take_look("20261229", missing()), lost.next_look_s()), (Vec::new(), None), "its day is over");
+        assert_eq!(
+            (lost.take_look("20261229", missing(), 1_480), lost.next_look_s()),
+            (Vec::new(), None),
+            "its day is over"
+        );
         let noted = note_anew(Some("20261228\n"), day, "news");
         assert_eq!(note_anew(noted.as_deref(), day, "news"), None, "and is asked for anew once a day");
+    }
+
+    #[test]
+    fn missed_looks_skipped() {
+        let topic = || [Topic::named("news", true)].to_vec();
+        let mut lost = Lost::default();
+        assert!(lost.note("20261228", &[("news".into(), Err(Fault::Offline("asleep".into())))], 1_000).is_some());
+        let now = 1_000 + 10 * 3_600;
+        assert!(lost.is_look_due(now));
+        assert_eq!(lost.take_look("20261228", topic(), now), topic());
+        assert_eq!(lost.next_look_s(), Some(1_000 + (FIRST_LOOK_S << 9)), "one look for all that were missed");
+        assert_eq!(lost.take_look("20261228", topic(), u64::MAX), topic());
+        assert_eq!(lost.next_look_s(), Some(u64::MAX), "the longest wait there is");
     }
 
     #[test]

@@ -72,13 +72,14 @@ pub fn parse_answer(status: u16, body: &[u8]) -> Result<Vec<u8>, Error> {
     }
 }
 
-// An answer that is good and holds no picture would come again as it is. A refusal is never final: a key or a balance the owner sees to must not cost a photo its turn.
+// An answer that is good and holds no picture would come again as it is. A refusal is never final: a key, a balance or a model the owner sees to must not cost a photo its turn.
 fn to_failure(status: u16, body: &[u8]) -> Failure {
     match Failure::from_answer(status, body) {
         Failure::Lasting(_) if status == OK => {
             Failure::Lasting(Fault::Refused(format!("status {status}, no picture in the answer")))
         }
         Failure::Lasting(Fault::Refused(reason)) => Failure::Lasting(Fault::Temporary(reason)),
+        Failure::Gone(Fault::Refused(reason)) => Failure::Gone(Fault::Temporary(reason)),
         failure => failure,
     }
 }
@@ -157,7 +158,10 @@ mod tests {
             assert!(matches!(failure(status, refusal), Failure::Lasting(Fault::Temporary(_))), "{status}");
         }
         let gone = br#"{"error":{"code":"model_not_found","message":"No."}}"#;
-        assert!(matches!(failure(404, gone), Failure::Gone(_)));
+        assert!(
+            matches!(failure(404, gone), Failure::Gone(Fault::Temporary(_))),
+            "nor does a model that is gone end it"
+        );
         for body in [&b"{\"data\":[]}"[..], &answer(b"")] {
             assert!(
                 matches!(failure(200, body), Failure::Lasting(Fault::Refused(_))),

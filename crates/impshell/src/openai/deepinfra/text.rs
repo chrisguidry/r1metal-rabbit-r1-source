@@ -35,7 +35,8 @@ fn write_at(
     search: impl Fn(&NetworkDown, &str) -> Result<Found, Fault>,
 ) -> Result<Text, Fault> {
     let start_ns = sys::boottime_ns();
-    let mut writing = Writing::new(request, account.check_key_of(KeyKind::Brave).is_ok(), clock::local());
+    let mut writing =
+        Writing::new(Slot::Use(task), request, account.check_key_of(KeyKind::Brave).is_ok(), clock::local());
     loop {
         // The limit is asked of the ledger anew, which the answer before was booked in.
         let (key, chosen) = (account.paying_to(KeyKind::DeepInfra)?, account.chosen(Slot::Use(task)));
@@ -62,10 +63,11 @@ fn write_at(
 
 #[cfg(test)]
 mod tests {
-    use super::super::failure::tests::{account, ledger, no_model};
+    use super::super::failure::tests::{account, choose, ledger, no_model};
     use super::*;
     use crate::net::served::{Request as Served, serve_answers};
     use crate::wifi::radio::tests::up;
+    use r1_funcore::base::json::{text_at, unescape};
     use r1_funcore::domain::web;
     use r1_funcore::openai::account::Terms;
     use r1_funcore::openai::ledger::Kind;
@@ -77,6 +79,11 @@ mod tests {
         r#"{"type":"function_call","name":"search_web","call_id":"call_1","arguments":"{\"query\":\"tides\"}"}"#;
     const PAGE: &str = r##"{"type":"message","content":[{"type":"output_text","text":"# Tides"}]}"##;
     const ENTRY: Entry = Entry::one(Kind::Web);
+    const SLOT: Slot = Slot::Use(Task::Web);
+
+    fn model_asked((_, _, body): &Served) -> String {
+        text_at(std::str::from_utf8(body).unwrap(), &["model"]).map(unescape).unwrap()
+    }
 
     fn stream(output: &str, tokens: u64) -> Vec<u8> {
         let event = format!(
@@ -128,15 +135,33 @@ mod tests {
     fn searched_text_booked_by_its_answers() {
         let (account, root) = account("text_searched");
         account.write_key(KeyKind::Brave, "Fake0BraveKey_-9").unwrap();
+        let standard = account.chosen(SLOT).name;
+        choose(&account, SLOT, "example/Small-1");
         let (text, searches, requests) =
             write_page(&account, vec![no_model(), stream(SEARCH, 2_000), stream(PAGE, 1_000)]);
         assert_eq!((text, searches), (Ok("# Tides".into()), vec!["tides".to_string()]));
         let requests = requests.recv().unwrap();
+        assert_eq!(
+            requests.iter().map(model_asked).collect::<Vec<_>>(),
+            ["example/Small-1", standard.as_str(), standard.as_str()],
+            "the default in the place of one that is gone"
+        );
         let last = String::from_utf8_lossy(&requests[2].2);
         assert!(last.contains(SEARCH) && last.contains("\"output\":\"Noon.\""), "{last}");
         let expected = ledger(|ledger, year, month| ledger.add(year, month, ENTRY, 588 + 294));
         assert_eq!(account.ledger().unwrap(), expected, "both answers, as one page");
-        assert!(account.take_withdrawn().is_some());
+        assert_eq!(account.take_withdrawn(), Some((SLOT, "example/Small-1".into())));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn default_that_is_gone_asked_once() {
+        let (account, root) = account("text_gone");
+        for _ in 0..2 {
+            let (text, _, requests) = write_page(&account, vec![no_model()]);
+            assert!(matches!(&text, Err(Fault::Refused(reason)) if reason.contains("404")), "{text:?}: it stays to do");
+            assert_eq!((requests.recv().unwrap().len(), account.take_withdrawn()), (1, None));
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

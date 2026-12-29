@@ -27,7 +27,7 @@ fn ask_at(
     (kind, to_body): (&str, impl Fn(&str) -> Vec<u8>),
     mut on_step: impl FnMut(Step),
 ) -> Result<(Vec<u8>, String), Fault> {
-    let mut chances = Chances::default();
+    let mut chances = Chances::new(Slot::Picture);
     loop {
         let (key, chosen) = (account.paying_to(KeyKind::DeepInfra)?, account.chosen(Slot::Picture));
         let (status, answer) = key.ask((target, down), POST, Some(kind), &to_body(&chosen.name), &mut on_step)?;
@@ -51,12 +51,15 @@ fn ask_at(
 
 #[cfg(test)]
 mod tests {
-    use super::super::failure::tests::{account, answer, inference_error, ledger, no_model};
+    use super::super::failure::tests::{account, answer, choose, inference_error, ledger, no_model};
     use super::*;
-    use crate::net::served::serve_answers;
+    use crate::net::served::{Request as Served, serve_answers};
     use crate::wifi::radio::tests::up;
     use r1_funcore::base::code::base64;
     use r1_funcore::openai::request::JSON;
+    use std::sync::mpsc::Receiver;
+
+    type Drawn = Result<(Vec<u8>, String), Fault>;
 
     const JPEG: &[u8] = include_bytes!("../../../../funcore/assets/jpeg/colours_420.jpg");
 
@@ -64,20 +67,33 @@ mod tests {
         answer("200 OK", format!("{{\"data\":[{{\"b64_json\":\"{}\"}}]}}", base64(file)).as_bytes())
     }
 
-    fn draw(account: &Account, subject: Subject, answers: Vec<Vec<u8>>) -> Result<(Vec<u8>, String), Fault> {
-        let (target, _requests) = serve_answers("/v1/images", answers);
+    // Asks for a picture by the name of the model alone.
+    fn draw(account: &Account, subject: Subject, answers: Vec<Vec<u8>>) -> (Drawn, Receiver<Vec<Served>>) {
+        let (target, requests) = serve_answers("/v1/images", answers);
         let to_body = |model: &str| model.as_bytes().to_vec();
-        ask_at(account, (&target, &up()), subject, (JSON, to_body), |_| {})
+        (ask_at(account, (&target, &up()), subject, (JSON, to_body), |_| {}), requests)
+    }
+
+    fn models_asked(requests: &Receiver<Vec<Served>>) -> Vec<String> {
+        requests.recv().unwrap().into_iter().map(|(_, _, body)| String::from_utf8(body).unwrap()).collect()
     }
 
     #[test]
     fn picture_booked_at_its_price() {
         let (account, root) = account("image");
+        let standard = account.chosen(Slot::Picture).name;
         for subject in [Subject::Photo, Subject::Drawing] {
-            let drawn = draw(&account, subject, vec![inference_error(), no_model(), picture(JPEG)]);
+            choose(&account, Slot::Picture, "example/Brush-1");
+            let (drawn, requests) = draw(&account, subject, vec![inference_error(), no_model(), picture(JPEG)]);
             assert_eq!(drawn, Ok((JPEG.to_vec(), "$0.02 at the listed price".into())), "past two failures");
+            assert_eq!(
+                models_asked(&requests),
+                ["example/Brush-1", "example/Brush-1", standard.as_str()],
+                "the same once more, and the default in the place of one that is gone"
+            );
+            assert_eq!(account.take_withdrawn(), Some((Slot::Picture, "example/Brush-1".into())));
         }
-        let unshown = draw(&account, Subject::Photo, vec![picture(b"\x89PNG\r\n\x1a\n")]);
+        let (unshown, _) = draw(&account, Subject::Photo, vec![picture(b"\x89PNG\r\n\x1a\n")]);
         assert!(matches!(unshown, Err(Fault::Refused(_))));
         let expected = ledger(|ledger, year, month| {
             for subject in [Subject::Photo, Subject::Drawing, Subject::Photo] {
@@ -91,10 +107,19 @@ mod tests {
     #[test]
     fn failed_picture_costs_nothing() {
         let (account, root) = account("image_failed");
-        let result = draw(&account, Subject::Photo, vec![inference_error(), inference_error()]);
+        let (result, _) = draw(&account, Subject::Photo, vec![inference_error(), inference_error()]);
         assert!(matches!(result, Err(Fault::Temporary(_))));
         let blocked = answer("400 Bad Request", br#"{"error":{"code":"x","message":"No."}}"#);
-        assert!(matches!(draw(&account, Subject::Drawing, vec![blocked]), Err(Fault::Temporary(_))));
+        assert!(matches!(draw(&account, Subject::Drawing, vec![blocked]).0, Err(Fault::Temporary(_))));
+        let standard = account.chosen(Slot::Picture).name;
+        let (result, requests) = draw(&account, Subject::Photo, vec![no_model()]);
+        assert!(matches!(&result, Err(Fault::Temporary(reason)) if reason.contains("404")), "{result:?}: it waits");
+        assert_eq!(models_asked(&requests), [standard.as_str()], "nothing stands in for the default");
+        assert_eq!(account.take_withdrawn(), None);
+        choose(&account, Slot::Picture, "example/Brush-1");
+        let (result, requests) = draw(&account, Subject::Photo, vec![no_model(), no_model()]);
+        assert!(matches!(result, Err(Fault::Temporary(_))), "both are gone, and the photo waits");
+        assert_eq!(models_asked(&requests), ["example/Brush-1", standard.as_str()]);
         assert_eq!(account.ledger().unwrap(), Default::default());
         std::fs::remove_dir_all(root).unwrap();
     }

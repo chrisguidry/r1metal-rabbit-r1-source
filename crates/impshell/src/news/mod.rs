@@ -290,8 +290,12 @@ impl Shared {
         self.end(&result, writing_day);
     }
 
-    // Asks anew for the rundowns lost with the network, where it is there again: each once a day.
-    fn retry_lost(&self, request: EditionRequest) {
+    // Has `ask` ask anew for the rundowns lost with the network, where it is there again: each once a day.
+    fn retry_lost(
+        &self,
+        request: EditionRequest,
+        ask: impl FnOnce(&[Topic], (u64, i16), &NetworkDown) -> Vec<TopicOutcome>,
+    ) {
         let (now_s, start) = (sys::realtime_seconds(), Instant::now());
         if !self.mailbox.board.lock().lost.is_look_due(now_s) {
             return;
@@ -299,7 +303,7 @@ impl Shared {
         let now = to_local(now_s, request.offset);
         let day = Moment::from_seconds(now).to_compact_date();
         let missing = self.missing(now, request.edition, false).unwrap_or_default();
-        let lost = self.mailbox.board.lock().lost.take_look(&day, missing);
+        let lost = self.mailbox.board.lock().lost.take_look(&day, missing, now_s);
         if lost.is_empty() {
             return;
         }
@@ -311,7 +315,7 @@ impl Shared {
                 let mut anew = lost;
                 anew.retain(|topic| self.note(|text| editor::note_anew(text, &day, &topic.name)));
                 anew.iter().for_each(|topic| log!("{}", editor::to_lost_line(&topic.name)));
-                add_outcomes(&mut result, self.ask(&anew, (now, request.offset), hold.down()));
+                add_outcomes(&mut result, ask(&anew, (now, request.offset), hold.down()));
             }
             Err(fault) => log!("news: the rundowns lost with the network wait for it still: {fault}"),
         }
@@ -406,7 +410,7 @@ fn work(shared: &Shared, alarm: &Alarm, epoll: &mut Epoll) {
                 Step::Try(request) => shared.run_edition(request),
                 Step::Look(request) => {
                     shared.collect_pending(request.offset);
-                    shared.retry_lost(request);
+                    shared.retry_lost(request, |topics, when, down| shared.ask(topics, when, down));
                 }
                 Step::Arm(request) => {
                     let looks =
@@ -501,8 +505,8 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wifi::radio::Radio;
-    use crate::wifi::radio::tests::without_networks;
+    use crate::wifi::radio::tests::{there, without_networks};
+    use crate::wifi::radio::{Online, Radio};
     use r1_funcore::base::time::SECONDS_PER_DAY;
     use r1_funcore::domain::cause::Cause;
     use r1_funcore::domain::news::rundowns::FIRST_LOOK_S;
@@ -721,19 +725,25 @@ mod tests {
         });
     }
 
+    const DEEPINFRA_KEY: (KeyKind, &str) = (KeyKind::DeepInfra, "Fake0Fake0Fake0Fake0Fake0Fake0Fa");
+
     // An editor on a partition of its own, for whom DeepInfra writes, with a key of that kind alone.
-    fn deepinfra_editor(test: &str, kind: KeyKind) -> (Editor, Radio, Epoll, std::path::PathBuf) {
-        let (root, radio) = (crate::storage::scratch(test), without_networks());
+    fn deepinfra_editor(
+        test: &str,
+        (kind, key): (KeyKind, &str),
+        online: Online,
+    ) -> (Editor, Epoll, std::path::PathBuf) {
+        let root = crate::storage::scratch(test);
         let place = root.join(r1_funcore::storage::OPENAI);
         std::fs::create_dir_all(&place).unwrap();
-        std::fs::write(place.join(kind.file()), "sk-proj-Fake0Key_-9Fake0Key\n").unwrap();
-        let account = Account::new(Data::with_root(&root), radio.online());
+        std::fs::write(place.join(kind.file()), key).unwrap();
+        let account = Account::new(Data::with_root(&root), online);
         account.set_terms(Terms { provider: Provider::DeepInfra, ..Terms::default() });
         // No thread of its own: the test alone works on the board.
         let mailbox = Mailbox::new(State::default()).unwrap();
         let editor = Editor { shared: Arc::new(Shared { mailbox, data: Data::with_root(&root), account }) };
         let epoll = Epoll::with_fd(editor.fd());
-        (editor, radio, epoll, root)
+        (editor, epoll, root)
     }
 
     fn run_granted(editor: &Editor, grant: &radio::Grant, epoll: &mut Epoll, run: impl FnOnce(&Shared) + Send) {
@@ -748,7 +758,9 @@ mod tests {
 
     #[test]
     fn pending_openai_rundown_collected_on_deepinfra() {
-        let (editor, radio, mut epoll, root) = deepinfra_editor("news_owed", KeyKind::OpenAi);
+        let radio = without_networks();
+        let (editor, mut epoll, root) =
+            deepinfra_editor("news_owed", (KeyKind::OpenAi, "sk-proj-Fake0Key_-9"), radio.online());
         let grant = radio.set_resting(false).expect("awake the radio does not rest");
         let asked = sys::realtime_seconds() - FIRST_LOOK_S - 1;
         let day = Moment::from_seconds(to_local(asked, 120)).to_compact_date();
@@ -765,21 +777,79 @@ mod tests {
 
     #[test]
     fn lost_rundown_waits_for_the_network() {
-        let (editor, radio, mut epoll, root) = deepinfra_editor("news_lost", KeyKind::DeepInfra);
+        let radio = without_networks();
+        let (editor, mut epoll, root) = deepinfra_editor("news_lost", DEEPINFRA_KEY, radio.online());
         let grant = radio.set_resting(false).expect("awake the radio does not rest");
         let request = EditionRequest { edition: Edition { hour: Some(0) }, ..request(false, false) };
         let now = sys::realtime_seconds();
         let day = Moment::from_seconds(to_local(now, request.offset)).to_compact_date();
         let outcomes = [("news".to_string(), Err(Fault::Offline("the stay ended".into())))];
         let next_look = || editor.shared.mailbox.board.lock().lost.next_look_s();
-        editor.shared.retry_lost(request);
+        editor.shared.retry_lost(request, |_, _, _| unreachable!("nothing was lost"));
         assert!(editor.is_off() && next_look().is_none(), "nothing lost, nothing to look for");
         let asked = now - FIRST_LOOK_S;
         assert!(editor.shared.mailbox.board.lock().lost.note(&day, &outcomes, asked).is_some());
-        run_granted(&editor, &grant, &mut epoll, |shared| shared.retry_lost(request));
+        run_granted(&editor, &grant, &mut epoll, |shared| {
+            shared.retry_lost(request, |_, _, _| unreachable!("there is no network"));
+        });
+        assert_eq!(editor.shared.account.check_paying(), Ok(()), "the network alone is lacking");
         assert_eq!(next_look(), Some(asked + 2 * FIRST_LOOK_S), "no network, and it is looked for again");
         let tried = editor.shared.data.text(news::STATE_DIR, editor::TRIED_FILE).unwrap();
         assert_eq!(tried, None, "the day's one asking anew is still to come");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // Loses the day's rundown of the news as an edition does, two minutes ago; returns the day.
+    fn lose_news(editor: &Editor, request: EditionRequest) -> String {
+        let now = sys::realtime_seconds();
+        let day = Moment::from_seconds(to_local(now, request.offset)).to_compact_date();
+        let outcomes = [("news".to_string(), Err(Fault::Offline("the stay ended".into())))];
+        assert!(editor.shared.mailbox.board.lock().lost.note(&day, &outcomes, now - FIRST_LOOK_S).is_some());
+        day
+    }
+
+    #[test]
+    fn lost_rundown_asked_anew_and_kept() {
+        let radio = without_networks();
+        let grant = radio.set_resting(false).expect("awake the radio does not rest");
+        let (editor, mut epoll, root) = deepinfra_editor("news_anew", DEEPINFRA_KEY, there(1));
+        let request = EditionRequest { edition: Edition { hour: Some(0) }, ..request(false, false) };
+        let (day, mut asked) = (lose_news(&editor, request), Vec::new());
+        let text = Text { text: "# News".into(), usage: Default::default(), writer: "example/Small-1".into() };
+        run_granted(&editor, &grant, &mut epoll, |shared| {
+            shared.retry_lost(request, |topics, (_, offset), down| {
+                assert!(!down.is_raised(), "the network is held while it is asked");
+                asked.extend(topics.iter().map(|topic| topic.name.clone()));
+                let kept = shared.write_rundown(&day, "news", "Sources", &text, offset).map(|()| Outcome::Kept);
+                vec![("news".into(), kept)]
+            });
+        });
+        assert_eq!(asked, ["news"], "the one that was lost, of all the day lacks");
+        assert_eq!(editor.latest(), Report { has_changed: true, kept_count: 1, ..Report::default() });
+        assert_eq!(editor.shared.mailbox.board.lock().lost, Lost::default(), "nothing is lost any more");
+        lose_news(&editor, request);
+        editor.shared.retry_lost(request, |_, _, _| unreachable!("it is kept"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rundown_lost_twice_asked_anew_once() {
+        let radio = without_networks();
+        let grant = radio.set_resting(false).expect("awake the radio does not rest");
+        let (editor, mut epoll, root) = deepinfra_editor("news_twice", DEEPINFRA_KEY, there(2));
+        let request = EditionRequest { edition: Edition { hour: Some(0) }, ..request(false, false) };
+        let mut asked = Vec::new();
+        for _ in 0..2 {
+            lose_news(&editor, request);
+            run_granted(&editor, &grant, &mut epoll, |shared| {
+                shared.retry_lost(request, |topics, _, _| {
+                    asked.extend(topics.iter().map(|topic| topic.name.clone()));
+                    vec![("news".into(), Err(Fault::Offline("the stay ended".into())))]
+                });
+            });
+            assert_eq!(editor.shared.mailbox.board.lock().lost, Lost::default(), "it is not looked for further");
+        }
+        assert_eq!(asked, ["news"], "once a day, however often it is lost");
         std::fs::remove_dir_all(root).unwrap();
     }
 
