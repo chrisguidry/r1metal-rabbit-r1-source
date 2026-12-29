@@ -28,7 +28,7 @@ impl Provider {
     pub(crate) const ALL: [Provider; 2] = [Provider::OpenAi, Provider::DeepInfra];
 
     // True where the provider has a model for the work.
-    pub(super) const fn does(self, job: Job) -> bool {
+    const fn does(self, job: Job) -> bool {
         match (self, job) {
             (Provider::OpenAi, _) => true,
             (Provider::DeepInfra, Job::Translation) => false,
@@ -88,7 +88,7 @@ impl KeyKind {
     }
 
     /// The company's name as a screen writes it.
-    pub const fn name(self) -> &'static str {
+    pub(crate) const fn name(self) -> &'static str {
         match self {
             KeyKind::OpenAi => "OPENAI",
             KeyKind::DeepInfra => "DEEPINFRA",

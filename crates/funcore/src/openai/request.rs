@@ -80,7 +80,7 @@ pub fn parse_target(address: &str) -> Result<Target, Fault> {
 }
 
 /// The headers of a request: its `bearer`, the answer's `accept`, and the body's `kind` and encoding.
-pub fn headers<'a>(
+pub(crate) fn headers<'a>(
     bearer: &'a str,
     accept: &'a str,
     kind: Option<&'a str>,

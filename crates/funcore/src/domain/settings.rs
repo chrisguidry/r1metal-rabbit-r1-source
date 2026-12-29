@@ -114,7 +114,7 @@ impl Default for Tools {
 }
 
 impl Tools {
-    pub const fn is_on(self, tool: Tool) -> bool {
+    pub(crate) const fn is_on(self, tool: Tool) -> bool {
         self.0[tool as usize]
     }
 

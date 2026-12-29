@@ -308,7 +308,7 @@ fn is_token(key: &str) -> bool {
 }
 
 /// The trimmed key of a text, if it looks like one of OpenAI's: the prefix, then letters, digits, hyphens and underscores alone.
-pub fn parse_key(text: &str) -> Option<&str> {
+pub(crate) fn parse_key(text: &str) -> Option<&str> {
     let key = text.trim();
     let rest = key.strip_prefix(PREFIX)?;
     (!rest.is_empty() && rest.bytes().all(is_key_byte)).then_some(key)

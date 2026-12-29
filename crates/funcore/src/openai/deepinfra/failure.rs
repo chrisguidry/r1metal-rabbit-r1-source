@@ -21,7 +21,7 @@ pub enum Failure {
 
 impl Failure {
     /// What an answer of that status and `body` tells, which holds nothing of what was asked for.
-    pub fn from_answer(status: u16, body: &[u8]) -> Failure {
+    pub(crate) fn from_answer(status: u16, body: &[u8]) -> Failure {
         let refusal = parse_refusal_bytes(body);
         let is_gone = refusal.as_ref().is_some_and(|refusal| is_model_gone(status, refusal));
         let fault = refusal.map_or_else(

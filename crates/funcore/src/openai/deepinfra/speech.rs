@@ -49,7 +49,7 @@ pub fn body(chosen: &Chosen, words: &str) -> String {
 }
 
 /// The part of a passage's words from `start` on that one request asks for, and where the next begins; nothing where no part begins there.
-pub fn part_at(words: &str, start: usize) -> (&str, usize) {
+pub(crate) fn part_at(words: &str, start: usize) -> (&str, usize) {
     let rest = words.get(start..).unwrap_or_default().trim_start();
     let part = &rest[..part_length(rest)];
     let next = words.len() - rest[part.len()..].trim_start().len();

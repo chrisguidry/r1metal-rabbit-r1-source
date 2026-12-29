@@ -65,7 +65,7 @@ impl Usage {
     }
 
     /// The same tokens at the listed price of the model asked for, whatever model's name the answer gives.
-    pub fn priced(self, price: TokenPrice) -> Usage {
+    pub(crate) fn priced(self, price: TokenPrice) -> Usage {
         Usage { listed: Some(price), ..self }
     }
 

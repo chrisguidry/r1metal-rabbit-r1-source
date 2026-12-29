@@ -79,9 +79,9 @@ impl Slot {
 /// What a language model can do.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Traits {
-    pub sees_photos: bool,
-    pub reasons: bool,
-    pub can_skip_reasoning: bool,
+    pub(crate) sees_photos: bool,
+    pub(crate) reasons: bool,
+    pub(crate) can_skip_reasoning: bool,
 }
 
 /// A model with what its work costs and what it can do; `context` is the tokens it holds, 0 for one of no language.
@@ -114,7 +114,7 @@ impl Chosen {
     }
 
     /// The effort the model is asked for where the use is set to `asked`: none for a model that does not reason, and the least for one that cannot do without.
-    pub const fn effort(&self, asked: Effort) -> Option<Effort> {
+    pub(crate) const fn effort(&self, asked: Effort) -> Option<Effort> {
         match asked {
             _ if !self.traits.reasons => None,
             Effort::None if !self.traits.can_skip_reasoning => Some(Effort::Low),
@@ -171,18 +171,18 @@ impl Choices {
     }
 
     /// Lets the slot's model go, which the service has no more, for `next` or else the default.
-    pub fn withdraw(&mut self, slot: Slot, next: Option<Chosen>) {
+    pub(crate) fn withdraw(&mut self, slot: Slot, next: Option<Chosen>) {
         self.withdrawn[slot.index()] = Some(self.chosen(slot).name);
         self.kept[slot.index()] = next;
     }
 
     /// The model the service withdrew from the slot, where the owner has not been told.
-    pub fn withdrawn(&self, slot: Slot) -> Option<&str> {
+    pub(crate) fn withdrawn(&self, slot: Slot) -> Option<&str> {
         self.withdrawn[slot.index()].as_deref()
     }
 
     /// Takes the model the service withdrew from the slot, of which the owner is told once.
-    pub fn take_withdrawn(&mut self, slot: Slot) -> Option<String> {
+    pub(crate) fn take_withdrawn(&mut self, slot: Slot) -> Option<String> {
         self.withdrawn[slot.index()].take()
     }
 

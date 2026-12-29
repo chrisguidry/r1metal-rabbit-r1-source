@@ -15,14 +15,14 @@ use crate::codec::http::NOT_FOUND;
 
 pub(super) const HOST: &str = "api.deepinfra.com";
 /// Where a key proves itself: with no key, too, the list of the models comes.
-pub const ADDRESS_CHECK: &str = "https://api.deepinfra.com/v1/models";
+pub(crate) const ADDRESS_CHECK: &str = "https://api.deepinfra.com/v1/models";
 /// Where the conversation and everything written is asked for.
 pub const ADDRESS_RESPONSES: &str = "https://api.deepinfra.com/v1/responses";
 pub const ADDRESS_TRANSCRIPTIONS: &str = "https://api.deepinfra.com/v1/audio/transcriptions";
 /// Where a picture is drawn of words alone.
-pub const ADDRESS_DRAWINGS: &str = "https://api.deepinfra.com/v1/images/generations";
+pub(crate) const ADDRESS_DRAWINGS: &str = "https://api.deepinfra.com/v1/images/generations";
 /// Where a photo is redrawn.
-pub const ADDRESS_REDRAWINGS: &str = "https://api.deepinfra.com/v1/images/edits";
+pub(crate) const ADDRESS_REDRAWINGS: &str = "https://api.deepinfra.com/v1/images/edits";
 pub const ADDRESS_SPEECH: &str = "https://api.deepinfra.com/v1/audio/speech";
 /// The public list of the models and their prices, which takes no key.
 pub const ADDRESS_CATALOG: &str = "https://api.deepinfra.com/models/list";

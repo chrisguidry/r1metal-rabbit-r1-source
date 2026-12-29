@@ -18,7 +18,7 @@ use r1_funcore::openai::provider::KeyKind;
 const FOR_FLASH: &str = "OpenAI key for the R1, pasted or typed, not shown (Enter flashes without one): ";
 
 // The company a key is from, as a sentence names it.
-pub(crate) const fn company(service: KeyKind) -> &'static str {
+const fn company(service: KeyKind) -> &'static str {
     match service {
         KeyKind::OpenAi => "OpenAI",
         KeyKind::DeepInfra => "DeepInfra",

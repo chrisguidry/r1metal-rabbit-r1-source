@@ -126,7 +126,7 @@ fn to_query(call: &Call) -> Option<String> {
 }
 
 /// The body of a request that has `chosen` answer: the instructions, the input, the items exchanged since, and the web search where one may be made.
-pub(crate) fn body(chosen: &Chosen, effort: Effort, texts: (&str, &str), items: &[String], may_search: bool) -> String {
+pub(super) fn body(chosen: &Chosen, effort: Effort, texts: (&str, &str), items: &[String], may_search: bool) -> String {
     let (instructions, input) = texts;
     let reasoning = chosen
         .effort(effort)

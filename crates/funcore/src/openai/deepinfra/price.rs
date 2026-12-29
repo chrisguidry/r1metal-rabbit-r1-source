@@ -24,7 +24,7 @@ pub struct TokenPrice {
 
 impl TokenPrice {
     // The price of a model that asks `share` of the price of what goes in for what the cache gives; the whole where none is told.
-    pub fn from_share(input: u64, share: Option<f64>, output: u64) -> TokenPrice {
+    pub(crate) fn from_share(input: u64, share: Option<f64>, output: u64) -> TokenPrice {
         let share = share.filter(|share| (0.0..=1.0).contains(share)).unwrap_or(1.0);
         TokenPrice { input, cached: (input as f64 * share + 0.5) as u64, output }
     }
@@ -56,7 +56,7 @@ const fn to_micros(trillionths: u64) -> u64 {
 }
 
 // The trillionths of a dollar in so many cents, to the nearest; zero is a price, and what is no price is none.
-pub fn from_cents(cents: f64) -> Option<u64> {
+pub(crate) fn from_cents(cents: f64) -> Option<u64> {
     let trillionths = cents * PER_CENT;
     (0.0..MOST).contains(&trillionths).then_some((trillionths + 0.5) as u64)
 }
