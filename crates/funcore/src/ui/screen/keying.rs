@@ -33,6 +33,7 @@ const FORGET_ICON: &str = icon!("delete");
 pub(super) const ICONS: [&str; 4] = [SCAN_ICON, DONE_ICON, KEY_ICON, FORGET_ICON];
 const NAME: &str = "AI KEY";
 pub(super) const SET_KEY: &str = "SET API KEY";
+const SET_OPENAI_KEY: &str = "SET OPENAI API KEY";
 const NONE_YET: &str = "NONE YET";
 const KEPT: &str = "KEPT";
 const ALL_KEPT: &str = "ALL THREE KEPT";
@@ -42,6 +43,8 @@ const NOT_A_KEY: &str = "NOT A KEY";
 const NOT_KEPT: &str = "NOT KEPT";
 const NONE_KNOWN: &str = "NONE KNOWN";
 const SCAN_CODE: &str = "SCAN QR CODE";
+// What makes a key's code, on the computer.
+const SCAN_COMMAND: &str = "r1 key --qr";
 // Whose keys the scan takes.
 const COMPANIES: &str = "OPENAI, DEEPINFRA OR BRAVE";
 // The window's lines while it asks: the scan's, then the one that opens the networks or forgets the config.
@@ -148,6 +151,7 @@ impl Keying {
 
 fn write_speech(ui: &Ui, text: &mut String) {
     text.push_str(match (ui.keying.subject, &ui.keying.step) {
+        (Scan::Key, Step::Asking) if ui.is_keyed() == Some(true) && ui.is_openai_alone() => "My OpenAI key works.",
         (Scan::Key, Step::Asking) if ui.is_keyed() == Some(true) => "My AI key works.",
         (Scan::Key, Step::Asking) => "I need an AI key.",
         (Scan::Tunnel, Step::Asking) if ui.has_tunnel == Some(true) => "I keep a tunnel's config.",
@@ -170,6 +174,21 @@ impl Ui {
         self.kept_keys
     }
 
+    /// True once, as soon as more is to be known of the services than OpenAI's key: DeepInfra does the work, or the lines show that tell of the others.
+    pub fn take_services_look(&mut self) -> bool {
+        let is_wanted = !self.has_looked
+            && self.are_settled()
+            && (self.is_on_deepinfra()
+                || self.tree.level().nodes.iter().any(|node| matches!(node.content, Content::Keys)));
+        self.has_looked |= is_wanted;
+        is_wanted
+    }
+
+    // True while OpenAI is the only service the owner is known to have: they read the words of a device that knows no other.
+    fn is_openai_alone(&self) -> bool {
+        !self.is_on_deepinfra() && !self.kept_keys.is_some_and(Kept::has_others)
+    }
+
     fn is_keyed(&self) -> Option<bool> {
         self.kept_keys.map(Kept::has_ai)
     }
@@ -177,7 +196,7 @@ impl Ui {
     /// Takes the key keeper's report; true if the screen changed.
     #[must_use]
     pub fn take_key_report(&mut self, report: &Report, now_ns: u64) -> bool {
-        let is_keyed = report.kept.is_some_and(|kept| self.set_keyed(kept));
+        let is_keyed = report.kept.is_some_and(|kept| self.set_keyed(kept, report.is_look()));
         let is_refused = report.refused.is_some_and(KeyKind::is_ai) && self.note_key_refused(now_ns);
         let is_checked = report.check.is_some_and(|(check, result)| self.note_key_checked(check, result, now_ns));
         is_keyed || is_refused || is_checked
@@ -203,12 +222,17 @@ impl Ui {
         true
     }
 
-    fn set_keyed(&mut self, kept: Kept) -> bool {
+    fn set_keyed(&mut self, kept: Kept, is_look: bool) -> bool {
         let before = self.kept_keys.replace(kept);
         let is_selected = self.select_first_provider(before, kept);
         let has_changed = before != Some(kept);
         if !kept.has_ai() {
             return self.keep_asking();
+        }
+        // The others were kept all along: no key was set.
+        if is_look && before.is_some_and(Kept::is_partial) && self.does_window_ask(Scan::Key) {
+            self.lay_key();
+            return true;
         }
         if self.does_window_ask(Scan::Key) && !matches!(self.keying.step, Step::Done | Step::Checking(_)) {
             // One of several keys that went is no key set.
@@ -291,11 +315,17 @@ impl Ui {
 
     pub(crate) fn key_item(&self, index: usize) -> Option<Item> {
         match (self.keying.subject, &self.keying.step, index) {
+            (Scan::Key, Step::Done, 0) if self.is_openai_alone() => {
+                Some(Item::new("DONE", "THE KEY WORKS").with_icon(DONE_ICON))
+            }
             (Scan::Key, Step::Done, 0) => {
                 Some(Item::new("DONE", self.kept_word().unwrap_or_default()).with_icon(DONE_ICON))
             }
             (Scan::Tunnel, Step::Done, 0) => Some(Item::new("DONE", "THE CONFIG IS KEPT").with_icon(DONE_ICON)),
             (_, Step::Done, _) => None,
+            (Scan::Key, _, SCAN_LINE) if self.is_openai_alone() => {
+                Some(Item::lead(SCAN_CODE, format!("MADE BY {SCAN_COMMAND}")).with_icon(SCAN_ICON))
+            }
             // The names need a line of their own in the narrowest theme.
             (Scan::Key, _, SCAN_LINE) => {
                 Some(Item { role: Role::Named, ..Item::lead(SCAN_CODE, COMPANIES) }.with_icon(SCAN_ICON))
@@ -326,6 +356,10 @@ impl Ui {
     }
 
     pub(super) fn set_key_item(&self) -> Item {
+        if self.is_openai_alone() {
+            let word = if self.is_keyed() == Some(true) { KEPT } else { NONE_YET };
+            return Item::lead(SET_OPENAI_KEY, word).with_icon(KEY_ICON);
+        }
         Item::lead(SET_KEY, self.keys_word()).with_icon(KEY_ICON)
     }
 
@@ -626,7 +660,8 @@ mod tests {
     fn deepinfra_key_opens_the_window() {
         let mut ui = started(&[]);
         assert!(ui.is_key_held(), "without a key there is nothing else to do");
-        assert_eq!(word(&ui, SCAN_LINE), "OPENAI, DEEPINFRA OR BRAVE", "whose key it takes");
+        assert_eq!(word(&ui, SCAN_LINE), "MADE BY r1 key --qr", "upstream's word, whoever's key comes");
+        assert_eq!(ui.keying.window.name, "AI KEY", "though its name tells that it need not be OpenAI's");
         scan(&mut ui, DEEPINFRA, CheckResult::Stored, &[KeyKind::DeepInfra]);
         assert!(!ui.is_key_held() && ui.keying.step == Step::Done);
         assert_eq!(word(&ui, 0), "DEEPINFRA");
@@ -741,14 +776,68 @@ mod tests {
         let kept = keys(&[KeyKind::OpenAi, KeyKind::DeepInfra]);
         assert!(ui.take_key_report(&Report::from_recheck(KeyKind::DeepInfra, true, kept), 0));
         assert!(ui.keying.step == Step::Asking);
-        assert_eq!((ui.keying.told, ui.set_key_item().word), (Some("KEY REFUSED"), "KEPT: OPENAI".into()));
+        assert_eq!((ui.keying.told, ui.set_key_item().word), (Some("KEY REFUSED"), KEPT.into()));
     }
 
     #[test]
     fn key_line_names_the_keys() {
-        assert_eq!(started(&[]).set_key_item().word, NONE_YET);
+        let words = |kinds: &[KeyKind]| {
+            let item = started(kinds).set_key_item();
+            (item.name, item.word)
+        };
+        assert_eq!(words(&[]), (SET_OPENAI_KEY.into(), NONE_YET.into()));
+        assert_eq!(words(&[KeyKind::OpenAi]), (SET_OPENAI_KEY.into(), KEPT.into()), "upstream's line");
         assert_eq!(started(&KeyKind::ALL).set_key_item().word, "ALL THREE KEPT");
         let two = started(&[KeyKind::DeepInfra, KeyKind::Brave]);
         assert_eq!(two.set_key_item().word, "KEPT: DEEPINFRA, BRAVE");
+    }
+
+    #[test]
+    fn openai_key_alone_told_in_upstreams_words() {
+        let mut ui = started(&[KeyKind::OpenAi]);
+        ui.open_key(Some(Screen::Cost));
+        let mut speech = String::new();
+        write_speech(&ui, &mut speech);
+        assert_eq!((word(&ui, SCAN_LINE), speech), ("MADE BY r1 key --qr".into(), "My OpenAI key works.".into()));
+        scan(&mut ui, OPENAI, CheckResult::Stored, &[KeyKind::OpenAi]);
+        assert_eq!(word(&ui, 0), "THE KEY WORKS");
+        let mut ui = started(&[KeyKind::OpenAi, KeyKind::Brave]);
+        ui.open_key(Some(Screen::Cost));
+        assert_eq!(word(&ui, SCAN_LINE), COMPANIES);
+        let mut speech = String::new();
+        write_speech(&ui, &mut speech);
+        assert_eq!(speech, "My AI key works.");
+    }
+
+    // An R1 that starts with OpenAI's key, the others not looked for.
+    fn started_quickly() -> Ui {
+        let mut ui = Ui::new(480, 564, PixelFormat::XRGB8888, Vec::new());
+        let _ = ui.recall(Settings::default());
+        let _ = ui.take_key_report(&Report::with_start(Some(Kept::OPENAI), false), 0);
+        ui
+    }
+
+    #[test]
+    fn other_keys_looked_for_once_they_matter() {
+        let mut ui = started_quickly();
+        assert!(!ui.may_lose_models(), "nor is the account asked for models gone at every pass");
+        assert!(!ui.take_services_look(), "never for an owner who opens nothing of the AI settings");
+        ui.open_key(Some(Screen::Cost));
+        assert!(!ui.take_services_look(), "nor for the key's window");
+        ui.settings.terms.provider = Provider::DeepInfra;
+        assert_eq!([ui.take_services_look(), ui.take_services_look()], [true, false], "once, as DeepInfra is chosen");
+        let mut ui = started_quickly();
+        let _ = ui.reach(&|content| matches!(content, Content::Keys), false, 0);
+        assert_eq!([ui.take_services_look(), ui.take_services_look()], [true, false], "or as its lines show");
+    }
+
+    #[test]
+    fn look_sets_no_key() {
+        let mut ui = started_quickly();
+        ui.open_key(Some(Screen::Cost));
+        let all = keys(&KeyKind::ALL);
+        assert!(ui.take_key_report(&Report::from_look(Some(all)), 0));
+        assert!(ui.keying.step == Step::Asking && ui.kept_keys() == Some(all));
+        assert_eq!(ui.settings.terms.provider, Provider::OpenAi, "nor does it select");
     }
 }

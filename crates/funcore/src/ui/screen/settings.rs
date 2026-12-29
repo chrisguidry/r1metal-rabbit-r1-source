@@ -120,13 +120,13 @@ fn write_gap(text: &mut String, seconds: u16) -> core::fmt::Result {
 
 impl Ui {
     // True while DeepInfra does the work it has models for.
-    pub(super) fn is_on_deepinfra(&self) -> bool {
-        self.settings.terms.provider == Provider::DeepInfra
+    pub(super) const fn is_on_deepinfra(&self) -> bool {
+        matches!(self.settings.terms.provider, Provider::DeepInfra)
     }
 
     // True where the keys kept are known and that one is not among them.
     fn lacks_key(&self, kind: KeyKind) -> bool {
-        self.kept_keys().is_some_and(|kept| !kept.has(kind))
+        self.kept_keys().is_some_and(|kept| kept.lacks(kind))
     }
 
     // Who searches the web: OpenAI for its own models, Brave for DeepInfra's.

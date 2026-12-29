@@ -155,7 +155,9 @@ impl App {
             self.parts.drafts.set_spellings(kept.clone());
             self.parts.keeper.keep_spellings(kept);
         }
-        while let Some((slot, name)) = self.parts.account.take_withdrawn() {
+        while self.ui.may_lose_models()
+            && let Some((slot, name)) = self.parts.account.take_withdrawn()
+        {
             self.cycle.note_change(self.ui.withdraw_model(slot, &name));
         }
         if let Some(kept) = self.ui.take_changed_choices() {
@@ -175,6 +177,10 @@ impl App {
     fn steer_keys(&mut self) {
         while let Some(kind) = self.parts.account.take_refused() {
             self.parts.keys.recheck(kind);
+        }
+        if self.ui.take_services_look() {
+            self.parts.keys.look();
+            self.parts.keeper.read_choices();
         }
         self.parts.keys.check(self.ui.key_check());
         if let Some(key) = self.host.requests.key.take() {
@@ -295,7 +301,11 @@ impl App {
 
     fn steer_gatherings(&mut self) {
         self.parts.cost.want(self.ui.cost_request());
-        self.parts.models.want(self.ui.models_request());
+        if let Some(fd) = self.parts.models.want(self.ui.models_request())
+            && let Err(e) = self.epoll.add(fd, app::to_token(Source::Models as usize))
+        {
+            log!("deepinfra: the list of models is not watched for: {e}");
+        }
         self.parts.about.want(self.ui.is_about_wanted().then_some(()));
         self.parts.rundown.want(self.ui.is_rundown_on());
     }

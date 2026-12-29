@@ -1,5 +1,6 @@
 //! The ledger of what OpenAI's services were paid, and its file: a line a month, the newest first, each kind apart, and a month's total where its kinds are forgotten.
 
+use super::provider::Provider;
 use super::tokens::{Picture, Usage};
 use alloc::format;
 use alloc::string::String;
@@ -19,6 +20,8 @@ const MONTHS: core::ops::RangeInclusive<u8> = 1..=12;
 pub(crate) const KINDS: usize = 19;
 const FIELDS: usize = 2 * KINDS + 5;
 const REQUIRED_FIELDS: usize = 5;
+// The line of a book that another service than OpenAI is in too; a firmware that knows none passes over it.
+const OTHERS: &str = "others";
 const OLD_FORM_WORDS: [usize; 4] = [6, 8, 17, 22];
 
 /// The kinds of thing the services are paid for, in the ledger's order.
@@ -159,6 +162,8 @@ impl Month {
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Ledger {
     pub(crate) months: Vec<Month>,
+    // Another service than OpenAI does the owner's work, or did.
+    pub(crate) has_others: bool,
 }
 
 impl Ledger {
@@ -166,6 +171,7 @@ impl Ledger {
     pub fn parse(text: &str) -> Ledger {
         let mut ledger = Ledger::default();
         for line in text.lines() {
+            ledger.has_others |= line == OTHERS;
             let mut words = line.split_whitespace();
             let is_old = OLD_FORM_WORDS.contains(&words.clone().count());
             let month = words.next().and_then(|name| name.split_once('-')).and_then(|(year, month)| {
@@ -205,7 +211,15 @@ impl Ledger {
             }
             text.push('\n');
         }
+        if self.has_others {
+            let _ = writeln!(text, "{OTHERS}");
+        }
         text
+    }
+
+    /// Notes who does the owner's work as the book is taken up.
+    pub fn note_provider(&mut self, provider: Provider) {
+        self.has_others |= provider != Provider::OpenAi;
     }
 
     fn month_mut(&mut self, year: u32, month: u8) -> &mut Month {

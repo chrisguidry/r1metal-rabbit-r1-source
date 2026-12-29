@@ -120,7 +120,7 @@ A switch turns at a click. Any other setting: a click, the wheel to the value wh
 - PASSPHRASE changes the passphrase: type the one in use, then the new one twice, and the window says PASSPHRASE CHANGED. Nothing is encrypted anew, so it takes a moment, on the battery too.
 - USB DRIVE: its one line, DRIVE, off on a new device. Switched on, a computer on the cable sees your photos, videos, notes, translations, news and the robot's conversation as a read-only drive, not encrypted; switched off, it sees a drive with nothing in it.
 - AI: the service, the keys and DeepInfra's models (see Services and keys).
-- COST: what OpenAI and DeepInfra were paid, by app and by month. LIMIT, a line in it above SET API KEY: the most a month may cost, $25 on a new device; once it is reached, new work says LIMIT REACHED.
+- COST: what OpenAI and DeepInfra were paid, by app and by month. LIMIT, a line in it above SET OPENAI API KEY (SET API KEY where another service is used too): the most a month may cost, $25 on a new device; once it is reached, new work says LIMIT REACHED.
 - POWER: the battery, the time left, STANDBY, REBOOT and POWER OFF. ABOUT: what the device runs and is.
 
 ## Battery and cable
@@ -133,7 +133,7 @@ What you say or type to the robot and the photos you show it; your notes and tra
 
 ## Words on the bar
 
-- NO OPENAI KEY, NO DEEPINFRA KEY: the key is not set; SET API KEY, last under COST or under SETTINGS, AI, scans one.
+- NO OPENAI KEY, NO DEEPINFRA KEY: the key is not set; SET OPENAI API KEY or SET API KEY, last under COST or under SETTINGS, AI, scans one.
 - LIMIT REACHED: the month's limit is spent.
 - NO NETWORK, NO ANSWER, REFUSED: the network or the service failed.
 - NOT HEARD: too short to write down.

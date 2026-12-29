@@ -148,6 +148,8 @@ pub struct Ui {
     themes: screen::themes::Themes,
     roles: Roles,
     kept_keys: Option<Kept>,
+    // The keys and choices beside OpenAI's key were asked for.
+    has_looked: bool,
     keying: screen::keying::Keying,
     safe: screen::safe::Safe,
     is_beneath: bool,
@@ -276,6 +278,7 @@ impl Ui {
             themes: screen::themes::Themes::new(),
             roles: Roles::at(Settings::default().palette()),
             kept_keys: None,
+            has_looked: false,
             keying: screen::keying::Keying::new(),
             safe: screen::safe::Safe::new(Keyboard::new(keys)),
             is_beneath: false,

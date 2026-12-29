@@ -3,7 +3,7 @@
 use super::onboarding::{Plan, SEED_BYTES};
 use crate::base::code::{hex, unhex};
 use crate::base::json::{text_at, value_at};
-use crate::openai::chat::answer::{answered_call_id, call_id, is_compaction};
+use crate::openai::chat::answer::{COMPACTION, REASONING, answered_call_id, call_id, is_thought_encrypted, item_type};
 use crate::openai::chat::request::function_output;
 use alloc::format;
 use alloc::string::String;
@@ -68,6 +68,8 @@ pub struct Thread {
     pub(super) forgotten: usize,
     // The file does not tell that yet: the next item's line brings it.
     pub(super) is_mark_due: bool,
+    // One of them is a thought of another service's models, which OpenAI cannot read.
+    pub(super) has_foreign_thought: bool,
 }
 
 /// The change of the thread's file after a new item.
@@ -145,7 +147,9 @@ impl Thread {
     }
 
     fn push(&mut self, item: String) -> bool {
-        let is_fold = is_compaction(&item);
+        let kind = item_type(&item);
+        let is_fold = kind == COMPACTION;
+        self.has_foreign_thought |= kind == REASONING && is_thought_encrypted(&item) == Some(false);
         if is_fold {
             self.replace(0..self.items.len(), None);
         }
@@ -175,6 +179,14 @@ impl Thread {
             }
         }
         sent
+    }
+
+    /// Those of a request's items that OpenAI reads: all, but where another service's models wrote thoughts, which are not encrypted as its own are.
+    pub fn to_openai<'a>(&self, mut items: Vec<&'a str>) -> Vec<&'a str> {
+        if self.has_foreign_thought {
+            items.retain(|item| is_thought_encrypted(item) != Some(false));
+        }
+        items
     }
 
     /// Lets every item go and returns the file's change.
@@ -224,6 +236,7 @@ impl Thread {
         let has_later = self.forgotten > range.end;
         self.forgotten = self.forgotten - gone + usize::from(has_later && item.is_some());
         self.items.splice(range, item);
+        self.has_foreign_thought &= self.items.iter().any(|item| is_thought_encrypted(item) == Some(false));
     }
 
     /// The text of the thread's file.
@@ -339,6 +352,25 @@ mod tests {
             "folded away, they are sent no more"
         );
         assert_eq!((thread.clear(), thread.items.len()), (FileChange::Rewrite(String::new()), 0), "an empty file");
+    }
+
+    #[test]
+    fn openai_sent_what_it_reads() {
+        let own = [
+            r#"{"type":"message","role":"user","content":[]}"#,
+            r#"{"type":"reasoning","encrypted_content":"gAAA","summary":[]}"#,
+            r#"{"type":"function_call","name":"x","call_id":"1","arguments":"{}"}"#,
+        ];
+        let foreign = r#"{"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"Hm."}]}"#;
+        let mut thread = Thread::default();
+        own.iter().for_each(|item| drop(thread.add((*item).into())));
+        assert_eq!(thread.to_openai(vec![foreign]), [foreign], "OpenAI's own thread is not looked at item by item");
+        thread.add(foreign.into());
+        assert_eq!(thread.to_openai(thread.to_sent(&[])), own, "nor is a thought sent that it cannot read");
+        let file = own.iter().copied().chain([foreign]).fold(String::new(), |file, item| file + item + "\n");
+        assert!(Thread::parse(&file).has_foreign_thought, "known from the file on");
+        thread.clear();
+        assert_eq!(thread.to_openai(vec![foreign]), [foreign], "until it is gone");
     }
 
     fn turn(words: &str) -> Vec<String> {

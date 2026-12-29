@@ -29,11 +29,12 @@ fn put_right_within(
     (subject, names): (Subject, &[&str]),
     transcript: String,
 ) -> String {
+    let start = Instant::now();
     let meant: Vec<String> = meant(&transcript, names).into_iter().map(String::from).collect();
     if meant.is_empty() {
         return transcript;
     }
-    let (start, count, (sender, receiver)) = (Instant::now(), meant.len(), sync_channel(1));
+    let (count, (sender, receiver)) = (meant.len(), sync_channel(1));
     let (account, target, down, words) = (account.clone(), target.clone(), down.clone(), transcript.clone());
     // On a thread of its own, which books the answer though it comes too late.
     let asked = sys::spawn_background("names", move || {
@@ -42,7 +43,9 @@ fn put_right_within(
         let _ = sender.send(ask(&account, (&target, &down), (subject, &names), &words));
     });
     let answer = match asked {
-        Ok(()) => receiver.recv_timeout(patience).unwrap_or_else(|_| Err(Fault::Temporary("no answer in time".into()))),
+        Ok(()) => receiver
+            .recv_timeout(patience.saturating_sub(start.elapsed()))
+            .unwrap_or_else(|_| Err(Fault::Temporary("no answer in time".into()))),
         Err(e) => Err(e.into()),
     };
     match answer {

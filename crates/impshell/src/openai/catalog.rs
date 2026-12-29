@@ -12,10 +12,17 @@ use r1_funcore::openai::fault::Fault;
 use r1_funcore::openai::request::{check_length, parse_target};
 use r1_funcore::storage::OPENAI;
 use std::io;
+use std::os::fd::RawFd;
 use std::time::Instant;
 
-/// The main loop's handle of the thread that reads the list of DeepInfra's models at each numbered request.
-pub type Models = Fetcher<u32, (u32, Result<Catalog, Fault>)>;
+type Lists = Fetcher<u32, (u32, Result<Catalog, Fault>)>;
+
+/// The main loop's handle of the thread that reads the list of DeepInfra's models at each numbered request, and that begins with the first.
+pub struct Models {
+    account: Account,
+    lists: Option<Lists>,
+    wanted: Option<u32>,
+}
 
 // The list as it was last fetched; none where there is none to read.
 fn read_kept(account: &Account) -> Option<Catalog> {
@@ -59,16 +66,41 @@ fn list(account: &Account, fetch: impl FnOnce() -> Result<Catalog, Fault>) -> Re
     }
 }
 
+// Starts the thread, which keeps the list on the partition of `account` and fetches it over its network.
+fn start(account: Account) -> io::Result<Lists> {
+    Fetcher::start("models", move |number| {
+        let listed = list(&account, || {
+            let hold = account.0.online.hold()?;
+            fetch(&parse_target(ADDRESS_CATALOG)?, hold.down())
+        });
+        (number, listed)
+    })
+}
+
 impl Models {
-    /// Starts the thread, which keeps the list on the partition of `account` and fetches it over its network.
-    pub fn new(account: Account) -> io::Result<Models> {
-        Fetcher::start("models", move |number| {
-            let listed = list(&account, || {
-                let hold = account.0.online.hold()?;
-                fetch(&parse_target(ADDRESS_CATALOG)?, hold.down())
-            });
-            (number, listed)
-        })
+    /// Models of `account`'s; no thread runs before a list is wanted.
+    pub const fn new(account: Account) -> Models {
+        Models { account, lists: None, wanted: None }
+    }
+
+    /// Asks once for each wanted request; the first starts the thread and returns the descriptor to watch, readable while a list waits.
+    pub fn want(&mut self, request: Option<u32>) -> Option<RawFd> {
+        if request == self.wanted {
+            return None;
+        }
+        self.wanted = request;
+        if let Some(lists) = &self.lists {
+            lists.want(request);
+            return None;
+        }
+        let lists = start(self.account.clone()).inspect_err(|e| log!("deepinfra: no thread for the list: {e}")).ok()?;
+        lists.want(request);
+        Some(self.lists.insert(lists).fd())
+    }
+
+    /// Takes the newest list, if any.
+    pub fn latest(&self) -> Option<(u32, Result<Catalog, Fault>)> {
+        self.lists.as_ref()?.latest()
     }
 }
 
@@ -77,11 +109,13 @@ mod tests {
     use super::*;
     use crate::net::served::serve_answers;
     use crate::storage::{Data, scratch};
+    use crate::sys::Epoll;
     use crate::wifi::radio::tests::{up, without_networks};
     use r1_funcore::openai::deepinfra::catalog::ListKind;
     use r1_funcore::openai::deepinfra::choices::{Choices, Slot};
     use r1_funcore::openai::models::Task;
     use r1_funcore::openai::provider::KeyKind;
+    use std::time::Duration;
 
     const DAY: u64 = 86_400;
     // One voice at a price of its own, made up.
@@ -104,6 +138,18 @@ mod tests {
 
     fn offline() -> Result<Catalog, Fault> {
         Err(Fault::Offline("asleep".into()))
+    }
+
+    #[test]
+    fn thread_begins_with_the_first_want() {
+        let account = account("catalog-thread");
+        let kept = keep(&account, 0);
+        let mut models = Models::new(account);
+        assert!(models.want(None).is_none() && models.lists.is_none(), "an owner of OpenAI's key alone has none");
+        let mut epoll = Epoll::with_fd(models.want(Some(1)).expect("the first is to be watched"));
+        assert_eq!(epoll.wait(Some(Duration::from_secs(10))).unwrap(), vec![7]);
+        assert_eq!(models.latest(), Some((1, Ok(kept))));
+        assert!(models.want(Some(1)).is_none() && models.want(Some(2)).is_none(), "and watched once");
     }
 
     #[test]

@@ -173,10 +173,9 @@ fn work(data: &Data, board: &Board<State>, flash: Option<Flash>) {
     let bell = read_bell(partition, text.as_deref());
     let topics = read_topics(partition, text.as_deref());
     let spellings = read_spellings(partition);
-    let choices = read_choices(partition);
     let known = networks::read_known(partition);
     let (secret, places) = (networks::read_secret(partition), networks::read_places(partition, &known));
-    let stored = StoredSettings { settings, known: known.entries(), key, bell, topics, spellings, choices };
+    let stored = StoredSettings { settings, known: known.entries(), key, bell, topics, spellings };
     board.lock().begin_serving((known, secret, places), stored);
     board.raise();
     while let Step::Serve(order) = board.wait(State::next_step) {
@@ -189,6 +188,11 @@ fn work(data: &Data, board: &Board<State>, flash: Option<Flash>) {
             Order::Rundowns(kept) => write_topics(data, &kept),
             Order::Spellings(kept) => write_spellings(data, &kept),
             Order::Choices(kept) => write_choices(data, &kept),
+            Order::ReadChoices => {
+                let choices = read_choices(partition);
+                board.lock().choices = Some(choices);
+                board.raise();
+            }
             Order::Networks(change, place) => {
                 let line = change.to_log_line();
                 let known = board.lock().change_known(change);
@@ -289,6 +293,16 @@ impl Keeper {
     /// Takes the stored settings, once.
     pub fn take_stored(&self) -> Option<StoredSettings> {
         self.board.take(|state| state.report.take())
+    }
+
+    /// Has the models chosen of DeepInfra's read.
+    pub fn read_choices(&self) {
+        add_order(&self.board, Order::ReadChoices);
+    }
+
+    /// Takes the models chosen of DeepInfra's, once they are read anew.
+    pub fn take_choices(&self) -> Option<Choices> {
+        self.board.take(|state| state.choices.take())
     }
 
     /// Queues `settings` for storing.
@@ -409,7 +423,7 @@ mod tests {
         let stored = keeper.take_stored().unwrap();
         assert_eq!(stored.topics, Topics::default(), "the two rundowns a new device has");
         assert_eq!(stored.spellings, Spellings::default(), "and no spelling");
-        assert_eq!(stored.choices, Choices::default(), "nor a model chosen of DeepInfra's");
+        assert_eq!(keeper.take_choices(), None, "nor is a model of DeepInfra's looked for");
         assert_eq!(
             (stored.settings, stored.known, stored.key, keeper.take_stored().is_none()),
             (Settings { logging: Logging::Off, ..Settings::default() }, Vec::new(), None, true),

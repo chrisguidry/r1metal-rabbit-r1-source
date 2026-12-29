@@ -65,6 +65,7 @@ pub(in crate::openai) mod tests {
     pub(in crate::openai) fn ledger(book: impl FnOnce(&mut Ledger, u32, u8)) -> Ledger {
         let now = r1_funcore::base::time::Moment::from_seconds(crate::clock::local());
         let mut ledger = Ledger::default();
+        ledger.note_provider(Provider::DeepInfra);
         book(&mut ledger, now.year, now.month);
         ledger
     }

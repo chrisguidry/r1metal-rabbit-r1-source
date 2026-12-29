@@ -21,7 +21,7 @@ All themes present the same screen tree (`TREE` in `ui/screen/tree.rs`), walked 
 | `POKEDEX` | no stage; opens the Pokédex; an extra |
 | `SETTINGS` | `FEATURES`, `AI`, `WIFI`, `MOBILE DATA`, `BRIGHTNESS`, `VOLUME`, `THEMES`, `COLORS`, `CLOCK`, `PASSPHRASE`, `USB DRIVE`, `COST`, `POWER`, `ABOUT`; `DEBUG` after `ABOUT` once unlocked |
 | `SETTINGS`, `FEATURES` | `ROBOT`, `SIGNAL`, `NOTES`, `NEWS`, `WEB`, `BELL`, and `POKEDEX`, an extra, each the settings of that feature ([Settings](#settings)) |
-| `SETTINGS`, `AI` | `AI SERVICE`, a setting's line, and `SET API KEY`; on DeepInfra also `TRANSCRIPTION MODEL`, the switches `LIVE WORDS` and `MISHEARD NAMES`, `PICTURE MODEL` and `VOICE MODEL` ([DeepInfra](deepinfra.md#models)) |
+| `SETTINGS`, `AI` | `AI SERVICE`, a setting's line, and `SET OPENAI API KEY` or `SET API KEY` ([The AI keys](#the-ai-keys)); on DeepInfra also `TRANSCRIPTION MODEL`, the switches `LIVE WORDS` and `MISHEARD NAMES`, `PICTURE MODEL` and `VOICE MODEL` ([DeepInfra](deepinfra.md#models)) |
 | `SETTINGS`, `MOBILE DATA` | `MODEM` and `KEEP PIN`, two settings' lines, and `SIM PIN` between them; then `USB MODEM` and `VPN`, two settings' lines, and `TUNNEL` ([Mobile data](#mobile-data)) |
 | `SETTINGS`, `USB DRIVE` | `DRIVE`, a setting's line ([Settings](#settings)) |
 
@@ -134,11 +134,11 @@ The window is laid out as the password's keyboard is ([WiFi](#wifi)): the passph
 
 Paid work uses the owner's OpenAI or DeepInfra key, and DeepInfra's web search a Brave key ([OpenAI](openai.md#the-key), [DeepInfra](deepinfra.md#keys)). While neither an OpenAI nor a DeepInfra key is stored, a window over home asks for one (`ui/screen/keying.rs`, the window that takes by a scanned code what the device keeps: the key here, a tunnel's config under [Mobile data](#mobile-data)). Like the passphrase window it takes the whole screen (`ui/view/window.rs`), laid out as a screen with its bar, and rises from below over the screen it stands over, which shows under it only while it rises or falls and takes no input. It rises as soon as the settings are loaded, no such key is found and the passphrase window is gone, over home whatever was showing. Until such a key is stored the window cannot be dismissed: a left swipe on its lines does nothing, a swipe down, from the window or from a screen it opened, brings it back, and what the conversation asks opens no screen over it (`Ui::is_key_held`). A button held while the window rises is let go: its release clicks nothing in the window.
 
-The window's bar says `AI KEY` over its state (`NONE YET`, `KEPT`, `SCANNING`, `CHECKING`, `KEY SET`, `BRAVE KEY SET`) or the reason the last attempt failed. A failure stays until a click, a wheel turn on the lines, or the next code read. In Companion the robot says the state instead: `I need an AI key.`, `My AI key works.`, `Show me the code.`, `I ask OpenAI.` (or DeepInfra, or Brave), `The key works.`. The robot sits at the right end of the bar and looks at the selected line or the viewfinder; touching it does nothing here. The lines are laid out as every list of the theme is.
+The window's bar says `AI KEY` over its state (`NONE YET`, `KEPT`, `SCANNING`, `CHECKING`, `KEY SET`, `BRAVE KEY SET`) or the reason the last attempt failed. A failure stays until a click, a wheel turn on the lines, or the next code read. In Companion the robot says the state instead: `I need an AI key.`, `My AI key works.` (`My OpenAI key works.` where no other company's is known), `Show me the code.`, `I ask OpenAI.` (or DeepInfra, or Brave), `The key works.`. The robot sits at the right end of the bar and looks at the selected line or the viewfinder; touching it does nothing here. The lines are laid out as every list of the theme is.
 
 | Line | Subtitle | Click |
 |---|---|---|
-| `SCAN QR CODE` | `OPENAI, DEEPINFRA OR BRAVE`, whose keys it takes | opens the window's viewfinder |
+| `SCAN QR CODE` | `MADE BY r1 key --qr`; once another company's key is kept or DeepInfra selected, `OPENAI, DEEPINFRA OR BRAVE`. It takes any of the three either way | opens the window's viewfinder |
 | `WIFI` | the network chosen last, or `NONE KNOWN` | opens the network list ([WiFi](#wifi)); a left swipe there returns to the window, and while no key is stored so does a swipe down |
 
 **Viewfinder** (`SCANNING`). Shows the photo viewfinder's picture in the largest square below the window's bar: 464x464, 382x382 in Rail's pane (`Ui::scan_side`). It starts on the camera the viewfinders last used (rear after boot); the wheel switches between rear and front. A click or a left swipe returns to the lines. Every frame goes to the QR scanner ([Camera](../firmware/camera.md#scanning)).
@@ -158,7 +158,7 @@ A code is ignored only in the window that read it: a window that rises anew read
 
 A key stored another way while the window is open and not checking (`r1 key`, [Console](../firmware/console.md#verbs)) switches the window to `KEY SET` at once. If OpenAI or DeepInfra later refuses its stored key ([OpenAI](openai.md#the-key)), the window comes back over home from any screen, its bar showing `KEY REFUSED`, and the robot slumps.
 
-**Adding or replacing a key.** `SET API KEY`, the last line of the cost screen ([Cost](#cost)) and a line of `SETTINGS`, `AI`, opens the same window over that screen; its bar shows `KEPT` while an OpenAI or DeepInfra key is stored, and the line's word names the companies kept (`KEPT: OPENAI, BRAVE`, `ALL THREE KEPT`, or `NONE YET`). With such a key stored, a left swipe on the lines drops the window back, and a swipe down goes home.
+**Adding or replacing a key.** `SET OPENAI API KEY` or `SET API KEY`, the last line of the cost screen ([Cost](#cost)) and a line of `SETTINGS`, `AI`, opens the same window over that screen; its bar shows `KEPT` while an OpenAI or DeepInfra key is stored, and the line's word is `KEPT`, or names the companies kept where OpenAI's is not alone (`KEPT: OPENAI, BRAVE`, `ALL THREE KEPT`, or `NONE YET`). With such a key stored, a left swipe on the lines drops the window back, and a swipe down goes home.
 
 ## Light and sleep
 
@@ -448,15 +448,15 @@ The bar shows `POKEDEX` over the lookup's state: `HOLD TO TALK`, `TYPE A NAME` w
 
 `paid`, after `USB DRIVE` (`ui/screen/cost.rs`). A list of lines, each a name over a value, built from the ledger ([OpenAI](openai.md#ledger)) on every opening by its own thread (`crates/impshell/src/cost.rs`, figures from `r1_funcore::domain::cost::to_figures`); meanwhile the bar shows `COUNTING` and the list is empty.
 
-`AI SERVICES` is the screen's primary figure. In Stage and Rail the bar shows it in full, scrolling sideways where too wide, and the list has no line for it. In Deck the bar shows it over its card of four board places with the cost icon, and the apps and months take one board place each below it. In the other themes it is the first line. Where its value is written large (Deck's card, Dial's band, Companion), this month's amount stands large and `THIS MONTH, $0.05 IN ALL` beside or under it; Terminal writes the whole; in Pads its cap shows the amount, and while it is chosen the display has the amount as its figure and `THIS MONTH, $0.05 IN ALL` under the line's name. In Companion the bar says `I cost $0.02 this month.`; in Dial it shows the position (`1 of 10`); in Terminal the path to the screen. A click on an app's line opens the app's page, on a month's line the month's page, and on the last line the key window ([The AI keys](#the-ai-keys)); `AI SERVICES`' line swings. If the ledger cannot be read, only `AI SERVICES` over `UNKNOWN`, `LIMIT` and the key line remain, and the log records why.
+`OPENAI` is the screen's primary figure, named `AI SERVICES` once DeepInfra has been selected ([OpenAI](openai.md#ledger)). In Stage and Rail the bar shows it in full, scrolling sideways where too wide, and the list has no line for it. In Deck the bar shows it over its card of four board places with the cost icon, and the apps and months take one board place each below it. In the other themes it is the first line. Where its value is written large (Deck's card, Dial's band, Companion), this month's amount stands large and `THIS MONTH, $0.05 IN ALL` beside or under it; Terminal writes the whole; in Pads its cap shows the amount, and while it is chosen the display has the amount as its figure and `THIS MONTH, $0.05 IN ALL` under the line's name. In Companion the bar says `I cost $0.02 this month.`; in Dial it shows the position (`1 of 10`); in Terminal the path to the screen. A click on an app's line opens the app's page, on a month's line the month's page, and on the last line the key window ([The AI keys](#the-ai-keys)); the primary figure's line swings. If the ledger cannot be read, only `OPENAI` over `UNKNOWN`, `LIMIT` and the key line remain, and the log records why.
 
 | Line | Value |
 |---|---|
-| `AI SERVICES` | `$0.02 THIS MONTH, $0.05 IN ALL` |
+| `OPENAI` or `AI SERVICES` | `$0.02 THIS MONTH, $0.05 IN ALL` |
 | `CHAT`, `SIGNAL`, `CAMERA`, `AUDIO NOTE`, `TRANSLATOR`, `NEWS`, `WEB`, `BELL`, `POKEDEX`, in the tree's order | what the app cost over all months (`$0.04`); `POKEDEX` in firmware with the extras, or once something was paid for it |
 | one line per month with spending, newest first | `2026-10` over `$0.41` |
 | `LIMIT` (`savings`), a setting's line ([Settings](#settings)) | `$25 A MONTH` or `NONE` |
-| `SET API KEY` (`key`), last | the companies whose keys are kept, `ALL THREE`, or `NONE YET` |
+| `SET OPENAI API KEY` (`key`), last | `KEPT` or `NONE YET`; with DeepInfra selected or another company's key known the line is `SET API KEY`, over the companies whose keys are kept, `ALL THREE KEPT`, or `NONE YET` |
 
 **An app's page** (`Screen::Spending`). The bar shows the app's name over its cost in all (`$0.04 IN ALL`), and a line per kind of thing the app is paid for (below) tells that kind's cost and count over all months.
 

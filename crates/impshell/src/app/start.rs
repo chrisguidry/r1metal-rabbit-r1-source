@@ -158,7 +158,7 @@ impl App {
         let calls = require(&mut epoll, Epoll::add, Source::Calls, Calls::start(online.clone(), format), Calls::fd);
         let cost_account = account.clone();
         let cost = require(&mut epoll, Epoll::add, Source::Cost, Cost::new(move || cost_account.ledger()), Cost::fd);
-        let models = require(&mut epoll, Epoll::add, Source::Models, Models::new(account.clone()), Models::fd);
+        let models = Models::new(account.clone());
         let data = storage.within(&[]);
         let about = About::new(move || about::station_address(&networks), move || data.room());
         let about = require(&mut epoll, Epoll::add, Source::About, about, About::fd);

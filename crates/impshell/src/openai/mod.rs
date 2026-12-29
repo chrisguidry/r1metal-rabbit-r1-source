@@ -143,11 +143,12 @@ impl Account {
         lock(&self.0.state).terms.provider.key()
     }
 
-    // The kinds a key is stored of, one that cannot be read counted as none; fails where none can be.
-    fn kept(&self) -> io::Result<Kept> {
+    // The kinds a key is stored of, one that cannot be read counted as none; fails where none can be. Where OpenAI's is stored the others are looked for only if `is_whole`.
+    fn kept(&self, is_whole: bool) -> io::Result<Kept> {
         let mut kept: io::Result<Kept> = Err(io::Error::other("no key is read"));
         for kind in KeyKind::ALL {
             kept = match self.read_key(kind) {
+                Ok(Some(_)) if kind == KeyKind::OpenAi && !is_whole => return Ok(Kept::OPENAI),
                 Ok(key) => Ok(kept.unwrap_or_default().with(kind, key.is_some())),
                 Err(e) => {
                     log!("{}: reading whether a key is kept: {e}", kind.to_word());
@@ -223,9 +224,12 @@ impl Account {
     }
 
     fn with_ledger<T>(&self, change: impl FnOnce(&mut Ledger) -> io::Result<T>) -> io::Result<T> {
-        let loan = wait_for(&self.0.ledger_return, &self.0.state, |state| state.ledger.take());
+        let (loan, provider) = wait_for(&self.0.ledger_return, &self.0.state, |state| {
+            state.ledger.take().map(|loan| (loan, state.terms.provider))
+        });
         let (ledger, result) = match loan.map_or_else(|| self.read_ledger(), Ok) {
             Ok(mut ledger) => {
+                ledger.note_provider(provider);
                 let result = change(&mut ledger);
                 (Some(ledger), result)
             }
@@ -281,7 +285,7 @@ pub(crate) mod tests {
         let radio = crate::wifi::radio::tests::without_networks();
         let account = Account::new(Data::unusable(), radio.online());
         assert!(
-            account.read_key(KeyKind::OpenAi).is_err() && account.kept().is_err() && account.ledger().is_err(),
+            account.read_key(KeyKind::OpenAi).is_err() && account.kept(true).is_err() && account.ledger().is_err(),
             "without a partition there is no key and no book"
         );
         assert!(matches!(account.key_of(KeyKind::OpenAi), Err(Fault::Temporary(_))), "nor one to ask with");
@@ -338,7 +342,7 @@ pub(crate) mod tests {
         let root = crate::storage::scratch("provider");
         let account = Account::new(Data::with_root(&root), crate::wifi::radio::tests::without_networks().online());
         account.write_key(KeyKind::DeepInfra, "Fake0DeepInfraKey_-9").unwrap();
-        assert_eq!(account.kept().unwrap(), Kept::default().with(KeyKind::DeepInfra, true));
+        assert_eq!(account.kept(true).unwrap(), Kept::default().with(KeyKind::DeepInfra, true));
         assert_eq!(account.check_paying(), Err(Fault::NoKey(KeyKind::OpenAi)), "OpenAI does the work, and has no key");
         account.set_terms(Terms { provider: Provider::DeepInfra, ..Terms::default() });
         assert_eq!(account.check_paying(), Ok(()));
@@ -353,7 +357,22 @@ pub(crate) mod tests {
             [KeyKind::DeepInfra, KeyKind::Brave].map(|kind| account.key_of(kind).ok().map(|key| key.credential));
         assert_eq!(credentials, [Some("Bearer Fake0DeepInfraKey_-9".into()), Some("Fake0BraveKey_-9".into())]);
         account.remove_key(KeyKind::DeepInfra).unwrap();
-        assert_eq!(account.kept().unwrap(), Kept::default().with(KeyKind::Brave, true), "one goes, the other stays");
+        assert_eq!(
+            account.kept(true).unwrap(),
+            Kept::default().with(KeyKind::Brave, true),
+            "one goes, the other stays"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn openai_alone_looks_for_nothing_more() {
+        let root = crate::storage::scratch("alone");
+        let account = Account::new(Data::with_root(&root), crate::wifi::radio::tests::without_networks().online());
+        account.write_key(KeyKind::DeepInfra, "Fake0DeepInfraKey_-9").unwrap();
+        account.write_key(KeyKind::OpenAi, "sk-proj-Fake0Key_-9").unwrap();
+        assert_eq!(account.kept(false).unwrap(), Kept::OPENAI, "the others' files stay unread");
+        assert!(account.kept(true).unwrap().has(KeyKind::DeepInfra));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -370,13 +389,13 @@ pub(crate) mod tests {
         let root = crate::storage::scratch("unreadable");
         let account = Account::new(Data::with_root(&root), crate::wifi::radio::tests::without_networks().online());
         break_key(&root, KeyKind::Brave);
-        assert_eq!(account.kept().unwrap(), Kept::default(), "two that are not there, and one that cannot be read");
+        assert_eq!(account.kept(true).unwrap(), Kept::default(), "two that are not there, and one that cannot be read");
         account.write_key(KeyKind::DeepInfra, "Fake0DeepInfraKey_-9").unwrap();
-        assert_eq!(account.kept().unwrap(), Kept::default().with(KeyKind::DeepInfra, true));
+        assert_eq!(account.kept(true).unwrap(), Kept::default().with(KeyKind::DeepInfra, true));
         account.remove_key(KeyKind::DeepInfra).unwrap();
         break_key(&root, KeyKind::OpenAi);
         break_key(&root, KeyKind::DeepInfra);
-        assert!(account.kept().is_err(), "none can be read, so nothing is known");
+        assert!(account.kept(true).is_err(), "none can be read, so nothing is known");
         std::fs::remove_dir_all(root).unwrap();
     }
 
