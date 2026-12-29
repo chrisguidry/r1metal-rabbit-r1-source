@@ -75,12 +75,21 @@ const SERVER_LINE: usize = 1;
 const NAME_LINE: usize = 2;
 const UNPAIR_LINE: usize = 3;
 const SETTING_LINES: usize = 4;
+// Two clicks sooner than this are one that slipped: the second confirms nothing.
+const REARM_NS: u64 = 500_000_000;
 
 // Which of transom's screens shows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(in crate::ui) enum TransomPage {
     Inbox,
     Exchange,
+    Settings,
+}
+
+// What a line of the inbox is of.
+enum Entry {
+    Exchange(String),
+    Lost,
     Settings,
 }
 
@@ -100,6 +109,11 @@ pub(crate) struct Transom {
     pub(super) bids: Vec<Bid<Chore>>,
     // What a click would have done as the button went down: it does nothing else as the button is let go.
     pressed: Option<Stop>,
+    // When the line that ends an exchange or the pairing was armed.
+    armed_ns: u64,
+    // The exchange being answered as the button went down, with the revision that showed; and the same of what was said last, which its words come back to.
+    saying: Option<(String, u64)>,
+    said: Option<(String, u64)>,
     lines: Vec<Line>,
     blocks: Vec<Block>,
     height: i32,
@@ -124,6 +138,9 @@ impl Transom {
             voice: Voice::default(),
             bids: Vec::new(),
             pressed: None,
+            armed_ns: 0,
+            saying: None,
+            said: None,
             lines: Vec::new(),
             blocks: Vec::new(),
             height: 0,
@@ -174,13 +191,11 @@ impl Ui {
         let has_new_word = words::home_word(&status) != words::home_word(&self.transom.status);
         let has_new_greeting = status.waiting != self.transom.status.waiting && self.does_greeting_show();
         let has_new_status = status != self.transom.status;
-        let selection = self.transom.grid.selection;
-        let chosen = self.transom.rows.get(selection).map(|row| row.id.clone());
-        let is_last = selection > 0 && selection == self.settings_line();
+        let chosen = self.chosen_entry();
         let previous = core::mem::replace(&mut self.transom.status, status);
         let has_new_rows = rows.is_some();
         if let Some(rows) = rows {
-            self.take_transom_rows(rows, (chosen, is_last));
+            self.take_transom_rows(rows, chosen);
         }
         if let Some(opened) = opened {
             self.take_opened(opened);
@@ -198,12 +213,16 @@ impl Ui {
         let was_paired = matches!(previous, Link::Paired(_));
         let is_paired = matches!(self.transom.status.link, Link::Paired(_));
         if was_paired && !is_paired {
-            self.transom.drafts.clear();
             if self.transom.kept.take().is_some() {
                 self.transom.bids.push(Bid::Job(Chore::LetGo));
             }
-            if matches!(self.screen, Some(Screen::Transom(_))) {
+            let does_show = matches!(self.screen, Some(Screen::Transom(_)));
+            if does_show {
                 self.leave_screen();
+            }
+            self.transom.drafts.clear();
+            self.transom.said = None;
+            if does_show {
                 self.open_pairing();
                 return true;
             }
@@ -216,11 +235,25 @@ impl Ui {
         *previous != self.transom.status.link && self.follow_pairing(was_paired, now_ns)
     }
 
-    // The rows come in their order; the line chosen stays the exchange it was.
-    fn take_transom_rows(&mut self, rows: Vec<Row>, (chosen, is_last): (Option<String>, bool)) {
+    // What the line chosen is of; the first is chosen by nobody where no exchange is on it.
+    fn chosen_entry(&self) -> Option<Entry> {
+        let selection = self.transom.grid.selection;
+        match self.transom.rows.get(selection) {
+            Some(row) => Some(Entry::Exchange(row.id.clone())),
+            None if selection == 0 => None,
+            None if selection < self.settings_line() => Some(Entry::Lost),
+            None => Some(Entry::Settings),
+        }
+    }
+
+    // The rows come in their order; the line chosen stays what it was of.
+    fn take_transom_rows(&mut self, rows: Vec<Row>, chosen: Option<Entry>) {
         let place = match chosen {
-            Some(id) => rows.iter().position(|row| row.id == id).unwrap_or(self.transom.grid.selection.min(rows.len())),
-            None if is_last => rows.len() + usize::from(!self.transom.status.lost.is_empty()),
+            Some(Entry::Exchange(id)) => {
+                rows.iter().position(|row| row.id == id).unwrap_or(self.transom.grid.selection.min(rows.len()))
+            }
+            Some(Entry::Lost) => rows.len(),
+            Some(Entry::Settings) => rows.len() + usize::from(!self.transom.status.lost.is_empty()),
             None => 0,
         };
         let open = &self.transom.open.id;
@@ -334,10 +367,10 @@ impl Ui {
         Some(item)
     }
 
-    pub(super) fn pick_transom(&mut self) {
+    pub(super) fn pick_transom(&mut self, now_ns: u64) {
         let selection = self.transom.grid.selection;
         if self.screen == Some(Screen::Transom(TransomPage::Settings)) {
-            return self.pick_transom_setting(selection);
+            return self.pick_transom_setting(selection, now_ns);
         }
         let row = self.transom.rows.get(selection).map(|row| &row.id);
         let lost = self.transom.status.lost.first().filter(|_| selection < self.settings_line());
@@ -356,8 +389,12 @@ impl Ui {
     }
 
     // A click steps the interval on to the next; one on the line that unpairs arms it, and the next click on it unpairs.
-    fn pick_transom_setting(&mut self, line: usize) {
-        let was_armed = self.armed.take() == Some((List::Transom, line));
+    fn pick_transom_setting(&mut self, line: usize, now_ns: u64) {
+        let was_armed = self.armed == Some((List::Transom, line));
+        if was_armed && !self.is_rearmed(now_ns) {
+            return;
+        }
+        self.armed = None;
         match line {
             FETCH_LINE => {
                 let interval = next_interval(self.transom.status.interval);
@@ -369,9 +406,17 @@ impl Ui {
                 self.transom.commands.push(Command::Unpair);
                 self.deal_lines(List::Transom, |_| true);
             }
-            UNPAIR_LINE => self.arm(List::Transom, line),
+            UNPAIR_LINE => {
+                self.transom.armed_ns = now_ns;
+                self.arm(List::Transom, line);
+            }
             _ => self.swing_line(),
         }
+    }
+
+    // True once a click may confirm what an earlier one armed.
+    const fn is_rearmed(&self, now_ns: u64) -> bool {
+        now_ns.saturating_sub(self.transom.armed_ns) >= REARM_NS
     }
 
     // What the window tells of a scanned text; one that is a pairing's goes to the threads.

@@ -148,7 +148,8 @@ fn pairing_to_paired() {
     assert!(matches!(state.next_feed_step(at(0)), FeedStep::Wait(None)));
     let path = "/@sam/devices/r1-07070707070707070707070707070707";
     assert_eq!(serve(&mut state, at(0), ("503 Service Unavailable", "", "")), path);
-    assert_eq!(state.take_report().status.link, Link::Pairing, "until the server holds the device");
+    let link = state.take_report().status.link;
+    assert_eq!(link, Link::Failed(Cause::NoAnswer), "told, until the server holds the device");
     assert_eq!(serve(&mut state, at(1), ("201 Created", "", "{}")), path, "and it is asked again soon");
     let Link::Paired(account) = state.take_report().status.link else { panic!("not paired") };
     assert_eq!((account.host.as_str(), account.handle.as_str()), ("transom.example.com", "@sam"));
@@ -745,6 +746,20 @@ fn answer_that_fails_lets_the_others_by() {
     assert_eq!(state.take_report().status.unsent, 2);
 }
 
+#[test]
+fn answer_that_fails_lets_read_marks_by() {
+    let mut state = started(&session(), &Outbox::default());
+    open_feed(&mut state, &[question("a", ""), question("b", ""), question("c", "")]);
+    let read = |id: &str| Command::Mark { id: id.into(), is_read: true };
+    state.take_commands(vec![answer("a", 1), read("b")]);
+    let turns = [0, 1, 3, 7, 15].map(|turn| {
+        state.take_commands(if turn == 3 { vec![read("c")] } else { vec![] });
+        serve(&mut state, at(turn), if turn == 1 { (OK, "", "{}") } else { BROKEN })
+    });
+    let (reply, marks) = ("/exchanges/a/reply", "/@sam/read");
+    assert_eq!(turns, [reply, marks, reply, marks, reply], "and marks that fail let it by");
+}
+
 // Sends the device to sleep and lets the alarm ring, the radio granted.
 fn alarmed(state: &mut State) -> Now {
     state.set_wanted(View::Nothing, false, at(0));
@@ -798,10 +813,10 @@ fn feed_that_closes_at_once_is_left_alone_longer() {
     let generation = open_feed(&mut state, &[]);
     state.note_feed_end(generation, None, at(0));
     assert_eq!(wait(&state, at(0)), Some(1));
-    state.take_opening(generation, vec![vec![response(OK, "", "{}")], lists(&[])].concat(), at(1));
+    state.take_opening(generation, [vec![response(OK, "", "{}")], lists(&[])].concat(), at(1));
     state.note_feed_end(generation, None, at(1));
     assert_eq!(wait(&state, at(1)), Some(2), "it stood for no time");
-    state.take_opening(generation, vec![vec![response(OK, "", "{}")], lists(&[])].concat(), at(3));
+    state.take_opening(generation, [vec![response(OK, "", "{}")], lists(&[])].concat(), at(3));
     state.note_feed_end(generation, None, at(63));
     assert_eq!(wait(&state, at(63)), Some(1), "this one stood for a minute");
 }
@@ -905,4 +920,32 @@ fn unpaired_device_has_nothing_to_do() {
         assert!(matches!(state.next_feed_step(at(0)), FeedStep::Wait(None)) && state.is_off(), "no network");
         assert!(!state.take_alarm(at(90_000)));
     }
+}
+
+#[test]
+fn half_a_pairing_gives_way_to_a_new_code() {
+    let mut state = unpaired();
+    state.take_commands(vec![Command::Pair(pairing())]);
+    serve(&mut state, at(0), (OK, "", r#"{"token":"transom_t0ken"}"#));
+    serve(&mut state, at(0), BROKEN);
+    assert_eq!(state.take_report().status.link, Link::Failed(Cause::NoAnswer));
+    state.take_commands(vec![Command::Pair(pairing())]);
+    assert_eq!(state.take_report().status.link, Link::Pairing);
+    assert!(matches!(state.next_step(at(0)), Step::Forget));
+    state.note_forgotten(true, at(0));
+    assert_eq!(serve(&mut state, at(0), BROKEN), "/logout", "the server is told once of the one let go");
+    assert_eq!(serve(&mut state, at(0), (OK, "", r#"{"token":"transom_t1ken"}"#)), "/login/app");
+    assert_eq!(serve(&mut state, at(0), ("303 See Other", "Location: /@sam/exchanges\r\n", "")), "/");
+}
+
+#[test]
+fn message_marked_unread_does_not_sound_again() {
+    let mut state = started(&session(), &Outbox::default());
+    let generation = open_feed(&mut state, &[question("a", "")]);
+    let sounds = [("false", 1), ("true", 1), ("false", 1), ("true", 1), ("false", 2)].map(|(is_read, revision)| {
+        let fields = format!(r#""read":{is_read},"revision":{revision},"alerted":{revision},"alerted_at":"2026-10-16T14:01:00Z","updated":"2026-10-16T14:01:00Z""#);
+        state.take_events(generation, vec![Event::Changed(exchange("b", &format!(r#""state":"open","question":true,{fields}"#)).into())], at(0));
+        state.take_report().has_notice
+    });
+    assert_eq!(sounds, [true, false, false, false, true], "but one that changed does");
 }

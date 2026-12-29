@@ -322,7 +322,7 @@ const SAID: &str = "Go on, but leave the carts alone until I have looked at them
 // Where the robot stands on the page of an exchange.
 const ROBOT: (i32, i32) = (420, 50);
 
-const SCREENS: [Shot; 151] = [
+const SCREENS: [Shot; 153] = [
     shot("home", &[]),
     shot("home alarm", &[]).with(Stock::Alarm(Some(Way::Wifi))),
     shot("home alarm offline", &[]).with(Stock::Alarm(None)),
@@ -475,6 +475,8 @@ const SCREENS: [Shot; 151] = [
     shot("transom lost", &[Open("TRANSOM"), Lines(1)]).with(Stock::Transom(transom::Stock::Lost)),
     shot("transom lost line", &[Open("TRANSOM")]).with(Stock::Transom(transom::Stock::Lost)),
     shot("transom other kept", &[Open("TRANSOM"), Lines(0)]).with(PAIRED).then(&[Act::Transom(Move::KeptElsewhere)]),
+    shot("transom held", &[Open("TRANSOM"), Lines(0)]).with(Stock::Transom(transom::Stock::Held)),
+    shot("transom held line", &[Open("TRANSOM")]).with(Stock::Transom(transom::Stock::Held)),
     shot("transom gone", &[Open("TRANSOM"), Lines(0)]).with(PAIRED).then(&[Act::Transom(Move::Gone)]),
     shot("transom listening", &[Open("TRANSOM"), Lines(0)]).with(PAIRED).then(&[Act::Transom(Move::Listen)]),
     shot("transom draft", &[Open("TRANSOM"), Lines(0)]).with(PAIRED).then(&[Act::Transom(Move::Draft(SAID))]),

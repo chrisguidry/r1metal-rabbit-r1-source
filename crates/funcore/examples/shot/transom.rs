@@ -7,6 +7,7 @@ use r1_funcore::domain::transom::feed::Feed;
 use r1_funcore::domain::transom::service::Response;
 use r1_funcore::domain::transom::state::{FeedStep, Now, State, Step};
 use r1_funcore::domain::voice::Phase;
+use r1_funcore::input::Event;
 
 const SESSION: &str = r#"{"server":"https://transom.example.com","token":"transom_t0ken","device":"r1-1","name":"sam","registered":true}"#;
 /// The code of the page that pairs a device, and that of the page for a phone's browser.
@@ -19,10 +20,14 @@ const DEPLOY_ANSWERED: &str = r#""id":"deploy","from":"@deployer","from_name":"D
 const LONG: &str = r#""id":"long","from":"@travel","from_name":"The Travel Planning Agent of the Whole Family","to":"@sam","state":"open","question":true,"replyable":true,"waiting":true,"read":false,"updated":"2026-10-08T21:15:00Z","message":{"urgency":"urgent","summary":"Which of the connections to the conference in Gothenburg shall I book before the fares go up at midnight?","body":"All of them arrive before the first talk.","choices":[{"id":"a","label":"Night train by way of Hamburg and Copenhagen","description":"Leaves at 19:04 and arrives at 11:40 the next day. A bed in a compartment for three, breakfast included, one change in Copenhagen with forty minutes to spare. 142.00, refundable until the evening before."},{"id":"b","label":"Morning flight","description":"Leaves at 06:20, which means a taxi at four. 98.00 with one bag, not refundable."},{"id":"c","label":"Afternoon flight","description":"Leaves at 14:55 and arrives after the welcome dinner has begun. 121.00."},{"id":"d","label":"Ferry and rental car"},{"id":"e","label":"Bus"},{"id":"f","label":"Do not book, I shall do it myself"}]}"#;
 const OUTAGE: &str = r#""id":"outage","from":"@monitor","from_name":"Monitor","to":"@ops","to_group":true,"state":"open","ongoing":true,"replyable":true,"read":false,"started":"2026-10-08T20:05:00Z","updated":"2026-10-08T22:20:00Z","until":"2026-10-09T01:00:00Z","message":{"urgency":"urgent","summary":"The mail server does not answer","body":"No mail has come in for two hours. The provider is on it."}"#;
 const NOTE: &str = r#""id":"note","from":"@backup","from_name":"Backup","to":"@sam","state":"open","replyable":false,"read":true,"updated":"2026-10-08T06:00:00Z","message":{"summary":"The nightly backup is done","body":"Everything was copied in 41 minutes.\n\n## What was new\n\n| Folder | Files |\n|---|---|\n| Photos | 212 |\n| Papers | 9 |\n\n## What was left out\n\n1. The cache of the browser, which is made anew\n2. Two films that are held elsewhere\n\n> The disk is filled to 71 percent.\n\nThe next copy to the second disk is due on Sunday. Leave it plugged in over night, and look whether its light is green in the morning.","attachments":[{"name":"log.txt"}]}"#;
+const HELD: &str = r#""id":"held","from":"@crawler","from_name":"Crawler","to":"@sam","state":"pending","question":true,"replyable":false,"waiting":false,"read":false,"updated":"2026-10-08T22:10:00Z","message":{"summary":"May I index the wiki?","choices":[{"id":"yes","label":"Yes"},{"id":"no","label":"No"}]}"#;
 const SENT: &str = r#""id":"sent","from":"@sam","from_name":"Sam","to":"@alex","to_name":"Alex","state":"open","question":true,"replyable":false,"updated":"2026-10-07T18:30:00Z","message":{"summary":"Can you take the bins out?","choices":[{"id":"yes","label":"Yes"},{"id":"no","label":"No"}]}"#;
 
 const LOST: &str = r#"{"session":"https://transom.example.com r1-1","unused":[{"loss":"refused","id":"old","kind":"text","text":"Yes, the blue one, and please in the larger size.","revision":0}],"items":[]}"#;
 const ANSWERED_FIRST: &str = r#"{"error":"answered","reply":{"by":"@alex","by_name":"Alex","at":"2026-10-08T22:39:00Z","choice":"no","text":"The till is still open."}}"#;
+
+// Longer than a click.
+const SECOND_NS: u64 = 1_000_000_000;
 
 /// What of transom the device holds from its start.
 #[derive(Clone, Copy, PartialEq)]
@@ -32,6 +37,8 @@ pub enum Stock {
     Paired,
     // An answer to an exchange the device holds no more was not taken.
     Lost,
+    // A question waits until the owner allows its sender.
+    Held,
 }
 
 /// What comes of transom to the screen that shows, or is done on it.
@@ -93,6 +100,7 @@ impl FakeTransom {
             }
             Stock::Empty => paired(None, &[]),
             Stock::Lost => paired(Some(LOST), &[NOTE]),
+            Stock::Held => paired(None, &[HELD, NOTE]),
             Stock::Paired => paired(None, &[DEPLOY, LONG, OUTAGE, NOTE, SENT]),
         }
     }
@@ -142,6 +150,9 @@ impl FakeTransom {
                 ui.take_transom_draft(DraftReport { phase: Phase::Listening, draft: None, kept: None }, now_ns);
             }
             Move::Draft(words) => {
+                // It is to the message that showed as the button went down.
+                ui.handle(Event::PttDown, now_ns);
+                ui.handle(Event::PttUp, now_ns + SECOND_NS);
                 let draft = Some(Draft { exchange, words: words.into() });
                 ui.take_transom_draft(DraftReport { phase: Phase::Idle, draft, kept: None }, now_ns);
             }

@@ -282,9 +282,14 @@ impl State {
         has_any
     }
 
+    // A sign-in the server has not named or registered yet gives way to a new code.
     fn begin_pairing(&mut self, pairing: Pairing) {
-        if self.session.is_some() || matches!(self.link, Link::Reading | Link::Pairing) {
+        let is_paired = self.session.as_ref().is_some_and(Session::is_paired);
+        if is_paired || matches!(self.link, Link::Reading | Link::Pairing) {
             return;
+        }
+        if let Some(session) = self.end_session(false) {
+            (self.leaving, self.farewell) = (Some(session), None);
         }
         self.generation += 1;
         self.device = None;
@@ -400,7 +405,7 @@ impl State {
         let is_new_wake = self.is_awake != is_awake;
         (self.view, self.is_awake) = (view, is_awake);
         // A pairing that failed is told until its screen is left, also where that was after the owner had turned to another.
-        if is_pairing_left && matches!(self.link, Link::Failed(_)) {
+        if is_pairing_left && self.session.is_none() && matches!(self.link, Link::Failed(_)) {
             self.link = self.unpaired_link();
         }
         if is_new_view {
@@ -618,9 +623,12 @@ impl State {
         self.is_ended = true;
     }
 
-    // Asks again later; asleep, not before the next alarm.
+    // Asks again later; asleep, not before the next alarm. A pairing that waits for that tells why.
     fn put_off(&mut self, cause: Cause, now: Now) {
         self.failure = Some(cause);
+        if self.session.as_ref().is_some_and(|session| !session.is_paired()) {
+            self.link = Link::Failed(cause);
+        }
         self.sending.note_failure(now);
         self.window = None;
     }

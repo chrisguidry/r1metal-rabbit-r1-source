@@ -11,12 +11,12 @@ The R1 is a device of the owner's on their own transom server: it shows the exch
 | Not here | asking or telling something new, marking unread, groups, who else reads |
 | The robot | has no way to it: no tool of the model's opens, reads or answers an exchange, and what is said to the robot never reaches the server |
 | Files | `.r1metal/transom/`, never shown to a USB host or logged, and reached by the debug shell only for a host that gave the safe's passphrase ([Files](#files)) |
-| Unpaired | nothing runs: no connection, no timer, no alarm, no file; two threads wait to be told of a pairing |
+| Unpaired | nothing runs: no connection, no timer, no alarm, no file; four threads sleep until they are told of a pairing or a recording |
 | Code | `r1_funcore::domain::transom` (the protocol, the state both threads and the main loop share, every decision), `r1_funcore::ui::screen::transom` (the screens), `crates/impshell/src/transom/` (the threads, their connections and files) |
 
 ## Pairing
 
-Opened while the R1 is not paired, `TRANSOM` shows the window that scans, which says where the server shows its code. The code reads `transom-pair:1?server=…&code=…&verifier=…` (`pairing::Pairing`): the server's address, a code good for one use and a short while, and the word that proves who asked for it. The R1 trades the two for a session (`POST /login/app`), asks the server the owner's name (`GET /`, answered by a redirect to their own page), and registers itself as `rabbit r1` in the owner's list of devices (`PUT /@NAME/devices/ID`), under an ID drawn anew at every pairing. Nothing is paired before all three are done; then the window tells the server's host and the owner's name.
+Opened while the R1 is not paired, `TRANSOM` shows the window that scans, which says where the server shows its code. The code reads `transom-pair:1?server=…&code=…&verifier=…` (`pairing::Pairing`): the server's address, a code good for one use and a short while, and the word that proves who asked for it. The R1 trades the two for a session (`POST /login/app`), asks the server the owner's name (`GET /`, answered by a redirect to their own page), and registers itself as `rabbit r1` in the owner's list of devices (`PUT /@NAME/devices/ID`), under an ID drawn anew at every pairing. Nothing is paired before all three are done; then the window tells the server's host and the owner's name. Where the server is not reached after the code was traded, the window tells why and asks again while the R1 goes on trying: a new code takes the place of the sign-in begun, which the server is asked once to end.
 
 | Scanned or failed | Bar |
 |---|---|
@@ -38,7 +38,7 @@ What the server sends is held to bounds: a list to 8 MiB, an exchange to 1 MiB, 
 
 ## Answers
 
-An answer is written to the disk before it is sent (`outbox`), so that a restart, a sleep or a lost network loses none, and is sent again unchanged until the server says what became of it. It carries the revision of the message the owner had on screen, never a later one: the server refuses an answer to words the owner has not read. An exchange answered or shown is marked read there.
+An answer is written to the disk before it is sent (`outbox`), so that a restart, a sleep or a lost network loses none, and is sent again unchanged until the server says what became of it. It carries the revision of the message the owner had on screen, never a later one: the server refuses an answer to words the owner has not read. An exchange answered or shown is marked read there. Read marks wait behind the answers, but go before the next one after an answer the server could not take.
 
 | The server says | What the page tells |
 |---|---|
@@ -50,15 +50,17 @@ An answer is written to the disk before it is sent (`outbox`), so that a restart
 
 An answer that was not taken stands on its exchange's page, over a restart too, until the owner answers anew or lets go of it with `Let go of it`. Where the R1 holds the exchange no more, the inbox has a line for it, `1 LOST ANSWER`, which opens it.
 
+**Held messages.** The server holds what someone not allowed yet sends the owner (`pending`) and asks the owner about them in a question of its own, from `@transom`. The held exchange stands in the inbox as `NOT ALLOWED YET` and takes no answer; its page tells `held until you allow @deployer, which @transom asks you`. Once the owner allows the sender it opens as any other, and after a refusal it reads `DECLINED`.
+
 Where the disk takes no file, an answer is not sent, since a restart would lose it: the `transom` thread tries the file again and goes on fetching meanwhile, and the answer's page tells `NOT WRITTEN`.
 
-**Said answers.** While the button is held on a page that takes an answer, the `transom ear` thread records; `transom words` has the AI service the owner chose write it down (OpenAI, or DeepInfra where that is chosen), and the words stand as a draft, which a click sends. A recording that cannot be written down is kept in memory, one at a time, and the page offers `Try again`. While one is kept, no other is recorded over it: another exchange's page offers to let go of it first. A restart loses it. What it costs is booked with Signal's messages, whose job it is the same as ([Cost](interface.md#cost)). Only what is said goes to that service: no message, no choice and no name does.
+**Said answers.** While the button is held on a page that takes an answer, the `transom ear` thread records; `transom words` has the AI service the owner chose write it down (OpenAI, or DeepInfra where that is chosen), and the words stand as a draft, which a click sends. A recording that cannot be written down is kept in memory, one at a time, and the page offers `Try again` once nothing is being written down, since each try is paid for. While one is kept, no other is recorded over it: another exchange's page offers to let go of it first. A restart loses it, and every draft with it. A second recording takes the place of the draft that is there. What it costs is booked with Signal's messages, whose job it is the same as ([Cost](interface.md#cost)). Only what is said goes to that service: no message, no choice and no name does.
 
 ## Power
 
 Asleep there is no feed. transom's settings set how often its alarm fetches: every 5, 10, 15 or 60 minutes, or never (15 by default), counted from the last fetch or the beginning of the sleep ([Sleep and clock](../firmware/sleep.md#the-alarms-list)). The fetch comes first, then what the owner answered and had not been sent. The last request may begin 45 s after the alarm (`WINDOW_MS`), and joining the network, connecting and reading all end 30 s after an errand began, so the device is held up for 75 s at the most; a fetch that comes to nothing is given up until the next alarm. An answer still on its way as the device goes to sleep has the same time.
 
-**What is heard.** An exchange plays the notice when the server says that it is to be heard (`alerted`), which its urgency decides there, awake as asleep, once for each revision that sounds, while the owner has not read it. Nothing sounds for what was there before the pairing, for an answer refused, or for what the owner sent. Asleep the notice comes with the fetch that finds it, so up to the interval late; `SOUNDS` at 0 plays none.
+**What is heard.** An exchange plays the notice when the server says that it is to be heard (`alerted`), which its urgency decides there, awake as asleep, once for each revision that sounds, while the owner has not read it; one marked unread anew does not sound again. Nothing sounds for what was there before the pairing, for an answer refused, or for what the owner sent. Asleep the notice comes with the fetch that finds it, so up to the interval late; `SOUNDS` at 0 plays none.
 
 ## Files
 
@@ -81,4 +83,4 @@ Whoever reads the R1's data partition can read and answer as the owner on their 
 
 ## Proof
 
-funcore's tests run the whole state against made-up answers of a server: pairing to paired, each answer the server may give to an answer, the restart between, the alarm's window, the feed's waits. The page's tests drive the screens over that state: nothing is chosen when a page opens, a click sends once what was read, a message that changes under a choice lets go of it, an end and an unpairing take two clicks. impshell's run the threads against a server of the tests under TLS (`net::served`): the feed, an answer, the sleep, the unpairing, a server silent or never done.
+funcore's tests run the whole state against made-up answers of a server: pairing to paired, each answer the server may give to an answer, the restart between, the alarm's window, the feed's waits. The page's tests drive the screens over that state: nothing is chosen when a page opens, a click sends once what was read, a message that changes under a choice lets go of it, an end and an unpairing take two clicks, a draft or a second click that came too fast to be meant sends nothing, and typed words outlast whatever takes the page's place. impshell's run the threads against a server of the tests under TLS (`net::served`): the feed, an answer, the sleep, the unpairing, a server silent or never done.

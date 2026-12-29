@@ -29,10 +29,10 @@ pub(super) struct Sight {
 }
 
 impl Sight {
-    // The scroll nearest to this one that shows a stop whole, or from its top where it is taller than the room.
+    // The scroll nearest to this one that shows a stop whole, or nothing else where it is taller than the room.
     pub(super) fn showing(self, span: Span) -> i32 {
-        let low = (span.foot - self.height).min(span.top);
-        self.at.clamp(low, span.top).clamp(0, self.end)
+        let foot = span.foot - self.height;
+        self.at.clamp(foot.min(span.top), foot.max(span.top)).clamp(0, self.end)
     }
 
     fn scrolled(self, by: i32) -> i32 {
@@ -57,14 +57,8 @@ pub(super) fn turn(spans: &[Span], chosen: Option<Stop>, sight: Sight, is_down: 
             if left > 0 {
                 return (chosen, sight.scrolled(-left.min(sight.step)));
             }
-            match place.checked_sub(1).map(|place| spans[place]) {
-                // One taller than the room is come to at its end.
-                Some(span) if span.foot - span.top > sight.height => {
-                    (Some(span.stop), (span.foot - sight.height).clamp(0, sight.end))
-                }
-                Some(span) => (Some(span.stop), sight.showing(span)),
-                None => (None, sight.scrolled(-sight.step)),
-            }
+            let previous = place.checked_sub(1).map(|place| spans[place]);
+            previous.map_or_else(|| (None, sight.scrolled(-sight.step)), |span| (Some(span.stop), sight.showing(span)))
         }
         (None, true) => {
             let Some(span) = spans.iter().find(|span| span.foot > sight.at) else {

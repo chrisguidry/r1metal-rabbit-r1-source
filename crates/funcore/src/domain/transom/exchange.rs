@@ -40,6 +40,8 @@ impl Urgency {
 /// How an exchange stands.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Standing {
+    // Held until its recipient allows the sender.
+    Pending,
     Open,
     Replied,
     Expired,
@@ -49,13 +51,14 @@ pub(crate) enum Standing {
     Replaced,
     // An ongoing exchange that is over.
     Ended,
-    // Closed in a way this firmware does not know, or not yet sent on.
+    // Closed in a way this firmware does not know.
     Closed,
 }
 
 impl Standing {
     fn parse(word: &str) -> Standing {
         match word {
+            "pending" => Standing::Pending,
             "open" => Standing::Open,
             "replied" => Standing::Replied,
             "expired" => Standing::Expired,

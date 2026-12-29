@@ -103,7 +103,9 @@ Every day at 08:00 the device makes an edition, asleep too: on a new device a se
 - To pair: open TRANSOM on the server's page, then DEVICES, PAIR A DEVICE. On the R1, click SCAN QR CODE and hold it before the code. A code for a phone's browser is not the one: the bar says USE PAIR A DEVICE.
 - What waits for you comes first, then what goes on, then the rest. A click opens one.
 - Turn the wheel to read on, and past the end of the text to stand on a choice. Nothing is chosen until you turn to it. A click answers with what is framed, once.
-- Or hold the button and say your answer: it is written down as a draft, which a click sends. Touch the robot to type instead. A left swipe lets go of a draft.
+- Or hold the button and say your answer: it is written down as a draft, which a click sends. Touch the robot to type instead. A left swipe lets go of a draft. What you typed when the page is left stays as a draft.
+- A second recording takes the place of the draft that is there. Drafts do not outlive a restart.
+- NOT ALLOWED YET stands on a message whose sender you have not allowed yet: transom asks you about them in a message of its own.
 - NOT SENT YET: the R1 keeps your answer and sends it once it reaches the server. YOUR ANSWER WAS NOT TAKEN says why, such as that someone answered first or that the message changed. Your words stay until you let go of them.
 - What goes on ends for everyone with End it and a second click.
 - SETTINGS, the last line: how often the R1 fetches while it sleeps, the server, your name there, and UNPAIR, which takes two clicks.
