@@ -10,7 +10,6 @@ use std::thread;
 use std::time::Instant;
 
 /// Searches the web at Brave for `query` in the stay `down`, no faster than the account's plan lets it, and once more where Brave says it was too fast.
-#[allow(dead_code, reason = "the jobs DeepInfra does are not built")]
 pub fn search(account: &Account, down: &NetworkDown, query: &str) -> Result<Found, Fault> {
     search_at(account, down, &search_target(query)?)
 }

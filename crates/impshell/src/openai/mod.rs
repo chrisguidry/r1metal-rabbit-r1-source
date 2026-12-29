@@ -95,7 +95,6 @@ impl Account {
     }
 
     /// Who does a job, as the owner's terms have it.
-    #[allow(dead_code, reason = "the jobs DeepInfra does are not built")]
     fn provider_of(&self, job: Job) -> Provider {
         provider_of(lock(&self.0.state).terms.provider, job)
     }
@@ -105,7 +104,6 @@ impl Account {
         lock(&self.0.state).choices = choices;
     }
 
-    #[allow(dead_code, reason = "the jobs DeepInfra does are not built")]
     fn chosen(&self, slot: Slot) -> Chosen {
         lock(&self.0.state).choices.chosen(slot)
     }
@@ -116,7 +114,6 @@ impl Account {
     }
 
     // Lets a model of the slot's go that DeepInfra has no more: the next question takes the default, and the main loop is told.
-    #[allow(dead_code, reason = "the jobs DeepInfra does are not built")]
     fn withdraw(&self, slot: Slot, name: &str) {
         lock(&self.0.state).withdraw(slot, name);
     }

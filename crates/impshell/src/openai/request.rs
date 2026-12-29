@@ -169,7 +169,6 @@ impl Key {
     }
 
     // Asks with a body of JSON and hands each event of the answer's stream to `take`; an answer that is no stream comes back whole.
-    #[allow(dead_code, reason = "the jobs DeepInfra does are not built")]
     pub(super) fn ask_events(
         &self,
         target: &Target,
