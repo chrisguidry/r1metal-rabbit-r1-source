@@ -44,6 +44,11 @@ pub(super) fn is_answered_to(exchange: &Exchange, me: &str) -> bool {
     exchange.from.handle == me && exchange.reply.as_ref().is_some_and(|reply| reply.by.handle != me)
 }
 
+/// True where the owner has not read what someone answered them.
+pub(super) fn is_news(exchange: &Exchange, outbox: &Outbox, me: &str) -> bool {
+    exchange.standing == Standing::Replied && is_answered_to(exchange, me) && is_unread(exchange, outbox)
+}
+
 /// Who sent it, or, of one the owner sent, whom it went to.
 pub(super) fn party_of<'a>(exchange: &'a Exchange, me: &str) -> &'a Party {
     if exchange.from.handle == me { &exchange.to } else { &exchange.from }
@@ -124,6 +129,8 @@ impl Inbox {
             id: exchange.id.clone(),
             part: if is_waiting(exchange, outbox) {
                 Part::Waiting
+            } else if is_news(exchange, outbox, me) {
+                Part::Answered
             } else if exchange.is_ongoing && exchange.is_open() {
                 Part::Ongoing
             } else {

@@ -281,6 +281,8 @@ impl State {
                 self.outbox = Outbox::parse(text(OUTBOX), session);
                 self.notices = Notices::parse(text(NOTICES));
                 self.pictures = Pictures::parse(text(PICTURES));
+                // What waits to be sent shows before the server is reached.
+                (self.is_inbox_new, self.are_contacts_new) = (true, true);
                 self.link = Link::Pairing;
                 self.generation += 1;
             }
@@ -514,6 +516,7 @@ impl State {
             is_connected: self.is_connected,
             failure: self.failure,
             waiting: self.inbox.all().filter(|exchange| inbox::is_waiting(exchange, &self.outbox)).count(),
+            answered: self.inbox.all().filter(|exchange| inbox::is_news(exchange, &self.outbox, &me)).count(),
             unsent: self.outbox.unsent(),
             lost: self.outbox.all_unused().filter(|id| self.inbox.get(id).is_none()).cloned().collect(),
             posted: self.outbox.posted(),
@@ -524,9 +527,18 @@ impl State {
         Report { rows, opened, contacts, sent, has_notice: core::mem::take(&mut self.has_notice), status }
     }
 
-    // Whom the owner can write to: whom the server says, else whom the inbox tells of.
+    // Whom the owner can write to: whom the server says, else whom their messages that are not there and the inbox tell of.
     fn to_contacts(&self) -> Vec<Contact> {
-        let mut contacts = self.contacts.clone().unwrap_or_else(|| self.inbox.people(&self.me()));
+        let mut contacts = self.contacts.clone().unwrap_or_else(|| {
+            let mut people = self.outbox.people();
+            for contact in self.inbox.people(&self.me()) {
+                match people.iter_mut().find(|known| known.party.handle == contact.party.handle) {
+                    Some(known) => *known = contact,
+                    None => people.push(contact),
+                }
+            }
+            people
+        });
         for contact in &mut contacts {
             contact.picture = contact.party.picture.as_ref().and_then(|address| self.pictures.get(address));
         }

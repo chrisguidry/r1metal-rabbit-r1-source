@@ -1,7 +1,7 @@
 //! What the owner did that the server has not taken yet: answers, messages of their own, ends and read marks, kept in a file until it has, and beside them the answers and messages it did not take, until the owner lets go of them.
 
 use super::exchange::{Answer, Party};
-use super::message::{Message, is_handle};
+use super::message::{Contact, Message, is_handle};
 use super::screens::{Farewell, Loss, Posted, Unused};
 use super::service::{Request, is_id};
 use super::session::Session;
@@ -241,6 +241,18 @@ impl Outbox {
             _ => None,
         });
         refused.chain(sending).collect()
+    }
+
+    /// Whom the messages that are not at the server are to, whom the last one is to first; one who goes by another name now by that.
+    pub(super) fn people(&self) -> Vec<Contact> {
+        let mut people: Vec<Contact> = Vec::new();
+        for Posted { message, moved, .. } in self.posted().into_iter().rev() {
+            let party = message.to.moved_to(moved.as_deref());
+            if is_handle(&party.handle) && people.iter().all(|known| known.party.handle != party.handle) {
+                people.push(Contact { party, is_group: false, picture: None });
+            }
+        }
+        people
     }
 
     /// Takes away what the server settled; a mark made anew meanwhile stays.

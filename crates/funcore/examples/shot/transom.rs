@@ -33,6 +33,7 @@ const ASKED: &str = r#"{"id":"asked","from":"@sam","from_name":"Sam","to":"@alex
 const CONTACTS: &str = r#"{"contacts":[{"name":"alex","kind":"individual","display_name":"Alex","picture":"/@alex/picture?v=1"},{"name":"ops","kind":"group","display_name":"Operations"},{"name":"deployer","kind":"individual","display_name":"Deploy Agent","picture":"/@deployer/picture?v=1"},{"name":"travel","kind":"individual","display_name":"The Travel Planning Agent of the Whole Family","picture":"/@travel/picture?v=1"},{"name":"kay","kind":"individual","display_name":null}]}"#;
 
 const LOST: &str = r#"{"session":"https://transom.example.com r1-1","unused":[{"loss":"refused","id":"old","kind":"text","text":"Yes, the blue one, and please in the larger size.","revision":0}],"items":[]}"#;
+const POSTED: &str = r#"{"session":"https://transom.example.com r1-1","unused":[],"refused":[{"id":"r1","kind":"message","to":"@kay","name":"Kay","text":"Is the bench still in the cellar?","question":true}],"items":[{"id":"s1","kind":"message","to":"@alex","name":"Alex","text":"Can you bring the long table up from the cellar before Saturday?","question":true}]}"#;
 const ANSWERED_FIRST: &str = r#"{"error":"answered","reply":{"by":"@alex","by_name":"Alex","at":"2026-10-08T22:39:00Z","choice":"no","text":"The till is still open."}}"#;
 
 // Longer than a click.
@@ -50,6 +51,9 @@ pub enum Stock {
     Held,
     // What the owner asked is answered.
     Replied,
+    // Started where the server is not reached, with messages that wait, or with none.
+    Waits,
+    Alone,
 }
 
 /// What comes of transom to the screen that shows, or is done on it.
@@ -101,9 +105,14 @@ fn list(exchanges: &[&str]) -> Response {
     response("200 OK", "", &format!(r#"{{"exchanges":[{}]}}"#, exchanges.join(",")))
 }
 
-fn paired(outbox: Option<&str>, exchanges: &[&str]) -> FakeTransom {
+fn started(outbox: Option<&str>) -> FakeTransom {
     let mut state = State::default();
     state.take_files(Some([Some(SESSION.into()), outbox.map(String::from), None, None, None]));
+    FakeTransom { state, generation: 0 }
+}
+
+fn paired(outbox: Option<&str>, exchanges: &[&str]) -> FakeTransom {
+    let FakeTransom { mut state, .. } = started(outbox);
     let FeedStep::Open(following) = state.next_feed_step(now()) else { panic!("no feed is followed") };
     let contacts = response("200 OK", "", CONTACTS);
     let opening = vec![response("201 Created", "", "{}"), list(exchanges), list(&[]), list(&[]), contacts];
@@ -167,7 +176,9 @@ impl FakeTransom {
             Stock::Empty => paired(None, &[]),
             Stock::Lost => paired(Some(LOST), &[NOTE]),
             Stock::Held => paired(None, &[HELD, NOTE]),
-            Stock::Replied => paired(None, &[REPLIED, DEPLOY, NOTE]),
+            Stock::Replied => paired(None, &[REPLIED, DEPLOY, OUTAGE, NOTE]),
+            Stock::Waits => started(Some(POSTED)),
+            Stock::Alone => started(None),
             Stock::Paired => paired(None, &[DEPLOY, LONG, OUTAGE, NOTE, SENT]),
         }
     }

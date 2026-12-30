@@ -18,6 +18,9 @@ use alloc::vec;
 
 const SESSION: &str = r#"{"server":"https://transom.example.com","token":"transom_t0ken","device":"r1-1","name":"sam","registered":true}"#;
 const LOST: &str = r#"{"session":"https://transom.example.com r1-1","unused":[{"loss":"refused","id":"old","kind":"text","text":"The blue one","revision":0}],"items":[]}"#;
+// A message that was not taken, and one on its way.
+const POSTED: &str = r#"{"session":"https://transom.example.com r1-1","unused":[],"refused":[{"id":"r1","kind":"message","to":"@kay","name":"Kay","text":"Lunch?","question":true}],"items":[{"id":"s1","kind":"message","to":"@ops","text":"The oven is off","question":false}]}"#;
+const ANSWERED: &str = r#"{"id":"m1","from":"@sam","to":"@kay","to_name":"Kay","state":"replied","question":true,"read":false,"updated":"2026-10-16T14:05:00Z","message":{"summary":"Lunch?"},"reply":{"by":"@kay","by_name":"Kay","at":"2026-10-16T14:05:00Z","text":"At **one**, or:\n\n- two\n- three"}}"#;
 const CODE: &[u8] = b"transom-pair:1?server=https%3A%2F%2Ftransom.example.com&code=c0de&verifier=ver1-f_ier";
 // More detents than any page here has.
 const FAR: usize = 40;
@@ -947,6 +950,73 @@ fn renamed_recipient_is_told_by_name() {
 }
 
 #[test]
+fn renamed_recipient_is_written_to_by_a_click_alone() {
+    let mut owner = writing();
+    owner.say_to("@kay", "Lunch?");
+    owner.click_once_read();
+    owner.post_with("308 Permanent Redirect", "Location: /@kaye\r\n", "{}");
+    assert!(owner.tells("new message to @kaye") && owner.stops()[0] == "Ask @kaye", "{:?}", owner.stops());
+    owner.click_once_read();
+    assert_eq!(owner.posted(), [("@kay", "Lunch?", true)], "nothing is chosen, and nothing goes out");
+    owner.turn(1);
+    owner.click_once_read();
+    assert_eq!(owner.posted()[1..], [("@kaye", "Lunch?", true)]);
+    let Some(Command::Send { refused, .. }) = owner.asked.last() else { panic!("no message is sent") };
+    assert!(refused.is_some(), "it takes the place of the first, under a key of its own");
+}
+
+#[test]
+fn messages_that_wait_show_before_the_server_is_reached() {
+    let mut owner = Owner::new(Some(SESSION), Some(POSTED));
+    owner.ui.open_transom();
+    owner.serve();
+    let word = |owner: &Owner, line| owner.ui.transom_item(line).map(|item| item.word).unwrap_or_default();
+    assert_eq!([1, 2].map(|line| word(&owner, line)), ["NOT TAKEN \u{B7} to @kay", "NOT SENT YET \u{B7} to @ops"]);
+    assert_eq!(word(&owner, 0), "ASK OR TELL SOMEONE");
+    owner.ui.transom.grid.choose(0);
+    owner.click();
+    assert_eq!(
+        [0, 1].map(|line| owner.ui.transom_item(line).map(|item| item.name)),
+        [Some("@ops".into()), Some("Kay".into())]
+    );
+    let mut owner = Owner::new(Some(SESSION), None);
+    owner.ui.open_transom();
+    owner.serve();
+    assert_eq!(word(&owner, 0), "SERVER NOT REACHED YET");
+}
+
+#[test]
+fn answers_to_the_owner_stand_beside_what_waits() {
+    let note = question("note", r#""read":false,"#).replace(r#""waiting":true"#, r#""waiting":false"#);
+    let note = note.replace("T14:00", "T15:00");
+    let mut owner = Owner::paired(None, &[note, ANSWERED.into(), question("a", "")]);
+    let ids = |owner: &Owner| owner.ui.transom.rows.iter().map(|row| row.id.clone()).collect::<Vec<_>>();
+    assert_eq!(ids(&owner), ["a", "m1", "note"]);
+    assert_eq!(home_word(&owner.ui.transom.status), "1 WAITS, 1 ANSWER");
+    let mut greeting = String::new();
+    owner.ui.write_greeting(&mut greeting);
+    assert!(greeting.contains("An answer came."), "{greeting}");
+    owner.ui.transom.grid.choose(2);
+    owner.click();
+    owner.serve();
+    assert_eq!(
+        (ids(&owner), home_word(&owner.ui.transom.status)),
+        (vec!["a".into(), "note".into(), "m1".into()], "1 WAITING".into())
+    );
+}
+
+#[test]
+fn keys_that_take_no_more_say_so() {
+    for (mut owner, word) in [(writing(), "TYPE A MESSAGE"), (Owner::before(""), "TYPE AN ANSWER")] {
+        owner.touch_robot();
+        owner.ui.transom.keys.set_text(&"x".repeat(499));
+        assert_eq!(owner.word(), word);
+        owner.ui.transom.keys.set_text(&"x".repeat(500));
+        assert_eq!(owner.word(), "NO ROOM FOR MORE");
+    }
+}
+
+#[test]
 fn message_whose_answer_is_too_large_leaves_its_page() {
     let mut owner = writing();
     owner.say_to("@kay", "Lunch?");
@@ -987,8 +1057,7 @@ fn robots_answer_stands_on_the_exchange_that_shows() {
 
 #[test]
 fn answer_to_the_owner_shows_as_markdown_and_is_read() {
-    let answered = r#"{"id":"m1","from":"@sam","to":"@kay","to_name":"Kay","state":"replied","question":true,"read":false,"updated":"2026-10-16T14:05:00Z","message":{"summary":"Lunch?"},"reply":{"by":"@kay","by_name":"Kay","at":"2026-10-16T14:05:00Z","text":"At **one**, or:\n\n- two\n- three"}}"#;
-    let mut owner = Owner::paired(None, &[answered.into()]);
+    let mut owner = Owner::paired(None, &[ANSWERED.into()]);
     let word = owner.ui.transom_item(1).expect("a line of its own").word;
     assert!(word.starts_with("ANSWERED \u{B7} NEW \u{B7} to @kay"), "{word}");
     owner.click();

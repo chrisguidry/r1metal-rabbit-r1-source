@@ -214,6 +214,26 @@ fn message_to_a_renamed_recipient_is_refused_at_once() {
 }
 
 #[test]
+fn whom_messages_wait_for_can_be_written_to_after_a_restart() {
+    let mut outbox = Outbox::default();
+    outbox.refuse("r1".into(), message("@kay", "Lunch?", true), Some("@kaye".into()));
+    for handle in ["@ops", "@kaye"] {
+        outbox.put(Item { id: handle[1..].into(), deed: Deed::Send(message(handle, "The oven is off", false)) });
+    }
+    let mut state = started(&session(), &outbox);
+    let report = state.take_report();
+    assert_eq!(report.rows.map(|rows| rows.len()), Some(3));
+    let handles = |state: &State| state.to_contacts().into_iter().map(|it| it.party.handle).collect::<Vec<_>>();
+    assert_eq!(handles(&state), ["@kaye", "@ops"], "by the name they go by, whom the last is to first");
+    open_feed(&mut state, &[question("a", "")]);
+    assert_eq!(
+        handles(&state),
+        ["@kaye", "@ops", "@deployer"],
+        "a server that tells none, with whom the inbox tells of"
+    );
+}
+
+#[test]
 fn answer_too_large_to_read_settles_what_was_sent() {
     let mut state = knowing_kay(&question("a", ""));
     let answer = Command::Answer { id: "a".into(), revision: 1, answer: Answer::Choice("yes".into()) };

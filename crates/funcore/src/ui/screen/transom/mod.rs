@@ -44,6 +44,7 @@ const NO_MESSAGES: &str = "NO MESSAGES YET";
 const NEW_MESSAGE: &str = "NEW MESSAGE";
 const ASK_OR_TELL: &str = "ASK OR TELL SOMEONE";
 const NOBODY: &str = "NOBODY TO WRITE TO YET";
+const NOT_REACHED: &str = "SERVER NOT REACHED YET";
 const YOUR_NAME: &str = "YOUR NAME";
 const SERVER: &str = "SERVER";
 const UNPAIR: &str = "UNPAIR";
@@ -228,7 +229,8 @@ impl Ui {
         }
         let does_show = matches!(self.screen, Some(Screen::Transom(_)));
         let has_new_word = words::home_word(&status) != words::home_word(&self.transom.status);
-        let has_new_greeting = status.waiting != self.transom.status.waiting && self.does_greeting_show();
+        let counts = |status: &Status| (status.waiting, status.answered);
+        let has_new_greeting = counts(&status) != counts(&self.transom.status) && self.does_greeting_show();
         let has_new_status = status != self.transom.status;
         let chosen = self.entry_at(self.transom.grid.selection);
         let previous = core::mem::replace(&mut self.transom.status, status);
@@ -242,6 +244,12 @@ impl Ui {
         }
         if let Some(opened) = opened {
             self.take_opened(opened, now_ns);
+        }
+        // Its first line tells whether the server was reached where there is nobody to write to.
+        if self.transom.status.is_connected != previous.is_connected
+            && self.screen == Some(Screen::Transom(TransomPage::Inbox))
+        {
+            self.deal_lines(List::Transom, |index| index < ROWS_FROM);
         }
         if self.transom.status.posted != previous.posted || !sent.is_empty() {
             self.follow_messages(&sent);
@@ -456,7 +464,11 @@ impl Ui {
     fn inbox_item(&self, index: usize) -> Option<Item> {
         let face = |line: usize| self.transom.faces.get(line).cloned();
         let Some(row) = index.checked_sub(ROWS_FROM) else {
-            let word = if self.transom.contacts.is_empty() { NOBODY } else { ASK_OR_TELL };
+            let word = match (self.transom.contacts.is_empty(), self.transom.status.is_connected) {
+                (false, _) => ASK_OR_TELL,
+                (true, true) => NOBODY,
+                (true, false) => NOT_REACHED,
+            };
             return Some(Item { face: face(index), ..Item::lead(NEW_MESSAGE, word) });
         };
         let Some(row) = self.transom.rows.get(row) else {
@@ -480,7 +492,7 @@ impl Ui {
             let badge = match row.part {
                 Part::Waiting => Some(WAITING_BADGE),
                 Part::Ongoing => Some(ONGOING_BADGE),
-                Part::Recent => row.is_sent.then_some(SENT_BADGE),
+                Part::Answered | Part::Recent => row.is_sent.then_some(SENT_BADGE),
             };
             (look_of(&row.party, row.picture.as_ref()), badge)
         };
@@ -648,9 +660,9 @@ impl Ui {
         text.push_str(&words::home_word(&self.transom.status));
     }
 
-    // How many questions wait on the owner, for home's greeting.
-    pub(in crate::ui) const fn transom_waiting(&self) -> usize {
-        self.transom.status.waiting
+    // How many questions wait on the owner, and how many answers they have not read, for home's greeting.
+    pub(in crate::ui) const fn transom_waiting(&self) -> (usize, usize) {
+        (self.transom.status.waiting, self.transom.status.answered)
     }
 
     // What the bar tells while the live feed does not stand: that it connects, or why it failed.

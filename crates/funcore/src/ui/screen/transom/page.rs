@@ -43,6 +43,7 @@ const GONE: &str = "NO LONGER THERE";
 const CHANGED: &str = "MESSAGE CHANGED";
 const NOT_SENT_YET: &str = "NOT SENT YET";
 const TYPE_AN_ANSWER: &str = "TYPE AN ANSWER";
+const NO_ROOM: &str = "NO ROOM FOR MORE";
 const CLICK_TO_ANSWER: &str = "CLICK TO ANSWER";
 const CLICK_TO_SEND: &str = "CLICK TO SEND";
 const CLICK_TO_END: &str = "CLICK TO END IT";
@@ -891,6 +892,9 @@ impl Ui {
         if self.is_choice_cut() {
             return text.push_str(TURN_TO_READ_ON);
         }
+        if transom.is_typing && transom.keys.is_full() {
+            return text.push_str(NO_ROOM);
+        }
         if let Some(message) = self.composed() {
             return text.push_str(self.message_word(message));
         }
@@ -923,6 +927,7 @@ impl Ui {
         let words = BarWords {
             status: Some(status).filter(|status| !status.is_empty()),
             state: self.takes_words().then_some(if is_typing { KEYS } else { VOICE }),
+            covers_path: is_typing && self.transom.keys.is_full(),
             ..BarWords::default()
         };
         View::Conversation {

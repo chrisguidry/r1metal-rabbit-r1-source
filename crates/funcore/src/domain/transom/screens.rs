@@ -107,6 +107,8 @@ pub enum Link {
 pub(crate) enum Part {
     // It waits on the owner.
     Waiting,
+    // An answer to the owner that they have not read.
+    Answered,
     // A situation that goes on.
     Ongoing,
     Recent,
@@ -210,6 +212,8 @@ pub struct Status {
     pub(crate) failure: Option<Cause>,
     /// How many exchanges wait on the owner.
     pub(crate) waiting: usize,
+    /// How many answers to the owner they have not read.
+    pub(crate) answered: usize,
     /// How many answers, messages and ends are not at the server yet.
     pub(crate) unsent: usize,
     /// The exchanges the R1 holds no more whose answers were not taken: no row tells of them.

@@ -1,5 +1,6 @@
 //! An exchange as transom's server tells it: a message, and the reply to it where there is one.
 
+use super::message::is_handle;
 use super::service::{is_id, is_plain_word};
 use super::time::parse_ms;
 use crate::base::json::{is_object, items, number_at, text_at, unescape, value_at, words_at};
@@ -81,6 +82,16 @@ pub struct Party {
     pub(crate) name: Option<String>,
     // The address of their picture, which names its version.
     pub(crate) picture: Option<String>,
+}
+
+impl Party {
+    /// The same one by the name they go by now, where that is told; what they are called besides is not known of it.
+    pub(crate) fn moved_to(&self, name: Option<&str>) -> Party {
+        match name.filter(|name| is_handle(name)) {
+            Some(name) => Party { handle: name.into(), ..Party::default() },
+            None => self.clone(),
+        }
+    }
 }
 
 /// One of the answers a question offers.

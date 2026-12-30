@@ -103,7 +103,7 @@ Every day at 08:00 the device makes an edition, asleep too: on a new device a se
 
 - TRANSOM shows the questions and messages people and agents send you on your own transom server. The server must be reached over https by a public name.
 - To pair: open TRANSOM on the server's page, then DEVICES, PAIR A DEVICE. On the R1, click SCAN QR CODE and hold it before the code. A code for a phone's browser is not the one: the bar says USE PAIR A DEVICE.
-- What waits for you comes first, then what goes on, then the rest. Each line shows what the message is about, and under it who sent it and when. Beside it stands the sender's picture, or their initials. The badge on it: a question mark waits for you, arrows in a circle go on, an arrow up is one you sent. A click opens one.
+- What waits for you comes first, then answers to you that you have not read, then what goes on, then the rest. Each line shows what the message is about, and under it who sent it and when. Beside it stands the sender's picture, or their initials. The badge on it: a question mark waits for you, arrows in a circle go on, an arrow up is one you sent. A click opens one.
 - Turn the wheel to read on, and past the end of the text to stand on a choice. Nothing is chosen until you turn to it. A click answers with what is framed, once.
 - Or hold the button and say your answer: it is written down as a draft, which a click sends. Touch the robot to type instead. A left swipe lets go of a draft. What you typed when the page is left stays as a draft.
 - A second recording takes the place of the draft that is there. Drafts do not outlive a restart.
@@ -113,8 +113,9 @@ Every day at 08:00 the device makes an edition, asleep too: on a new device a se
 - To write yourself: NEW MESSAGE stands over the first line of the inbox, and New message at the foot of each exchange. Choose whom, then hold the button and say it, or touch the robot to type. Read what stands there: say it again to replace it, or change it with the keys. A click on Ask sends it as a question; the line under that has it only tell instead.
 - DRAFT on a line: words you began, or the robot drafted, that are not sent yet. A click opens them; a restart loses them.
 - When the robot drafts a message or an answer, read it before you click. A long one opens at its top with nothing chosen: turn the wheel to its end first; TURN TO READ ON means there is more. The robot never replaces words of your own.
-- An answer to what you asked sounds, and its line says ANSWERED and NEW until you open it.
-- NOT TAKEN on a message of yours: the server refused it, or whom it is to goes by another name now, which the page tells. Change it and send it again, or let go of it.
+- NO ROOM FOR MORE over the keys: they take 500 characters. A message said may be longer.
+- An answer to what you asked sounds, and its line says ANSWERED and NEW, near the top, until you open it. The home screen counts such answers.
+- NOT TAKEN on a message of yours: the server refused it, or whom it is to goes by another name now, which the page tells: it is then to the new name, and a click on Ask sends it there. Change it and send it again, or let go of it.
 - Once the robot has used transom in a conversation, it opens no web address there, since a message may try to have it send something of yours away; FORGET under ROBOT clears that. It can still search the web.
 - SETTINGS, the last line: how often the R1 fetches while it sleeps, the server, your name there, and UNPAIR, which takes two clicks.
 - Unpair a lost R1 on the server's page under DEVICES. Do the same after UNPAIR without a network.

@@ -263,6 +263,11 @@ impl Keyboard {
         self.clock.stir();
     }
 
+    // True where another character would be refused.
+    pub(in crate::ui) fn is_full(&self) -> bool {
+        self.text.chars().count() >= self.max_length
+    }
+
     pub(super) fn is_valid(&self) -> bool {
         (self.min_length..=self.max_length).contains(&self.text.chars().count())
     }
@@ -337,7 +342,7 @@ impl Keyboard {
     }
 
     fn put(&mut self, character: char) {
-        if self.text.chars().count() >= self.max_length || self.is_numeric && !character.is_ascii_digit() {
+        if self.is_full() || self.is_numeric && !character.is_ascii_digit() {
             return self.refuse();
         }
         let line = self.end().0;

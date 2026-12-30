@@ -37,7 +37,7 @@ Awake, the `transom feed` thread follows the server's live feed (`GET /@NAME/exc
 
 What the server sends is held to bounds: a list to 8 MiB, an exchange to 1 MiB, a text to 64 KiB and a line to 1 KiB of what is shown, 64 choices, links or addresses, and 300 exchanges. Letters that draw nothing, those that turn the direction of writing among them, count as none: a name or a label of nothing else falls back to the handle or the key.
 
-**Contacts.** The server tells them in the order the owner last wrote to them, and whom the R1 writes to comes first from then on. They are kept in memory alone, until the next reading: as the feed opens, after the owner answered a question of `@transom`, which may be to allow someone, after a recipient turned out to be renamed, and as an exchange comes from a handle they do not hold, at most once a minute (`CONTACTS_MS`). A server that tells none, by a 404 or any other answer, fails nothing: whom the inbox's exchanges are with stand for them, the latest first (`Inbox::people`).
+**Contacts.** The server tells them in the order the owner last wrote to them, and whom the R1 writes to comes first from then on. They are kept in memory alone, until the next reading: as the feed opens, after the owner answered a question of `@transom`, which may be to allow someone, after a recipient turned out to be renamed, and as an exchange comes from a handle they do not hold, at most once a minute (`CONTACTS_MS`). A server that tells none, by a 404 or any other answer, fails nothing: whom the messages that are not at the server are to, and whom the inbox's exchanges are with, stand for them, the latest first (`Outbox::people`, `Inbox::people`). So it is after a start until the server is reached, where the inbox shows those messages and nothing else.
 
 ## Pictures
 
@@ -78,11 +78,11 @@ A message goes out as an answer does (`outbox::Deed::Send`): drawn a key of 128 
 | taken | the exchange it became opens in the page's place |
 | taken, its recipient not having allowed the owner yet | the same, `held until @alex allows you` |
 | refused | the words, `not sent: the server did not take it`, to change and send again under a new key, or to let go of; a restart keeps them |
-| its recipient goes by another name (308) | the same words, `not sent: @alex goes by the name @alexandra now`; the R1 sends nothing to the new name by itself |
+| its recipient goes by another name (308) | the same words, `not sent: @alex goes by the name @alexandra now`; the page is to the new name from then on (`Party::moved_to`), and only a click sends it there, under a new key |
 | taken, in an answer of more than 1 MiB | the inbox, where the feed brings its exchange: an answer too large to read counts by its status, and what was asked is not asked again (`Request::is_done_by`) |
 | nothing, a page of a proxy's, a fault of the server's | `not sent yet`, and its line first in the inbox |
 
-**Answers to it.** The server marks an exchange the owner sent as unread once someone answers it. That is news: it sounds once and stands as `ANSWERED` and `NEW`, its page shows the reply laid out as Markdown, and opening it marks it read there. One the server says nothing of, as of those answered before it kept such marks, is neither, and nothing sounds for an answer that was there before the R1 first looked.
+**Answers to it.** The server marks an exchange the owner sent as unread once someone answers it. That is news: it sounds once, stands as `ANSWERED` and `NEW` under what waits on the owner, over all else, and is counted by home (`inbox::is_news`), its page shows the reply laid out as Markdown, and opening it marks it read there. One the server says nothing of, as of those answered before it kept such marks, is neither, and nothing sounds for an answer that was there before the R1 first looked.
 
 ## The robot's tool
 

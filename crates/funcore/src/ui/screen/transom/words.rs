@@ -21,6 +21,10 @@ const SESSION_ENDED: &str = "SESSION ENDED";
 const UNPAIRED: &str = "UNPAIRED";
 const NONE_WAITING: &str = "NONE WAITING";
 const WAITING: &str = "WAITING";
+const WAITS: &str = "WAITS";
+const WAIT: &str = "WAIT";
+const ANSWER: &str = "ANSWER";
+const ANSWERS: &str = "ANSWERS";
 const WEB_STARTS: [&str; 2] = ["https://", "http://"];
 // The parts a line is told in.
 const BETWEEN: &str = ", ";
@@ -63,16 +67,20 @@ pub(super) const fn farewell_word(farewell: Farewell) -> &'static str {
 const NOT_ALLOWED: &str = "NOT ALLOWED YET";
 const DECLINED: &str = "DECLINED";
 
-// What the line that opens transom tells: how many exchanges wait on the owner, or that a device is to be paired.
+// What the line that opens transom tells: how many exchanges wait on the owner and how many answers they have not read, or that a device is to be paired.
 pub(super) fn home_word(status: &Status) -> String {
+    let answers = || count_of(status.answered, ANSWER, ANSWERS);
     match (&status.link, status.waiting) {
         (Link::Reading, _) => String::new(),
         (Link::Unpaired(Some(Farewell { is_over: true, .. })), _) => SESSION_ENDED.into(),
         (Link::Unreadable, _) => "SIGN-IN NOT READ".into(),
         (Link::Unpaired(_) | Link::Failed(_), _) => PAIR_A_DEVICE.into(),
         (Link::Pairing, _) => PAIRING.into(),
-        (Link::Paired(_), 0) => NONE_WAITING.into(),
-        (Link::Paired(_), waiting) => format!("{waiting} {WAITING}"),
+        (Link::Paired(_), 0) if status.answered == 0 => NONE_WAITING.into(),
+        (Link::Paired(_), 0) => answers(),
+        (Link::Paired(_), waiting) if status.answered == 0 => format!("{waiting} {WAITING}"),
+        // Short, as Deck's card is no wider than this.
+        (Link::Paired(_), waiting) => format!("{}, {}", count_of(waiting, WAITS, WAIT), answers()),
     }
 }
 
@@ -349,16 +357,19 @@ mod tests {
     #[test]
     fn home_tells_how_transom_stands() {
         let paired = || Link::Paired(Account { host: "transom.example.com".into(), handle: "@sam".into() });
-        for (link, waiting, word) in [
-            (Link::Reading, 0, ""),
-            (Link::Unpaired(None), 0, "PAIR A DEVICE"),
-            (Link::Unpaired(Some(Farewell { is_over: false, dropped: 1 })), 0, "PAIR A DEVICE"),
-            (Link::Unpaired(Some(Farewell { is_over: true, dropped: 0 })), 0, "SESSION ENDED"),
-            (Link::Unreadable, 0, "SIGN-IN NOT READ"),
-            (paired(), 0, "NONE WAITING"),
-            (paired(), 2, "2 WAITING"),
+        for (link, (waiting, answered), word) in [
+            (Link::Reading, (0, 0), ""),
+            (Link::Unpaired(None), (0, 0), "PAIR A DEVICE"),
+            (Link::Unpaired(Some(Farewell { is_over: false, dropped: 1 })), (0, 0), "PAIR A DEVICE"),
+            (Link::Unpaired(Some(Farewell { is_over: true, dropped: 0 })), (0, 0), "SESSION ENDED"),
+            (Link::Unreadable, (0, 0), "SIGN-IN NOT READ"),
+            (paired(), (0, 0), "NONE WAITING"),
+            (paired(), (2, 0), "2 WAITING"),
+            (paired(), (0, 1), "1 ANSWER"),
+            (paired(), (1, 1), "1 WAITS, 1 ANSWER"),
+            (paired(), (2, 3), "2 WAIT, 3 ANSWERS"),
         ] {
-            assert_eq!(home_word(&Status { link, waiting, ..Status::default() }), word);
+            assert_eq!(home_word(&Status { link, waiting, answered, ..Status::default() }), word);
         }
     }
 

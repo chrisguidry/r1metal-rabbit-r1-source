@@ -26,7 +26,7 @@ use super::screen::debug::{PACING_LINE, PACING_NAME, RUNNING};
 use super::screen::typing::KeyboardId;
 use super::screen::voice::RequestList;
 use super::screen::{Screen, View, WindowContent};
-use super::speech::write_screen_word;
+use super::speech::{push_lowercase, write_screen_word};
 use crate::base::math::round;
 use crate::base::pixel::Color;
 use crate::base::time::offset::OFFSETS;
@@ -187,7 +187,10 @@ impl Ui {
 
     fn write_bar_text(&self, style: BarStyle, words: &BarWords<'_>, text: &mut String) {
         match style.text {
-            BarText::Trail => self.write_trail(text),
+            BarText::Trail => match words.status.filter(|_| words.covers_path) {
+                Some(status) => push_lowercase(text, status),
+                None => self.write_trail(text),
+            },
             BarText::Speech => self.write_speech(words, text),
             BarText::Plain => {
                 let figure = words.figure.filter(|_| style.has_figure);

@@ -26,6 +26,8 @@ pub(crate) struct BarWords<'a> {
     pub(crate) place: Option<(usize, usize)>,
     pub(crate) speech: Option<fn(&Ui, &mut String)>,
     pub(crate) state: Option<&'a str>,
+    // The status stands in the path's place too, since the keys are over the status line.
+    pub(crate) covers_path: bool,
 }
 
 impl Ui {

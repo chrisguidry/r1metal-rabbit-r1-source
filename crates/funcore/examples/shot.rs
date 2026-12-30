@@ -330,11 +330,13 @@ const TO_CONTACTS: &[Step] = &[Open("TRANSOM"), Before(1)];
 const TO_MESSAGE: &[Step] = &[Open("TRANSOM"), Before(1), Lines(0)];
 const TABLE: &str = "Can you bring the long table up from the cellar before Saturday?";
 const LONG_MESSAGE: &str = "Hi Alex, we have the whole family here on Saturday from three o'clock on, and I am counting fourteen people with the children. The table in the kitchen takes eight at most, so I would like to put the long one from the cellar beside it, in front of the window.\n\nTwo of its legs come off, and the screws are in the blue tin on the shelf over the washing machine.\n\nCan you bring it up before Saturday, and tell me whether the bench is still down there too?";
+// Longer than the keys take otherwise, so that they stand full.
+const FULL_MESSAGE: &str = "Hi Alex, we have the whole family here on Saturday from three o'clock on, and I am counting fourteen people with the children. The table in the kitchen takes eight at most, so I would like to put the long one from the cellar beside it, in front of the window. Two of its legs come off, and the screws are in the blue tin on the shelf over the washing machine. Can you bring it up before Saturday, and tell me whether the bench is still down there too? And please bring the two folding chairs that stand behind the door.";
 const SAID: &str = "Go on, but leave the carts alone until I have looked at them.";
 // Where the robot stands on the page of an exchange.
 const ROBOT: (i32, i32) = (420, 50);
 
-const SCREENS: [Shot; 182] = [
+const SCREENS: [Shot; 187] = [
     shot("home", &[]),
     shot("home alarm", &[]).with(Stock::Alarm(Some(Way::Wifi))),
     shot("home alarm offline", &[]).with(Stock::Alarm(None)),
@@ -518,6 +520,10 @@ const SCREENS: [Shot; 182] = [
     shot("transom replied line", &[Open("TRANSOM")]).with(REPLIED),
     shot("transom replied", &[Open("TRANSOM"), Lines(1)]).with(REPLIED),
     shot("transom replied end", &[Open("TRANSOM"), Lines(1)]).with(REPLIED).then(&[Act::Turn(30)]),
+    shot("transom home answered", &[Stand("TRANSOM")]).with(REPLIED),
+    shot("transom waits", &[Open("TRANSOM")]).with(Stock::Transom(transom::Stock::Waits)),
+    shot("transom waits contacts", TO_CONTACTS).with(Stock::Transom(transom::Stock::Waits)),
+    shot("transom not reached", &[Open("TRANSOM")]).with(Stock::Transom(transom::Stock::Alone)),
     shot("transom contacts", TO_CONTACTS).with(PAIRED),
     shot("transom message", TO_MESSAGE).with(PAIRED),
     shot("transom message to a long name", &[Open("TRANSOM"), Before(1), Lines(3)]).with(PAIRED),
@@ -539,6 +545,9 @@ const SCREENS: [Shot; 182] = [
     shot("transom message long keys", TO_MESSAGE)
         .with(PAIRED)
         .then(&[Act::Transom(Move::Say(LONG_MESSAGE)), Act::Touch(ROBOT)]),
+    shot("transom message full keys", TO_MESSAGE)
+        .with(PAIRED)
+        .then(&[Act::Transom(Move::Say(FULL_MESSAGE)), Act::Touch(ROBOT)]),
     shot("transom message sent", TO_MESSAGE).with(PAIRED).then(&[Act::Transom(Move::Say(TABLE)), Act::Click]),
     shot("transom message taken", TO_MESSAGE).with(PAIRED).then(&[
         Act::Transom(Move::Say(TABLE)),
@@ -556,6 +565,7 @@ const SCREENS: [Shot; 182] = [
         Act::Transom(Move::Say(TABLE)),
         Act::Click,
         Act::Transom(Move::Renamed),
+        Act::Turn(1),
     ]),
     shot("transom answer drafted", &[Chat]).with(PAIRED).then(&[Act::Transom(Move::DraftedAnswer(SAID))]),
     shot("transom answer drafted long", &[Chat]).with(PAIRED).then(&[Act::Transom(Move::DraftedAnswer(LONG_MESSAGE))]),

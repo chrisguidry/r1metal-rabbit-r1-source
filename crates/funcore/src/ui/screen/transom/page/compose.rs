@@ -11,7 +11,7 @@ use crate::domain::transom::drafts::{self, Chore};
 use crate::domain::transom::exchange::{Answer, Party, Standing, Urgency, subject_of};
 use crate::domain::transom::message::Message;
 use crate::domain::transom::robot::{OWNERS_WORDS, Opening};
-use crate::domain::transom::screens::{Command, Part, Row, Sent};
+use crate::domain::transom::screens::{Command, Part, Posted, Row, Sent};
 use crate::domain::uses::Use;
 use crate::domain::voice::Bid;
 use crate::gfx::portrait::Portrait;
@@ -49,8 +49,8 @@ pub(in crate::ui::screen::transom) struct Compose {
     is_question: bool,
     // The key of the message this one takes the place of, which the server did not take.
     refused: Option<String>,
-    // Whom that one was to goes by another name now, as `Posted` tells it.
-    moved: Option<String>,
+    // Why that one was not taken; whom this one is to is then who its recipient goes by now.
+    fault: String,
     // The owner sent it, and it is changed no more unless the server does not take it.
     is_sent: bool,
     // All it says is the robot's: the owner has neither changed nor sent it.
@@ -60,8 +60,16 @@ pub(in crate::ui::screen::transom) struct Compose {
 impl Compose {
     fn new(to: Party) -> Compose {
         let id = to.handle.clone();
-        let (words, is_question, refused, moved) = (String::new(), true, None, None);
-        Compose { id, to, words, is_question, refused, moved, is_sent: false, is_robots: false }
+        let (words, is_question, refused, fault) = (String::new(), true, None, String::new());
+        Compose { id, to, words, is_question, refused, fault, is_sent: false, is_robots: false }
+    }
+
+    // Stands to be changed and sent anew, since the server did not take it: to the name its recipient goes by now, which only a click sends it to.
+    fn come_back(&mut self, posted: &Posted) {
+        let (to, moved) = (&posted.message.to, posted.moved.as_deref());
+        (self.is_sent, self.refused) = (false, Some(posted.key.clone()));
+        self.fault = words::refused_line(to, moved);
+        self.to = to.moved_to(moved);
     }
 
     // True where letting go of it would lose something.
@@ -141,9 +149,10 @@ impl Ui {
         let page = known.map(|message| message.id.clone()).unwrap_or_else(|| id.clone());
         if known.is_none() {
             let Message { to, text, is_question } = posted.message.clone();
-            let (refused, moved, is_sent) = (posted.is_refused.then_some(id), posted.moved.clone(), !posted.is_refused);
-            let (id, words) = (page.clone(), text);
-            let message = Compose { id, to, words, is_question, refused, moved, is_sent, is_robots: false };
+            let mut message = Compose { id: page.clone(), words: text, is_question, is_sent: true, ..Compose::new(to) };
+            if posted.is_refused {
+                message.come_back(posted);
+            }
             self.transom.messages.push(message);
         }
         self.open_exchange(page);
@@ -170,8 +179,7 @@ impl Ui {
                 }
                 message.id.clone_from(&posted.key);
                 if posted.is_refused {
-                    (message.is_sent, message.refused) = (false, Some(posted.key.clone()));
-                    message.moved.clone_from(&posted.moved);
+                    message.come_back(posted);
                 }
             }
             true
@@ -306,7 +314,7 @@ impl Ui {
             return talk.lay(UNSENT_NOTE, note, true, lines, top);
         }
         if message.refused.is_some() {
-            talk.lay(&words::refused_line(&message.to, message.moved.as_deref()), note, true, lines, top);
+            talk.lay(&message.fault, note, true, lines, top);
         }
         let (kind, kind_note) = if message.is_question { (ASKS, ASKS_NOTE) } else { (TELLS, TELLS_NOTE) };
         if has_words(&message.words) {
@@ -343,7 +351,7 @@ impl Ui {
         let Some(message) = self.composed_mut().filter(|message| !message.is_sent && has_words(&message.words)) else {
             return;
         };
-        (message.is_sent, message.is_robots, message.moved) = (true, false, None);
+        (message.is_sent, message.is_robots) = (true, false);
         let (id, refused, written) = (message.id.clone(), message.refused.take(), message.message());
         if self.transom.kept.as_ref().is_some_and(|kept| kept.exchange == id) {
             self.transom.bids.push(Bid::Job(Chore::LetGo));
@@ -360,7 +368,7 @@ impl Ui {
     pub(super) fn drop_message(&mut self) -> bool {
         let Some(message) = self.composed_mut().filter(|message| !message.is_sent) else { return false };
         let (had_words, refused) = (has_words(&message.words), message.refused.take());
-        (message.moved, message.is_robots) = (None, false);
+        message.is_robots = false;
         message.words.clear();
         let is_dropped = had_words || refused.is_some();
         self.transom.commands.extend(refused.map(Command::LetGo));
