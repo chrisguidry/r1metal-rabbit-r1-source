@@ -8,6 +8,7 @@ use crate::ui::keys::Keyboard;
 pub(crate) enum KeyboardId {
     Password,
     Pin,
+    Apn,
     Passphrase,
     Chat,
     Pokedex,
@@ -19,9 +20,10 @@ pub(crate) enum KeyboardId {
 }
 
 impl KeyboardId {
-    pub(super) const ALL: [KeyboardId; 10] = [
+    pub(super) const ALL: [KeyboardId; 11] = [
         KeyboardId::Password,
         KeyboardId::Pin,
+        KeyboardId::Apn,
         KeyboardId::Passphrase,
         KeyboardId::Chat,
         KeyboardId::Pokedex,
@@ -38,6 +40,7 @@ impl Ui {
         match id {
             KeyboardId::Password => &self.networks.keyboard,
             KeyboardId::Pin => &self.pin.keys,
+            KeyboardId::Apn => &self.mobile.keys,
             KeyboardId::Passphrase => &self.safe.keys,
             KeyboardId::Chat => &self.chat.keys,
             KeyboardId::Pokedex => &self.pokedex.keys,
@@ -53,6 +56,7 @@ impl Ui {
         match id {
             KeyboardId::Password => &mut self.networks.keyboard,
             KeyboardId::Pin => &mut self.pin.keys,
+            KeyboardId::Apn => &mut self.mobile.keys,
             KeyboardId::Passphrase => &mut self.safe.keys,
             KeyboardId::Chat => &mut self.chat.keys,
             KeyboardId::Pokedex => &mut self.pokedex.keys,
@@ -64,7 +68,7 @@ impl Ui {
         }
     }
 
-    // The cells of a keyboard's line: a secret's beside the eye, the passphrase's as many as it may have, so that it stands on one, a typed text's across its room, a spelling's and a call search's in the large writing across the room under the bar.
+    // The cells of a keyboard's line: a secret's beside the eye, the passphrase's as many as it may have, so that it stands on one, a typed text's across its room, an APN's, a spelling's and a call search's in the large writing across the room under the bar.
     fn line_length(&self, id: KeyboardId) -> usize {
         match id {
             KeyboardId::Password | KeyboardId::Pin => secret_cells(&self.ruler, self.ruler.under_bar().x),
@@ -72,7 +76,7 @@ impl Ui {
             KeyboardId::Chat | KeyboardId::Pokedex | KeyboardId::Signal | KeyboardId::Transom | KeyboardId::Web => {
                 self.ruler.text_cells().0.0
             }
-            KeyboardId::Spelling | KeyboardId::CallSearch => self.ruler.text_cells().0.1,
+            KeyboardId::Apn | KeyboardId::Spelling | KeyboardId::CallSearch => self.ruler.text_cells().0.1,
         }
     }
 
@@ -117,6 +121,7 @@ impl Ui {
         match id {
             KeyboardId::Password => self.enter_password(),
             KeyboardId::Pin => self.enter_pin(now_ns),
+            KeyboardId::Apn => self.enter_apn(now_ns),
             KeyboardId::Passphrase => self.enter_passphrase(),
             KeyboardId::Chat => self.send_chat(),
             KeyboardId::Pokedex => self.send_pokedex(now_ns),

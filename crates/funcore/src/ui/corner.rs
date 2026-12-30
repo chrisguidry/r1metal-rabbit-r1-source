@@ -3,16 +3,25 @@ use super::kit::{IconPlace, Kit, find_glyph, read_icon, trace};
 use super::ruler::Ruler;
 use crate::base::math::round;
 use crate::base::pixel::Color;
+use crate::cell::network::MAX_BARS;
 use crate::gfx::Rect;
 use crate::gfx::icon::{Icon, Point};
 use crate::gfx::mask::Mask;
 use crate::gfx::pen::Pen;
 use crate::hw::power::battery::Supply;
-use crate::wifi::radio::Way;
 use alloc::vec::Vec;
 
 pub(super) const WIFI_ICON: &str = icon!("wifi");
 pub(super) const CELL_ICON: &str = icon!("signal_cellular_alt");
+// The mobile network's signal by its bars, and the mark of a try that failed.
+pub(super) const SIGNAL_ICONS: [&str; MAX_BARS as usize + 1] = [
+    icon!("signal_cellular_0_bar"),
+    icon!("signal_cellular_1_bar"),
+    icon!("signal_cellular_2_bar"),
+    icon!("signal_cellular_3_bar"),
+    icon!("signal_cellular_4_bar"),
+];
+pub(super) const NO_SIGNAL_ICON: &str = icon!("signal_cellular_off");
 const BELL_SET: &str = icon!("notifications");
 const BELL_RINGING: &str = icon!("notifications_active");
 pub(super) const BELL_ICONS: [&str; 2] = [BELL_SET, BELL_RINGING];
@@ -78,7 +87,7 @@ pub(super) enum Bell {
 
 pub(super) struct CornerFacts<'a> {
     pub(super) clock: Option<(&'a str, &'a str)>,
-    pub(super) link: Option<Way>,
+    pub(super) link: Option<&'static str>,
     pub(super) bell: Option<Bell>,
     pub(super) bell_time: Option<&'a str>,
     pub(super) is_low: bool,
@@ -227,11 +236,7 @@ const fn battery_colour(kit: &Kit<'_>, facts: &CornerFacts<'_>) -> Color {
 }
 
 fn link_mark<'a>(kit: &Kit<'a>, facts: &CornerFacts<'_>) -> Option<&'a Icon> {
-    let icon = match facts.link? {
-        Way::Wifi => WIFI_ICON,
-        Way::Cell => CELL_ICON,
-    };
-    find_glyph(kit.glyphs, icon)
+    find_glyph(kit.glyphs, facts.link?)
 }
 
 fn bell_mark<'a>(kit: &Kit<'a>, facts: &CornerFacts<'_>) -> Option<(&'a Icon, Color)> {

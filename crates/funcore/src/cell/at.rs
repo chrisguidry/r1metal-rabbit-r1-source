@@ -1,5 +1,6 @@
 //! The modem's AT channel: lines, final results, the answers and unsolicited lines the driving reads, and the commands it sends.
 
+use crate::cell::gsm;
 use crate::cell::link::Interface;
 use alloc::format;
 use alloc::string::String;
@@ -36,6 +37,16 @@ pub(super) const REGISTRATION: &str = "AT+CEREG?";
 pub(super) const DATA_SETUP: [&str; 3] = ["AT+EIFCONFIG=3", "AT+EIAREG=1", "AT+EDALLOW=1"];
 // The detach and the SIM off before a stop.
 pub(super) const POWER_OFF: &str = "AT+EPOF";
+// The level of the cell heard (3GPP TS 27.007, 8.69).
+pub(super) const LEVEL: &str = "AT+CESQ";
+// The network's name in its long form, and the network registered with.
+pub(super) const LONG_NAMES: &str = "AT+COPS=3,0";
+pub(super) const OPERATOR: &str = "AT+COPS?";
+// The first record of the SIM's EF_PNN, which names the network it is of (3GPP TS 31.102, 4.2.58).
+pub(super) const SIM_NETWORK: &str = "AT+CRSM=178,28613,1,4,0";
+
+// The most characters kept of a network's name.
+const MAX_NAME_LENGTH: usize = 32;
 
 /// Lines out of the channel's bytes, which may end in either of CR and LF or both.
 #[derive(Default)]
@@ -123,10 +134,15 @@ pub(super) fn to_final(line: &str) -> Option<Final> {
     Some(Final::Error(code.trim().parse().ok()))
 }
 
-// The comma-separated fields after a line's prefix, each without its spaces and quotes.
+// The fields after a line's prefix, split at the commas outside quotes, each without its spaces and quotes.
 fn fields<'a>(line: &'a str, prefix: &str) -> Option<Vec<&'a str>> {
     let rest = line.strip_prefix(prefix)?.strip_prefix(':')?;
-    Some(rest.split(',').map(|field| field.trim().trim_matches('"')).collect())
+    let mut is_quoted = false;
+    let is_end = |character| {
+        is_quoted ^= character == '"';
+        character == ',' && !is_quoted
+    };
+    Some(rest.split(is_end).map(|field| field.trim().trim_matches('"')).collect())
 }
 
 // A line the modem sends on its own.
@@ -305,6 +321,47 @@ pub(super) fn parse_context(line: &str) -> Option<Context> {
     Some(Context { id: fields.first()?.parse().ok()?, apn: String::from(apn), servers, mtu })
 }
 
+// The LTE signal's level in a line answering `+CESQ`, in dBm of RSRP, none where the modem knows none (3GPP TS 27.007, 8.69).
+pub(super) fn parse_level(line: &str) -> Option<i16> {
+    const RSRP_FIELD: usize = 5;
+    const STEPS: core::ops::RangeInclusive<i16> = 0..=97;
+    const LOWEST: i16 = -141;
+    let step = fields(line, "+CESQ")?.get(RSRP_FIELD)?.parse().ok()?;
+    STEPS.contains(&step).then_some(LOWEST + step)
+}
+
+// A network's name as the screens can show it, without control characters and cut at a length no name needs; none where nothing is left.
+fn to_name(text: &str) -> Option<String> {
+    let name: String = text.chars().filter(|character| !character.is_control()).take(MAX_NAME_LENGTH).collect();
+    Some(String::from(name.trim())).filter(|name| !name.is_empty())
+}
+
+// The name of the network in a line answering `+COPS?`; one the modem knows by its number alone has none.
+pub(super) fn parse_operator(line: &str) -> Option<String> {
+    let name = *fields(line, "+COPS")?.get(2)?;
+    to_name(name).filter(|name| !name.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+// The network's name in a line answering `SIM_NETWORK`: the record's full name, where the SIM keeps it packed in the default alphabet.
+pub(super) fn parse_sim_network(line: &str) -> Option<String> {
+    const DONE: &str = "144";
+    const FULL_NAME: u8 = 0x43;
+    const IS_PACKED: u8 = 0x80;
+    const CODING: u8 = 0x70;
+    const SPARE_BITS: u8 = 0x07;
+    let fields = fields(line, "+CRSM")?;
+    let hex = fields.get(2).filter(|_| fields[0] == DONE)?;
+    let bytes: Option<Vec<u8>> =
+        (0..hex.len() / 2).map(|at| u8::from_str_radix(hex.get(2 * at..2 * at + 2)?, 16).ok()).collect();
+    let bytes = bytes?;
+    let [FULL_NAME, length, rest @ ..] = bytes.as_slice() else {
+        return None;
+    };
+    let (coding, packed) = rest.get(..usize::from(*length))?.split_first()?;
+    let count = (packed.len() * 8).checked_sub(usize::from(coding & SPARE_BITS))? / 7;
+    (coding & (IS_PACKED | CODING) == IS_PACKED).then(|| to_name(&gsm::unpack(packed, count)))?
+}
+
 // A text in a command's quotes, with quotes and backslashes as the modem's escapes, as MediaTek's RIL writes them.
 fn quoted(text: &str) -> String {
     let escaped = text.replace('\\', "\\5C").replace('"', "\\22");
@@ -314,6 +371,11 @@ fn quoted(text: &str) -> String {
 // `AT+CPIN` with the PIN.
 pub(super) fn enter_pin(pin: &str) -> Command {
     Command(format!("AT+CPIN={}", quoted(pin)))
+}
+
+// `AT+EIAAPN` that names the APN the modem attaches with, or none for the network's own, as Rabbit OS's RIL writes it.
+pub(super) fn attach_with(apn: Option<&str>) -> Command {
+    Command(format!("AT+EIAAPN={},0,\"IPV4V6\",\"IPV4V6\",0,\"\",\"\"", quoted(apn.unwrap_or_default())))
 }
 
 // `AT+EAPNACT` that brings the default data connection of `apn` up.
@@ -396,6 +458,41 @@ mod tests {
         );
         assert_eq!(parse_urc("+EPDN: 0, \"update\", 100, 1, \"10.1.2.3\""), None);
         assert_eq!((parse_urc("+ECSQ: 1"), parse_urc("RING")), (None, None));
+    }
+
+    #[test]
+    fn levels() {
+        assert_eq!(parse_level("+CESQ: 99,99,255,255,12,25"), Some(-116));
+        assert_eq!(parse_level("+CESQ: 99,99,255,255,20,97"), Some(-44));
+        assert_eq!((parse_level("+CESQ: 99,99,255,255,255,255"), parse_level("+CESQ: 1,2")), (None, None));
+    }
+
+    #[test]
+    fn network_names() {
+        assert_eq!(parse_operator("+COPS: 0,0,\"Example Net\",7"), Some("Example Net".into()));
+        assert_eq!(parse_operator("+COPS: 0,0,\"Example, Net\",7"), Some("Example, Net".into()));
+        assert_eq!(parse_operator("+COPS: 0,2,\"00101\",7"), None, "a number is no name");
+        assert_eq!((parse_operator("+COPS: 0"), parse_operator("+COPS: 0,0,\"\",7")), (None, None));
+        let named = "+CRSM: 144,0,\"430685C8329BFD064504\"";
+        assert_eq!(parse_sim_network(named), Some("Hello".into()), "the full name, not what follows it");
+        assert_eq!(parse_sim_network("+CRSM: 144,0,\"430685C8329BFD\""), None, "a record cut short");
+        assert_eq!(parse_sim_network("+CRSM: 144,0,\"430590004800690045\""), None, "another alphabet");
+        assert_eq!(parse_sim_network("+CRSM: 106,130,\"\""), None, "no such file");
+        assert_eq!(parse_sim_network("+CRSM: 144,0,\"FFFFFFFF\""), None, "an empty record");
+    }
+
+    #[test]
+    fn plain_network_names() {
+        let two_lines = "+CRSM: 144,0,\"430685C8B4E2F806\"";
+        assert_eq!(parse_sim_network(two_lines), Some("HiGo".into()), "no line's end in a name");
+        let long = format!("+CRSM: 144,0,\"432480{}\"", "E170381C0E87C3".repeat(5));
+        assert_eq!(parse_sim_network(&long).map(|name| name.chars().count()), Some(MAX_NAME_LENGTH));
+    }
+
+    #[test]
+    fn attach_apns() {
+        assert_eq!(attach_with(Some("internet")).text(), "AT+EIAAPN=\"internet\",0,\"IPV4V6\",\"IPV4V6\",0,\"\",\"\"");
+        assert_eq!(attach_with(None).text(), "AT+EIAAPN=\"\",0,\"IPV4V6\",\"IPV4V6\",0,\"\",\"\"");
     }
 
     #[test]

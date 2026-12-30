@@ -116,7 +116,11 @@ impl Ui {
     // A stage's icons of the nodes that show; at home the robot stands in its first place, which draws nothing.
     pub(in crate::ui) fn stage_icons(&self, nodes: &[Node], visible: &[usize], is_home: bool) -> Vec<Icon> {
         let icon = |(item, at): (usize, &usize)| {
-            if is_home && item == HOME { read_icon(NOTHING) } else { icon_of(&self.glyphs, &nodes[*at]) }
+            if is_home && item == HOME {
+                read_icon(NOTHING)
+            } else {
+                icon_of(&self.glyphs, self.icon_shown(&nodes[*at]))
+            }
         };
         visible.iter().enumerate().map(icon).collect()
     }

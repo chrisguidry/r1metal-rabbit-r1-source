@@ -219,17 +219,14 @@ impl Ui {
         is_kept || (is_standing_new || is_config_new) && self.does_line_show(Content::tells_router)
     }
 
-    /// Takes the modem's status; true if the screen changed.
-    #[must_use]
-    pub fn set_modem(&mut self, status: Status) -> bool {
+    // Takes the modem's status; true if the debug screen that tells it changed.
+    pub(super) fn set_modem(&mut self, status: Status) -> bool {
         if self.modem.replace(status) == Some(status) {
             return false;
         }
         let mut word = String::new();
         let _ = write_modem(status, &mut word);
-        let is_fact = self.set_fact(Part::Modem, Some(word));
-        self.deal_menu();
-        is_fact || self.does_line_show(Content::tells_modem)
+        self.set_fact(Part::Modem, Some(word))
     }
 
     // The setting of the chosen line, in the tree or in a screen's list.

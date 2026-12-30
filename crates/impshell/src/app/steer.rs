@@ -333,6 +333,7 @@ impl App {
 
     fn steer_radio(&mut self) {
         let pins = [self.ui.take_pin(), self.host.requests.pin.take()];
+        let (apn, is_tried) = (self.ui.take_apn(), self.ui.take_try());
         let (attach, commands) = (self.host.requests.attach.take(), mem::take(&mut self.host.requests.at));
         let pass = self.ui.scan_request();
         let trial = self.ui.trial_request();
@@ -364,6 +365,13 @@ impl App {
         parts.modem.want(self.ui.settings().is_cellular);
         parts.modem.keep_pin(self.ui.settings().is_pin_kept);
         parts.modem.set_awake(self.ui.is_awake());
+        parts.modem.watch(self.ui.does_watch_network());
+        if let Some(apn) = apn {
+            parts.modem.set_apn(apn);
+        }
+        if is_tried {
+            parts.modem.try_connection();
+        }
         for pin in pins.into_iter().flatten() {
             parts.modem.enter_pin(pin);
         }

@@ -24,6 +24,8 @@ pub enum Use {
     Chat,
     // The conversation's thread forgotten.
     Forget,
+    // A connection over the SIM tried.
+    Connect,
 }
 
 impl Use {
@@ -32,6 +34,7 @@ impl Use {
         match self {
             Use::Chat => "chat",
             Use::Forget => "forget",
+            Use::Connect => "connect",
             Use::Open(destination) => match destination {
                 Destination::PhotoCamera => "photo",
                 Destination::VideoCamera => "video",
@@ -56,6 +59,7 @@ impl Use {
                 Destination::Bell => "bell",
                 Destination::Passphrase => "passphrase",
                 Destination::SimPin => "pin",
+                Destination::Apn => "apn",
                 Destination::Tunnel => "tunnel",
                 Destination::Cost => "cost",
                 Destination::Power => "power",

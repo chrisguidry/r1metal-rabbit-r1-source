@@ -23,7 +23,7 @@ All themes present the same screen tree (`TREE` in `ui/screen/tree.rs`), walked 
 | `SETTINGS` | `FEATURES`, `AI`, `WIFI`, `MOBILE DATA`, `BRIGHTNESS`, `VOLUME`, `THEMES`, `COLORS`, `CLOCK`, `PASSPHRASE`, `USB DRIVE`, `COST`, `POWER`, `ABOUT`; `DEBUG` after `ABOUT` once unlocked |
 | `SETTINGS`, `FEATURES` | `ROBOT`, `SIGNAL`, `NOTES`, `NEWS`, `WEB`, `BELL`, and `POKEDEX`, an extra, each the settings of that feature ([Settings](#settings)) |
 | `SETTINGS`, `AI` | `AI SERVICE`, a setting's line, and `SET OPENAI API KEY` or `SET API KEY` ([The AI keys](#the-ai-keys)); on DeepInfra also `TRANSCRIPTION MODEL`, the switches `LIVE WORDS` and `MISHEARD NAMES`, `PICTURE MODEL` and `VOICE MODEL` ([DeepInfra](deepinfra.md#models)) |
-| `SETTINGS`, `MOBILE DATA` | `MODEM` and `KEEP PIN`, two settings' lines, and `SIM PIN` between them; then `USB MODEM` and `VPN`, two settings' lines, and `TUNNEL` ([Mobile data](#mobile-data)) |
+| `SETTINGS`, `MOBILE DATA` | `MODEM`, a setting's line, `NETWORK`, `APN` and `SIM PIN`, `KEEP PIN`, a setting's line; then `USB MODEM` and `VPN`, two settings' lines, and `TUNNEL` ([Mobile data](#mobile-data)) |
 | `SETTINGS`, `USB DRIVE` | `DRIVE`, a setting's line ([Settings](#settings)) |
 
 **Stage.** In Stage the current icon sits in the middle of the screen, its name and subtitle under it. The clock (local time over weekday and day of month) is in the bottom-left corner, the battery in the bottom-right, and dots down the right edge mark the stage's places. On the top-level stage the `CHAT` place shows the robot over `HOLD TO TALK`. Stages wrap around, and a stage opens on its first icon. Clicking a branch shrinks its icon to the middle of the left edge and brings its stage in from below. Shrunk icons stack upward without overlapping: the newest sits at the middle of the left edge, with a small down-pointing arrowhead between each pair.
@@ -49,7 +49,9 @@ In the other six themes each stage of the tree is a menu, a list of lines (`ui/s
 | `WEB` | where the page that shows is from: its site in capitals (`EN.WIKIPEDIA.ORG`), or the title of a page the model wrote; else `SAY OR TYPE WHERE TO GO` |
 | `POKEDEX` | number and name of the last result (`#0025 PIKACHU`), else `SAY OR TYPE A NAME` |
 | `WIFI` | the network chosen last |
-| `MOBILE DATA`, `USB DRIVE` | what its switch's line tells, `MODEM`'s and `DRIVE`'s (`switch_of`, [Settings](#settings)) |
+| `MOBILE DATA`, `USB DRIVE` | what its switch's line tells, `MODEM`'s and `DRIVE`'s (`switch_of`, [Settings](#settings)); `MOBILE DATA`, with the modem ready, `SEARCHING` or why the last try failed, as `NETWORK` tells it |
+| `NETWORK` | the network ([Mobile data](#mobile-data)) |
+| `APN` | the APN typed, else `AUTOMATIC` |
 | `SIM PIN` | `NEEDED, 3 TRIES LEFT` while the SIM waits for its PIN with mobile data on, else nothing |
 | `TUNNEL` | `KEPT` while a tunnel's config is kept, else `NONE YET` |
 | `BRIGHTNESS` | `50%` |
@@ -71,7 +73,7 @@ The counts come from the threads that own the files (`Tally`), each replacing it
 
 **Suggestions (Companion).** Companion's home begins with the robot's place, then lists `PHOTO`, `PICTURES` and `NEWS` (`SUGGESTED`), then `EVERYTHING`, which opens the tree's lines, all but `CHAT`, as rows like every list of Companion: an icon in the mark colour before the name, on no card. A suggestion has no subtitle.
 
-**Uses.** Every run of a menu action, in every theme, whether started by hand on the stages, a menu or a suggestion, or by the conversation (`Ui::run_action`), and in Rail a screen the pane opened once a click gives it the wheel (`Ui::enter_rail_screen`), is kept by its word (`Use::to_word`): `chat`, `signal`, `calls`, `photo`, `video`, `pictures`, `videos`, `notes`, `translator`, `news`, `rundowns`, `spellings`, `web`, `pokedex`, `wifi`, `brightness`, `volume`, `themes`, `colours`, `clock`, `bell`, `passphrase`, `pin`, `tunnel`, `cost`, `power`, `about`, `memory`, `days`, `forget`, `debug`. The `settings` thread appends it with its UTC second to `.r1metal/analytics/uses`, whatever the logging ([Storage](../firmware/storage.md)).
+**Uses.** Every run of a menu action, in every theme, whether started by hand on the stages, a menu or a suggestion, or by the conversation (`Ui::run_action`), and in Rail a screen the pane opened once a click gives it the wheel (`Ui::enter_rail_screen`), is kept by its word (`Use::to_word`): `chat`, `signal`, `calls`, `photo`, `video`, `pictures`, `videos`, `notes`, `translator`, `news`, `rundowns`, `spellings`, `web`, `pokedex`, `wifi`, `brightness`, `volume`, `themes`, `colours`, `clock`, `bell`, `passphrase`, `pin`, `apn`, `connect`, `tunnel`, `cost`, `power`, `about`, `memory`, `days`, `forget`, `debug`. The `settings` thread appends it with its UTC second to `.r1metal/analytics/uses`, whatever the logging ([Storage](../firmware/storage.md)).
 
 Above the suggestions the robot speaks at most two lines: a greeting by hour (`Good morning.` from 05:00, `Good afternoon.` from 12:00, `Good evening.` from 18:00, `Good night.` from 22:00, `Hello.` while the time is unknown), then, where they apply, `I am low, at 12%. A cable soon?`, `Anna wrote.` or `3 people wrote.` while Signal messages wait unread, `Today's news is ready.`, `I keep 3 notes.` (`I keep a note.`), and `I am at 64%.` or `I am on the cable, at 64%.`. A sentence that does not fit is dropped; a full greeting reads `Good afternoon. Today's news is ready. I keep 3 notes. I am at 64%.`
 
@@ -235,16 +237,22 @@ After a pass, a successful join or a forget, the first network is selected if th
 
 ## Mobile data
 
-`signal_cellular_alt`, after `WIFI`, the mark beside the battery while the device is online over the modem ([Battery](#battery)): a level of six lines (`MOBILE_DATA_SETTINGS` in `ui/screen/tree.rs`), its own line in `SETTINGS` telling what `MODEM` tells. No line sets the APN ([Cell](../firmware/cell.md#choices)).
+`signal_cellular_alt`, after `WIFI`, a level of eight lines (`MOBILE_DATA_SETTINGS` in `ui/screen/tree.rs`). Its own line in `SETTINGS` and `NETWORK`'s show in that icon's place the signal's bars while a level is heard (`signal_cellular_0_bar` to `signal_cellular_4_bar`), and `signal_cellular_off` where the last try failed (`Mobile::icon`).
 
 | Line | Icon | Click |
 |---|---|---|
 | `MODEM` | `cell_tower` | switches mobile data on or off ([Settings](#settings)) |
+| `NETWORK` | the signal's | tries a connection over the SIM, on WiFi too |
+| `APN` | `captive_portal` | opens the APN's keyboard |
 | `SIM PIN` | `sim_card` | opens the PIN's keyboard |
 | `KEEP PIN` | `password` | switches whether a PIN the SIM takes is kept ([Settings](#settings)) |
 | `USB MODEM` | `router` | switches whether a computer on the cable is lent the modem's connection ([Settings](#settings)); the connection is the modem's, so nothing is lent while `MODEM` is off or the modem takes no asks |
 | `VPN` | `vpn_lock` | switches whether that computer's packets leave through the tunnel alone ([Settings](#settings)) |
 | `TUNNEL` | `vpn_key` | opens the tunnel's window |
+
+**The network** (`ui/screen/mobile.rs`). `NETWORK` tells how the device stands with it, then what is known of the bars of four and the level, and last of its name: `NOT CONNECTED, 4/4, -95 DBM, Example Net`. The state is `NOT CONNECTED`, `SEARCHING`, `CONNECTING`, `CONNECTED`, `NO NETWORK FOUND`, `REFUSED BY NETWORK` or `NO DATA CONNECTION`; until the modem is ready the line tells what `MODEM` tells. The radio is on while the level is open, for as long as the device is awake, and the level is read live (`Ui::does_watch_network`); in Rail that begins once the level is entered, not as the wheel passes it. A click has a connection tried at once, whatever failed before, and the robot nods; while one is under way, while the device is online over the modem or the modem is not ready, the line swings. The try keeps the device awake and ends with the level: what it is and what it leaves alone is in [Cell](../firmware/cell.md#choices).
+
+**The APN's keyboard** is the password's ([WiFi](#wifi)) with nothing hidden, opened on the APN kept. The bar shows `APN` over `EMPTY FOR AUTOMATIC` (Companion: `The APN? Or leave it empty.`). Done keeps the name and has it tried at once where it is another and the modem is ready, the robot nods, and the level shows again; an empty line keeps none, `AUTOMATIC`; a text that is no APN shakes and stays. A left swipe above the keys returns to the level and discards the text.
 
 **The PIN's keyboard** (`ui/screen/pin.rs`) is the password's ([WiFi](#wifi)), opened on its digits, which it keeps: a key that is no digit types nothing, and the wheel, shift and the layer key change no layer, each shaking the text. The bar shows `SIM PIN` (Companion: `The SIM's PIN?`); the PIN stands under it, a dot a digit until the eye shows it. The done key is dim until the PIN has 4 to 8 digits (`sim::PIN_DIGITS`). Done hands the PIN to the modem's thread (`Ui::take_pin`), the robot nods, and the level shows again; when the SIM is given it and when it is kept: [Modem](../hardware/modem.md#in-r1metal). A left swipe above the keys returns to the level and discards the text. The robot watches the key under the finger.
 
@@ -598,7 +606,7 @@ Last item under `SETTINGS` once unlocked (`bug_report`, `ui/screen/debug.rs`). T
 
 ## Battery
 
-The battery icon sits in the bottom-right corner of every stage and of Dial's and Companion's home; in Deck it is at the right end of home's top line; in Rail under the rail's icons on every screen the rail shows, as tall as two lines of the small writing, over the time in the small writing (`CornerStyle::Rail`); Terminal's status line shows the level as text. In Pads it is at the right end of the display's small line at home, as tall as the heading font (`CornerStyle::Display`). The icon shows the level; its colour shows what is done with the cell. While the device is in a network, the network's mark stands left of the battery, WiFi's (`wifi`) or, online over the modem, mobile data's (`signal_cellular_alt`), as the radio tells the way its stay goes (`radio::Report.link`), as tall as the battery and a gap from it, in every theme that draws the battery (`Corner::draw`), in Rail right of it, as tall as the small writing, over the bell, the drawing of the upper one beginning where the battery's does and of the lower one ending where it ends, the battery's body and the two centred on the rail as one; Terminal's status line writes `WIFI` or `MOBILE` after the level off the cable. Left of those stands the bell ([The bell](#the-bell)).
+The battery icon sits in the bottom-right corner of every stage and of Dial's and Companion's home; in Deck it is at the right end of home's top line; in Rail under the rail's icons on every screen the rail shows, as tall as two lines of the small writing, over the time in the small writing (`CornerStyle::Rail`); Terminal's status line shows the level as text. In Pads it is at the right end of the display's small line at home, as tall as the heading font (`CornerStyle::Display`). The icon shows the level; its colour shows what is done with the cell. While the device is in a network, the network's mark stands left of the battery, WiFi's (`wifi`) or, online over the modem, the bars of its signal (`signal_cellular_0_bar` to `signal_cellular_4_bar`, none before a level is read), as the radio tells the way its stay goes (`radio::Report.link`), as tall as the battery and a gap from it, in every theme that draws the battery (`Corner::draw`), in Rail right of it, as tall as the small writing, over the bell, the drawing of the upper one beginning where the battery's does and of the lower one ending where it ends, the battery's body and the two centred on the rail as one; Terminal's status line writes `WIFI` or `MOBILE 3/4` after the level off the cable. In no network, with `MODEM` on, `signal_cellular_off` stands there where the last try over the modem failed, until WiFi is back (`Ui::link_icon`), in Terminal `NO MOBILE`. Left of those stands the bell ([The bell](#the-bell)).
 
 | State | Icon | Colour |
 |---|---|---|

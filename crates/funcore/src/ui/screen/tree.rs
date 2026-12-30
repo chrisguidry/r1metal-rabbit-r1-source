@@ -3,6 +3,7 @@ use super::bell::NONE_SET;
 use super::calls::CALL_ICON;
 use super::keying::{KEY_ICON, SET_KEY};
 use super::levels::{SOUNDS, SPEAKER_ICON, SUN_ICON};
+use super::mobile;
 use super::voice::PageId;
 use crate::base::time::offset;
 use crate::base::time::write_duration;
@@ -66,12 +67,14 @@ impl Content {
         if let Content::Setting(setting) = self { Some(setting) } else { None }
     }
 
-    // True for a line whose word tells the modem's state: its level's, its setting's and the SIM PIN's.
+    // True for a line that tells of the modem: its level's, its setting's, the network's, the APN's and the SIM PIN's.
     pub(in crate::ui) fn tells_modem(self) -> bool {
         match self {
             Content::Level(nodes) => holds(nodes, Setting::Cellular),
             Content::Setting(setting) => setting == Setting::Cellular,
-            Content::Action(action) => action == Use::Open(Destination::SimPin),
+            Content::Action(action) => {
+                matches!(action, Use::Connect | Use::Open(Destination::SimPin | Destination::Apn))
+            }
             Content::Note(_) | Content::Slot(_) | Content::Keys => false,
         }
     }
@@ -268,8 +271,10 @@ const NEWS_SETTINGS: [Node; 6] = [
     setting(scene::REQUEST_REASONING, EFFORT_ICON, Setting::Effort(Task::Rundowns)),
 ];
 const POKEDEX_SETTINGS: [Node; 1] = [setting(scene::LANGUAGE, icon!("language"), Setting::PokedexLanguage)];
-const MOBILE_DATA_SETTINGS: [Node; 6] = [
+const MOBILE_DATA_SETTINGS: [Node; 8] = [
     setting(scene::MODEM, icon!("cell_tower"), Setting::Cellular),
+    leaf(scene::NETWORK, CELL_ICON, Use::Connect),
+    screen(scene::APN, icon!("captive_portal"), Destination::Apn),
     screen(scene::SIM_PIN, icon!("sim_card"), Destination::SimPin),
     setting(scene::KEEP_PIN, icon!("password"), Setting::KeepPin),
     setting(scene::USB_MODEM, icon!("router"), Setting::Modem),
@@ -487,8 +492,20 @@ fn visible(nodes: &[Node], gate: Gate) -> impl Iterator<Item = &Node> {
     nodes.iter().filter(move |node| node.presence.is_visible(gate))
 }
 
-pub(in crate::ui) fn icon_of(glyphs: &[(&'static str, Icon)], node: &Node) -> Icon {
-    find_glyph(glyphs, node.icon).cloned().unwrap_or_else(|| read_icon(node.icon))
+pub(in crate::ui) fn icon_of(glyphs: &[(&'static str, Icon)], icon: &str) -> Icon {
+    find_glyph(glyphs, icon).cloned().unwrap_or_else(|| read_icon(icon))
+}
+
+// True for a node whose line shows the mobile network's signal in place of its own icon.
+pub(super) fn shows_signal(node: &Node) -> bool {
+    node.icon == CELL_ICON
+}
+
+// The points of a node's icon, or of the largest its line may show in its place.
+fn points_of(node: &Node, glyphs: &[(&'static str, Icon)]) -> usize {
+    let shown: &[&str] = if shows_signal(node) { &mobile::ICONS } else { &[] };
+    let icons = shown.iter().copied().chain([node.icon]);
+    icons.filter_map(|icon| find_glyph(glyphs, icon)).map(Icon::points).max().unwrap_or(0)
 }
 
 pub(in crate::ui) fn node_icons(nodes: &'static [Node], icons: &mut Vec<&'static str>) {
@@ -502,7 +519,7 @@ pub(in crate::ui) fn node_icons(nodes: &'static [Node], icons: &mut Vec<&'static
 
 pub(in crate::ui) fn max_points(nodes: &'static [Node], glyphs: &[(&'static str, Icon)]) -> usize {
     let shown = nodes.iter().filter(|node| node.presence != Presence::Never);
-    let own = shown.filter_map(|node| find_glyph(glyphs, node.icon)).map(Icon::points).sum();
+    let own = shown.map(|node| points_of(node, glyphs)).sum();
     nodes
         .iter()
         .filter_map(|node| if let Content::Level(nodes) = node.content { Some(nodes) } else { None })
@@ -722,7 +739,7 @@ impl Ui {
     }
 
     pub(in crate::ui) fn run_action(&mut self, action: Use, now_ns: u64) -> Option<Action> {
-        if action != Use::Forget {
+        if !matches!(action, Use::Forget | Use::Connect) {
             self.depart(FORWARD);
         }
         self.uses.push(action);
@@ -734,6 +751,7 @@ impl Ui {
         match action {
             Use::Chat => self.open_chat(),
             Use::Forget => self.forget_thread(now_ns),
+            Use::Connect => self.try_network(now_ns),
             Use::Open(destination) => return self.open_destination(destination),
         }
         None
@@ -764,6 +782,7 @@ impl Ui {
             Destination::Bell => self.open_bell(),
             Destination::Passphrase => self.change_passphrase(),
             Destination::SimPin => self.open_pin(),
+            Destination::Apn => self.open_apn(),
             Destination::Tunnel => self.open_tunnel(),
             Destination::Cost => self.open_cost(),
             Destination::Power => self.open_power(),
@@ -906,15 +925,25 @@ impl Ui {
         let item = match node.content {
             // On DeepInfra a use's model is chosen from a list.
             Content::Setting(Setting::Model(_)) if self.is_on_deepinfra() => Item::lead(node.name, word),
-            Content::Setting(_) | Content::Note(_) | Content::Action(Use::Forget) => Item::new(node.name, word),
+            Content::Setting(_) | Content::Note(_) | Content::Action(Use::Forget | Use::Connect) => {
+                Item::new(node.name, word)
+            }
             Content::Level(_) | Content::Action(_) | Content::Slot(_) | Content::Keys => Item::lead(node.name, word),
         };
-        item.with_icon(node.icon)
+        item.with_icon(self.icon_shown(node))
+    }
+
+    // The icon a node's line shows: its own, or for the mobile network's the one that tells its signal.
+    pub(in crate::ui) fn icon_shown(&self, node: &Node) -> &'static str {
+        if shows_signal(node) { self.mobile.icon() } else { node.icon }
     }
 
     pub(in crate::ui) fn write_node_word(&self, node: &Node, text: &mut String) {
         let main = if let Content::Level(nodes) = node.content { main_setting(nodes) } else { None };
         if let Some(setting) = main {
+            if setting == Setting::Cellular && self.write_network_state(text) {
+                return;
+            }
             return self.write_setting(setting, text);
         }
         let action = match node.content {
@@ -941,6 +970,7 @@ impl Ui {
             match action {
                 Use::Chat => text.push_str(HOLD_TO_TALK),
                 Use::Forget => text.push_str(FORGET_WORD),
+                Use::Connect => self.write_network_word(text),
                 Use::Open(_) => {}
             }
             return;
@@ -957,6 +987,7 @@ impl Ui {
                 count => drop(write!(text, "{count} SET")),
             },
             Destination::SimPin => self.write_pin_word(text),
+            Destination::Apn => self.write_apn_word(text),
             Destination::Tunnel => text.push_str(self.tunnel_word()),
             Destination::Power => {
                 if let Some((level, _)) = self.charge.reading {

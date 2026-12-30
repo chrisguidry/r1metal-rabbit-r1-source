@@ -26,6 +26,8 @@ pub(crate) const SETTINGS: &str = "SETTINGS";
 pub(crate) const WIFI: &str = "WIFI";
 pub(super) const MOBILE_DATA: &str = "MOBILE DATA";
 pub(crate) const MODEM: &str = "MODEM";
+pub(crate) const NETWORK: &str = "NETWORK";
+pub(crate) const APN: &str = "APN";
 pub(crate) const SIM_PIN: &str = "SIM PIN";
 pub(crate) const KEEP_PIN: &str = "KEEP PIN";
 pub(crate) const USB_MODEM: &str = "USB MODEM";
@@ -170,6 +172,7 @@ pub enum Scene {
     Debug,
     Keyboard,
     Pin,
+    Apn,
     Networks,
     Known,
     Cost,
@@ -271,6 +274,7 @@ impl Scene {
             Scene::Debug => (DEBUG, ""),
             Scene::Keyboard => ("KEYBOARD", "PASSWORD"),
             Scene::Pin => ("KEYBOARD", SIM_PIN),
+            Scene::Apn => ("KEYBOARD", APN),
             Scene::Networks => ("NETWORKS", ""),
             Scene::Known => ("KNOWN NETWORK", ""),
             Scene::Cost => (COST, ""),
@@ -339,6 +343,7 @@ mod tests {
             (Scene::Debug, ("DEBUG", "")),
             (Scene::Keyboard, ("KEYBOARD", "PASSWORD")),
             (Scene::Pin, ("KEYBOARD", "SIM PIN")),
+            (Scene::Apn, ("KEYBOARD", "APN")),
             (Scene::Networks, ("NETWORKS", "")),
             (Scene::Known, ("KNOWN NETWORK", "")),
             (Scene::Cost, ("COST", "")),

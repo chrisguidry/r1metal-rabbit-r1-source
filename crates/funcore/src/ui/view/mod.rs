@@ -319,7 +319,7 @@ impl Ui {
     fn draw_corner(&self, pen: &mut Pen<'_, '_>) {
         let facts = CornerFacts {
             clock: self.clock.as_ref().map(|clock| (clock.0.as_str(), clock.1.as_str())),
-            link: self.link,
+            link: self.link_icon(),
             bell: self.bell(),
             bell_time: self.bell_time(),
             is_low: self.charge.is_low,

@@ -1,4 +1,5 @@
 use super::Screen;
+use crate::cell::network::MAX_BARS;
 use crate::domain::cost::MONTH;
 use crate::domain::scene::shelf_names;
 use crate::ui::Ui;
@@ -10,6 +11,7 @@ use core::fmt::Write;
 const STATUS_CABLE: &str = " CABLE";
 const STATUS_WIFI: &str = " WIFI";
 const STATUS_MOBILE: &str = " MOBILE";
+const STATUS_NO_MOBILE: &str = " NO MOBILE";
 const STATUS_MORE: &str = "--More--";
 const PERCENT: i64 = 100;
 const HOME: &str = "home";
@@ -66,12 +68,13 @@ impl Ui {
             let _ = write!(text, "{level}%");
         }
         let is_plugged = reading.is_some_and(|reading| reading.1.is_plugged());
-        text.push_str(match (is_plugged, self.link) {
-            (true, _) => STATUS_CABLE,
-            (false, Some(Way::Wifi)) => STATUS_WIFI,
-            (false, Some(Way::Cell)) => STATUS_MOBILE,
-            (false, None) => "",
-        });
+        let _ = match (is_plugged, self.link) {
+            (true, _) => text.write_str(STATUS_CABLE),
+            (false, Some(Way::Wifi)) => text.write_str(STATUS_WIFI),
+            (false, Some(Way::Cell)) => write!(text, "{STATUS_MOBILE} {}/{MAX_BARS}", self.mobile_bars()),
+            (false, None) if self.has_mobile_failed() => text.write_str(STATUS_NO_MOBILE),
+            (false, None) => Ok(()),
+        };
         self.write_bell(text);
         if text.starts_with(' ') {
             text.remove(0);

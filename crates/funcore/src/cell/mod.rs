@@ -1,12 +1,14 @@
-//! The LTE modem: the kernel's records, the file service and RPC it asks of the AP, its drives, AT commands, its network interface, the SIM's file, the record of attaches, and the modem's state machine.
+//! The LTE modem: the kernel's records, the file service and RPC it asks of the AP, its drives, AT commands, its network interface, the network's level and name, the SIM's file, the record of attaches, and the modem's state machine.
 
 pub mod at;
 pub mod attaches;
 pub mod ccci;
 pub mod drives;
 pub mod files;
+mod gsm;
 pub mod link;
 pub mod modem;
+pub mod network;
 pub mod rpc;
 pub mod sim;
 pub mod stream;

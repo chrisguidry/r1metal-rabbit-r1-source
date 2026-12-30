@@ -148,6 +148,14 @@ impl Stage {
         }
     }
 
+    // Takes another icon for a node that stays where it stands; true if it shows.
+    pub(in crate::ui) fn set_icon(&mut self, at: usize, icon: Icon) -> bool {
+        if let Some(shown) = self.icons.get_mut(at) {
+            *shown = icon;
+        }
+        self.flyers.iter().any(|flyer| flyer.icon == at)
+    }
+
     fn dock_side(&self) -> f32 {
         self.side * DOCK_SHARE
     }

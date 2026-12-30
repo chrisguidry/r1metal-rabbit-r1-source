@@ -15,6 +15,7 @@ pub(super) mod input;
 pub(super) mod keying;
 pub(super) mod levels;
 pub(super) mod memos;
+pub(super) mod mobile;
 pub(super) mod models;
 pub(super) mod networks;
 pub(super) mod pin;
@@ -56,11 +57,12 @@ use bar::BarWords;
 use transom::TransomPage;
 use typing::KeyboardId;
 
-pub(super) const ICONS: [&[&str]; 14] = [
+pub(super) const ICONS: [&[&str]; 15] = [
     &cost::ICONS,
     &power::ICONS,
     &memos::ICONS,
     &networks::ICONS,
+    &mobile::ICONS,
     &keying::ICONS,
     &signal::ICONS,
     &transom::ICONS,
@@ -78,6 +80,7 @@ pub(super) enum Screen {
     Debug,
     Keyboard,
     Pin,
+    Apn,
     Networks,
     Known,
     Cost,
@@ -149,6 +152,7 @@ impl Screen {
         match self {
             Screen::Keyboard => Some(KeyboardId::Password),
             Screen::Pin => Some(KeyboardId::Pin),
+            Screen::Apn => Some(KeyboardId::Apn),
             Screen::Spelling => Some(KeyboardId::Spelling),
             Screen::CallSearch => Some(KeyboardId::CallSearch),
             _ => None,

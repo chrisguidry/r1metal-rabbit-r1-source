@@ -7,7 +7,9 @@ mod transom;
 
 use r1_funcore::base::pixel::PixelFormat;
 use r1_funcore::base::time::{NANOS_PER_MS, NANOS_PER_SECOND};
-use r1_funcore::cell::modem::Status as ModemStatus;
+use r1_funcore::cell::modem::{Report as ModemReport, Status as ModemStatus};
+use r1_funcore::cell::network::{Failure, Network as MobileNetwork, Signal, Standing as MobileStanding};
+use r1_funcore::cell::sim::Sim;
 use r1_funcore::domain::bell::Bell;
 use r1_funcore::domain::bell::state::Report as BellReport;
 use r1_funcore::domain::calls::{Ending, Member, Phase as CallPhase, View as CallView};
@@ -174,6 +176,8 @@ const NETWORKS: [(&str, i32, Security); 10] = [
 const KNOWN_NETWORKS: [(&str, bool); 3] = [("Upstairs", true), ("Guests", false), ("Seaside", true)];
 // A SIM that waits for its PIN, every try left.
 const MODEM: ModemStatus = ModemStatus::Pin(3);
+const MOBILE_NAME: &str = "Example Net";
+const SIM_FILE: &str = "apn internet\n";
 // More than any level of the tree has.
 const MAX_STEPS: usize = 32;
 
@@ -201,7 +205,8 @@ enum Stock {
     Alarm(Option<Way>),
     // An alarm, a reminder and a timer.
     Bell,
-    Mobile,
+    // The modem ready, with how it stands with the network and the level it hears.
+    Mobile(MobileStanding, Option<i16>),
     Rundowns,
     Spellings,
     Calls,
@@ -297,6 +302,7 @@ const fn call(name: &'static str, walk: &'static [Step], acts: &'static [Act]) -
 }
 
 const TO_RUNDOWNS: [Step; 4] = [Open("SETTINGS"), Open("FEATURES"), Open("NEWS"), Open("SECTIONS")];
+const TO_NETWORK: [Step; 3] = [Open("SETTINGS"), Open("MOBILE DATA"), Stand("NETWORK")];
 const TO_SPELLINGS: [Step; 4] = [Open("SETTINGS"), Open("FEATURES"), Open("SIGNAL"), Open("SPELLINGS")];
 // The newest call of the log, called back with sound alone, or with this side's picture.
 const TO_AUDIO_CALL: [Step; 3] = [Open("CALLS"), Lines(0), Lines(0)];
@@ -322,11 +328,14 @@ const SAID: &str = "Go on, but leave the carts alone until I have looked at them
 // Where the robot stands on the page of an exchange.
 const ROBOT: (i32, i32) = (420, 50);
 
-const SCREENS: [Shot; 153] = [
+const SCREENS: [Shot; 161] = [
     shot("home", &[]),
     shot("home alarm", &[]).with(Stock::Alarm(Some(Way::Wifi))),
     shot("home alarm offline", &[]).with(Stock::Alarm(None)),
-    shot("home mobile", &[]).with(Stock::Mobile),
+    shot("home mobile", &[]).with(Stock::Mobile(MobileStanding::Connected, Some(-95))),
+    shot("home mobile weak", &[]).with(Stock::Mobile(MobileStanding::Connected, Some(-116))),
+    shot("home mobile faint", &[]).with(Stock::Mobile(MobileStanding::Connected, Some(-135))),
+    shot("home mobile failed", &[]).with(Stock::Mobile(MobileStanding::Failed(Failure::NotFound), None)),
     shot("bell", &[Open("BELL")]).with(Stock::Bell),
     shot("bell listening", &[Open("BELL")]).with(Stock::Bell).then(&[Act::Listen(Job::Bell)]),
     shot("bell entry", &[Open("BELL"), Lines(1)]).with(Stock::Bell),
@@ -384,6 +393,13 @@ const SCREENS: [Shot; 153] = [
     shot("network", &[Open("SETTINGS"), Open("WIFI"), Lines(1)]),
     shot("password", &[Open("SETTINGS"), Open("WIFI"), Lines(2)]),
     shot("mobile data", &[Open("SETTINGS"), Open("MOBILE DATA")]),
+    shot("mobile network", &TO_NETWORK).with(Stock::Mobile(MobileStanding::Registered, Some(-95))),
+    shot("mobile searching", &TO_NETWORK).with(Stock::Mobile(MobileStanding::Searching, Some(-116))),
+    shot("mobile refused", &TO_NETWORK).with(Stock::Mobile(MobileStanding::Failed(Failure::Refused), Some(-116))),
+    shot("mobile failed", &[Open("SETTINGS"), Stand("MOBILE DATA")])
+        .with(Stock::Mobile(MobileStanding::Failed(Failure::NotFound), None)),
+    shot("apn", &[Open("SETTINGS"), Open("MOBILE DATA"), Open("APN")])
+        .with(Stock::Mobile(MobileStanding::Registered, Some(-95))),
     shot("sim pin", &[Open("SETTINGS"), Open("MOBILE DATA"), Open("SIM PIN")]),
     shot("tunnel", &[Open("SETTINGS"), Open("MOBILE DATA"), Open("TUNNEL")]),
     shot("usb drive", &[Open("SETTINGS"), Open("USB DRIVE")]),
@@ -1279,7 +1295,7 @@ fn full_ui(theme: Theme) -> Ui {
     ui.set_link(Some(Way::Wifi));
     ui.set_known(known_entries());
     ui.set_settings(Settings { is_cellular: true, is_modem: true, uses_tunnel: true, ..ui.settings() });
-    ui.set_modem(MODEM);
+    ui.take_modem_report(ModemReport { status: Some(MODEM), ..ModemReport::default() });
     // A computer on the cable, its packets in the tunnel whose config is kept.
     let router = RouterReport { standing: Some(Standing::Tunnel), has_config: Some(true), store: Vec::new() };
     ui.take_router_report(&router, 0);
@@ -1536,6 +1552,20 @@ fn home_turns(folder: &str, degrees: i32) {
     }
 }
 
+// The network's name is told of a device in it; one connected is in no other network.
+fn set_mobile(ui: &mut Ui, standing: MobileStanding, dbm: Option<i16>) {
+    let is_in = matches!(standing, MobileStanding::Registered | MobileStanding::Connected);
+    let network = MobileNetwork {
+        standing,
+        signal: dbm.map(|dbm| Signal::new(dbm, None)),
+        name: is_in.then(|| String::from(MOBILE_NAME)),
+        is_trying: false,
+    };
+    let apn = Some(Sim::parse(SIM_FILE).apn().cloned());
+    ui.set_link((standing == MobileStanding::Connected).then_some(Way::Cell));
+    ui.take_modem_report(ModemReport { status: Some(ModemStatus::Ready), network: Some(network), apn });
+}
+
 impl Stock {
     fn put(self, ui: &mut Ui) {
         ui.take_signal_report(if matches!(self, Stock::Unlinked) { fake_link() } else { fake_signal(None) }, 0);
@@ -1551,7 +1581,7 @@ impl Stock {
                     "entry clock {SAMPLE_ALARM}\nentry clock {SAMPLE_REMINDER} dentist at ten\nentry span {timer} tea\n"
                 )));
             }
-            Stock::Mobile => drop(ui.set_link(Some(Way::Cell))),
+            Stock::Mobile(standing, dbm) => set_mobile(ui, standing, dbm),
             Stock::Rundowns => {
                 ui.recall_rundowns(Topics::parse(RUNDOWNS));
                 let silent = Some(Silent::parse(SILENT_FEEDS));

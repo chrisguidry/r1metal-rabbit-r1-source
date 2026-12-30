@@ -4,7 +4,8 @@ use crate::cell::at::{self, Card, Final, Urc};
 use crate::cell::attaches::Attaches;
 use crate::cell::ccci::{self, BOOT_WORDS, Event, SBP_FILES};
 use crate::cell::link::Interface;
-use crate::cell::sim::{Pin, Sim};
+use crate::cell::network::{Failure, Network, Signal, Standing};
+use crate::cell::sim::{Apn, Pin, Sim};
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
@@ -23,6 +24,9 @@ const ACTIVATE_LIMIT: Duration = Duration::from_secs(60);
 const INTERFACE_LIMIT: Duration = Duration::from_secs(10);
 // How long a registration and the APN its attach names are waited for: an attach's five attempts of T3410, 15 s each (3GPP TS 24.301).
 const ATTACH_LIMIT: Duration = Duration::from_secs(75);
+// How often the network's level is read: every two seconds while the owner watches it, as Android's does, and in a stay awake twice a minute, for the bars alone.
+const WATCHED_PERIOD: Duration = Duration::from_secs(2);
+const STAY_PERIOD: Duration = Duration::from_secs(30);
 // How long a busy SIM is given before it is asked again, and how often, as MediaTek's RIL retries its radio.
 const BUSY_WAIT: Duration = Duration::from_millis(500);
 const BUSY_TRIES: u8 = 20;
@@ -41,6 +45,7 @@ const WRONG_PIN: u32 = 16;
 // `+CEREG` states (3GPP TS 27.007).
 const NOT_SEARCHING: u8 = 0;
 const HOME: u8 = 1;
+const SEARCHING: u8 = 2;
 const DENIED: u8 = 3;
 const ROAMING: u8 = 5;
 
@@ -88,9 +93,12 @@ pub enum Status {
 }
 
 /// The modem thread's report.
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub struct Report {
     pub status: Option<Status>,
+    pub network: Option<Network>,
+    // The APN kept, or that none is.
+    pub apn: Option<Option<Apn>>,
 }
 
 /// The state the modem's thread, the monitor's, the radio's and the main loop share; `G` is a link granted.
@@ -99,10 +107,13 @@ pub struct State<G> {
     keeps_pin: bool,
     holds_attach: bool,
     is_awake: bool,
+    is_watched: bool,
     // A level above changed since the thread last took them.
     has_wishes: bool,
     commands: Vec<at::Command>,
     pin: Option<Pin>,
+    apn: Option<Option<Apn>>,
+    is_tried: bool,
     // An event the monitor told and the thread has not taken yet.
     event: Option<Event>,
     asks: u64,
@@ -129,9 +140,12 @@ impl<G> Default for State<G> {
             keeps_pin: true,
             holds_attach: false,
             is_awake: false,
+            is_watched: false,
             has_wishes: false,
             commands: Vec::new(),
             pin: None,
+            apn: None,
+            is_tried: false,
             event: None,
             asks: 0,
             awaited: None,
@@ -159,9 +173,15 @@ pub struct Wishes {
     holds_attach: bool,
     // Whether the device is awake: a stay begun awake keeps its attach after it.
     is_awake: bool,
+    // Whether the owner watches the network: the radio is on and its level read, a connection or not.
+    is_watched: bool,
     // AT commands the console sent, each answered in the log.
     commands: Vec<at::Command>,
     pin: Option<Pin>,
+    // The APN typed, or that the one kept was emptied.
+    apn: Option<Option<Apn>>,
+    // The owner has a connection tried at once.
+    is_tried: bool,
     // The radio's ask for a link, by its number.
     ask: Option<u64>,
     // The radio took back an ask the thread works on.
@@ -201,6 +221,12 @@ impl<G> State<G> {
         self.set_level(is_new)
     }
 
+    /// Sets whether the owner watches the network; true if that is new.
+    pub fn watch(&mut self, is_watched: bool) -> bool {
+        let is_new = mem::replace(&mut self.is_watched, is_watched) != is_watched;
+        self.set_level(is_new)
+    }
+
     /// Hands the modem an AT command to send in its turn, its answer told in the log.
     pub fn send(&mut self, command: String) {
         self.commands.push(at::Command::new(command));
@@ -211,6 +237,16 @@ impl<G> State<G> {
     pub fn enter_pin(&mut self, pin: Pin) {
         self.pin = Some(pin);
         self.is_off = false;
+    }
+
+    /// Hands over the APN typed, or none for the network's own.
+    pub fn set_apn(&mut self, apn: Option<Apn>) {
+        (self.apn, self.is_off) = (Some(apn), false);
+    }
+
+    /// Has a connection tried at once, whatever failure is being waited out.
+    pub const fn try_connection(&mut self) {
+        (self.is_tried, self.is_off) = (true, false);
     }
 
     /// Hands the thread an event of the modem's state the monitor told.
@@ -240,9 +276,9 @@ impl<G> State<G> {
     }
 
     /// Notes the thread's end: no link can be asked for any more, and the report tells it.
-    pub const fn end_thread(&mut self) {
+    pub fn end_thread(&mut self) {
         (self.is_ended, self.usable_from, self.is_running, self.is_off) = (true, None, false, true);
-        self.report.status = Some(Status::Ended);
+        (self.report.status, self.report.network) = (Some(Status::Ended), Some(Network::default()));
     }
 
     /// Takes the ask of that number back: its answer if there is one, which the caller then holds; else the thread drops it, and a link it grants later is let go; and whether the thread is to hear of that.
@@ -278,8 +314,11 @@ impl<G> State<G> {
             keeps_pin: self.keeps_pin,
             holds_attach: self.holds_attach,
             is_awake: self.is_awake,
+            is_watched: self.is_watched,
             commands: mem::take(&mut self.commands),
             pin: self.pin.take(),
+            apn: self.apn.take(),
+            is_tried: mem::take(&mut self.is_tried),
             ask: self.ask.take(),
             give_up: mem::take(&mut self.give_up),
             release: mem::take(&mut self.release),
@@ -304,16 +343,20 @@ impl<G> State<G> {
         let is_asked = self.has_wishes
             || self.event.is_some()
             || self.pin.is_some()
+            || self.apn.is_some()
+            || self.is_tried
             || !self.commands.is_empty()
             || self.ask.is_some()
             || self.give_up
             || self.release;
         (self.is_off, self.has_noted) = (!machine.is_busy() && !is_asked, true);
-        let status = machine.take_status();
-        if status.is_some() {
-            self.report.status = status;
-        }
-        status.is_some() || is_usable_news || self.is_off() && !was_off
+        let (status, network, apn) = (machine.take_status(), machine.take_network(), machine.take_apn());
+        let has_news = status.is_some() || network.is_some() || apn.is_some();
+        let report = &mut self.report;
+        report.status = status.or(report.status);
+        report.network = network.or(report.network.take());
+        report.apn = apn.or(report.apn.take());
+        has_news || is_usable_news || self.is_off() && !was_off
     }
 
     /// True while the thread works on nothing and nothing waits for it: it has not come to its work yet, or has ended and never works again.
@@ -373,6 +416,7 @@ enum Purpose {
     Tries,
     // The PIN handed over, where it was typed rather than kept.
     Pin(Option<Pin>),
+    Apn,
     RadioOn,
     Registration,
     Contexts,
@@ -383,6 +427,9 @@ enum Purpose {
     Down,
     RadioOff,
     PowerOff,
+    Level,
+    Operator,
+    SimNetwork,
     // A command the console sent, its answer told in the log.
     Raw,
 }
@@ -392,7 +439,8 @@ impl Purpose {
     const fn is_join(&self) -> bool {
         matches!(
             self,
-            Purpose::RadioOn
+            Purpose::Apn
+                | Purpose::RadioOn
                 | Purpose::Registration
                 | Purpose::Contexts
                 | Purpose::Activate
@@ -542,6 +590,22 @@ pub struct Machine {
     // The radio's ask being served, and how and when its join began.
     ask: Option<u64>,
     begin: Option<(Begin, Duration)>,
+    // The owner watches the network, and has a connection tried that goes to nobody.
+    is_watched: bool,
+    is_trying: bool,
+    // Why the last try failed, until the next one or until the network takes the device in after all.
+    failure: Option<Failure>,
+    // The radio's attach is not to be built on, as after a refusal or with another APN: the next join turns the radio off first.
+    needs_reattach: bool,
+    // The registration's last state, the level last read and when the next is, and the names the network and the SIM tell.
+    registration: Option<u8>,
+    signal: Option<Signal>,
+    level_at: Option<Duration>,
+    operator: Option<String>,
+    sim_network: Option<String>,
+    // What was last told of the network, and whether the APN kept is yet to be.
+    told: Network,
+    is_apn_new: bool,
     // When `ttyC0` opened, while the first command waits for `+EIND: 128`.
     channel_opened_at: Option<Duration>,
     // When the modem was started and the radio came on, for the log.
@@ -549,6 +613,8 @@ pub struct Machine {
     radio_on_at: Option<Duration>,
     is_radio_on: bool,
     waiting: Option<(Awaited, Duration)>,
+    // The try's wait for a registration ran out once with a cell in reach, and goes on.
+    is_extended: bool,
     attach_apn: Option<String>,
     connection: Option<Connection>,
     backoff: Option<Duration>,
@@ -587,11 +653,23 @@ impl Machine {
             busy_until: None,
             ask: None,
             begin: None,
+            is_watched: false,
+            is_trying: false,
+            failure: None,
+            needs_reattach: false,
+            registration: None,
+            signal: None,
+            level_at: None,
+            operator: None,
+            sim_network: None,
+            told: Network::default(),
+            is_apn_new: true,
             channel_opened_at: None,
             started_at: None,
             radio_on_at: None,
             is_radio_on: false,
             waiting: None,
+            is_extended: false,
             attach_apn: None,
             connection: None,
             backoff: None,
@@ -618,6 +696,58 @@ impl Machine {
         mem::take(&mut self.is_status_new).then_some(self.status)
     }
 
+    // The APN kept, once each time it changes.
+    fn take_apn(&mut self) -> Option<Option<Apn>> {
+        mem::take(&mut self.is_apn_new).then(|| self.sim.apn.clone())
+    }
+
+    const fn is_registered(&self) -> bool {
+        matches!(self.registration, Some(HOME | ROAMING))
+    }
+
+    // True while a connection is under way, for the radio or as the owner's try.
+    const fn is_joining(&self) -> bool {
+        self.ask.is_some() || self.is_trying
+    }
+
+    const fn standing(&self) -> Standing {
+        if self.is_joining() {
+            return if self.is_registered() { Standing::Connecting } else { Standing::Searching };
+        }
+        match self.failure {
+            _ if self.connection.is_some() => Standing::Connected,
+            Some(failure) => Standing::Failed(failure),
+            None if self.is_registered() => Standing::Registered,
+            None if self.is_radio_on => Standing::Searching,
+            None => Standing::Off,
+        }
+    }
+
+    // The network's name: the one it gave, or at home the one its SIM keeps.
+    fn network_name(&self) -> Option<&String> {
+        let at_home = self.sim_network.as_ref().filter(|_| self.registration == Some(HOME));
+        self.operator.as_ref().or(at_home).filter(|_| self.is_registered())
+    }
+
+    // What the network is at, once each time it changes; a level within the same bars is news only to an owner who watches it.
+    fn take_network(&mut self) -> Option<Network> {
+        let (standing, told) = (self.standing(), &self.told);
+        let to_shown =
+            |signal: Option<Signal>| signal.map(|signal| (signal.bars, self.is_watched.then_some(signal.dbm)));
+        let is_same = (told.standing, told.is_trying) == (standing, self.is_trying)
+            && to_shown(told.signal) == to_shown(self.signal)
+            && told.name.as_ref() == self.network_name();
+        (!is_same).then(|| {
+            self.told = Network {
+                standing,
+                signal: self.signal,
+                name: self.network_name().cloned(),
+                is_trying: self.is_trying,
+            };
+            self.told.clone()
+        })
+    }
+
     // From when the radio may ask for a link, the end of a failure being waited out; none while the modem or its SIM is not ready.
     fn usable_from(&self) -> Option<Duration> {
         (self.stage == Stage::Ready && self.card == Some(Card::Ready)).then(|| self.backoff.unwrap_or_default())
@@ -629,7 +759,7 @@ impl Machine {
 
     // True while the thread works on something the device stays awake for; the kernel holds it awake itself while it starts or stops the modem (`fsm_routine_start`, `fsm_routine_stop` in `ccci_fsm.c`).
     fn is_busy(&self) -> bool {
-        self.pending.is_some()
+        self.pending.as_ref().is_some_and(|pending| pending.command.purpose != Purpose::Level)
             || !self.queue.is_empty()
             || !self.steps.is_empty()
             || self.stage == Stage::Opening
@@ -671,14 +801,14 @@ impl Machine {
         self.connection.as_ref().is_some_and(|connection| connection.is_granted)
     }
 
-    // True where an attach let go of stays: the console holds it, or its keep has not run out.
+    // True where an attach let go of stays: the console holds it, the owner watches the network, or its keep has not run out.
     fn keeps_attach(&self) -> bool {
-        self.holds_attach || self.kept_until.is_some_and(|until| self.now < until)
+        self.holds_attach || self.is_watched || self.kept_until.is_some_and(|until| self.now < until)
     }
 
     // True while a connection stands between stays, attached and idle, with no ask on it.
     fn is_kept(&self) -> bool {
-        self.ask.is_none() && !self.is_granted() && self.connection.is_some()
+        !self.is_joining() && !self.is_granted() && self.connection.is_some()
     }
 
     // Keeps the attach `KEEP` from now, never sooner than it was to be kept; the alarm follows.
@@ -708,6 +838,14 @@ impl Machine {
             self.take_event(event, "from the kernel's monitor");
         }
         self.is_awake = wishes.is_awake;
+        self.watch(wishes.is_watched);
+        // A stay that took the try up as it searched longer waits no longer asleep.
+        if let Some((Awaited::Registration, deadline)) = &mut self.waiting
+            && self.is_extended
+            && !self.is_awake
+        {
+            *deadline = now;
+        }
         if wishes.is_wanted != self.is_wanted {
             self.is_wanted = wishes.is_wanted;
             if !self.is_wanted {
@@ -741,14 +879,96 @@ impl Machine {
                 self.push(Command::new(at::PIN_TRIES, Purpose::Tries));
             }
         }
+        if let Some(apn) = wishes.apn {
+            self.set_apn(apn);
+        }
         if wishes.release && self.is_granted() {
             self.leave(End::Release);
         }
         if wishes.give_up && self.ask.take().is_some() {
-            self.leave(End::Release);
+            if self.is_trying {
+                self.stay_awake = false;
+            } else {
+                self.leave(End::Release);
+                self.look();
+            }
+        }
+        if wishes.is_tried {
+            self.try_connection();
         }
         if let Some(number) = wishes.ask {
             self.join(number);
+        }
+    }
+
+    // Follows whether the owner watches the network. The radio comes on for it, and goes off with it but for a stay, a join of the radio's or an attach kept.
+    fn watch(&mut self, is_watched: bool) {
+        let was_watched = mem::replace(&mut self.is_watched, is_watched);
+        if is_watched && !was_watched {
+            self.look();
+        }
+        if !was_watched || is_watched {
+            return;
+        }
+        if self.ask.is_some() {
+            self.is_trying = false;
+        } else if !self.is_granted() && (self.is_trying || self.connection.is_none() || !self.keeps_attach()) {
+            self.leave(End::Drop);
+        }
+    }
+
+    // Has the radio on and the registration told, for the owner who watches; a join under way sees to both itself.
+    fn look(&mut self) {
+        if !self.is_watched || self.stage != Stage::Ready || self.card != Some(Card::Ready) || self.is_joining() {
+            return;
+        }
+        self.level_at = None;
+        if self.is_radio_on && !self.needs_reattach {
+            self.push(Command::new(at::REGISTRATION, Purpose::Registration));
+        } else {
+            self.need_radio();
+        }
+    }
+
+    // Takes the APN typed, or none for the network's own: what was attached with the one before goes, with the wait after a failure, and a join under way begins again.
+    fn set_apn(&mut self, apn: Option<Apn>) {
+        if self.sim.apn == apn {
+            return;
+        }
+        self.sim.set_apn(apn);
+        self.is_apn_new = true;
+        self.steps.push_back(Step::KeepSim(self.sim.clone()));
+        let (ask, is_trying) = (self.ask.take(), mem::take(&mut self.is_trying));
+        let is_coming_on = self.pending.as_ref().is_some_and(|pending| pending.command.purpose == Purpose::RadioOn);
+        self.leave(End::Drop);
+        (self.attach_apn, self.failure) = (None, None);
+        (self.backoff, self.next_backoff) = (None, FIRST_BACKOFF);
+        self.needs_reattach = self.is_radio_on || is_coming_on;
+        (self.ask, self.is_trying) = (ask, is_trying);
+        if self.is_joining() {
+            self.begin_join();
+        } else {
+            self.look();
+        }
+    }
+
+    // The owner's try: a connection made as a stay's is, up to its address, and then kept idle while the owner watches. It stands in for no WiFi, goes to nobody, and neither waits out nor changes the wait after a stay's failure.
+    fn try_connection(&mut self) {
+        if self.stage != Stage::Ready || self.card != Some(Card::Ready) || self.is_joining() || self.is_granted() {
+            return;
+        }
+        (self.is_trying, self.stay_awake) = (true, false);
+        self.begin_join();
+    }
+
+    fn end_try(&mut self) {
+        self.log_online();
+        self.leave(End::Release);
+    }
+
+    fn log_online(&mut self) {
+        if let Some((begin, at)) = self.begin.take() {
+            self.log(to_online_line(begin, self.now.saturating_sub(at).as_millis()));
         }
     }
 
@@ -880,17 +1100,15 @@ impl Machine {
             connection.is_configured = true;
         }
         if let Err(reason) = result {
-            return self.fail_join(&format!("the interface: {reason}"));
+            return self.fail_join(Failure::NoConnection, &format!("the interface: {reason}"));
         }
         let link = self.connection.as_ref().and_then(Connection::link);
         match (self.ask.take(), link) {
             (Some(number), Some((index, nat64))) => {
                 self.connection.iter_mut().for_each(|connection| connection.is_granted = true);
-                self.next_backoff = FIRST_BACKOFF;
+                (self.is_trying, self.next_backoff) = (false, FIRST_BACKOFF);
                 self.set_status(Status::Online);
-                if let Some((begin, at)) = self.begin.take() {
-                    self.log(to_online_line(begin, now.saturating_sub(at).as_millis()));
-                }
+                self.log_online();
                 self.steps.push_back(Step::Grant(number, index, nat64));
             }
             (Some(number), None) => self.steps.push_back(Step::Refuse(number, String::from(NO_INTERFACE))),
@@ -983,10 +1201,14 @@ impl Machine {
     // A connection past its registration (a link up, an attach kept between stays, a join registered or on a kept attach) is lost only where the device is out of the network for good; a search keeps it, as the network keeps its connections through one.
     fn take_registration(&mut self, state: u8) {
         let is_awaited = self.waiting.is_some_and(|(awaited, _)| awaited == Awaited::Registration);
+        if self.is_radio_on {
+            self.registration = Some(state);
+        }
         if !is_awaited && self.is_radio_on && self.connection.is_some() && matches!(state, NOT_SEARCHING | DENIED) {
             return self.lose("the network let the device go");
         }
         if !is_awaited {
+            self.note_registration(state);
             return;
         }
         if matches!(state, HOME | ROAMING) {
@@ -1000,14 +1222,42 @@ impl Machine {
             };
             self.log(line);
             self.activate();
+            self.ask_names();
         } else if state == DENIED {
-            self.fail_join(REGISTRATION_DENIED);
+            self.fail_join(Failure::Refused, REGISTRATION_DENIED);
         }
     }
 
-    // The connection of the APN the network attached with, else of the first `+CGCONTRDP` names.
+    // The registration of an attach no join waits for: the owner's look, or the modem's own once a try has failed.
+    fn note_registration(&mut self, state: u8) {
+        match state {
+            DENIED if self.is_radio_on => (self.failure, self.needs_reattach) = (Some(Failure::Refused), true),
+            HOME | ROAMING if self.is_radio_on => {
+                if matches!(self.failure, Some(Failure::NotFound | Failure::Refused)) {
+                    (self.failure, self.needs_reattach) = (None, false);
+                }
+                self.ask_names();
+            }
+            _ => {}
+        }
+    }
+
+    // Asks what the network is called, while the owner watches and none is known: of the network, and of the SIM for a network without a name.
+    fn ask_names(&mut self) {
+        if !self.is_watched || !self.is_registered() || self.network_name().is_some() {
+            return;
+        }
+        self.push(Command::new(at::LONG_NAMES, Purpose::Operator));
+        self.push(Command::new(at::OPERATOR, Purpose::Operator));
+        if self.sim_network.is_none() {
+            self.push(Command::new(at::SIM_NETWORK, Purpose::SimNetwork));
+        }
+    }
+
+    // The connection of the APN typed, of the one the network attached with, else of the first `+CGCONTRDP` names.
     fn activate(&mut self) {
-        match self.attach_apn.clone() {
+        let typed = self.sim.apn.as_ref().map(|apn| String::from(apn.name()));
+        match typed.or_else(|| self.attach_apn.clone()) {
             Some(apn) => {
                 self.push(Command { text: at::activate(&apn), purpose: Purpose::Activate, limit: ACTIVATE_LIMIT })
             }
@@ -1021,12 +1271,73 @@ impl Machine {
                 let text = at::confirm(interface, true);
                 self.push(Command::new(text, Purpose::Confirm));
             }
-            None => self.fail_join(NO_INTERFACE),
+            None => self.fail_join(Failure::NoConnection, NO_INTERFACE),
         }
+    }
+
+    // Has the radio on: turned off first where its attach is to be made anew, and with no second command where one the owner's look or a typed APN had sent is out.
+    fn need_radio(&mut self) {
+        if self.needs_reattach {
+            self.turn_off();
+            return self.turn_on();
+        }
+        if self.is_radio_queued() {
+            return;
+        }
+        let is_taken_up = self.is_watched || self.tells_apn();
+        let pending = self.pending.as_mut().filter(|pending| pending.command.purpose == Purpose::RadioOn);
+        let is_out = pending.is_some_and(|pending| {
+            pending.is_stale &= !is_taken_up;
+            !pending.is_stale
+        });
+        if !is_out {
+            self.turn_on();
+        }
+    }
+
+    fn is_radio_queued(&self) -> bool {
+        self.queue.iter().any(|command| command.purpose == Purpose::RadioOn)
+    }
+
+    // True where the modem is told what to attach with: an APN is typed, or was and is no more.
+    const fn tells_apn(&self) -> bool {
+        self.sim.apn.is_some() || self.sim.is_apn_cleared
+    }
+
+    // Turns the radio on, the modem told before what to attach with.
+    fn turn_on(&mut self) {
+        if self.tells_apn() {
+            let text = at::attach_with(self.sim.apn.as_ref().map(Apn::name));
+            self.push(Command::new(text, Purpose::Apn));
+        }
+        self.push(Command::new(at::RADIO_ON, Purpose::RadioOn));
+    }
+
+    // Turns the radio off, and with it goes all that was heard of the network.
+    fn turn_off(&mut self) {
+        (self.is_radio_on, self.needs_reattach) = (false, false);
+        self.forget_network();
+        self.queue.retain(|command| !matches!(command.purpose, Purpose::Operator | Purpose::SimNetwork));
+        self.push(Command::new(at::RADIO_OFF, Purpose::RadioOff));
+    }
+
+    fn forget_network(&mut self) {
+        (self.registration, self.signal, self.level_at, self.operator) = (None, None, None, None);
+    }
+
+    // True while the level is read: the owner watches, or a stay's bars show on a device awake.
+    fn reads_level(&self) -> bool {
+        self.is_radio_on && self.stage == Stage::Ready && (self.is_watched || self.is_awake && self.is_granted())
+    }
+
+    // True while the modem searches and hears a cell it has not come to yet.
+    fn is_in_reach(&self) -> bool {
+        self.registration == Some(SEARCHING) && self.signal.is_some()
     }
 
     // Asks for the registration and waits for it as long as an attach takes.
     fn await_registration(&mut self) {
+        self.is_extended = false;
         self.waiting = Some((Awaited::Registration, self.now + ATTACH_LIMIT));
         self.push(Command::new(at::REGISTRATION, Purpose::Registration));
     }
@@ -1038,14 +1349,14 @@ impl Machine {
             Some(Final::Error(code)) => code,
             _ => None,
         };
-        if !is_ok && !command.purpose.is_sim() && command.purpose != Purpose::Raw {
+        if !is_ok && !command.purpose.is_sim() && !matches!(command.purpose, Purpose::Raw | Purpose::Level) {
             let how = result.map_or_else(|| String::from("no answer"), |result| format!("{result:?}"));
             self.log(format!("cell: {} ended in {how}", command.text.name()));
         }
         if is_stale {
             // A radio a left join turned on goes off again, unless a join under way, which asks for it anew, wants it.
-            if command.purpose == Purpose::RadioOn && is_ok && self.ask.is_none() {
-                self.push(Command::new(at::RADIO_OFF, Purpose::RadioOff));
+            if command.purpose == Purpose::RadioOn && is_ok && !self.is_joining() && !self.is_radio_queued() {
+                self.turn_off();
             }
             return;
         }
@@ -1060,18 +1371,40 @@ impl Machine {
             }
             Purpose::Tries => self.take_tries(answers.iter().find_map(|line| at::parse_pin_tries(line))),
             Purpose::Pin(typed) => self.take_pin(is_ok, code, typed),
+            // An APN emptied is told once.
+            Purpose::Apn => {
+                if is_ok && mem::take(&mut self.sim.is_apn_cleared) {
+                    self.steps.push_back(Step::KeepSim(self.sim.clone()));
+                }
+            }
             Purpose::RadioOn if is_ok => {
                 (self.is_radio_on, self.radio_on_at) = (true, Some(self.now));
                 self.attaches.note(self.utc);
                 self.steps.push_back(Step::KeepAttaches(self.attaches.clone()));
-                self.await_registration();
+                if self.is_joining() {
+                    self.await_registration();
+                } else {
+                    self.push(Command::new(at::REGISTRATION, Purpose::Registration));
+                }
             }
-            Purpose::RadioOn => self.fail_join("the radio does not come on"),
+            Purpose::RadioOn if self.is_joining() => {
+                self.fail_join(Failure::NoConnection, "the radio does not come on")
+            }
+            Purpose::RadioOn => {}
             Purpose::Registration => {
                 if let Some(state) = answers.iter().find_map(|line| at::parse_registration(line)) {
                     self.take_registration(state);
                 }
             }
+            Purpose::Level => {
+                let level = answers.iter().find_map(|line| at::parse_level(line));
+                self.signal = level.filter(|_| self.is_radio_on).map(|dbm| Signal::new(dbm, self.signal));
+            }
+            Purpose::Operator => {
+                let name = answers.iter().find_map(|line| at::parse_operator(line));
+                self.operator = name.filter(|_| self.is_registered());
+            }
+            Purpose::SimNetwork => self.sim_network = answers.iter().find_map(|line| at::parse_sim_network(line)),
             Purpose::Contexts => match answers.iter().find_map(|line| at::parse_context(line)) {
                 Some(context) => {
                     self.attach_apn = Some(context.apn);
@@ -1091,11 +1424,13 @@ impl Machine {
             // Refused: the network backs the device off for the APN, and its modem refuses every try meanwhile (3GPP TS 24.301, 6.5.1.4): the radio stays off for the standard's wait.
             Purpose::Activate if result.is_some() => {
                 let (count, minutes) = (self.attaches.count(self.utc), LAST_BACKOFF.as_secs() / 60);
-                self.next_backoff = LAST_BACKOFF;
+                if self.ask.is_some() {
+                    self.next_backoff = LAST_BACKOFF;
+                }
                 self.log(format!("cell: refused after {count} attaches in the last day: none for {minutes} min"));
-                self.fail_join(&format!("the network refused the connection ({code:?})"));
+                self.fail_join(Failure::NoConnection, &format!("the network refused the connection ({code:?})"));
             }
-            Purpose::Activate => self.fail_join(NO_ANSWER),
+            Purpose::Activate => self.fail_join(Failure::NoConnection, NO_ANSWER),
             Purpose::Confirm => {
                 if let Some(connection) = &mut self.connection {
                     connection.is_confirmed = is_ok;
@@ -1136,6 +1471,7 @@ impl Machine {
                 for text in at::DATA_SETUP {
                     self.push(Command::new(text, Purpose::Setup));
                 }
+                self.look();
             }
             Some(Card::Pin) => self.push(Command::new(at::PIN_TRIES, Purpose::Tries)),
             Some(Card::Puk) => self.set_status(Status::Puk),
@@ -1190,9 +1526,13 @@ impl Machine {
         connection.servers = lines.flat_map(|line| line.servers.iter().copied()).collect();
         match connection.interface.clone() {
             Some(interface) if interface.ipv4.is_some() || interface.ipv6.is_some() => {
-                self.steps.push_back(Step::Configure(interface))
+                if self.ask.is_some() {
+                    self.steps.push_back(Step::Configure(interface));
+                } else {
+                    self.end_try();
+                }
             }
-            _ => self.fail_join(NO_ADDRESS),
+            _ => self.fail_join(Failure::NoConnection, NO_ADDRESS),
         }
     }
 
@@ -1211,8 +1551,7 @@ impl Machine {
             return self.refuse(NOT_READY);
         }
         self.stay_awake = self.is_awake;
-        let is_radio_on = self.is_radio_on;
-        match &mut self.connection {
+        match &self.connection {
             Some(connection) if connection.is_granted => {
                 self.ask = None;
                 self.steps.push_back(match connection.link() {
@@ -1220,7 +1559,16 @@ impl Machine {
                     None => Step::Refuse(number, String::from(NO_INTERFACE)),
                 });
             }
-            Some(_) if earlier.is_some() => {}
+            // The join under way is this ask's now, the owner's try with it.
+            Some(_) if earlier.is_some() || self.is_trying => {}
+            _ => self.begin_join(),
+        }
+    }
+
+    fn begin_join(&mut self) {
+        let is_radio_on = self.is_radio_on && !self.needs_reattach;
+        self.failure = None;
+        match &mut self.connection {
             Some(connection) if is_radio_on && connection.interface.is_some() => {
                 connection.is_confirmed = false;
                 self.begin = Some((Begin::Kept, self.now));
@@ -1234,7 +1582,7 @@ impl Machine {
                 if is_radio_on {
                     self.await_registration();
                 } else {
-                    self.push(Command::new(at::RADIO_ON, Purpose::RadioOn));
+                    self.need_radio();
                 }
             }
         }
@@ -1246,16 +1594,19 @@ impl Machine {
         }
     }
 
-    fn fail_join(&mut self, reason: &str) {
+    fn fail_join(&mut self, failure: Failure, reason: &str) {
         self.log(format!("cell: no data connection: {reason}"));
+        let end = if self.ask.is_some() { End::Failure } else { End::Drop };
         self.refuse(reason);
-        self.leave(End::Failure);
+        self.leave(end);
+        // The radio stays on under the owner's eyes, and a search that found nothing goes on.
+        (self.failure, self.needs_reattach) = (Some(failure), self.is_radio_on && failure != Failure::NotFound);
     }
 
     // A connection is gone: a join under way fails, a link up is lost and waited out.
     fn lose(&mut self, reason: &str) {
-        if self.ask.is_some() {
-            return self.fail_join(reason);
+        if self.is_joining() {
+            return self.fail_join(Failure::NoConnection, reason);
         }
         self.log(format!("cell: out of the network: {reason}"));
         self.leave(if self.is_granted() { End::Failure } else { End::Drop });
@@ -1263,8 +1614,9 @@ impl Machine {
 
     // Leaves the connection and turns the radio off, unless it is let go of while the attach is kept: then it stays, idle, for the next ask. A stay begun awake keeps it `KEEP` from its end; one begun asleep keeps nothing of its own. A link the radio holds and did not let go of is lost to it.
     fn leave(&mut self, end: End) {
-        (self.waiting, self.begin, self.radio_on_at) = (None, None, None);
+        (self.waiting, self.begin, self.radio_on_at, self.is_trying) = (None, None, None, false);
         self.queue.retain(|command| !command.purpose.is_join());
+        let is_activating = self.pending.as_ref().is_some_and(|pending| pending.command.purpose == Purpose::Activate);
         self.forget_pending(Purpose::is_join);
         self.steps.retain(|step| !matches!(step, Step::Configure(_)));
         if end == End::Release && mem::take(&mut self.stay_awake) && self.is_radio_on {
@@ -1290,14 +1642,18 @@ impl Machine {
         }
         if self.connection.is_none() {
             self.end_keep();
+            // A connection the modem is making for nobody goes with the radio alone.
+            self.needs_reattach |= is_activating;
         }
         if end == End::Failure {
             self.backoff = Some(self.now + self.next_backoff);
             self.next_backoff = (self.next_backoff * 2).min(LAST_BACKOFF);
         }
-        if self.is_radio_on && self.connection.is_none() && self.stage == Stage::Ready {
-            self.is_radio_on = false;
-            self.push(Command::new(at::RADIO_OFF, Purpose::RadioOff));
+        if self.is_radio_on && self.connection.is_none() && !self.is_watched && self.stage == Stage::Ready {
+            self.turn_off();
+        }
+        if !self.reads_level() {
+            (self.signal, self.level_at) = (None, None);
         }
         if self.stage == Stage::Ready && self.card == Some(Card::Ready) {
             self.set_status(if self.is_kept() { Status::Attached } else { Status::Ready });
@@ -1310,6 +1666,8 @@ impl Machine {
         self.leave(End::Drop);
         self.queue.clear();
         (self.pending, self.card, self.is_radio_on, self.stay_awake) = (None, None, false, false);
+        self.forget_network();
+        (self.failure, self.needs_reattach, self.sim_network) = (None, false, None);
         (self.typed, self.attach_apn, self.busy_tries, self.busy_until) = (None, None, 0, None);
         if matches!(self.stage, Stage::Opening | Stage::Ready | Stage::Stopping) {
             self.close_channel();
@@ -1321,6 +1679,7 @@ impl Machine {
     // Stops the modem: a ready one after what the way down still sends and `AT+EPOF`, the SIM's and the setup's commands dropped.
     fn stop(&mut self) {
         self.refuse(STOPPED);
+        (self.is_watched, self.failure, self.sim_network) = (false, None, None);
         match self.stage {
             Stage::Ready => {
                 self.leave(End::Drop);
@@ -1361,7 +1720,7 @@ impl Machine {
             }
             if self.kept_until.is_some_and(|until| until <= now) {
                 self.end_keep();
-                if self.is_kept() && !self.holds_attach {
+                if self.is_kept() && !self.keeps_attach() {
                     let minutes = KEEP.as_secs() / 60;
                     self.log(format!("cell: the attach kept {minutes} min after its last stay goes"));
                     self.leave(End::Drop);
@@ -1375,11 +1734,16 @@ impl Machine {
             }
             if let Some((awaited, _)) = self.waiting.filter(|&(_, deadline)| now >= deadline) {
                 self.waiting = None;
-                self.fail_join(match awaited {
-                    Awaited::Registration => NOT_REGISTERED,
-                    Awaited::Apn => NO_APN,
-                    Awaited::Interface => NO_INTERFACE,
-                });
+                match awaited {
+                    // The owner's try, still searching, is given as long again once where a cell is heard; an ask of the radio's beside it is not, as it holds up whoever waits on it.
+                    Awaited::Registration if self.is_trying && self.is_in_reach() && !self.is_extended => {
+                        self.refuse(NOT_REGISTERED);
+                        (self.is_extended, self.waiting) = (true, Some((awaited, now + ATTACH_LIMIT)));
+                    }
+                    Awaited::Registration => self.fail_join(Failure::NotFound, NOT_REGISTERED),
+                    Awaited::Apn => self.fail_join(Failure::NoConnection, NO_APN),
+                    Awaited::Interface => self.fail_join(Failure::NoConnection, NO_INTERFACE),
+                }
                 continue;
             }
             if self.channel_opened_at.is_some_and(|at| now >= at + AT_READY_LIMIT) {
@@ -1406,6 +1770,11 @@ impl Machine {
                 self.pending = Some(Pending { command, sent_at: now, answers: Vec::new(), is_stale: false });
                 return Step::Send(text);
             }
+            if self.reads_level() && self.level_at.is_none_or(|at| at <= now) {
+                self.level_at = Some(now + if self.is_watched { WATCHED_PERIOD } else { STAY_PERIOD });
+                self.push(Command::new(at::LEVEL, Purpose::Level));
+                continue;
+            }
             if self.stage == Stage::Off && self.is_wanted && self.is_enabled {
                 if !self.is_seeded {
                     return Step::Seed;
@@ -1420,11 +1789,12 @@ impl Machine {
         }
     }
 
-    // A wait up to the first of a command's deadline, the one of what is awaited, the end of the wait for `+EIND: 128`, the end of a backoff, the end of a busy SIM's wait, and the end of a kept attach, which the alarm ends asleep.
+    // A wait up to the first of a command's deadline, the one of what is awaited, the end of the wait for `+EIND: 128`, the end of a backoff, the end of a busy SIM's wait, the next reading of the level, and the end of a kept attach, which the alarm ends asleep.
     fn wait(&self, deadline: Option<Duration>) -> Step {
         let at_ready = self.channel_opened_at.map(|at| at + AT_READY_LIMIT);
         let awaited = self.waiting.map(|(_, deadline)| deadline);
-        let deadlines = [deadline, awaited, at_ready, self.backoff, self.busy_until, self.kept_until];
+        let level = self.level_at.filter(|_| deadline.is_none() && self.reads_level());
+        let deadlines = [deadline, awaited, at_ready, self.backoff, self.busy_until, level, self.kept_until];
         Step::Wait(deadlines.into_iter().flatten().min().map(|deadline| deadline.saturating_sub(self.now)))
     }
 }
@@ -1444,6 +1814,8 @@ mod tests {
         utc: u64,
         // Whether the device is awake, which every wish tells.
         is_awake: bool,
+        // Whether the owner watches the network, which every wish tells too.
+        is_watched: bool,
         // The log lines the steps passed over.
         lines: Vec<String>,
     }
@@ -1451,7 +1823,7 @@ mod tests {
     impl Bench {
         fn new(sim: Sim) -> Bench {
             let modem = Machine::new(true, sim, Attaches::default());
-            Bench { modem, now: SECOND, utc: 1_800_000_000, is_awake: false, lines: Vec::new() }
+            Bench { modem, now: SECOND, utc: 1_800_000_000, is_awake: false, is_watched: false, lines: Vec::new() }
         }
 
         fn pass(&mut self, time: Duration) {
@@ -1502,7 +1874,8 @@ mod tests {
         }
 
         fn wish(&mut self, wishes: Wishes) {
-            let wishes = Wishes { is_wanted: true, keeps_pin: true, is_awake: self.is_awake, ..wishes };
+            let (is_awake, is_watched) = (self.is_awake || self.is_watched, self.is_watched);
+            let wishes = Wishes { is_wanted: true, keeps_pin: true, is_awake, is_watched, ..wishes };
             self.modem.take_wishes(wishes, self.now, self.utc);
         }
 
@@ -1584,6 +1957,59 @@ mod tests {
             assert_eq!(self.next(), Step::Configure(interface()), "the MTU the network gave");
             self.modem.take_configured(Ok(()), self.now, self.utc);
             assert_eq!(self.next(), Step::Grant(number, 0, None), "on ccmni0; a connection with IPv4 needs no NAT64");
+        }
+
+        // The owner opens the level: the radio comes on, and the network has not been found yet.
+        fn watch(&mut self) {
+            self.is_watched = true;
+            self.wish(Wishes::default());
+            self.talk("AT+CFUN=1", &["OK"]);
+            self.talk("AT+CEREG?", &["+CEREG: 1,2", "OK"]);
+            self.talk("AT+CESQ", &["+CESQ: 99,99,255,255,12,25", "OK"]);
+        }
+
+        fn unwatch(&mut self) {
+            self.is_watched = false;
+            self.wish(Wishes::default());
+        }
+
+        fn try_connection(&mut self) {
+            self.wish(Wishes { is_tried: true, ..Wishes::default() });
+        }
+
+        // The connection of that APN once the device is registered, up to its address.
+        fn connect(&mut self, apn: &str) {
+            let up = ["+EIF: 100, ifup, 1, 10.1.2.3, 0", "+CGEV: ME PDN ACT 0", "OK"];
+            self.talk(&format!("AT+EAPNACT=1,\"{apn}\",\"default\",0"), &up);
+            self.talk("AT+EIF=100,\"ifst\",\"up\",1", &["OK"]);
+            self.talk("AT+EPDN=0,\"ifst\",20", &["OK"]);
+            self.talk("AT+CGCONTRDP=0", &["+CGCONTRDP: 0,5,\"internet\",\"\",\"\",\"\",\"\",\"\",\"\",0,0,1430", "OK"]);
+        }
+
+        // As `connect`, the network's name asked after the activation.
+        fn connect_named(&mut self) {
+            assert_eq!(self.sent(), "AT+EAPNACT=1,\"internet\",\"default\",0");
+            self.answer(&["+EIF: 100, ifup, 1, 10.1.2.3, 0", "+CGEV: ME PDN ACT 0", "OK"]);
+            self.talk("AT+COPS=3,0", &["OK"]);
+            self.talk("AT+COPS?", &["+COPS: 0,0,\"Example Net\",7", "OK"]);
+            self.talk("AT+CRSM=178,28613,1,4,0", &["OK"]);
+            self.talk("AT+EIF=100,\"ifst\",\"up\",1", &["OK"]);
+            self.talk("AT+EPDN=0,\"ifst\",20", &["OK"]);
+            self.talk("AT+CGCONTRDP=0", &["+CGCONTRDP: 0,5,\"internet\",\"\",\"\",\"\",\"\",\"\",\"\",0,0,1430", "OK"]);
+        }
+
+        fn network(&mut self) -> Network {
+            self.modem.take_network().expect("the network is news")
+        }
+
+        // A command's late answer, and the command sent after it.
+        fn talk_after(&mut self, answer: &[&str], expected: &str) {
+            self.answer(answer);
+            assert_eq!(self.sent(), expected);
+        }
+
+        fn standing(&self) -> Standing {
+            self.modem.standing()
         }
 
         // The ask of that number, made already, takes up the attach kept since the last stay.
@@ -1728,7 +2154,7 @@ mod tests {
 
     #[test]
     fn kept_pin_only_with_every_try() {
-        let mut bench = Bench::opened(Sim { pin: Pin::parse("1234") });
+        let mut bench = Bench::opened(Sim { pin: Pin::parse("1234"), ..Sim::default() });
         bench.talk("AT+CPIN?", &["+CPIN: SIM PIN", "OK"]);
         bench.talk("AT+EPINC", &["+EPINC: 3,3,10,10", "OK"]);
         bench.talk("AT+CPIN=\"1234\"", &["+CME ERROR: 16"]);
@@ -1747,7 +2173,7 @@ mod tests {
         bench.talk("AT+EPINC", &["+EPINC: 2,3,10,10", "OK"]);
         bench.talk("AT+CPIN=\"4321\"", &["OK"]);
         let (steps, text) = bench.until_sent();
-        let kept = Sim { pin: Pin::parse("4321") };
+        let kept = Sim { pin: Pin::parse("4321"), ..Sim::default() };
         assert_eq!(
             (steps, text.as_str()),
             (vec![Step::KeepSim(kept)], "AT+CPIN?"),
@@ -1757,7 +2183,7 @@ mod tests {
 
     #[test]
     fn pin_kept_only_while_wanted() {
-        let mut bench = Bench::opened(Sim { pin: Pin::parse("1234") });
+        let mut bench = Bench::opened(Sim { pin: Pin::parse("1234"), ..Sim::default() });
         let typed = Wishes { is_wanted: true, pin: Pin::parse("4321"), ..Wishes::default() };
         bench.modem.take_wishes(typed, bench.now, bench.utc);
         let (steps, text) = bench.until_sent();
@@ -2180,9 +2606,10 @@ mod tests {
         bench.answer(&["OK"]);
         assert!(matches!(bench.next(), Step::Arm(Some(_))), "the earlier ask, let go of awake, keeps the attach");
         bench.rejoin(2);
+        bench.talk("AT+CESQ", &["OK"]);
         assert_eq!(
             bench.next(),
-            Step::Wait(Some(KEEP)),
+            Step::Wait(Some(STAY_PERIOD)),
             "the earlier ask's activation, answered late, set up nothing more"
         );
         assert!(bench.modem.is_granted(), "and the link stays granted");
@@ -2243,7 +2670,7 @@ mod tests {
 
     #[test]
     fn nothing_sent_after_power_off() {
-        let mut bench = Bench::opened(Sim { pin: Pin::parse("1234") });
+        let mut bench = Bench::opened(Sim { pin: Pin::parse("1234"), ..Sim::default() });
         assert_eq!(bench.sent(), "AT+CPIN?");
         let stop = |commands| Wishes { keeps_pin: true, commands, ..Wishes::default() };
         bench.modem.take_wishes(stop(Vec::new()), bench.now, bench.utc);
@@ -2612,5 +3039,475 @@ mod tests {
         state.take_wishes();
         state.note(&mut idle);
         assert!(state.is_off());
+    }
+
+    const HEARD: Signal = Signal { dbm: -116, bars: 2 };
+    const TYPED: &str = "AT+EIAAPN=\"web\",0,\"IPV4V6\",\"IPV4V6\",0,\"\",\"\"";
+    const CLEARED: &str = "AT+EIAAPN=\"\",0,\"IPV4V6\",\"IPV4V6\",0,\"\",\"\"";
+
+    fn web() -> Option<Apn> {
+        Apn::parse("web")
+    }
+
+    // A modem ready with that APN typed for it, its file's step passed over.
+    fn with_apn() -> Bench {
+        let mut bench = Bench::ready();
+        bench.wish(Wishes { apn: Some(web()), ..Wishes::default() });
+        assert_eq!(bench.steps(), [Step::KeepSim(Sim { apn: web(), ..Sim::default() })]);
+        bench
+    }
+
+    #[test]
+    fn typed_apn_attaches_and_connects() {
+        let mut bench = with_apn();
+        assert_eq!(bench.modem.take_apn(), Some(web()), "the screens show it");
+        bench.ask(1);
+        bench.talk(TYPED, &["OK"]);
+        bench.talk("AT+CFUN=1", &["OK"]);
+        bench.talk("AT+CEREG?", &["+EIAREG: ME ATTACH \"internet\",3,0", "+CEREG: 1,1", "OK"]);
+        bench.connect("web");
+        assert_eq!(bench.next(), Step::Configure(interface()), "the APN typed, whatever the network names");
+    }
+
+    #[test]
+    fn refused_attach_apn_passed_over() {
+        let mut bench = with_apn();
+        bench.ask(1);
+        bench.talk(TYPED, &["+CME ERROR: 100"]);
+        assert_eq!(bench.sent(), "AT+CFUN=1", "the modem's own attach still leads to the connection");
+    }
+
+    #[test]
+    fn emptied_apn_cleared_once() {
+        let mut bench = with_apn();
+        bench.wish(Wishes { apn: Some(None), ..Wishes::default() });
+        assert_eq!(bench.steps(), [Step::KeepSim(Sim { is_apn_cleared: true, ..Sim::default() })]);
+        bench.ask(1);
+        bench.talk(CLEARED, &["OK"]);
+        let (steps, text) = bench.until_sent();
+        assert_eq!((steps, text.as_str()), (vec![Step::KeepSim(Sim::default())], "AT+CFUN=1"), "taken, it is told");
+        bench.answer(&["OK"]);
+        bench.talk("AT+CEREG?", &["+EIAREG: ME ATTACH \"internet\",3,0", "+CEREG: 1,1", "OK"]);
+        assert_eq!(bench.sent(), "AT+EAPNACT=1,\"internet\",\"default\",0", "the network's own again");
+    }
+
+    #[test]
+    fn new_apn_ends_the_backoff() {
+        let mut bench = Bench::ready();
+        bench.ask(1);
+        bench.talk("AT+CFUN=1", &["OK"]);
+        bench.talk("AT+CEREG?", &["+CEREG: 1,3", "OK"]);
+        assert_eq!(bench.until_sent().1, "AT+CFUN=4");
+        bench.answer(&["OK"]);
+        assert!(!bench.modem.is_usable());
+        bench.wish(Wishes { apn: Some(web()), ..Wishes::default() });
+        assert!(bench.modem.is_usable(), "a wait earned with the name before holds up no other");
+        assert_eq!(bench.standing(), Standing::Off, "nor is that failure told any more");
+    }
+
+    #[test]
+    fn new_apn_drops_the_stay() {
+        let mut bench = Bench::ready();
+        bench.join(1);
+        bench.wish(Wishes { apn: Some(web()), ..Wishes::default() });
+        let (steps, _) = bench.until_sent();
+        assert!(steps.contains(&Step::Lose), "{steps:?}");
+        bench.answer(&["OK"]);
+        bench.talk("AT+CFUN=4", &["OK"]);
+        bench.ask(2);
+        assert_eq!(bench.sent(), TYPED, "and the next stay attaches with the name at once");
+    }
+
+    #[test]
+    fn new_apn_restarts_the_join() {
+        let mut bench = Bench::ready();
+        bench.ask(1);
+        assert_eq!(bench.sent(), "AT+CFUN=1");
+        bench.wish(Wishes { apn: Some(web()), ..Wishes::default() });
+        bench.answer(&["OK"]);
+        let (steps, text) = bench.until_sent();
+        assert!(matches!(steps.as_slice(), [Step::KeepSim(_)]), "the ask is refused nothing: {steps:?}");
+        assert_eq!(text, "AT+CFUN=4", "the radio that came on with the name before goes off");
+        bench.answer(&["OK"]);
+        bench.talk(TYPED, &["OK"]);
+        assert_eq!(bench.sent(), "AT+CFUN=1");
+    }
+
+    #[test]
+    fn same_apn_changes_nothing() {
+        let mut bench = with_apn();
+        bench.wish(Wishes { apn: Some(web()), ..Wishes::default() });
+        assert!(bench.steps().is_empty());
+    }
+
+    #[test]
+    fn watch_reads_the_level() {
+        let mut bench = Bench::ready();
+        bench.watch();
+        let searching = Network { standing: Standing::Searching, signal: Some(HEARD), ..Network::default() };
+        assert_eq!(bench.network(), searching);
+        assert_eq!(bench.next(), Step::Wait(Some(WATCHED_PERIOD)));
+        assert!(!bench.modem.is_busy());
+        bench.pass(WATCHED_PERIOD);
+        bench.talk("AT+CESQ", &["+CESQ: 99,99,255,255,12,26", "OK"]);
+        assert_eq!(bench.network().signal, Some(Signal { dbm: -115, ..HEARD }), "every dBm is news to who watches");
+        bench.pass(WATCHED_PERIOD);
+        bench.talk("AT+CESQ", &["+CESQ: 99,99,255,255,12,26", "OK"]);
+        assert_eq!(bench.modem.take_network(), None, "the same level is none");
+        bench.unwatch();
+        assert_eq!(bench.sent(), "AT+CFUN=4", "and the radio goes off with the level");
+        assert_eq!(bench.network(), Network::default());
+        bench.answer(&["OK"]);
+        bench.pass(WATCHED_PERIOD);
+        assert_eq!(bench.next(), Step::Wait(None), "with no reading any more");
+    }
+
+    #[test]
+    fn reading_out_as_the_watch_ends() {
+        let mut bench = Bench::ready();
+        bench.watch();
+        bench.pass(WATCHED_PERIOD);
+        assert_eq!(bench.sent(), "AT+CESQ");
+        assert!(!bench.modem.is_busy(), "a reading keeps no sleep off");
+        bench.unwatch();
+        bench.talk_after(&["+CESQ: 99,99,255,255,12,40", "OK"], "AT+CFUN=4");
+        assert_eq!(bench.modem.signal, None, "its late answer is of a radio that is off");
+    }
+
+    #[test]
+    fn watch_waits_for_the_sim() {
+        let mut bench = Bench::opened(Sim::default());
+        bench.is_watched = true;
+        bench.wish(Wishes::default());
+        bench.talk("AT+CPIN?", &["+CPIN: READY", "OK"]);
+        for command in ["AT+EIFCONFIG=3", "AT+EIAREG=1", "AT+EDALLOW=1"] {
+            bench.talk(command, &["OK"]);
+        }
+        assert_eq!(bench.sent(), "AT+CFUN=1");
+    }
+
+    #[test]
+    fn names_only_where_told() {
+        let mut bench = Bench::ready();
+        bench.watch();
+        bench.answer(&["+CEREG: 1"]);
+        assert_eq!((bench.standing(), bench.network().name), (Standing::Registered, None), "none is made up");
+        bench.talk("AT+COPS=3,0", &["OK"]);
+        bench.talk("AT+COPS?", &["+COPS: 0,0,\"00101\",7", "OK"]);
+        bench.talk("AT+CRSM=178,28613,1,4,0", &["+CRSM: 144,0,\"430685C8329BFD06\"", "OK"]);
+        assert_eq!(bench.network().name, Some("Hello".into()), "a network without a name has the SIM's at home");
+        bench.answer(&["+CEREG: 5"]);
+        bench.talk("AT+COPS=3,0", &["OK"]);
+        assert_eq!(bench.network().name, None, "and not where the device roams");
+        bench.talk("AT+COPS?", &["+COPS: 0,0,\"Example Net\",7", "OK"]);
+        assert_eq!(bench.network().name, Some("Example Net".into()));
+    }
+
+    #[test]
+    fn try_ends_with_the_watch() {
+        let mut bench = Bench::ready();
+        bench.watch();
+        bench.try_connection();
+        bench.talk("AT+CEREG?", &["+CEREG: 1,2", "OK"]);
+        assert_eq!(bench.standing(), Standing::Searching);
+        bench.answer(&["+EIAREG: ME ATTACH \"internet\",3,0", "+CEREG: 1"]);
+        assert_eq!(bench.standing(), Standing::Connecting);
+        bench.connect_named();
+        assert_eq!(bench.steps(), [Step::Send(at::confirm(&interface(), false))], "no link for the radio");
+        bench.answer(&["OK"]);
+        assert_eq!((bench.standing(), bench.modem.take_status()), (Standing::Connected, Some(Status::Attached)));
+        bench.unwatch();
+        assert_eq!(bench.sent(), "AT+CFUN=4", "and nothing is kept past the level");
+    }
+
+    #[test]
+    fn try_is_told_beside_a_stay() {
+        let mut bench = Bench::ready();
+        bench.ask(1);
+        assert!(!bench.network().is_trying, "a stay's join is no try");
+        let mut bench = Bench::ready();
+        bench.watch();
+        bench.network();
+        bench.try_connection();
+        assert!(bench.network().is_trying, "the standing the same");
+        bench.unwatch();
+        assert!(!bench.network().is_trying);
+    }
+
+    #[test]
+    fn stay_takes_up_the_try() {
+        let mut bench = Bench::ready();
+        bench.watch();
+        bench.try_connection();
+        bench.talk("AT+CEREG?", &["+CEREG: 1,2", "OK"]);
+        bench.ask(1);
+        bench.unwatch();
+        bench.answer(&["+EIAREG: ME ATTACH \"internet\",3,0", "+CEREG: 1"]);
+        bench.connect("internet");
+        assert_eq!(bench.next(), Step::Configure(interface()), "the join goes on for the radio, the level closed");
+    }
+
+    #[test]
+    fn unwatched_try_leaves() {
+        let mut bench = Bench::ready();
+        bench.watch();
+        bench.try_connection();
+        bench.talk("AT+CEREG?", &["+CEREG: 1,2", "OK"]);
+        bench.unwatch();
+        assert_eq!(bench.sent(), "AT+CFUN=4");
+        bench.answer(&["OK"]);
+        assert_eq!(bench.next(), Step::Wait(None), "with no backoff: nothing failed");
+        assert_eq!(bench.standing(), Standing::Off);
+    }
+
+    #[test]
+    fn left_radio_on_goes_off() {
+        let mut bench = Bench::ready();
+        bench.is_watched = true;
+        bench.wish(Wishes::default());
+        assert_eq!(bench.sent(), "AT+CFUN=1");
+        bench.unwatch();
+        bench.is_watched = true;
+        bench.wish(Wishes::default());
+        bench.talk_after(&["OK"], "AT+CEREG?");
+        bench.unwatch();
+        bench.talk_after(&["+CEREG: 1,2", "OK"], "AT+CFUN=4");
+    }
+
+    #[test]
+    fn try_takes_up_the_radio_coming_on() {
+        let mut bench = Bench::ready();
+        bench.is_watched = true;
+        bench.wish(Wishes::default());
+        assert_eq!(bench.sent(), "AT+CFUN=1");
+        bench.try_connection();
+        bench.talk_after(&["OK"], "AT+CEREG?");
+        bench.answer(&["+EIAREG: ME ATTACH \"internet\",3,0", "+CEREG: 1,1", "OK"]);
+        bench.connect_named();
+        assert_eq!(bench.modem.attaches.count(bench.utc), 1);
+    }
+
+    #[test]
+    fn granted_stay_ends_the_try() {
+        let mut bench = Bench::ready();
+        bench.watch();
+        bench.try_connection();
+        bench.talk("AT+CEREG?", &["+EIAREG: ME ATTACH \"internet\",3,0", "+CEREG: 1,1", "OK"]);
+        bench.ask(1);
+        bench.connect_named();
+        assert_eq!(bench.next(), Step::Configure(interface()));
+        bench.modem.take_configured(Ok(()), bench.now, bench.utc);
+        assert_eq!(bench.standing(), Standing::Connected);
+    }
+
+    #[test]
+    fn stay_left_and_asked_anew_with_an_apn() {
+        let mut bench = with_apn();
+        bench.ask(1);
+        bench.talk(TYPED, &["OK"]);
+        assert_eq!(bench.sent(), "AT+CFUN=1");
+        bench.wish(Wishes { give_up: true, ask: Some(2), ..Wishes::default() });
+        bench.talk_after(&["OK"], "AT+CEREG?");
+        bench.wish(Wishes { give_up: true, ..Wishes::default() });
+        bench.talk_after(&["OK"], "AT+CFUN=4");
+    }
+
+    #[test]
+    fn apn_typed_as_the_radio_comes_on() {
+        let mut bench = Bench::ready();
+        bench.is_watched = true;
+        bench.wish(Wishes::default());
+        assert_eq!(bench.sent(), "AT+CFUN=1");
+        bench.wish(Wishes { apn: Some(web()), is_tried: true, ..Wishes::default() });
+        bench.answer(&["OK"]);
+        assert_eq!(bench.until_sent().1, "AT+CFUN=4", "the radio on with the name before counts for nothing");
+        bench.answer(&["OK"]);
+        bench.talk(TYPED, &["OK"]);
+        bench.talk("AT+CFUN=1", &["OK"]);
+        assert_eq!(bench.sent(), "AT+CEREG?");
+    }
+
+    #[test]
+    fn stay_left_in_its_activation() {
+        let mut bench = Bench::ready();
+        bench.watch();
+        bench.ask(1);
+        bench.talk("AT+CEREG?", &["+EIAREG: ME ATTACH \"internet\",3,0", "+CEREG: 1,1", "OK"]);
+        assert_eq!(bench.sent(), "AT+EAPNACT=1,\"internet\",\"default\",0");
+        bench.wish(Wishes { give_up: true, ..Wishes::default() });
+        bench.answer(&["OK"]);
+        assert_eq!(bench.until_sent().1, "AT+CFUN=4", "what it set up goes with the radio");
+        bench.talk_after(&["OK"], "AT+CFUN=1");
+    }
+
+    // A stay failed, and the level opened while its wait stands.
+    fn failed_stay() -> (Bench, Option<Duration>) {
+        let mut bench = Bench::ready();
+        bench.ask(1);
+        bench.talk("AT+CFUN=1", &["OK"]);
+        bench.talk("AT+CEREG?", &["+CEREG: 1,3", "OK"]);
+        assert_eq!(bench.until_sent().1, "AT+CFUN=4");
+        bench.answer(&["OK"]);
+        let usable_from = bench.modem.usable_from();
+        bench.watch();
+        (bench, usable_from)
+    }
+
+    #[test]
+    fn failed_try_leaves_the_backoff() {
+        let (mut bench, usable_from) = failed_stay();
+        bench.try_connection();
+        bench.talk("AT+CEREG?", &["+EIAREG: ME ATTACH \"internet\",3,0", "+CEREG: 1,1", "OK"]);
+        bench.talk("AT+EAPNACT=1,\"internet\",\"default\",0", &["+CME ERROR: 4355"]);
+        assert_eq!(bench.standing(), Standing::Failed(Failure::NoConnection));
+        assert_eq!((bench.modem.usable_from(), bench.modem.next_backoff), (usable_from, 2 * FIRST_BACKOFF));
+    }
+
+    #[test]
+    fn made_try_leaves_the_backoff() {
+        let (mut bench, usable_from) = failed_stay();
+        bench.try_connection();
+        bench.talk("AT+CEREG?", &["+EIAREG: ME ATTACH \"internet\",3,0", "+CEREG: 1,1", "OK"]);
+        bench.connect_named();
+        assert_eq!(bench.standing(), Standing::Connected);
+        assert_eq!((bench.modem.usable_from(), bench.modem.next_backoff), (usable_from, 2 * FIRST_BACKOFF));
+    }
+
+    #[test]
+    fn try_passes_the_backoff() {
+        let mut bench = Bench::ready();
+        bench.watch();
+        bench.try_connection();
+        bench.talk("AT+CEREG?", &["+CEREG: 1,3", "OK"]);
+        assert_eq!(bench.standing(), Standing::Failed(Failure::Refused));
+        assert_eq!(bench.next(), Step::Wait(Some(WATCHED_PERIOD)), "the radio stays on under the owner's eyes");
+        bench.try_connection();
+        bench.talk("AT+CFUN=4", &["OK"]);
+        bench.talk("AT+CFUN=1", &["OK"]);
+        assert_eq!(bench.standing(), Standing::Searching, "a refused attach is made anew at once");
+    }
+
+    #[test]
+    fn typed_apn_tried_at_once() {
+        let mut bench = Bench::ready();
+        bench.watch();
+        bench.wish(Wishes { apn: Some(web()), is_tried: true, ..Wishes::default() });
+        let (_, text) = bench.until_sent();
+        assert_eq!(text, "AT+CFUN=4", "the attach with the name before goes");
+        bench.answer(&["OK"]);
+        bench.talk(TYPED, &["OK"]);
+        bench.talk("AT+CFUN=1", &["OK"]);
+        bench.talk("AT+CEREG?", &["+CEREG: 1,1", "OK"]);
+        assert_eq!(bench.sent(), "AT+EAPNACT=1,\"web\",\"default\",0");
+    }
+
+    #[test]
+    fn network_found_after_a_failure() {
+        let mut bench = Bench::ready();
+        bench.watch();
+        bench.try_connection();
+        bench.talk("AT+CEREG?", &["+CEREG: 1,3", "OK"]);
+        bench.answer(&["+CEREG: 2"]);
+        assert_eq!(bench.standing(), Standing::Failed(Failure::Refused), "a search after it is no answer to it");
+        bench.answer(&["+CEREG: 1"]);
+        assert_eq!(bench.standing(), Standing::Registered);
+    }
+
+    // The owner's try that searches as its time runs out, the level last read as answered.
+    fn late_try(level: &str) -> Bench {
+        let mut bench = Bench::ready();
+        bench.watch();
+        bench.try_connection();
+        bench.talk("AT+CEREG?", &["+CEREG: 1,2", "OK"]);
+        bench.pass(WATCHED_PERIOD);
+        bench.talk("AT+CESQ", &[level, "OK"]);
+        bench.pass(ATTACH_LIMIT);
+        bench
+    }
+
+    #[test]
+    fn try_searches_on_with_a_cell_in_reach() {
+        let mut bench = late_try("+CESQ: 99,99,255,255,12,25");
+        bench.talk("AT+CESQ", &["+CESQ: 99,99,255,255,12,25", "OK"]);
+        assert_eq!(bench.standing(), Standing::Searching, "given as long again");
+        bench.pass(ATTACH_LIMIT);
+        assert_eq!(bench.sent(), "AT+CESQ");
+        assert_eq!(bench.standing(), Standing::Failed(Failure::NotFound), "and once alone");
+    }
+
+    #[test]
+    fn stay_beside_the_try_waits_no_longer() {
+        let mut bench = Bench::ready();
+        bench.watch();
+        bench.try_connection();
+        bench.talk("AT+CEREG?", &["+CEREG: 1,2", "OK"]);
+        bench.ask(1);
+        bench.pass(ATTACH_LIMIT);
+        assert_eq!(bench.next(), Step::Refuse(1, NOT_REGISTERED.into()));
+        assert_eq!(bench.standing(), Standing::Searching, "the try goes on without it");
+    }
+
+    #[test]
+    fn longer_search_ends_asleep() {
+        let mut bench = late_try("+CESQ: 99,99,255,255,12,25");
+        bench.talk("AT+CESQ", &["+CESQ: 99,99,255,255,12,25", "OK"]);
+        bench.ask(1);
+        bench.unwatch();
+        assert_eq!(bench.next(), Step::Refuse(1, NOT_REGISTERED.into()), "with the stay that took it up");
+    }
+
+    #[test]
+    fn network_found_in_the_longer_search() {
+        let mut bench = late_try("+CESQ: 99,99,255,255,12,25");
+        assert_eq!(bench.sent(), "AT+CESQ");
+        bench.answer(&["+EIAREG: ME ATTACH \"internet\",3,0", "+CEREG: 1", "+CESQ: 99,99,255,255,255,255", "OK"]);
+        bench.connect_named();
+        assert_eq!(bench.standing(), Standing::Connected, "a level gone by then ends nothing");
+    }
+
+    #[test]
+    fn try_with_no_cell_in_reach() {
+        let mut bench = late_try("+CESQ: 99,99,255,255,255,255");
+        assert_eq!(bench.sent(), "AT+CESQ");
+        assert_eq!(bench.standing(), Standing::Failed(Failure::NotFound), "no longer than an attach takes");
+    }
+
+    #[test]
+    fn stay_waits_no_longer_for_a_cell() {
+        let mut bench = Bench::ready();
+        bench.is_awake = true;
+        bench.ask(1);
+        bench.talk("AT+CFUN=1", &["OK"]);
+        bench.talk("AT+CEREG?", &["+CEREG: 1,2", "OK"]);
+        bench.pass(ATTACH_LIMIT);
+        assert_eq!(bench.next(), Step::Refuse(1, NOT_REGISTERED.into()), "a question waits on it");
+    }
+
+    #[test]
+    fn stay_awake_tells_its_bars() {
+        let mut bench = Bench::ready();
+        bench.is_awake = true;
+        bench.join(1);
+        bench.talk("AT+CESQ", &["+CESQ: 99,99,255,255,12,25", "OK"]);
+        assert_eq!(bench.network().signal, Some(HEARD));
+        assert_eq!(bench.next(), Step::Wait(Some(STAY_PERIOD)));
+        bench.pass(STAY_PERIOD);
+        bench.talk("AT+CESQ", &["+CESQ: 99,99,255,255,12,26", "OK"]);
+        assert_eq!(bench.modem.take_network(), None, "a level within the bars wakes nobody");
+        bench.is_awake = false;
+        bench.wish(Wishes::default());
+        assert_eq!(bench.next(), Step::Wait(None), "asleep none is read");
+    }
+
+    #[test]
+    fn wishes_for_the_network() {
+        let mut state = State::<u8>::default();
+        assert!(state.watch(true) && !state.watch(true));
+        state.set_apn(web());
+        state.try_connection();
+        let wishes = state.take_wishes();
+        assert_eq!((wishes.is_watched, wishes.apn, wishes.is_tried), (true, Some(web()), true));
+        let wishes = state.take_wishes();
+        assert_eq!((wishes.is_watched, wishes.apn, wishes.is_tried), (true, None, false), "the watch lasts");
     }
 }
