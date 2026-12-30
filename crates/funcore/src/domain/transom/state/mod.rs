@@ -515,6 +515,7 @@ impl State {
             link: account.map_or_else(|| self.link.clone(), Link::Paired),
             is_connected: self.is_connected,
             failure: self.failure,
+            is_listed: self.is_listed,
             waiting: self.inbox.all().filter(|exchange| inbox::is_waiting(exchange, &self.outbox)).count(),
             answered: self.inbox.all().filter(|exchange| inbox::is_news(exchange, &self.outbox, &me)).count(),
             unsent: self.outbox.unsent(),

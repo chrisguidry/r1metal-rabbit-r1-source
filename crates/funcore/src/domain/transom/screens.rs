@@ -210,6 +210,8 @@ pub struct Status {
     pub is_connected: bool,
     /// Why the last request came to nothing, until one goes through.
     pub(crate) failure: Option<Cause>,
+    /// True once the inbox was read from the server, which nothing is known of before.
+    pub(crate) is_listed: bool,
     /// How many exchanges wait on the owner.
     pub(crate) waiting: usize,
     /// How many answers to the owner they have not read.

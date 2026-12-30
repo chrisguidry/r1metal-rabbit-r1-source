@@ -20,6 +20,7 @@ const PAIRING: &str = "PAIRING";
 const SESSION_ENDED: &str = "SESSION ENDED";
 const UNPAIRED: &str = "UNPAIRED";
 const NONE_WAITING: &str = "NONE WAITING";
+const NOT_REACHED: &str = "NOT REACHED YET";
 const WAITING: &str = "WAITING";
 const WAITS: &str = "WAITS";
 const WAIT: &str = "WAIT";
@@ -76,7 +77,9 @@ pub(super) fn home_word(status: &Status) -> String {
         (Link::Unreadable, _) => "SIGN-IN NOT READ".into(),
         (Link::Unpaired(_) | Link::Failed(_), _) => PAIR_A_DEVICE.into(),
         (Link::Pairing, _) => PAIRING.into(),
-        (Link::Paired(_), 0) if status.answered == 0 => NONE_WAITING.into(),
+        (Link::Paired(_), 0) if status.answered == 0 => {
+            if status.is_listed { NONE_WAITING } else { NOT_REACHED }.into()
+        }
         (Link::Paired(_), 0) => answers(),
         (Link::Paired(_), waiting) if status.answered == 0 => format!("{waiting} {WAITING}"),
         // Short, as Deck's card is no wider than this.
@@ -369,8 +372,9 @@ mod tests {
             (paired(), (1, 1), "1 WAITS, 1 ANSWER"),
             (paired(), (2, 3), "2 WAIT, 3 ANSWERS"),
         ] {
-            assert_eq!(home_word(&Status { link, waiting, answered, ..Status::default() }), word);
+            assert_eq!(home_word(&Status { link, waiting, answered, is_listed: true, ..Status::default() }), word);
         }
+        assert_eq!(home_word(&Status { link: paired(), ..Status::default() }), "NOT REACHED YET");
     }
 
     #[test]

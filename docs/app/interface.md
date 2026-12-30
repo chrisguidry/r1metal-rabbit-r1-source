@@ -38,7 +38,7 @@ In the other six themes each stage of the tree is a menu, a list of lines (`ui/s
 |---|---|
 | `CHAT` | `HOLD TO TALK` |
 | `SIGNAL` | `3 UNREAD` or `ALL READ`; `LINK A PHONE` while the R1 is not linked |
-| `TRANSOM` | `2 WAIT, 1 ANSWER`, how many questions wait on the owner and how many answers to them they have not read, `2 WAITING` or `1 ANSWER` where the other is none, or `NONE WAITING`; `PAIR A DEVICE` while the R1 is not paired, `SESSION ENDED` where the server ended the sign-in, `SIGN-IN NOT READ` where its files do not read |
+| `TRANSOM` | `2 WAIT, 1 ANSWER`, how many questions wait on the owner and how many answers to them they have not read, `2 WAITING` or `1 ANSWER` where the other is none, `NONE WAITING`, or `NOT REACHED YET` until the server was reached since the start; `PAIR A DEVICE` while the R1 is not paired, `SESSION ENDED` where the server ended the sign-in, `SIGN-IN NOT READ` where its files do not read |
 | `CALLS` | `2 MISSED` while calls not seen yet wait, else `NONE MISSED`, or `NO CALLS YET` |
 | `PICTURES` | `24, 3 TODAY`, or `24` with none taken today |
 | `VIDEOS` | `6` |

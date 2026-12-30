@@ -983,6 +983,7 @@ fn messages_that_wait_show_before_the_server_is_reached() {
     owner.ui.open_transom();
     owner.serve();
     assert_eq!(word(&owner, 0), "SERVER NOT REACHED YET");
+    assert_eq!(home_word(&owner.ui.transom.status), "NOT REACHED YET");
 }
 
 #[test]
