@@ -8,7 +8,7 @@ What puts the device to sleep, what runs and what may wake it while it sleeps, a
 |---|---|
 | `STANDBY` on the power screen | always; no button is held, so the system can suspend at once |
 | The conversation's `use_device` with `sleep` | after the turn that asked ends |
-| 1 min without touch, button or wheel on any screen (`IDLE_TO_SLEEP_NS`) | no cable attached, nothing recording, no video, audio note or Signal voice note playing, nothing read aloud, no conversation turn in progress, no visit of the browser's, no request to the bell or for the rundowns being said, written down or read, no Pokédex lookup, no message for Signal being written down, the bell not ringing, no call standing, battery rundown off (`Ui::is_in_use`) |
+| 1 min without touch, button or wheel on any screen (`IDLE_TO_SLEEP_NS`) | no cable attached, nothing recording, no video, audio note or Signal voice note playing, nothing read aloud, no conversation turn in progress, no visit of the browser's, no request to the bell or for the rundowns being said, written down or read, no Pokédex lookup, no message for Signal being written down, the bell not ringing, no call standing, no connection over the SIM being tried under the owner's eyes, battery rundown off (`Ui::is_in_use`) |
 
 On a cable the device does not sleep by itself and the screen stays on. After the same 1 min without use, what is billed by the time it runs ends as a sleep would end it: the translator's live session (`Ui::tick`). Work billed by the request goes on.
 

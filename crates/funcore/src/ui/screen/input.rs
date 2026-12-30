@@ -257,6 +257,7 @@ impl Ui {
                 | Screen::Link
                 | Screen::Keyboard
                 | Screen::Pin
+                | Screen::Apn
                 | Screen::Spelling
                 | Screen::CallSearch,
             ) => {}

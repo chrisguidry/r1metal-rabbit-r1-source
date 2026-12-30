@@ -56,7 +56,7 @@ While the robot is on the home screen, the accelerometer adds 50 wakeups per sec
 |---|---|
 | Sleep controller (SPM) | turns the 26 MHz clock off; the modem, the connectivity core and the SSPM request no clock or rail |
 | Wake sources (`wakesrc = 0xe87ddef`) | power button, pin interrupts (USB port, PMIC), system timer, USB, SCP, SSPM, four watchdogs, the modem and connectivity lines (the connectivity core unpowered, the modem as below) |
-| Modem | with MOBILE DATA off, never started (`/sys/kernel/ccci/boot` reads `md1:0`); its radio rails are off, `vmodem` is on with no user. With it on, booted, its radio on only for an attach made or kept ([Modem](modem.md#in-r1metal)), its lines waking the SoC ([Modem](modem.md#power)) |
+| Modem | with MOBILE DATA off, never started (`/sys/kernel/ccci/boot` reads `md1:0`); its radio rails are off, `vmodem` is on with no user. With it on, booted, its radio on only for an attach made or kept and while MOBILE DATA's level is open ([Modem](modem.md#in-r1metal)), its lines waking the SoC ([Modem](modem.md#power)) |
 | Rails on while awake | `vcore`, `vproc`, `vsram_proc`, `vsram_others`, `vs1`, `vxo22`, `vio18`, `vio28`, `vaux18`, `vaud28`, `vusb33`, `vemc`, `vldo28`, `vmodem` |
 | Rails off while awake | camera (`vcama`, `vcamd`, `vcamio`), connectivity (`vcn18`, `vcn28`, `vcn33_bt`, `vcn33_wifi`), SD card (`vmc`, `vmch`), `vibr`, `vefuse`, `vdram` |
 | System timer | its interrupt is cleared at shutdown, so it does not wake the system at once (patch `0010`) |
@@ -173,4 +173,4 @@ Rabbit OS runs the same kernel drivers and thermal policy; r1metal departs from 
 | The power budget | DLPT budgets the cell down to 3.1 V, under the 3.25 V of the low-battery level and 0.5 V over the PMIC's cut: a worn cell that carries the budget is taken under the cut by a load the budget does not count | down to 3.40 V (patch `0211`, [Battery in the kernel](#battery-in-the-kernel)) |
 | The die's target temperature | set by Rabbit's closed daemon (`clctm` mode 2) | computed in the kernel from the same numbers (`clctm` mode 1, [Thermal](#thermal)) |
 | The connectivity core | powered at every screen unblank by Rabbit's WMT driver | powered only while a thread holds the network (module patch `0002`, [Network](../firmware/network.md)) |
-| The modem | started at every boot by `ccci_mdinit` (`init.cccimdinit.rc`) | started only with MOBILE DATA on; its radio on only for a stay that WiFi cannot serve ([Network](../firmware/network.md#mobile-data)) and for the attach kept after one or held by the console ([Modem](modem.md#in-r1metal)) |
+| The modem | started at every boot by `ccci_mdinit` (`init.cccimdinit.rc`) | started only with MOBILE DATA on; its radio on only for a stay that WiFi cannot serve ([Network](../firmware/network.md#mobile-data)), while MOBILE DATA's level is open, and for the attach kept after one or held by the console ([Modem](modem.md#in-r1metal)) |

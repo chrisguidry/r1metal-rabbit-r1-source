@@ -586,6 +586,7 @@ impl Ui {
                 | Screen::Talk
                 | Screen::Keyboard
                 | Screen::Pin
+                | Screen::Apn
                 | Screen::Spelling
                 | Screen::CallSearch
                 | Screen::Key

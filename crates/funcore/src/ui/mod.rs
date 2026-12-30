@@ -112,6 +112,7 @@ pub struct Ui {
     charge: battery::State,
     link: Option<Way>,
     modem: Option<crate::cell::modem::Status>,
+    mobile: screen::mobile::Mobile,
     router: Option<crate::domain::router::Standing>,
     has_tunnel: Option<bool>,
     bells: screen::bell::Bells,
@@ -240,6 +241,7 @@ impl Ui {
             charge: battery::State::default(),
             link: None,
             modem: None,
+            mobile: screen::mobile::Mobile::new(Keyboard::new(keys)),
             router: None,
             has_tunnel: None,
             bells: screen::bell::Bells::new(),
@@ -547,6 +549,7 @@ impl Ui {
             Some(
                 Screen::Keyboard
                 | Screen::Pin
+                | Screen::Apn
                 | Screen::Spelling
                 | Screen::CallSearch
                 | Screen::Safe
@@ -732,6 +735,9 @@ impl Ui {
     #[must_use]
     pub fn set_link(&mut self, link: Option<Way>) -> bool {
         let has_changed = core::mem::replace(&mut self.link, link) != link;
+        if has_changed && link == Some(Way::Wifi) {
+            self.mobile.is_failure_marked = false;
+        }
         has_changed && (self.does_status_show() || self.does_corner_show())
     }
 

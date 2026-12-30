@@ -23,7 +23,11 @@ impl Ui {
             || self.does_ring()
             || self.does_call_stand()
             || self.voices().iter().any(|voice| voice.0.keeps_awake());
-        self.finder.recording.is_some() || self.memos.recording.start_ns.is_some() || does_sound || self.is_rundown_on()
+        self.is_network_tried()
+            || self.finder.recording.is_some()
+            || self.memos.recording.start_ns.is_some()
+            || does_sound
+            || self.is_rundown_on()
     }
 
     pub const fn is_awake(&self) -> bool {

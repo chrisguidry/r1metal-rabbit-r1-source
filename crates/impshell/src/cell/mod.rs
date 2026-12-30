@@ -13,7 +13,7 @@ use r1_funcore::cell::ccci::{Answer, BOOT_WORDS, SBP_FILES, answer_message, is_e
 use r1_funcore::cell::files::{self, Service};
 use r1_funcore::cell::link::Routed;
 use r1_funcore::cell::modem::{self, Machine, NO_CHANNEL, NO_MODEM, NOT_STOPPED, Report, Step};
-use r1_funcore::cell::sim::{FILE, Pin, Sim};
+use r1_funcore::cell::sim::{Apn, FILE, Pin, Sim};
 use r1_funcore::cell::stream::{PACKET_BYTES, Request, Slots, to_drop_line};
 use r1_funcore::cell::{DIRECTORY, rpc};
 use r1_funcore::hw::power::alarm::Reason;
@@ -528,6 +528,21 @@ impl Modem {
     /// Sets whether the device is awake: a stay begun awake keeps its attach after it.
     pub fn set_awake(&self, is_awake: bool) {
         self.shared.mailbox.tell(|state| state.set_awake(is_awake));
+    }
+
+    /// Sets whether the owner watches the network: the radio is on for it and the level read.
+    pub fn watch(&self, is_watched: bool) {
+        self.shared.mailbox.tell(|state| state.watch(is_watched));
+    }
+
+    /// Hands over the APN typed, or none for the network's own.
+    pub fn set_apn(&self, apn: Option<Apn>) {
+        self.shared.mailbox.hand(|state| state.set_apn(apn));
+    }
+
+    /// Has a connection tried at once.
+    pub fn try_connection(&self) {
+        self.shared.mailbox.hand(State::try_connection);
     }
 
     /// Hands the modem an AT command, its answer told in the log.

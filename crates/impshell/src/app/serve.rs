@@ -67,11 +67,7 @@ impl App {
             Source::Keys => self.serve_keys(now, pass),
             Source::Radio => self.serve_radio(now),
             Source::Router => self.serve_router(now, pass),
-            Source::Cell => {
-                if let Some(status) = self.parts.modem.latest().status {
-                    self.cycle.note_change(self.ui.set_modem(status));
-                }
-            }
+            Source::Cell => self.cycle.note_change(self.ui.take_modem_report(self.parts.modem.latest())),
             Source::Camera => self.serve_camera(now),
             Source::Gallery => self.serve_gallery(now),
             Source::Magic => self.serve_magic(now),
