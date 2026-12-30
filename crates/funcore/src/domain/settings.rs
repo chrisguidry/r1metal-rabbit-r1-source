@@ -79,11 +79,27 @@ pub enum Tool {
     Hue,
     // The pictures the robot shows: drawn by the image model, or taken from the web.
     Pictures,
+    Transom,
 }
 
 impl Tool {
-    pub(crate) const ALL: [Tool; 8] =
-        [Tool::Web, Tool::Device, Tool::Notes, Tool::News, Tool::Camera, Tool::Signal, Tool::Hue, Tool::Pictures];
+    // Transom is last: what the model is told of the others stays the same whether it is on.
+    pub(crate) const ALL: [Tool; 9] = [
+        Tool::Web,
+        Tool::Device,
+        Tool::Notes,
+        Tool::News,
+        Tool::Camera,
+        Tool::Signal,
+        Tool::Hue,
+        Tool::Pictures,
+        Tool::Transom,
+    ];
+
+    // True for a tool that is on until the owner says otherwise: Signal's conversations and transom's exchanges are other people's words, and the robot reads none before the owner says so.
+    const fn is_on_at_first(self) -> bool {
+        !matches!(self, Tool::Signal | Tool::Transom)
+    }
 
     // The word the settings' file keeps it by.
     pub(super) const fn to_word(self) -> &'static str {
@@ -96,6 +112,7 @@ impl Tool {
             Tool::Signal => "signal",
             Tool::Hue => "hue",
             Tool::Pictures => "pictures",
+            Tool::Transom => "transom",
         }
     }
 
@@ -109,9 +126,8 @@ impl Tool {
 pub struct Tools([bool; Tool::ALL.len()]);
 
 impl Default for Tools {
-    // Signal's conversations are other people's words: the robot reads none until the owner says so.
     fn default() -> Tools {
-        Tools(Tool::ALL.map(|tool| tool != Tool::Signal))
+        Tools(Tool::ALL.map(Tool::is_on_at_first))
     }
 }
 
@@ -290,7 +306,7 @@ pub enum Setting {
 }
 
 impl Setting {
-    // Every setting the robot may change, in the order it is told them. The provider is none of them: a change of it spends the owner's money elsewhere and sends their words to another company, so the robot is not told its name; nor are the live words, which that other company alone hears.
+    // Every setting the robot may change, in the order it is told them. The provider is none of them: a change of it spends the owner's money elsewhere and sends their words to another company, so the robot is not told its name; nor are the live words, which that other company alone hears; nor is transom's tool, which the owner alone switches.
     pub(super) const ALL: [Setting; 39] = [
         Setting::Edition,
         Setting::SignalAloud,
@@ -351,6 +367,7 @@ impl Setting {
             Setting::Tool(Tool::Signal) => "tool_signal",
             Setting::Tool(Tool::Hue) => "tool_hue",
             Setting::Tool(Tool::Pictures) => "tool_pictures",
+            Setting::Tool(Tool::Transom) => "tool_transom",
             Setting::Limit => "spending_limit",
             Setting::SignalWake => "signal_fetch",
             Setting::SaidVoice => "signal_said",
@@ -626,6 +643,12 @@ impl Settings {
         }
     }
 
+    /// The settings as the conversation has them, the R1 paired with a transom server or not: without one the model is told of no tool for it.
+    pub(crate) fn for_chat(self, is_paired: bool) -> Settings {
+        let is_on = is_paired && self.tools.is_on(Tool::Transom);
+        Settings { tools: self.tools.with(Tool::Transom, is_on), ..self }
+    }
+
     /// What the robot is told of the settings: a line each, by the names it changes them by.
     pub fn to_readout(&self) -> String {
         let mut text = format!(
@@ -823,7 +846,8 @@ impl Settings {
                 &format!("{} {} {}", task.to_word(), thinking.model().to_word(), thinking.effort().to_word()),
             );
         }
-        for tool in Tool::ALL {
+        // Transom's line stands only where the owner switched it on.
+        for tool in Tool::ALL.into_iter().filter(|tool| *tool != Tool::Transom || self.tools.is_on(*tool)) {
             line(KEY_TOOL, &format!("{} {}", tool.to_word(), switch_word(self.tools.is_on(tool))));
         }
         line(KEY_NEWS, &hour_word(self.edition.hour));
@@ -890,9 +914,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn transom_told_of_only_while_paired() {
+        let on = Settings::parse("tool transom on\n");
+        assert_eq!((on.for_chat(true), on.for_chat(false)), (on, Settings::default()));
+        assert_eq!(Settings::default().for_chat(true), Settings::default());
+    }
+
+    #[test]
+    fn transom_written_only_where_on() {
+        let on = Settings::parse("tool transom on\n");
+        assert!(on.tools.is_on(Tool::Transom) && Settings::parse(&on.to_text()) == on);
+        assert!(!Settings::default().to_text().contains("transom"), "an earlier file stays as it is");
+        assert_eq!(on.to_readout(), Settings::default().to_readout(), "the robot is not told of it");
+    }
+
+    #[test]
     fn robot_cannot_name_the_provider() {
         use crate::domain::chat::tools::functions;
-        for name in ["ai_service", "live_words", "misheard_names"] {
+        for name in ["ai_service", "live_words", "misheard_names", "tool_transom"] {
             assert_eq!(Setting::parse_name(name), None);
         }
         let every_tool = Tool::ALL.into_iter().fold(Tools::default(), |tools, tool| tools.with(tool, true));
@@ -1082,7 +1121,7 @@ pub(crate) mod tests {
         assert_eq!(
             (Settings::default().terms.limit, Settings::default().tools.count_on(), Settings::default().edition.hour),
             (Some(25), 7, Some(8)),
-            "a new device: $25 a month, every tool on but Signal, the edition at 08:00"
+            "a new device: $25 a month, every tool on but Signal and transom, the edition at 08:00"
         );
     }
 

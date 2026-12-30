@@ -238,8 +238,10 @@ enum Act {
     Ring,
     // That many detents of the wheel onward through a text.
     Turn(usize),
+    TurnBack,
     // A finger touches the panel there.
     Touch((i32, i32)),
+    SwipeBack,
     Transom(Move),
 }
 
@@ -323,12 +325,16 @@ const MODELS: &str = include_str!("../assets/openai/deepinfra-list.json");
 
 // Transom's inbox with its made-up exchanges, the detents to a question's first choice, and what is said to it.
 const PAIRED: Stock = Stock::Transom(transom::Stock::Paired);
-const TO_CHOICE: usize = 5;
+const REPLIED: Stock = Stock::Transom(transom::Stock::Replied);
+const TO_CONTACTS: &[Step] = &[Open("TRANSOM"), Before(1)];
+const TO_MESSAGE: &[Step] = &[Open("TRANSOM"), Before(1), Lines(0)];
+const TABLE: &str = "Can you bring the long table up from the cellar before Saturday?";
+const LONG_MESSAGE: &str = "Hi Alex, we have the whole family here on Saturday from three o'clock on, and I am counting fourteen people with the children. The table in the kitchen takes eight at most, so I would like to put the long one from the cellar beside it, in front of the window.\n\nTwo of its legs come off, and the screws are in the blue tin on the shelf over the washing machine.\n\nCan you bring it up before Saturday, and tell me whether the bench is still down there too?";
 const SAID: &str = "Go on, but leave the carts alone until I have looked at them.";
 // Where the robot stands on the page of an exchange.
 const ROBOT: (i32, i32) = (420, 50);
 
-const SCREENS: [Shot; 161] = [
+const SCREENS: [Shot; 182] = [
     shot("home", &[]),
     shot("home alarm", &[]).with(Stock::Alarm(Some(Way::Wifi))),
     shot("home alarm offline", &[]).with(Stock::Alarm(None)),
@@ -469,22 +475,25 @@ const SCREENS: [Shot; 161] = [
     shot("transom pairing done", &[Open("TRANSOM"), Lines(0)])
         .then(&[Act::Transom(Move::Scan(transom::CODE)), Act::Transom(Move::Pair)]),
     shot("transom ended", &[Open("TRANSOM"), Lines(0)]).with(PAIRED).then(&[
-        Act::Turn(TO_CHOICE),
+        Act::Turn(30),
+        Act::TurnBack,
         Act::Click,
         Act::Transom(Move::End),
     ]),
     shot("transom settings", &[Open("TRANSOM"), Lines(5)]).with(PAIRED),
     shot("transom unpair", &[Open("TRANSOM"), Lines(5), Lines(3)]).with(PAIRED),
     shot("transom exchange", &[Open("TRANSOM"), Lines(0)]).with(PAIRED),
-    shot("transom choice", &[Open("TRANSOM"), Lines(0)]).with(PAIRED).then(&[Act::Turn(TO_CHOICE)]),
-    shot("transom sent", &[Open("TRANSOM"), Lines(0)]).with(PAIRED).then(&[Act::Turn(TO_CHOICE), Act::Click]),
+    shot("transom choice", &[Open("TRANSOM"), Lines(0)]).with(PAIRED).then(&[Act::Turn(30), Act::TurnBack]),
+    shot("transom sent", &[Open("TRANSOM"), Lines(0)]).with(PAIRED).then(&[Act::Turn(30), Act::TurnBack, Act::Click]),
     shot("transom changed", &[Open("TRANSOM"), Lines(0)]).with(PAIRED).then(&[
-        Act::Turn(TO_CHOICE),
+        Act::Turn(30),
+        Act::TurnBack,
         Act::Transom(Move::Draft(SAID)),
         Act::Transom(Move::Change),
     ]),
     shot("transom answered", &[Open("TRANSOM"), Lines(0)]).with(PAIRED).then(&[
-        Act::Turn(TO_CHOICE),
+        Act::Turn(30),
+        Act::TurnBack,
         Act::Click,
         Act::Transom(Move::Answered),
     ]),
@@ -506,6 +515,57 @@ const SCREENS: [Shot; 161] = [
     shot("transom note", &[Open("TRANSOM"), Lines(3)]).with(PAIRED),
     shot("transom note end", &[Open("TRANSOM"), Lines(3)]).with(PAIRED).then(&[Act::Turn(30)]),
     shot("transom asked", &[Open("TRANSOM"), Lines(4)]).with(PAIRED),
+    shot("transom replied line", &[Open("TRANSOM")]).with(REPLIED),
+    shot("transom replied", &[Open("TRANSOM"), Lines(1)]).with(REPLIED),
+    shot("transom replied end", &[Open("TRANSOM"), Lines(1)]).with(REPLIED).then(&[Act::Turn(30)]),
+    shot("transom contacts", TO_CONTACTS).with(PAIRED),
+    shot("transom message", TO_MESSAGE).with(PAIRED),
+    shot("transom message to a long name", &[Open("TRANSOM"), Before(1), Lines(3)]).with(PAIRED),
+    shot("transom message said", TO_MESSAGE).with(PAIRED).then(&[Act::Transom(Move::Say(TABLE))]),
+    shot("transom message tells", TO_MESSAGE).with(PAIRED).then(&[
+        Act::Transom(Move::Say(TABLE)),
+        Act::Turn(1),
+        Act::Click,
+    ]),
+    shot("transom message keys", TO_MESSAGE).with(PAIRED).then(&[
+        Act::Transom(Move::Say(TABLE)),
+        Act::Turn(2),
+        Act::Click,
+    ]),
+    shot("transom message long", TO_MESSAGE).with(PAIRED).then(&[Act::Transom(Move::Say(LONG_MESSAGE))]),
+    shot("transom message long end", TO_MESSAGE)
+        .with(PAIRED)
+        .then(&[Act::Transom(Move::Say(LONG_MESSAGE)), Act::Turn(30)]),
+    shot("transom message long keys", TO_MESSAGE)
+        .with(PAIRED)
+        .then(&[Act::Transom(Move::Say(LONG_MESSAGE)), Act::Touch(ROBOT)]),
+    shot("transom message sent", TO_MESSAGE).with(PAIRED).then(&[Act::Transom(Move::Say(TABLE)), Act::Click]),
+    shot("transom message taken", TO_MESSAGE).with(PAIRED).then(&[
+        Act::Transom(Move::Say(TABLE)),
+        Act::Click,
+        Act::Transom(Move::Taken),
+    ]),
+    shot("transom message refused", TO_MESSAGE).with(PAIRED).then(&[
+        Act::Transom(Move::Say(TABLE)),
+        Act::Click,
+        Act::Transom(Move::Refused),
+    ]),
+    shot("tools transom", &[Open("SETTINGS"), Open("FEATURES"), Open("ROBOT"), Open("TOOLS"), Stand("TRANSOM")]),
+    shot("transom message drafted", &[Chat]).with(PAIRED).then(&[Act::Transom(Move::Drafted(TABLE))]),
+    shot("transom message renamed", TO_MESSAGE).with(PAIRED).then(&[
+        Act::Transom(Move::Say(TABLE)),
+        Act::Click,
+        Act::Transom(Move::Renamed),
+    ]),
+    shot("transom answer drafted", &[Chat]).with(PAIRED).then(&[Act::Transom(Move::DraftedAnswer(SAID))]),
+    shot("transom answer drafted long", &[Chat]).with(PAIRED).then(&[Act::Transom(Move::DraftedAnswer(LONG_MESSAGE))]),
+    // The first swipe lets go of the answer, the second goes back to the inbox, where the message waits.
+    shot("transom draft line", &[Chat]).with(PAIRED).then(&[
+        Act::Transom(Move::Drafted(TABLE)),
+        Act::Transom(Move::DraftedAnswer(SAID)),
+        Act::SwipeBack,
+        Act::SwipeBack,
+    ]),
     shot("signal chosen", &[Stand("SIGNAL")]),
     call("calls chosen", &[Stand("CALLS")], &[]),
     shot("news chosen", &[Stand("NEWS")]),
@@ -1639,11 +1699,25 @@ impl Act {
                     settle(ui, now);
                 }
             }
+            Act::TurnBack => {
+                ui.handle(Event::Wheel(1), *now);
+                settle(ui, now);
+            }
             Act::Touch((x, y)) => {
                 ui.handle(Event::TouchAt { x, y }, *now);
                 ui.handle(Event::TouchUp, *now);
             }
-            Act::Transom(change) => transom.borrow_mut().take(change, ui, *now),
+            Act::SwipeBack => {
+                for x in [0, ROBOT.0] {
+                    ui.handle(Event::TouchAt { x, y: ROBOT.1 * 4 }, *now);
+                }
+                ui.handle(Event::TouchUp, *now);
+            }
+            // A click sends only what stood there for a second to be read.
+            Act::Transom(change) => {
+                transom.borrow_mut().take(change, ui, *now);
+                *now += NANOS_PER_SECOND;
+            }
         }
         settle(ui, now);
     }

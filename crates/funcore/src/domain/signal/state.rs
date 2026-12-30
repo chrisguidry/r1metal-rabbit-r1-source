@@ -5,9 +5,10 @@ use super::list::{
     CallRow, ConversationView, MAX_MESSAGES, Recipient, Summary, to_call_rows, to_callees, to_contacts,
     to_conversation_view, to_summaries,
 };
-use super::robot::{self, Question, Reply};
+use super::robot::{self, Question};
 use super::voices;
 use crate::base::time::SECONDS_PER_MINUTE;
+use crate::domain::asked::Reply;
 use crate::domain::cause::Cause;
 use crate::domain::pictures::{self, Given, Photo};
 use crate::gfx::palette::Roles;
@@ -178,7 +179,7 @@ pub struct Report {
     /// Contacts' new messages: conversation, text, and whether the notice tells it.
     pub arrivals: Vec<(Peer, String, bool)>,
     /// What Signal answers the robot's question.
-    pub reply: Option<Reply>,
+    pub reply: Option<Reply<Peer>>,
     /// The numbers of the playings of voice notes that ended.
     pub ended: Vec<u32>,
     /// The pictures photos were decoded to, none where one could not be, for the width they stand at.
@@ -858,7 +859,7 @@ impl State {
     }
 
     /// Notes the thread's answer to the robot's question, for the report.
-    pub fn note_reply(&mut self, reply: Reply) {
+    pub fn note_reply(&mut self, reply: Reply<Peer>) {
         self.report.reply = Some(reply);
     }
 

@@ -11,7 +11,10 @@ use crate::base::time::MILLIS_PER_SECOND;
 use crate::domain::cause::Cause;
 use crate::domain::chat::tools::Destination;
 use crate::domain::scene::{FETCH, SETTINGS, TRANSOM};
+use crate::domain::settings::Settings;
 use crate::domain::transom::drafts::{Chore, Kept};
+use crate::domain::transom::exchange::Party;
+use crate::domain::transom::message::{Contact, is_handle};
 use crate::domain::transom::pairing::Pairing;
 use crate::domain::transom::screens::{
     Account, Command, Farewell, Link, Part, Report, Row, Status, View as TransomView,
@@ -20,6 +23,7 @@ use crate::domain::transom::settings::Interval;
 use crate::domain::uses::Use;
 use crate::domain::voice::Bid;
 use crate::gfx::motion::Edge;
+use crate::gfx::portrait::Portrait;
 use crate::ui::Ui;
 use crate::ui::grid::Grid;
 use crate::ui::item::{Face, Item, Look, Role};
@@ -33,10 +37,13 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use page::{Block, Draft, Open};
+use page::{Block, Compose, Draft, Open};
 use stops::Stop;
 
 const NO_MESSAGES: &str = "NO MESSAGES YET";
+const NEW_MESSAGE: &str = "NEW MESSAGE";
+const ASK_OR_TELL: &str = "ASK OR TELL SOMEONE";
+const NOBODY: &str = "NOBODY TO WRITE TO YET";
 const YOUR_NAME: &str = "YOUR NAME";
 const SERVER: &str = "SERVER";
 const UNPAIR: &str = "UNPAIR";
@@ -58,7 +65,8 @@ const NAME_ICON: &str = icon!("badge");
 const UNPAIR_ICON: &str = icon!("link_off");
 const LOST_ICON: &str = icon!("warning");
 const PAIRED_ICON: &str = icon!("check_circle");
-pub(super) const ICONS: [&str; 10] = [
+const NEW_ICON: &str = icon!("edit_square");
+pub(super) const ICONS: [&str; 11] = [
     WAITING_BADGE,
     ONGOING_BADGE,
     SENT_BADGE,
@@ -69,7 +77,10 @@ pub(super) const ICONS: [&str; 10] = [
     UNPAIR_ICON,
     LOST_ICON,
     PAIRED_ICON,
+    NEW_ICON,
 ];
+// The line of the inbox its first exchange stands on, under the new message's.
+const ROWS_FROM: usize = 1;
 // The settings' lines, in their order.
 const FETCH_LINE: usize = 0;
 const SERVER_LINE: usize = 1;
@@ -85,12 +96,16 @@ const SUBJECT_LINES: usize = 2;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(in crate::ui) enum TransomPage {
     Inbox,
+    // An exchange, or a message being written.
     Exchange,
+    // Whom to write a new message to.
+    Contacts,
     Settings,
 }
 
 // What a line of the inbox is of.
 enum Entry {
+    New,
     Exchange(String),
     Lost,
     Settings,
@@ -102,7 +117,8 @@ type Drawn = (Look, Option<&'static str>);
 pub(crate) struct Transom {
     status: Status,
     rows: Vec<Row>,
-    // Whom each row is of, then the faces of the lines under the rows.
+    contacts: Vec<Contact>,
+    // The faces of the lines of the list that shows, the inbox or the contacts, in their order.
     faces: Vec<Arc<Face>>,
     // Each of them once, with what it is drawn from.
     drawn: Vec<(Drawn, Arc<Face>)>,
@@ -110,6 +126,7 @@ pub(crate) struct Transom {
     commands: Vec<Command>,
     open: Open,
     drafts: Vec<Draft>,
+    messages: Vec<Compose>,
     // The recording that waits for another try at writing it down.
     kept: Option<Kept>,
     pub(super) is_typing: bool,
@@ -137,12 +154,14 @@ impl Transom {
         Transom {
             status: Status::default(),
             rows: Vec::new(),
+            contacts: Vec::new(),
             faces: Vec::new(),
             drawn: Vec::new(),
             grid: Grid::empty(),
             commands: Vec::new(),
             open: Open::default(),
             drafts: Vec::new(),
+            messages: Vec::new(),
             kept: None,
             is_typing: false,
             keys,
@@ -176,10 +195,18 @@ impl Ui {
     pub fn transom_view(&self) -> TransomView {
         match self.screen {
             Some(Screen::Key) if self.is_pairing_shown() => TransomView::Pairing,
-            Some(Screen::Transom(TransomPage::Exchange)) => TransomView::Exchange(self.transom.open.id.clone()),
+            Some(Screen::Transom(TransomPage::Exchange)) => {
+                let id = self.transom.open.id.clone();
+                if self.composed().is_some() { TransomView::Message(id) } else { TransomView::Exchange(id) }
+            }
             Some(Screen::Transom(_)) => TransomView::Inbox,
             _ => TransomView::Nothing,
         }
+    }
+
+    /// The settings for the conversation, in which transom's tool is on only while the R1 is paired.
+    pub fn chat_settings(&self) -> Settings {
+        self.settings.for_chat(matches!(self.transom.status.link, Link::Paired(_)))
     }
 
     /// The commands transom's screens made since this was last taken.
@@ -195,7 +222,7 @@ impl Ui {
     /// Takes the report of transom's threads; true if the screen changed.
     #[must_use]
     pub fn take_transom_report(&mut self, report: Report, now_ns: u64) -> bool {
-        let Report { rows, opened, has_notice, status } = report;
+        let Report { rows, opened, contacts, sent, has_notice, status } = report;
         if has_notice {
             self.notice(true);
         }
@@ -203,14 +230,21 @@ impl Ui {
         let has_new_word = words::home_word(&status) != words::home_word(&self.transom.status);
         let has_new_greeting = status.waiting != self.transom.status.waiting && self.does_greeting_show();
         let has_new_status = status != self.transom.status;
-        let chosen = self.chosen_entry();
+        let chosen = self.entry_at(self.transom.grid.selection);
         let previous = core::mem::replace(&mut self.transom.status, status);
-        let has_new_rows = rows.is_some();
+        let has_new_rows = rows.is_some() || contacts.is_some();
+        // First, since the inbox's first line tells whether there is anyone to write to.
+        if let Some(contacts) = contacts {
+            self.take_contacts(contacts);
+        }
         if let Some(rows) = rows {
             self.take_transom_rows(rows, chosen);
         }
         if let Some(opened) = opened {
-            self.take_opened(opened);
+            self.take_opened(opened, now_ns);
+        }
+        if self.transom.status.posted != previous.posted || !sent.is_empty() {
+            self.follow_messages(&sent);
         }
         if has_new_status && self.screen == Some(Screen::Transom(TransomPage::Settings)) {
             self.lay_lines(List::Transom, SETTING_LINES);
@@ -233,6 +267,8 @@ impl Ui {
                 self.leave_screen();
             }
             self.transom.drafts.clear();
+            self.transom.messages.clear();
+            self.transom.contacts.clear();
             self.transom.said = None;
             if does_show {
                 self.open_pairing();
@@ -247,63 +283,102 @@ impl Ui {
         *previous != self.transom.status.link && self.follow_pairing(was_paired, now_ns)
     }
 
-    // What the line chosen is of; the first is chosen by nobody where no exchange is on it.
-    fn chosen_entry(&self) -> Option<Entry> {
-        let selection = self.transom.grid.selection;
-        match self.transom.rows.get(selection) {
-            Some(row) => Some(Entry::Exchange(row.id.clone())),
-            None if selection == 0 => None,
-            None if selection < self.settings_line() => Some(Entry::Lost),
-            None => Some(Entry::Settings),
+    // What a line of the inbox is of: the new message's, the exchanges', that of the answers that are lost where there are such, and that of the settings.
+    fn entry_at(&self, line: usize) -> Entry {
+        let Some(row) = line.checked_sub(ROWS_FROM) else { return Entry::New };
+        match self.transom.rows.get(row) {
+            Some(row) => Entry::Exchange(row.id.clone()),
+            None if line < self.settings_line() => Entry::Lost,
+            None => Entry::Settings,
         }
     }
 
+    // The line an inbox opens on: its first exchange, what is to be read before anything is written.
+    fn first_line(&self) -> usize {
+        if self.transom.rows.is_empty() { 0 } else { ROWS_FROM }
+    }
+
+    fn line_of(&self, id: &str) -> Option<usize> {
+        self.transom.rows.iter().position(|row| row.id == id).map(|row| ROWS_FROM + row)
+    }
+
     // The rows come in their order; the line chosen stays what it was of.
-    fn take_transom_rows(&mut self, rows: Vec<Row>, chosen: Option<Entry>) {
-        let place = match chosen {
-            Some(Entry::Exchange(id)) => {
-                rows.iter().position(|row| row.id == id).unwrap_or(self.transom.grid.selection.min(rows.len()))
-            }
-            Some(Entry::Lost) => rows.len(),
-            Some(Entry::Settings) => rows.len() + usize::from(!self.transom.status.lost.is_empty()),
-            None => 0,
-        };
+    fn take_transom_rows(&mut self, rows: Vec<Row>, chosen: Entry) {
+        let was_empty = self.transom.rows.is_empty();
         let open = &self.transom.open.id;
         self.transom.drafts.retain(|draft| draft.id == *open || rows.iter().any(|row| row.id == draft.id));
         self.transom.rows = rows;
+        self.mark_drafts();
+        let place = match chosen {
+            // Nobody chose it where nothing else was there yet.
+            Entry::New if was_empty => self.first_line(),
+            Entry::New => 0,
+            Entry::Exchange(id) => {
+                self.line_of(&id).unwrap_or(self.transom.grid.selection.min(self.transom.rows.len()))
+            }
+            Entry::Lost => ROWS_FROM + self.transom.rows.len(),
+            Entry::Settings => self.settings_line(),
+        };
         let inbox = Some(Screen::Transom(TransomPage::Inbox));
         if self.screen == inbox || self.is_pairing_shown() && self.keying.window.beneath == inbox {
-            self.draw_faces();
-            let count = self.inbox_count();
-            if self.transom.grid.items == Some(count) {
-                self.transom.grid.choose(place);
-            } else {
-                self.transom.grid.redeal();
-                self.transom.grid.set_items_at(count, place);
-            }
-            self.deal_lines(List::Transom, |_| true);
+            self.lay_inbox(place);
         }
+    }
+
+    // Has the rows tell what waits for the owner's click: a message begun stands over them, by whom it is to, and an exchange with words to it is marked.
+    fn mark_drafts(&mut self) {
+        let mut rows = core::mem::take(&mut self.transom.rows);
+        rows.retain(|row| !is_handle(&row.id));
+        for row in &mut rows {
+            row.is_draft = self.transom.drafts.iter().any(|draft| draft.id == row.id);
+        }
+        let contacts = &self.transom.contacts;
+        let begun = self.transom.messages.iter().filter_map(|message| {
+            let known = contacts.iter().find(|contact| contact.party.handle == message.id);
+            message.to_row(known.and_then(|contact| contact.picture.clone()))
+        });
+        self.transom.rows = begun.chain(rows).collect();
+    }
+
+    // Has the inbox, where it shows, follow words that came for a page left.
+    fn follow_drafts(&mut self) {
+        if self.screen == Some(Screen::Transom(TransomPage::Inbox)) {
+            let (chosen, rows) = (self.entry_at(self.transom.grid.selection), core::mem::take(&mut self.transom.rows));
+            self.take_transom_rows(rows, chosen);
+        }
+    }
+
+    fn lay_inbox(&mut self, place: usize) {
+        self.draw_faces();
+        let count = self.inbox_count();
+        if self.transom.grid.items == Some(count) {
+            self.transom.grid.choose(place);
+        } else {
+            self.transom.grid.redeal();
+            self.transom.grid.set_items_at(count, place);
+        }
+        self.deal_lines(List::Transom, |_| true);
     }
 
     // While what is kept is not read yet the inbox shows, which tells so.
     pub(super) fn open_transom(&mut self) {
         match self.transom.status.link {
-            Link::Reading | Link::Paired(_) => self.show_inbox(0),
+            Link::Reading | Link::Paired(_) => self.show_inbox(self.first_line()),
             Link::Unpaired(_) | Link::Unreadable | Link::Pairing | Link::Failed(_) => self.open_pairing(),
         }
     }
 
-    // The exchanges, under them the line of the answers that are lost where there are such, and that of the settings.
     fn inbox_count(&self) -> usize {
         self.settings_line() + 1
     }
 
     fn settings_line(&self) -> usize {
-        self.transom.rows.len() + usize::from(!self.transom.status.lost.is_empty())
+        ROWS_FROM + self.transom.rows.len() + usize::from(!self.transom.status.lost.is_empty())
     }
 
     fn show_inbox(&mut self, line: usize) {
         self.armed = None;
+        self.mark_drafts();
         self.draw_faces();
         self.screen = Some(Screen::Transom(TransomPage::Inbox));
         let count = self.inbox_count();
@@ -312,11 +387,17 @@ impl Ui {
 
     // The inbox on the line it was left by.
     pub(super) fn go_back_to_inbox(&mut self) {
-        let line = match self.screen {
-            Some(Screen::Transom(TransomPage::Settings)) => self.settings_line(),
-            _ => self.transom.rows.iter().position(|row| row.id == self.transom.open.id).unwrap_or(0),
-        };
+        let left = self.screen;
         self.leave_screen();
+        self.mark_drafts();
+        let line = match left {
+            Some(Screen::Transom(TransomPage::Settings)) => self.settings_line(),
+            Some(Screen::Transom(TransomPage::Contacts)) => 0,
+            _ => {
+                let of_page = self.line_of(&self.transom.open.id);
+                of_page.unwrap_or_else(|| if self.composed().is_some() { 0 } else { self.first_line() })
+            }
+        };
         self.show_inbox(line);
     }
 
@@ -324,18 +405,61 @@ impl Ui {
     pub(super) fn lay_paired_inbox(&mut self) {
         self.draw_faces();
         let count = self.inbox_count();
-        self.show_lines(List::Transom, count, Some(0));
+        self.show_lines(List::Transom, count, Some(self.first_line()));
+    }
+
+    fn show_contacts(&mut self) {
+        self.depart(FORWARD);
+        self.armed = None;
+        self.draw_contact_faces();
+        self.screen = Some(Screen::Transom(TransomPage::Contacts));
+        self.show_lines(List::Transom, self.transom.contacts.len(), Some(0));
+    }
+
+    // Whom the owner can write to, the one chosen staying so while they show.
+    fn take_contacts(&mut self, contacts: Vec<Contact>) {
+        let chosen = self.transom.contacts.get(self.transom.grid.selection).map(|contact| contact.party.handle.clone());
+        self.transom.contacts = contacts;
+        match self.screen {
+            Some(Screen::Transom(TransomPage::Contacts)) => {}
+            Some(Screen::Transom(TransomPage::Inbox)) => {
+                self.deal_lines(List::Transom, |index| index < ROWS_FROM);
+                return;
+            }
+            _ => return,
+        }
+        if self.transom.contacts.is_empty() {
+            return self.go_back_to_inbox();
+        }
+        self.draw_contact_faces();
+        let place = self.transom.contacts.iter().position(|contact| Some(&contact.party.handle) == chosen.as_ref());
+        self.transom.grid.redeal();
+        self.transom.grid.set_items_at(self.transom.contacts.len(), place.unwrap_or(0));
+        self.deal_lines(List::Transom, |_| true);
+    }
+
+    fn contact_item(&self, index: usize) -> Option<Item> {
+        let contact = self.transom.contacts.get(index)?;
+        let name = words::first_line(words::name_of(&contact.party), self.line_room(List::Transom));
+        let item = Item::lead(name, words::contact_word(contact));
+        Some(Item { face: self.transom.faces.get(index).cloned(), ..item })
     }
 
     pub(crate) fn transom_item(&self, index: usize) -> Option<Item> {
         match self.screen {
             Some(Screen::Transom(TransomPage::Settings)) => self.transom_setting_item(index),
+            Some(Screen::Transom(TransomPage::Contacts)) => self.contact_item(index),
             _ => self.inbox_item(index),
         }
     }
 
     fn inbox_item(&self, index: usize) -> Option<Item> {
-        let Some(row) = self.transom.rows.get(index) else {
+        let face = |line: usize| self.transom.faces.get(line).cloned();
+        let Some(row) = index.checked_sub(ROWS_FROM) else {
+            let word = if self.transom.contacts.is_empty() { NOBODY } else { ASK_OR_TELL };
+            return Some(Item { face: face(index), ..Item::lead(NEW_MESSAGE, word) });
+        };
+        let Some(row) = self.transom.rows.get(row) else {
             let (lost, settings) = (self.transom.status.lost.len(), self.settings_line());
             if index == settings {
                 let word = words::interval_word(self.transom.status.interval);
@@ -343,16 +467,14 @@ impl Ui {
                 return Some(Item { face: self.transom.faces.last().cloned(), ..item });
             }
             let item = Item::lead(words::lost_words(lost), LOST_NOTE);
-            let face = self.transom.faces.get(self.transom.rows.len()).cloned();
-            return (index < settings).then_some(Item { face, ..item });
+            return (index < settings).then(|| Item { face: face(index), ..item });
         };
-        let subject = words::first_line(words::summary_of(&row.summary), SUBJECT_LINES * self.line_room(List::Transom));
+        let subject = words::first_line(words::summary_of(&row.subject), SUBJECT_LINES * self.line_room(List::Transom));
         let now_ms = self.utc.unwrap_or_default() * MILLIS_PER_SECOND;
         let item = Item::lead(subject, words::row_word(row, now_ms, self.settings.offset));
-        Some(Item { face: self.transom.faces.get(index).cloned(), ..item })
+        Some(Item { face: face(index), ..item })
     }
 
-    // Draws the inbox's faces, but for those that are drawn already.
     fn draw_faces(&mut self) {
         let of_row = |row: &Row| {
             let badge = match row.part {
@@ -360,11 +482,20 @@ impl Ui {
                 Part::Ongoing => Some(ONGOING_BADGE),
                 Part::Recent => row.is_sent.then_some(SENT_BADGE),
             };
-            let initials = || Look::Initials(words::initials_of(&row.party));
-            (row.picture.clone().map_or_else(initials, Look::Portrait), badge)
+            (look_of(&row.party, row.picture.as_ref()), badge)
         };
-        let others = [LOST_ICON, SETTINGS_ICON].map(|icon| (Look::Icon(icon), None));
-        let looks: Vec<_> = self.transom.rows.iter().map(of_row).chain(others).collect();
+        let [new, lost, settings] = [NEW_ICON, LOST_ICON, SETTINGS_ICON].map(|icon| (Look::Icon(icon), None));
+        let rows = self.transom.rows.iter().map(of_row);
+        self.draw_looks(core::iter::once(new).chain(rows).chain([lost, settings]).collect());
+    }
+
+    fn draw_contact_faces(&mut self) {
+        let contacts = self.transom.contacts.iter();
+        self.draw_looks(contacts.map(|contact| (look_of(&contact.party, contact.picture.as_ref()), None)).collect());
+    }
+
+    // Draws the faces of a list, but for those that are drawn already.
+    fn draw_looks(&mut self, looks: Vec<Drawn>) {
         let mut drawn = core::mem::take(&mut self.transom.drawn);
         drawn.retain(|(look, _)| looks.contains(look));
         self.transom.faces.clear();
@@ -413,12 +544,25 @@ impl Ui {
         if self.screen == Some(Screen::Transom(TransomPage::Settings)) {
             return self.pick_transom_setting(selection, now_ns);
         }
-        let row = self.transom.rows.get(selection).map(|row| &row.id);
-        let lost = self.transom.status.lost.first().filter(|_| selection < self.settings_line());
-        match row.or(lost).cloned() {
+        if self.screen == Some(Screen::Transom(TransomPage::Contacts)) {
+            if let Some(contact) = self.transom.contacts.get(selection) {
+                let party = contact.party.clone();
+                self.depart(FORWARD);
+                self.open_message(party);
+            }
+            return;
+        }
+        let id = match self.entry_at(selection) {
+            Entry::New if self.transom.contacts.is_empty() => return self.swing_line(),
+            Entry::New => return self.show_contacts(),
+            Entry::Exchange(id) => Some(id),
+            Entry::Lost => self.transom.status.lost.first().cloned(),
+            Entry::Settings => None,
+        };
+        match id {
             Some(id) => {
                 self.depart(FORWARD);
-                self.open_exchange(id);
+                self.open_entry(id);
             }
             None => {
                 self.depart(FORWARD);
@@ -522,20 +666,29 @@ impl Ui {
     }
 
     pub(super) fn view_transom(&self) -> View<'_> {
-        let is_settings = self.screen == Some(Screen::Transom(TransomPage::Settings));
         let (status, count) = (self.transom_status(), self.transom.rows.len());
-        let words = if is_settings {
+        let name = match self.screen {
+            Some(Screen::Transom(TransomPage::Settings)) => SETTINGS,
+            Some(Screen::Transom(TransomPage::Contacts)) => NEW_MESSAGE,
+            _ => TRANSOM,
+        };
+        let words = if name != TRANSOM {
             BarWords { place: self.place_in(List::Transom), ..BarWords::default() }
         } else {
             BarWords {
                 status,
                 subject: (count == 0 && status.is_none()).then_some(NO_MESSAGES),
-                place: self.entry_place(List::Transom, 0, count),
+                place: self.entry_place(List::Transom, ROWS_FROM, count),
                 ..BarWords::default()
             }
         };
-        View::Lines { list: List::Transom, name: if is_settings { SETTINGS } else { TRANSOM }, words }
+        View::Lines { list: List::Transom, name, words }
     }
+}
+
+// Whom a line is of: their picture where it is there, else their initials.
+fn look_of(party: &Party, picture: Option<&Arc<Portrait>>) -> Look {
+    picture.map_or_else(|| Look::Initials(words::initials_of(party)), |picture| Look::Portrait(Arc::clone(picture)))
 }
 
 // A line whose word may be long, which has a line of its own in the narrowest theme.

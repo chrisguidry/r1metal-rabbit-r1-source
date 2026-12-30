@@ -17,12 +17,12 @@ const OVER: (&str, &str, &str) = (
     r#"{"error":"sign in again"}"#,
 );
 
-const fn at(seconds: u64) -> Now {
+pub(super) const fn at(seconds: u64) -> Now {
     Now { up_ms: seconds * MILLIS_PER_SECOND, utc_ms: UTC_MS + seconds * MILLIS_PER_SECOND }
 }
 
 // A question as the server writes it, with `fields` besides.
-fn question(id: &str, fields: &str) -> String {
+pub(super) fn question(id: &str, fields: &str) -> String {
     format!(
         r#"{{"id":"{id}","from":"@deployer","to":"@sam","state":"open","replyable":true,"waiting":true,"read":false,"updated":"2026-10-16T14:00:00Z","message":{{"choices":[{{"id":"yes","label":"Yes"}}]}}{fields}}}"#
     )
@@ -37,7 +37,7 @@ fn lists(exchanges: &[String]) -> Vec<Response> {
 }
 
 // The feed's opening: the device's registration, then the lists.
-fn open_feed(state: &mut State, exchanges: &[String]) -> u64 {
+pub(super) fn open_feed(state: &mut State, exchanges: &[String]) -> u64 {
     let FeedStep::Open(following) = state.next_feed_step(at(0)) else { panic!("no feed is followed") };
     let opening = [vec![response("201 Created", "", "{}")], lists(exchanges)].concat();
     assert!(state.take_opening(following.generation, opening, at(0)));
@@ -45,7 +45,7 @@ fn open_feed(state: &mut State, exchanges: &[String]) -> u64 {
 }
 
 // A device of `session`'s that was started with its files, `outbox` among them.
-fn started(session: &Session, outbox: &Outbox) -> State {
+pub(super) fn started(session: &Session, outbox: &Outbox) -> State {
     let mut state = State::default();
     let texts = [Some(session.to_text()), Some(outbox.to_text(session)), None, None, None];
     state.take_files(Some(texts));
@@ -53,7 +53,7 @@ fn started(session: &Session, outbox: &Outbox) -> State {
 }
 
 // A device signed in and awake, whose inbox holds the question `a`.
-fn paired() -> State {
+pub(super) fn paired() -> State {
     let mut state = started(&session(), &Outbox::default());
     open_feed(&mut state, &[question("a", "")]);
     settle_files(&mut state);
@@ -62,7 +62,7 @@ fn paired() -> State {
 }
 
 // Writes what is to be written, as a disk does that takes it.
-fn settle_files(state: &mut State) {
+pub(super) fn settle_files(state: &mut State) {
     while let Step::Save(_) = peek(state, at(0)) {
         state.note_saved(&[], at(0));
     }
@@ -84,12 +84,12 @@ fn settle_files_before_asking(state: &mut State) {
     }
 }
 
-fn errand(state: &mut State, now: Now) -> Errand {
+pub(super) fn errand(state: &mut State, now: Now) -> Errand {
     loop {
         match state.next_step(now) {
             Step::Ask(errand) => return errand,
             Step::Save(_) => state.note_saved(&[], now),
-            Step::Draw => state.take_device(Some(DEVICE)),
+            Step::Draw => state.take_drawn(Some(DEVICE)),
             _ => panic!("nothing is asked"),
         }
     }
@@ -100,7 +100,7 @@ fn is_waiting(step: &Step) -> bool {
 }
 
 // Has the server answer what is asked next.
-fn serve(state: &mut State, now: Now, (status, headers, body): (&str, &str, &str)) -> String {
+pub(super) fn serve(state: &mut State, now: Now, (status, headers, body): (&str, &str, &str)) -> String {
     let errand = errand(state, now);
     let path = errand.requests[0].target.path.clone();
     state.take_answers(errand, Ok(vec![response(status, headers, body)]), now);
@@ -111,14 +111,14 @@ fn answer(id: &str, revision: u64) -> Command {
     Command::Answer { id: id.into(), revision, answer: Answer::Choice("yes".into()) }
 }
 
-fn opened(state: &mut State) -> Detail {
+pub(super) fn opened(state: &mut State) -> Detail {
     match state.take_report().opened {
         Some(Opened::Here(detail)) => *detail,
         _ => panic!("no exchange shows"),
     }
 }
 
-fn show(state: &mut State, id: &str) {
+pub(super) fn show(state: &mut State, id: &str) {
     state.set_wanted(View::Exchange(id.into()), true, at(0));
 }
 
@@ -175,7 +175,7 @@ fn pairing_that_fails() {
     let mut state = unpaired();
     state.take_commands(vec![Command::Pair(pairing())]);
     assert!(matches!(state.next_step(at(0)), Step::Draw));
-    state.take_device(None);
+    state.take_drawn(None);
     assert_eq!(state.take_report().status.link, Link::Failed(Cause::Refused), "without an id no code is spent");
     assert!(is_waiting(&state.next_step(at(0))));
     state.take_commands(vec![Command::Pair(pairing())]);
@@ -707,7 +707,7 @@ fn dropped_answers_are_told_after_a_restart() {
     assert!(is_waiting(&state.next_step(at(0))), "it is no leftover to take away");
     state.set_wanted(View::Pairing, true, at(0));
     state.take_commands(vec![Command::Pair(pairing())]);
-    state.take_device(Some(DEVICE));
+    state.take_drawn(Some(DEVICE));
     serve(&mut state, at(0), ("400 Bad Request", "", r#"{"error":"the code has expired"}"#));
     state.set_wanted(View::Nothing, true, at(0));
     assert_eq!(
@@ -726,7 +726,7 @@ fn files_not_read_are_not_taken_for_none() {
         assert!(is_waiting(&state.next_step(at(0))), "what is there stays");
         state.set_wanted(View::Pairing, true, at(0));
         state.take_commands(vec![Command::Pair(pairing())]);
-        state.take_device(Some(DEVICE));
+        state.take_drawn(Some(DEVICE));
         serve(&mut state, at(0), (OK, "", r#"{"token":"transom_new"}"#));
         let Step::Save(texts) = state.next_step(at(0)) else { panic!("the sign-in is not kept") };
         assert_eq!(texts.len(), 3, "a pairing begins anew over it");
@@ -859,7 +859,7 @@ fn answers_of_an_earlier_sign_in_are_not_taken() {
     state.note_forgotten(true, at(0));
     settle_files_before_asking(&mut state);
     let _sign_out = errand(&mut state, at(0));
-    state.take_device(Some(DEVICE));
+    state.take_drawn(Some(DEVICE));
     serve(&mut state, at(0), (OK, "", r#"{"token":"transom_new"}"#));
     let (status, headers, body) = OVER;
     state.take_answers(earlier, Ok(vec![response(status, headers, body)]), at(0));

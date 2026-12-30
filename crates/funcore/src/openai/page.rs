@@ -160,6 +160,13 @@ impl Known {
         }
     }
 
+    /// True where words name an address of the web, as an owner's request would.
+    pub(crate) fn is_named_in(words: &str) -> bool {
+        let mut known = Known::default();
+        known.add_words(words);
+        !known.0.is_empty()
+    }
+
     /// Adds the addresses of a search's results.
     pub(super) fn add_found(&mut self, found: &Found) {
         found.sources.iter().for_each(|(_, address)| self.add(address));

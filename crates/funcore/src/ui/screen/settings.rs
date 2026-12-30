@@ -72,6 +72,7 @@ const fn tool_word(tool: Tool) -> &'static str {
         Tool::Signal => "READS AND DRAFTS MESSAGES",
         Tool::Hue => "STEERS HUE LIGHTS",
         Tool::Pictures => "DRAWS AND FETCHES PICTURES",
+        Tool::Transom => "READS AND DRAFTS MESSAGES",
     }
 }
 

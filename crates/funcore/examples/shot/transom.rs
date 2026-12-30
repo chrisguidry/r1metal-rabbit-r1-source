@@ -2,9 +2,11 @@
 
 use super::{SAMPLE_TIME, Ui};
 use r1_funcore::domain::cause::Cause;
+use r1_funcore::domain::chat::tools::Act as ChatAct;
 use r1_funcore::domain::transom::drafts::{Draft, Kept, Report as DraftReport};
 use r1_funcore::domain::transom::feed::Feed;
 use r1_funcore::domain::transom::pictures::Outcome;
+use r1_funcore::domain::transom::robot::Question;
 use r1_funcore::domain::transom::service::Response;
 use r1_funcore::domain::transom::state::{FeedStep, Now, State, Step};
 use r1_funcore::domain::voice::Phase;
@@ -26,6 +28,10 @@ const NOTE: &str = r#""id":"note","from":"@backup","from_name":"Backup","to":"@s
 const HELD: &str = r#""id":"held","from":"@crawler","from_name":"Crawler","to":"@sam","state":"pending","question":true,"replyable":false,"waiting":false,"read":false,"updated":"2026-10-08T22:10:00Z","message":{"summary":"May I index the wiki?","choices":[{"id":"yes","label":"Yes"},{"id":"no","label":"No"}]}"#;
 const SENT: &str = r#""id":"sent","from":"@sam","from_name":"Sam","to":"@alex","to_name":"Alex","to_picture":"/@alex/picture?v=1","state":"open","question":true,"replyable":false,"updated":"2026-10-07T18:30:00Z","message":{"summary":"Can you take the bins out?","choices":[{"id":"yes","label":"Yes"},{"id":"no","label":"No"}]}"#;
 
+const REPLIED: &str = r#""id":"replied","from":"@sam","from_name":"Sam","to":"@alex","to_name":"Alex","to_picture":"/@alex/picture?v=1","state":"replied","question":true,"replyable":false,"read":false,"updated":"2026-10-08T22:36:00Z","message":{"summary":"What do we still need for Saturday?"},"reply":{"by":"@alex","by_name":"Alex","at":"2026-10-08T22:36:00Z","text":"Not much, the **cake** is ordered:\n\n- two bags of ice\n- candles\n- the long table from the cellar\n\nI can fetch the ice on the way."}"#;
+const ASKED: &str = r#"{"id":"asked","from":"@sam","from_name":"Sam","to":"@alex","to_name":"Alex","to_picture":"/@alex/picture?v=1","state":"pending","question":true,"replyable":false,"updated":"2026-10-08T22:40:00Z","message":{"body":"Can you bring the long table up from the cellar before Saturday?"}}"#;
+const CONTACTS: &str = r#"{"contacts":[{"name":"alex","kind":"individual","display_name":"Alex","picture":"/@alex/picture?v=1"},{"name":"ops","kind":"group","display_name":"Operations"},{"name":"deployer","kind":"individual","display_name":"Deploy Agent","picture":"/@deployer/picture?v=1"},{"name":"travel","kind":"individual","display_name":"The Travel Planning Agent of the Whole Family","picture":"/@travel/picture?v=1"},{"name":"kay","kind":"individual","display_name":null}]}"#;
+
 const LOST: &str = r#"{"session":"https://transom.example.com r1-1","unused":[{"loss":"refused","id":"old","kind":"text","text":"Yes, the blue one, and please in the larger size.","revision":0}],"items":[]}"#;
 const ANSWERED_FIRST: &str = r#"{"error":"answered","reply":{"by":"@alex","by_name":"Alex","at":"2026-10-08T22:39:00Z","choice":"no","text":"The till is still open."}}"#;
 
@@ -42,6 +48,8 @@ pub enum Stock {
     Lost,
     // A question waits until the owner allows its sender.
     Held,
+    // What the owner asked is answered.
+    Replied,
 }
 
 /// What comes of transom to the screen that shows, or is done on it.
@@ -63,6 +71,15 @@ pub enum Move {
     Kept,
     // Nor what was said to another exchange.
     KeptElsewhere,
+    // The message being written is said, taken by the server until its recipient allows it, or refused.
+    Say(&'static str),
+    Taken,
+    Refused,
+    // The message's recipient goes by another name now.
+    Renamed,
+    // What the robot drafted opens, a message or an answer.
+    Drafted(&'static str),
+    DraftedAnswer(&'static str),
     Offline,
 }
 
@@ -88,7 +105,8 @@ fn paired(outbox: Option<&str>, exchanges: &[&str]) -> FakeTransom {
     let mut state = State::default();
     state.take_files(Some([Some(SESSION.into()), outbox.map(String::from), None, None, None]));
     let FeedStep::Open(following) = state.next_feed_step(now()) else { panic!("no feed is followed") };
-    let opening = vec![response("201 Created", "", "{}"), list(exchanges), list(&[]), list(&[])];
+    let contacts = response("200 OK", "", CONTACTS);
+    let opening = vec![response("201 Created", "", "{}"), list(exchanges), list(&[]), list(&[]), contacts];
     state.take_opening(following.generation, opening, now());
     while let Some(errand) = state.next_picture() {
         let drawing = draw(&errand.request.target.path);
@@ -149,6 +167,7 @@ impl FakeTransom {
             Stock::Empty => paired(None, &[]),
             Stock::Lost => paired(Some(LOST), &[NOTE]),
             Stock::Held => paired(None, &[HELD, NOTE]),
+            Stock::Replied => paired(None, &[REPLIED, DEPLOY, NOTE]),
             Stock::Paired => paired(None, &[DEPLOY, LONG, OUTAGE, NOTE, SENT]),
         }
     }
@@ -172,10 +191,17 @@ impl FakeTransom {
         loop {
             match self.state.next_step(now()) {
                 Step::Save(_) => self.state.note_saved(&[], now()),
+                Step::Draw => self.state.take_drawn(Some([7; 16])),
                 Step::Ask(errand) => return self.state.take_answers(errand, Ok(vec![response]), now()),
                 _ => panic!("nothing is sent"),
             }
         }
+    }
+
+    // Has what the robot drafted open, as the turn's end does.
+    fn draft(&self, ui: &mut Ui, question: &Question, now_ns: u64) {
+        let found = self.state.answer_robot(question, 0).found;
+        ui.do_act(ChatAct::Transom(found.expect("nothing is drafted")), now_ns);
     }
 
     pub fn take(&mut self, change: Move, ui: &mut Ui, now_ns: u64) {
@@ -209,6 +235,24 @@ impl FakeTransom {
                 let kept = Some(Kept { exchange: if is_here { exchange } else { "long".into() }, seconds: 6 });
                 let phase = Phase::Failed(Cause::NoNetwork);
                 ui.take_transom_draft(DraftReport { phase, draft: None, kept }, now_ns);
+            }
+            Move::Say(words) => {
+                ui.handle(Event::PttDown, now_ns);
+                ui.handle(Event::PttUp, now_ns + SECOND_NS);
+                let Some(id) = ui.transom_view().talked_to().map(str::to_owned) else { panic!("nothing is written") };
+                let draft = Some(Draft { exchange: id, words: words.into() });
+                ui.take_transom_draft(DraftReport { phase: Phase::Idle, draft, kept: None }, now_ns);
+            }
+            Move::Taken => self.answer(ui, response("201 Created", "", ASKED)),
+            Move::Refused => self.answer(ui, response("400 Bad Request", "", r#"{"error":"no"}"#)),
+            Move::Renamed => {
+                self.answer(ui, response("308 Permanent Redirect", "Location: /@alexandra\r\n", "{}"));
+            }
+            Move::Drafted(text) => {
+                self.draft(ui, &Question::Draft { to: "alex".into(), text: text.into(), is_question: true }, now_ns);
+            }
+            Move::DraftedAnswer(text) => {
+                self.draft(ui, &Question::Answer { exchange, choice: None, text: Some(text.into()) }, now_ns);
             }
             Move::Offline => {
                 for _ in 0..2 {

@@ -51,7 +51,7 @@ impl Ui {
             Screen::Link => Scene::Link,
             Screen::Signal => Scene::Signal,
             Screen::Conversation => Scene::Conversation { is_typing: self.signal.is_typing },
-            Screen::Transom(TransomPage::Inbox) => Scene::Transom,
+            Screen::Transom(TransomPage::Inbox | TransomPage::Contacts) => Scene::Transom,
             Screen::Transom(TransomPage::Settings) => Scene::TransomSettings,
             Screen::Transom(TransomPage::Exchange) => Scene::Exchange { is_typing: self.transom.is_typing },
             Screen::Calls => Scene::Calls,

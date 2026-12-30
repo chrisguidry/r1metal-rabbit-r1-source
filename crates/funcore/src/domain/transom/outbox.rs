@@ -1,7 +1,8 @@
-//! What the owner did that the server has not taken yet: answers, ends and read marks, kept in a file until it has, and beside them the answers it did not take, until the owner lets go of them.
+//! What the owner did that the server has not taken yet: answers, messages of their own, ends and read marks, kept in a file until it has, and beside them the answers and messages it did not take, until the owner lets go of them.
 
-use super::exchange::Answer;
-use super::screens::{Farewell, Loss, Unused};
+use super::exchange::{Answer, Party};
+use super::message::{Message, is_handle};
+use super::screens::{Farewell, Loss, Posted, Unused};
 use super::service::{Request, is_id};
 use super::session::Session;
 use crate::base::json::{escape, is_object, items, number_at, text_at, unescape, value_at};
@@ -12,6 +13,8 @@ use alloc::vec::Vec;
 
 // The most read marks one request carries.
 const MAX_READS: usize = 100;
+// What a message goes by for which no key could be drawn: it is never sent.
+const KEYLESS: &str = "keyless";
 
 /// One thing to tell the server.
 #[derive(Clone, PartialEq, Eq)]
@@ -20,12 +23,21 @@ pub(super) enum Deed {
     Answer { revision: u64, answer: Answer },
     End,
     Mark(bool),
+    // A message of the owner's own. Its item goes by the key the server takes it once under, and by no id until that is drawn.
+    Send(Message),
 }
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Item {
     pub(super) id: String,
     pub(super) deed: Deed,
+}
+
+// A message the server did not take, and where its recipient moved to, as `Posted` tells it.
+#[derive(Clone, PartialEq, Eq)]
+struct Refused {
+    message: Message,
+    moved: Option<String>,
 }
 
 /// What of the outbox goes out in one request.
@@ -41,6 +53,8 @@ pub(super) enum Parcel {
 pub(super) struct Outbox {
     items: Vec<Item>,
     unused: BTreeMap<String, Unused>,
+    // The messages the server did not take, by their keys.
+    refused: BTreeMap<String, Refused>,
     // The server could not take what is no read mark, and the read marks have not had their turn since.
     is_reads_turn: bool,
 }
@@ -59,7 +73,8 @@ fn to_unused(document: &str) -> Option<(String, Unused)> {
     let (loss, _) = *LOSSES.iter().find(|(_, name)| *name == word)?;
     let answer = match deed {
         Deed::Answer { answer, .. } => Some(answer),
-        Deed::End | Deed::Mark(_) => None,
+        Deed::End => None,
+        Deed::Mark(_) | Deed::Send(_) => return None,
     };
     Some((id, Unused { loss, answer }))
 }
@@ -70,6 +85,19 @@ fn unused_text((id, unused): (&String, &Unused)) -> String {
     let item = Item { id: id.clone(), deed }.to_text();
     let word = LOSSES.iter().find(|(loss, _)| *loss == unused.loss).map_or("", |(_, word)| word);
     format!(r#"{{"loss":"{word}",{}"#, &item[1..])
+}
+
+fn to_refused(document: &str) -> Option<(String, Refused)> {
+    let (key, message) = Item::parse(document)?.into_message()?;
+    Some((key, Refused { message, moved: text_at(document, &["moved"]).map(unescape) }))
+}
+
+fn refused_text((key, refused): (&String, &Refused)) -> String {
+    let item = Item { id: key.clone(), deed: Deed::Send(refused.message.clone()) }.to_text();
+    match &refused.moved {
+        Some(moved) => format!(r#"{{"moved":"{}",{}"#, escape(moved), &item[1..]),
+        None => item,
+    }
 }
 
 /// The file's text once a sign-in ended with answers the server never took: how many, and nothing of what they said.
@@ -92,6 +120,11 @@ impl Item {
             "text" => Deed::Answer { revision: revision()?, answer: Answer::Text(field("text")?) },
             "end" => Deed::End,
             "read" => Deed::Mark(value_at(document, &["read"])? == "true"),
+            "message" => Deed::Send(Message {
+                to: Party { handle: field("to").filter(|to| is_handle(to))?, name: field("name"), picture: None },
+                text: field("text")?,
+                is_question: value_at(document, &["question"]) == Some("true"),
+            }),
             _ => return None,
         };
         Some(Item { id, deed })
@@ -107,8 +140,20 @@ impl Item {
             }
             Deed::End => r#""kind":"end""#.into(),
             Deed::Mark(is_read) => format!(r#""kind":"read","read":{is_read}"#),
+            Deed::Send(Message { to, text, is_question }) => {
+                let name = to.name.as_ref().map(|name| format!(r#""name":"{}","#, escape(name))).unwrap_or_default();
+                let (to, text) = (escape(&to.handle), escape(text));
+                format!(r#""kind":"message","to":"{to}",{name}"text":"{text}","question":{is_question}"#)
+            }
         };
         format!(r#"{{"id":"{}",{deed}}}"#, escape(&self.id))
+    }
+
+    fn into_message(self) -> Option<(String, Message)> {
+        match self.deed {
+            Deed::Send(message) => Some((self.id, message)),
+            _ => None,
+        }
     }
 
     fn is_kind_of(&self, id: &str, deed: &Deed) -> bool {
@@ -126,6 +171,7 @@ impl Outbox {
         Outbox {
             items: items(text, &["items"]).filter_map(Item::parse).collect(),
             unused: items(text, &["unused"]).filter_map(to_unused).collect(),
+            refused: items(text, &["refused"]).filter_map(to_refused).collect(),
             is_reads_turn: false,
         }
     }
@@ -133,8 +179,11 @@ impl Outbox {
     pub(super) fn to_text(&self, session: &Session) -> String {
         let items: Vec<String> = self.items.iter().map(Item::to_text).collect();
         let unused: Vec<String> = self.unused.iter().map(unused_text).collect();
+        let refused = self.refused.iter().map(refused_text).collect::<Vec<_>>().join(",");
+        // Said only where there is one.
+        let refused = if refused.is_empty() { refused } else { format!(r#""refused":[{refused}],"#) };
         let session = escape(&binding(session));
-        format!(r#"{{"session":"{session}","unused":[{}],"items":[{}]}}"#, unused.join(","), items.join(","))
+        format!(r#"{{"session":"{session}","unused":[{}],{refused}"items":[{}]}}"#, unused.join(","), items.join(","))
     }
 
     /// Adds what the owner did; false where nothing changes, as an answer stands until the server has settled it. A mark takes the place of an earlier one.
@@ -147,6 +196,51 @@ impl Outbox {
         }
         self.items.push(item);
         true
+    }
+
+    /// Adds a message, whose key is yet to be drawn.
+    pub(super) fn post(&mut self, message: Message) {
+        self.items.push(Item { id: String::new(), deed: Deed::Send(message) });
+    }
+
+    /// True while a message waits for its key.
+    pub(super) fn needs_key(&self) -> bool {
+        self.items.iter().any(|item| item.id.is_empty())
+    }
+
+    /// Gives the message that waits for one the key just drawn; where none could be, it stands as not taken.
+    pub(super) fn take_key(&mut self, key: Option<String>) {
+        let Some(at) = self.items.iter().position(|item| item.id.is_empty()) else { return };
+        match key {
+            Some(key) => self.items[at].id = key,
+            None => {
+                if let Some((_, message)) = self.items.remove(at).into_message() {
+                    self.refuse(KEYLESS.into(), message, None);
+                }
+            }
+        }
+    }
+
+    /// Notes that the server did not take a message, which stands for the owner to change or to let go of; `moved` as `Posted` tells it.
+    pub(super) fn refuse(&mut self, key: String, message: Message, moved: Option<String>) {
+        self.refused.insert(key, Refused { message, moved });
+    }
+
+    /// The owner's messages that are not at the server: those it did not take, then those on their way.
+    pub(super) fn posted(&self) -> Vec<Posted> {
+        let refused = self.refused.iter().map(|(key, refused)| Posted {
+            key: key.clone(),
+            message: refused.message.clone(),
+            is_refused: true,
+            moved: refused.moved.clone(),
+        });
+        let sending = self.items.iter().filter_map(|item| match &item.deed {
+            Deed::Send(message) if !item.id.is_empty() => {
+                Some(Posted { key: item.id.clone(), message: message.clone(), is_refused: false, moved: None })
+            }
+            _ => None,
+        });
+        refused.chain(sending).collect()
     }
 
     /// Takes away what the server settled; a mark made anew meanwhile stays.
@@ -173,9 +267,9 @@ impl Outbox {
         self.unused.insert(id, unused);
     }
 
-    /// Lets go of an answer that was not taken; true where there was one.
+    /// Lets go of an answer or a message that was not taken; true where there was one.
     pub(super) fn let_go(&mut self, id: &str) -> bool {
-        self.unused.remove(id).is_some()
+        self.unused.remove(id).is_some() || self.refused.remove(id).is_some()
     }
 
     pub(super) fn unused_of(&self, id: &str) -> Option<&Unused> {
@@ -222,7 +316,7 @@ impl Outbox {
         self.answer_to(id).is_some() || self.is_ending(id)
     }
 
-    /// How many answers and ends are on their way.
+    /// How many answers, messages and ends are on their way.
     pub(super) fn unsent(&self) -> usize {
         self.items.iter().filter(|item| !matches!(item.deed, Deed::Mark(_))).count()
     }
@@ -234,6 +328,10 @@ fn binding(session: &Session) -> String {
 }
 
 impl Parcel {
+    pub(super) const fn is_message(&self) -> bool {
+        matches!(self, Parcel::One(Item { deed: Deed::Send(_), .. }))
+    }
+
     pub(super) fn to_request(&self, session: &Session) -> Request {
         match self {
             Parcel::Reads(ids) => Request::mark_read(session, ids.iter().map(String::as_str)),
@@ -242,6 +340,7 @@ impl Parcel {
                 Deed::End => Request::end(session, id),
                 Deed::Mark(true) => Request::mark_read(session, core::iter::once(id.as_str())),
                 Deed::Mark(false) => Request::mark_unread(session, id),
+                Deed::Send(message) => Request::send(session, id, message),
             },
         }
     }
@@ -250,6 +349,7 @@ impl Parcel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::transom::message::tests::message;
     use crate::domain::transom::session::DEVICE_BYTES;
     use crate::domain::transom::session::tests::session;
 
@@ -296,6 +396,37 @@ mod tests {
         let farewell = Farewell { is_over: false, dropped: 3 };
         assert_eq!(parse_farewell(&farewell_text(farewell)), Some(farewell));
         assert_eq!(parse_farewell(&outbox.to_text(&session())), None);
+    }
+
+    #[test]
+    fn messages_read_back() {
+        let mut outbox = filled([choice("a", "yes")]);
+        assert!(
+            !outbox.to_text(&session()).contains("refused"),
+            "a file without a refused message says nothing of one"
+        );
+        outbox.post(message("@kay", "Lunch \"now\"?\n", true));
+        outbox.post(message("@ops", "Done.", false));
+        assert!(outbox.needs_key() && outbox.posted().is_empty());
+        outbox.take_key(Some("k1".into()));
+        outbox.take_key(None);
+        assert!(!outbox.needs_key());
+        let posted = outbox.posted();
+        let told: Vec<_> = posted.iter().map(|it| (it.key.as_str(), it.message.text.as_str(), it.is_refused)).collect();
+        assert_eq!(told, [("keyless", "Done.", true), ("k1", "Lunch \"now\"?\n", false)]);
+        outbox.refuse("k2".into(), message("@kay", "Supper?", true), Some("@kaye".into()));
+        assert!(Outbox::parse(&outbox.to_text(&session()), &session()) == outbox);
+        assert_eq!(outbox.posted()[0].moved.as_deref(), Some("@kaye"), "why it was not taken outlasts a restart");
+        assert_eq!(outbox.unsent(), 2, "the answer and the message on its way");
+        assert!(outbox.let_go("keyless") && !outbox.let_go("k1"), "one on its way is not taken back");
+    }
+
+    #[test]
+    fn message_to_no_name_is_not_read() {
+        let mut outbox = Outbox::default();
+        outbox.post(message("@../exchanges", "Lunch?", true));
+        outbox.take_key(Some("k1".into()));
+        assert!(Outbox::parse(&outbox.to_text(&session()), &session()).next().is_none());
     }
 
     #[test]

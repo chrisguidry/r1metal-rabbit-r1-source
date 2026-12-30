@@ -28,6 +28,8 @@ pub(in crate::ui) enum TalkStyle {
 pub(in crate::ui) enum LineKind {
     Day,
     You,
+    // What the owner is about to send, laid as what they said and as bright as what is to be read.
+    Unsent,
     Robot,
     Aside,
     Note,
@@ -128,7 +130,7 @@ pub(in crate::ui) fn to_speaker(name: &str) -> String {
 }
 
 fn speaker_of(kind: LineKind, speaker: &str) -> &str {
-    if matches!(kind, LineKind::You | LineKind::Note | LineKind::Cursor) { YOU } else { speaker }
+    if matches!(kind, LineKind::You | LineKind::Unsent | LineKind::Note | LineKind::Cursor) { YOU } else { speaker }
 }
 
 #[derive(Clone, Copy)]
@@ -286,14 +288,14 @@ impl TalkForm<'_> {
             let row_width = self.row_width(&line.row);
             let left = match (style, line.kind) {
                 (TalkStyle::Sides | TalkStyle::Cards, LineKind::Day) => room.x + (room.w - row_width) / 2,
-                (TalkStyle::Sides, LineKind::You | LineKind::Note) => room.right() - row_width,
-                (TalkStyle::Cards, LineKind::You | LineKind::Note) => room.right() - row_width - pad,
+                (TalkStyle::Sides, LineKind::You | LineKind::Unsent | LineKind::Note) => room.right() - row_width,
+                (TalkStyle::Cards, LineKind::You | LineKind::Unsent | LineKind::Note) => room.right() - row_width - pad,
                 (TalkStyle::Cards, LineKind::Robot | LineKind::Aside) => room.x + pad,
                 (TalkStyle::Named, LineKind::Day) => room.x + (DAY_RULE.chars().count() as i32 + 1) * cell,
                 (TalkStyle::Named, kind) => room.x + self.speaker_width(kind, speaker),
                 _ => room.x,
             };
-            let is_speech = matches!(line.kind, LineKind::You | LineKind::Robot | LineKind::Cursor);
+            let is_speech = matches!(line.kind, LineKind::You | LineKind::Unsent | LineKind::Robot | LineKind::Cursor);
             if style == TalkStyle::Named && line.is_opening && is_speech {
                 let colour = if line.kind == LineKind::Robot { roles.content } else { roles.content_dim };
                 surface.text(whole, body, (room.x, y), speaker_of(line.kind, speaker), colour, 1, plain);
@@ -308,7 +310,7 @@ impl TalkForm<'_> {
                     LineKind::You if style == TalkStyle::Cards => roles.content,
                     LineKind::You | LineKind::Aside | LineKind::Note | LineKind::Cursor => roles.content_dim,
                     LineKind::Robot if line.row.is_marked(span) => roles.mark,
-                    LineKind::Robot | LineKind::Meter | LineKind::Picture => roles.content,
+                    LineKind::Unsent | LineKind::Robot | LineKind::Meter | LineKind::Picture => roles.content,
                 });
             }
         }
@@ -319,7 +321,7 @@ impl TalkForm<'_> {
         let mut at = 0;
         while at < lines.len() {
             let kind = lines[at].kind;
-            if !matches!(kind, LineKind::You | LineKind::Robot) || lines[at].row.kind == Kind::Gap {
+            if !matches!(kind, LineKind::You | LineKind::Unsent | LineKind::Robot) || lines[at].row.kind == Kind::Gap {
                 at += 1;
                 continue;
             }
@@ -337,8 +339,9 @@ impl TalkForm<'_> {
                 break;
             }
             let width = rows.iter().map(|line| self.row_width(&line.row)).max().unwrap_or(0) + 2 * pad;
-            let x = if kind == LineKind::You { room.right() - width } else { room.x };
-            let colour = if kind == LineKind::You { roles.content_surface() } else { roles.surface() };
+            let is_owners = kind != LineKind::Robot;
+            let x = if is_owners { room.right() - width } else { room.x };
+            let colour = if is_owners { roles.content_surface() } else { roles.surface() };
             draw_card(surface, Rect::new(x, y, width, height), colour);
         }
     }

@@ -1,4 +1,4 @@
-//! When a message sounds: once for each revision its server says sounds, and never for what was there before the R1 was paired.
+//! When a message sounds: once for each revision its server says sounds, an answer to the owner once too, and never what was there before the R1 was paired.
 
 use super::exchange::{Exchange, Urgency};
 use crate::base::json::{escape, is_object, members, number_at};
@@ -28,11 +28,17 @@ pub(super) struct Candidate<'a> {
     pub(super) exchange: &'a Exchange,
     pub(super) is_unread: bool,
     pub(super) is_answered: bool,
+    /// True for one the owner sent: what is news in it is the reply someone gave.
+    pub(super) is_sent: bool,
 }
 
 impl Candidate<'_> {
     fn calls(&self, since_ms: u64, now_ms: u64) -> bool {
         let exchange = self.exchange;
+        if self.is_sent {
+            let replied_ms = exchange.reply.as_ref().map(|reply| reply.at_ms.unwrap_or(exchange.updated_ms));
+            return self.is_unread && replied_ms.is_some_and(|at| at > since_ms);
+        }
         self.is_unread
             && !self.is_answered
             && exchange.is_open()
@@ -75,9 +81,17 @@ impl Notices {
             let earlier = self.heard.get(&exchange.id).copied();
             if !candidate.calls(since_ms, now_ms) {
                 // What sounded does not sound again as it is marked unread, or as the server refuses an answer to it.
-                if let Some(earlier) = earlier.filter(|_| candidate.is_answered || exchange.is_open()) {
+                if let Some(earlier) =
+                    earlier.filter(|_| candidate.is_answered || candidate.is_sent || exchange.is_open())
+                {
                     heard.insert(exchange.id.clone(), earlier);
                 }
+                continue;
+            }
+            if candidate.is_sent {
+                // A reply that lasts is to a revision, and the next one may have another.
+                does_sound |= !is_first && earlier.is_none_or(|earlier| exchange.revision > earlier.revision);
+                heard.insert(exchange.id.clone(), Heard { revision: exchange.revision, repeats: 0 });
                 continue;
             }
             let is_news = match earlier {
@@ -107,7 +121,7 @@ mod tests {
     }
 
     fn look(notices: &mut Notices, exchanges: &[Exchange]) -> bool {
-        let candidate = |exchange| Candidate { exchange, is_unread: true, is_answered: false };
+        let candidate = |exchange| Candidate { exchange, is_unread: true, is_answered: false, is_sent: false };
         notices.look(&exchanges.iter().map(candidate).collect::<Vec<_>>(), NOW_MS)
     }
 
@@ -145,7 +159,7 @@ mod tests {
         }
         assert!(!look(&mut begun(), &[exchange("new", r#""state":"replied","updated":"2026-10-16T14:00:00Z""#)]));
         let new = message("new", LATE, "");
-        let read = Candidate { exchange: &new, is_unread: false, is_answered: false };
+        let read = Candidate { exchange: &new, is_unread: false, is_answered: false, is_sent: false };
         assert!(!begun().look(&[read], NOW_MS), "read elsewhere");
     }
 
@@ -164,8 +178,29 @@ mod tests {
         let mut notices = begun();
         let new = message("a", LATE, "");
         assert!(look(&mut notices, core::slice::from_ref(&new)));
-        assert!(!notices.look(&[Candidate { exchange: &new, is_unread: true, is_answered: true }], NOW_MS));
+        let answered = Candidate { exchange: &new, is_unread: true, is_answered: true, is_sent: false };
+        assert!(!notices.look(&[answered], NOW_MS));
         assert!(!look(&mut notices, &[new]), "the message is back as the answer is refused");
+    }
+
+    #[test]
+    fn answer_to_the_owner_sounds_once() {
+        let answered = |at: &str| {
+            let fields =
+                format!(r#""state":"replied","updated":"{at}","reply":{{"by":"@kay","at":"{at}","text":"One"}}"#);
+            exchange("a", &fields)
+        };
+        let looked = |notices: &mut Notices, exchange: &Exchange, is_unread| {
+            notices.look(&[Candidate { exchange, is_unread, is_answered: false, is_sent: true }], NOW_MS)
+        };
+        let (new, old, waiting) = (answered(LATE), answered(EARLY), message("a", LATE, ""));
+        let mut notices = begun();
+        assert!(!looked(&mut notices, &waiting, false), "nobody answered yet");
+        assert!(looked(&mut notices, &new, true) && !looked(&mut notices, &new, true));
+        assert!(!looked(&mut notices, &new, false) && !looked(&mut notices, &new, true), "nor as it is marked unread");
+        assert!(!looked(&mut begun(), &old, true), "answered before the pairing");
+        assert!(!looked(&mut begun(), &new, false), "read elsewhere");
+        assert!(!looked(&mut Notices::default(), &new, true), "the first look takes in what is there");
     }
 
     #[test]

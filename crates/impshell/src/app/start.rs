@@ -258,6 +258,7 @@ impl App {
             logging: Latch::default(),
             roles: Latch::default(),
             settings: Latch::default(),
+            chat_settings: Latch::default(),
             scene_words: Latch::with(("", "")),
             is_pacing: Latch::with(false),
         }

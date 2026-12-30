@@ -19,12 +19,23 @@ pub(super) fn send<'a>(stream: &'a mut Stream, request: &Request) -> io::Result<
     http::answer(stream, request.method)
 }
 
-// Reads an answer whole, as far as its request lets it.
+// Reads an answer whole, as far as its request lets it; one that is too large tells by its head alone that the server did what was asked, which is not asked again for that.
 pub(super) fn finish(answer: &mut Answer<'_>, request: &Request) -> io::Result<Response> {
-    let body = answer.read_checked(|bytes| request.check_size(bytes).map_err(io::Error::other))?;
-    let response = Response::new(&answer.head, &body);
+    let response = match read_within(answer, request) {
+        Ok(body) => Response::new(&answer.head, &body),
+        Err(e) if e.kind() == io::ErrorKind::FileTooLarge && request.is_done_by(&answer.head) => {
+            log!("transom: {e}: what was asked is done all the same");
+            Response::unread(&answer.head)
+        }
+        Err(e) => return Err(e),
+    };
     response.to_log_line().iter().for_each(|line| log!("{line}"));
     Ok(response)
+}
+
+fn read_within(answer: &mut Answer<'_>, request: &Request) -> io::Result<Vec<u8>> {
+    let too_large = |why| io::Error::new(io::ErrorKind::FileTooLarge, why);
+    answer.read_checked(|bytes| request.check_size(bytes).map_err(too_large))
 }
 
 /// The connection kept from one request to the next, with the server it reaches: another's never sees a session's token.
@@ -52,8 +63,7 @@ pub(super) fn ask_picture(request: &Request, kept: &mut Kept, down: &NetworkDown
     };
     let mut answer = send(&mut stream, request)?;
     let is_there = answer.head.status == OK;
-    let check = |bytes| request.check_size(bytes).map_err(|_| io::Error::from(io::ErrorKind::FileTooLarge));
-    let (fetched, is_reusable) = match answer.read_checked(check) {
+    let (fetched, is_reusable) = match read_within(&mut answer, request) {
         Ok(file) if is_there => (Fetched::File(file), answer.is_reusable()),
         Ok(_) => (Fetched::Refused, answer.is_reusable()),
         Err(e) if e.kind() == io::ErrorKind::FileTooLarge => {

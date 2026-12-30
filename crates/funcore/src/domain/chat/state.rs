@@ -5,18 +5,18 @@ use super::instructions::Instructions;
 use super::memory::Memory;
 use super::message::{Said, to_heard_part};
 use super::thread::{self, RobotState, Thread};
-use super::tools::{Act, Asked};
+use super::tools::{Act, Asked, Found};
 use super::transcript::Entry;
 use super::{InputKind, MAX_TEXT_CHARS};
 use crate::base::handoff::Loan;
 use crate::base::text::has_words;
 use crate::domain::aloud::Script;
+use crate::domain::asked::Reply;
 use crate::domain::camera::Shot;
 use crate::domain::memos::Memo;
 use crate::domain::pictures::{self, Given, Photo};
 use crate::domain::settings::{Settings, Tool};
 use crate::domain::shelf::Shelf;
-use crate::domain::signal::robot::Reply;
 use crate::domain::voice::{Job, Keep, Phase, Query, Voice};
 use crate::gfx::palette::Roles;
 use crate::openai::provider::{self, Provider, provider_of};
@@ -181,7 +181,7 @@ pub struct Turns {
     cut_reply: Option<u32>,
     round: u32,
     /// The answer to the readout asked, from the main loop.
-    pub readout_answer: Option<Reply>,
+    pub readout_answer: Option<Reply<Found>>,
     /// What the owner has set, from the main loop.
     pub settings: Settings,
     photo: Option<Shot>,
@@ -810,7 +810,7 @@ mod tests {
         let mut turns = Turns::default();
         turns.ask_readout(Asked::Signal(Question::Read(None)));
         assert_eq!(turns.report.readout, Some(Asked::Signal(Question::Read(None))));
-        turns.readout_answer = Some(Reply { told: "Nothing yet.".into(), found: None });
+        turns.readout_answer = Some(Reply::told("Nothing yet.".into()));
         turns.ask_readout(Asked::Device(Readout::Bell));
         assert_eq!(
             (turns.report.readout, turns.readout_answer),

@@ -1,6 +1,7 @@
 //! The requests the R1 makes of a transom server, and what its answers come to.
 
 use super::exchange::{Answer, Exchange, Reply, parse_list, to_reply};
+use super::message::{Contact, Message, parse_contacts};
 use super::pairing::Pairing;
 use super::session::Session;
 use crate::base::json::{escape, is_object, text_at, unescape, value_at};
@@ -29,6 +30,8 @@ const MAX_PICTURE: usize = 256 << 10;
 const TOO_LARGE: &str = "an answer larger than one of transom's is";
 // What the R1 is called in the owner's list of devices.
 const DEVICE_NAME: &str = "rabbit r1";
+// The key a message is known by however often it is sent.
+const MESSAGE_KEY: &str = "Idempotency-Key";
 const MAX_WORD: usize = 512;
 const MAX_ID: usize = 64;
 const MAX_NAME: usize = 253;
@@ -100,6 +103,11 @@ impl Request {
         if bytes > self.most { Err(TOO_LARGE) } else { Ok(()) }
     }
 
+    /// True where the head of an answer tells that the server did what was asked, whatever its body goes on to say.
+    pub fn is_done_by(&self, head: &Head) -> bool {
+        self.method != GET && SUCCESSFUL.contains(&head.status)
+    }
+
     // Trades a pairing code for a session: the first try spends the code, whatever comes of it.
     pub(super) fn redeem(pairing: &Pairing) -> Request {
         let body = format!(r#"{{"code":"{}","verifier":"{}"}}"#, escape(&pairing.code), escape(&pairing.verifier));
@@ -126,6 +134,20 @@ impl Request {
         };
         Request::of(session, PUT, format!("/exchanges/{id}/reply"))
             .with_body(format!(r#"{{"choice":{choice},"text":{text},"revision":{revision}}}"#))
+    }
+
+    // Sends a message, which the server takes once under its key. One that asks has a prompt of no words: it offers no choice and says all in its text.
+    pub(super) fn send(session: &Session, key: &str, message: &Message) -> Request {
+        let prompt = if message.is_question { ",\"prompt\":\"\"" } else { "" };
+        let mut request = Request::of(session, POST, format!("/{}", message.to.handle))
+            .with_body(format!(r#"{{"body":"{}"{prompt}}}"#, escape(&message.text)));
+        request.headers.push((MESSAGE_KEY, key.into()));
+        request
+    }
+
+    // Reads whom the owner can write to.
+    pub(super) fn contacts(session: &Session) -> Request {
+        Request { most: MAX_LIST, ..Request::of(session, GET, format!("/{}/contacts", session.handle())) }
     }
 
     pub(super) fn end(session: &Session, id: &str) -> Request {
@@ -177,6 +199,8 @@ pub struct Response {
     is_over: bool,
     location: Option<String>,
     is_events: bool,
+    // Its body was too large to read.
+    is_unread: bool,
     body: Body,
 }
 
@@ -189,6 +213,7 @@ struct Body {
     has_error: bool,
     token: Option<String>,
     list: Option<Vec<Exchange>>,
+    contacts: Option<Vec<Contact>>,
     exchange: Option<Exchange>,
     reply: Option<Reply>,
 }
@@ -203,6 +228,7 @@ impl Body {
             has_error: text_at(body, &["error"]).is_some(),
             token: text_at(body, &["token"]).map(unescape).filter(|token| is_plain_word(token)),
             list: parse_list(body),
+            contacts: parse_contacts(body),
             exchange: Exchange::parse(body),
             reply: value_at(body, &["reply"]).and_then(to_reply),
         }
@@ -237,8 +263,14 @@ impl Response {
             is_over: head.status == UNAUTHORIZED && challenge,
             location: head.header("location").map(String::from),
             is_events: head.header("content-type").is_some_and(|kind| kind.starts_with(EVENTS)),
+            is_unread: false,
             body: Body::parse(&String::from_utf8_lossy(body)),
         }
+    }
+
+    /// An answer whose body is too large to read, by its head alone.
+    pub fn unread(head: &Head) -> Response {
+        Response { is_unread: true, ..Response::new(head, &[]) }
     }
 
     /// Reads an answer that is there whole, its head and its body, as none came over a network.
@@ -284,10 +316,13 @@ impl Response {
 
     // The owner's name, from the address the server sends the asker on to: the inbox's.
     pub(super) fn name(&self) -> Option<String> {
-        let location = self.location.as_deref().filter(|_| self.status == SEE_OTHER)?;
-        let path = Target::parse(location).map_or_else(|| location.to_string(), |target| target.path);
-        let name = path.strip_prefix("/@")?.split(['/', '?']).next()?;
-        is_name(name).then(|| name.into())
+        self.location.as_deref().filter(|_| self.status == SEE_OTHER).and_then(name_in)
+    }
+
+    // The handle whom the request was to goes by now, empty where the server does not tell it; none where they go by the same.
+    pub(super) fn moved(&self) -> Option<String> {
+        let location = (self.status == PERMANENT_REDIRECT).then(|| self.location.as_deref().and_then(name_in))?;
+        Some(location.map(|name| format!("@{name}")).unwrap_or_default())
     }
 
     /// The exchanges of a list.
@@ -295,8 +330,13 @@ impl Response {
         self.body.list.filter(|_| self.status == OK)
     }
 
+    // Whom the owner can write to; none of a server that does not tell.
+    pub(super) fn into_contacts(self) -> Option<Vec<Contact>> {
+        self.body.contacts.filter(|_| self.status == OK)
+    }
+
     pub(super) fn exchange(&self) -> Option<Exchange> {
-        self.body.exchange.clone().filter(|_| self.status == OK)
+        self.body.exchange.clone().filter(|_| SUCCESSFUL.contains(&self.status))
     }
 
     // The reply that came before the one refused.
@@ -307,11 +347,24 @@ impl Response {
     pub(super) fn is_document(&self) -> bool {
         self.body.is_document
     }
+
+    // True where the server did what was asked and its body tells nothing of it, being too large to read.
+    pub(super) const fn is_unread(&self) -> bool {
+        self.is_unread
+    }
+}
+
+// The name an address of the server's is of.
+fn name_in(location: &str) -> Option<String> {
+    let path = Target::parse(location).map_or_else(|| location.to_string(), |target| target.path);
+    let name = path.strip_prefix("/@")?.split(['/', '?']).next()?;
+    is_name(name).then(|| name.into())
 }
 
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::domain::transom::message::tests::message;
     use crate::domain::transom::session::tests::session;
 
     pub(in super::super) fn response(status: &str, headers: &str, body: &str) -> Response {
@@ -339,6 +392,12 @@ pub(super) mod tests {
                 Request::reply(&session, "a", 1, &Answer::Text("a \"b\"\n".into())),
                 (PUT, "/exchanges/a/reply", r#"{"choice":null,"text":"a \"b\"\n","revision":1}"#),
             ),
+            (
+                Request::send(&session, "k3y", &message("@kay", "Lunch \"now\"?\n", true)),
+                (POST, "/@kay", "{\"body\":\"Lunch \\\"now\\\"?\\n\",\"prompt\":\"\"}"),
+            ),
+            (Request::send(&session, "k3y", &message("@ops", "Done.", false)), (POST, "/@ops", r#"{"body":"Done."}"#)),
+            (Request::contacts(&session), (GET, "/@sam/contacts", "")),
             (Request::end(&session, "a"), (POST, "/exchanges/a/end", "")),
             (Request::mark_unread(&session, "a"), (DELETE, "/exchanges/a/@sam", "")),
             (Request::mark_read(&session, ["a", "b"].into_iter()), (POST, "/@sam/read", r#"{"exchanges":["a","b"]}"#)),
@@ -376,6 +435,8 @@ pub(super) mod tests {
         );
         let reply = Request::reply(&session, "a", 1, &Answer::Choice("b".into()));
         assert!(reply.headers().contains(&("Accept", JSON)) && reply.headers().contains(&("Content-Type", JSON)));
+        let sent = Request::send(&session, "k3y", &message("@kay", "Lunch?", true));
+        assert!(sent.headers().contains(&("Idempotency-Key", "k3y")));
         let pairing = Pairing::parse("transom-pair:1?server=https://transom.example.com&code=c&verifier=v").unwrap();
         assert!(!Request::redeem(&pairing).headers().iter().any(|(name, _)| *name == "Authorization"));
         assert_eq!(format!("{feed:?}"), "Request { method: \"GET\", .. }", "its token and its path are not told");
@@ -430,6 +491,10 @@ pub(super) mod tests {
         let lost = response("409 Conflict", "", r#"{"error":"no","reply":{"by":"@alex","choice":"yes"}}"#);
         assert_eq!(lost.first_reply().map(|reply| reply.by.handle), Some("@alex".into()));
         assert_eq!(response("409 Conflict", "", r#"{"error":"no"}"#).first_reply(), None);
+        assert!(response("201 Created", "", r#"{"id":"a"}"#).exchange().is_some(), "one that was just made");
+        let people = response("200 OK", "", r#"{"contacts":[{"name":"kay"}]}"#).into_contacts();
+        assert_eq!(people.map(|people| people.len()), Some(1));
+        assert_eq!(response("404 Not Found", "", r#"{"error":"no such path"}"#).into_contacts(), None);
     }
 
     #[test]

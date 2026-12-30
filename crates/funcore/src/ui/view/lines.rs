@@ -97,7 +97,7 @@ impl List {
             Screen::Memos => List::Memos,
             Screen::Memo => List::Memo,
             Screen::Signal => List::Signal,
-            Screen::Transom(TransomPage::Inbox | TransomPage::Settings) => List::Transom,
+            Screen::Transom(TransomPage::Inbox | TransomPage::Contacts | TransomPage::Settings) => List::Transom,
             Screen::Calls => List::Calls,
             Screen::CallChoice => List::CallChoice,
             Screen::Bell => List::Bell,

@@ -45,6 +45,8 @@ fn answer_to(line: &str) -> Vec<u8> {
         "POST /login/app" => answer("200 OK", json, r#"{"token":"transom_t0ken"}"#),
         "GET /" => answer("303 See Other", "Location: /@sam/exchanges\r\n", ""),
         "POST /logout" => b"HTTP/1.1 204 No Content\r\n\r\n".to_vec(),
+        "POST /@deployer" => answer("201 Created", json, &NEWS.replace("\"n1\"", "\"m1\"")),
+        "POST /@wordy" => answer("201 Created", json, &format!(r#"{{"id":"m2","body":"{}"}}"#, "x".repeat(2 << 20))),
         "PUT /exchanges/q1/reply" => answer("200 OK", json, &QUESTION.replace("\"open\"", "\"replied\"")),
         line if line.starts_with("PUT /@sam/devices/r1-") => answer("201 Created", json, "{}"),
         "GET /@sam/exchanges?limit=50" => answer("200 OK", json, &format!(r#"{{"exchanges":[{QUESTION}]}}"#)),
@@ -134,7 +136,8 @@ fn paired_device_follows_the_feed() {
     let lines: Vec<String> = lock(&requests).iter().map(|(line, _)| line.clone()).collect();
     assert_eq!(lines[..2], ["POST /login/app", "GET /"]);
     assert!(lines[2].starts_with("PUT /@sam/devices/r1-"), "registered before all else: {lines:?}");
-    assert_eq!((lines[3].as_str(), lines.len()), ("GET /@sam/exchanges", 8), "the feed is open before the lists");
+    assert_eq!((lines[3].as_str(), lines.len()), ("GET /@sam/exchanges", 9), "the feed is open before the lists");
+    assert_eq!(lines[8], "GET /@sam/contacts");
     assert_eq!(lock(&requests)[0].1, r#"{"code":"c0de","verifier":"v"}"#);
     assert!(file(&root, "session").contains("transom_t0ken"));
 
@@ -193,6 +196,52 @@ fn answer_reaches_the_server() {
     let sent = lock(&requests).iter().find(|(line, _)| line.ends_with("/reply")).map(|(_, body)| body.clone());
     assert_eq!(sent.as_deref(), Some(r#"{"choice":"yes","text":null,"revision":1}"#));
     wait_until(|| file(&root, "outbox").ends_with(r#""items":[]}"#));
+    clear(&root);
+}
+
+#[test]
+fn message_reaches_the_server_once() {
+    let root = scratch("transom-message");
+    let (_sender, events) = mpsc::channel();
+    let (transom, requests) = paired(&root, events);
+    let question = Question::Draft { to: "deployer".into(), text: "Is it out?".into(), is_question: true };
+    let Some(Opening::Message(message)) = transom.answer_robot(&question).found else { panic!("nothing is drafted") };
+    transom.ask(vec![Command::Send { message, refused: None }]);
+    wait_report(&transom, |report| report.rows.iter().flatten().any(|row| row.id == "m1"));
+    let sent: Vec<String> =
+        lock(&requests).iter().filter(|(line, _)| line == "POST /@deployer").map(|(_, body)| body.clone()).collect();
+    assert_eq!(sent, [r#"{"body":"Is it out?","prompt":""}"#]);
+    wait_until(|| file(&root, "outbox").ends_with(r#""items":[]}"#));
+    clear(&root);
+}
+
+#[test]
+fn message_whose_answer_is_too_large_is_sent_once() {
+    let root = scratch("transom-large");
+    let (sender, events) = mpsc::channel();
+    let (transom, requests) = paired(&root, events);
+    let news = NEWS.replace("@deployer", "@wordy").replace("n1", "w1");
+    sender.send(format!("event: exchange\ndata: {news}\n\n")).unwrap();
+    wait_report(&transom, |report| report.rows.iter().flatten().any(|row| row.id == "w1"));
+    let question = Question::Draft { to: "wordy".into(), text: "Is it out?".into(), is_question: true };
+    let Some(Opening::Message(message)) = transom.answer_robot(&question).found else { panic!("nothing is drafted") };
+    transom.ask(vec![Command::Send { message, refused: None }]);
+    wait_until(|| file(&root, "outbox").ends_with(r#""items":[]}"#) && has_asked(&requests, "POST /@wordy"));
+    assert_eq!(lock(&requests).iter().filter(|(line, _)| line == "POST /@wordy").count(), 1);
+    clear(&root);
+}
+
+#[test]
+fn robot_is_answered_without_the_server() {
+    let root = scratch("transom-robot");
+    let (_sender, events) = mpsc::channel();
+    let (transom, requests) = paired(&root, events);
+    let asked = lock(&requests).len();
+    let told = transom.answer_robot(&Question::Read(None)).told;
+    assert!(told.contains("Waiting on the user:") && told.contains("Deploy?"), "{told}");
+    let question = Question::Answer { exchange: "q1".into(), choice: Some("yes".into()), text: None };
+    assert!(matches!(transom.answer_robot(&question).found, Some(Opening::Answer { .. })));
+    assert_eq!(lock(&requests).len(), asked, "neither asks the server, nor marks or sends anything");
     clear(&root);
 }
 
@@ -349,7 +398,7 @@ fn errand_stops_at_what_ends_it() {
     refuse(listener);
     let (_, following) = following(&target);
     let responses = requests::ask_all(&following.opening, Instant::now(), &up()).unwrap();
-    assert_eq!((responses.len(), following.opening.len()), (1, 4), "the others would be refused too");
+    assert_eq!((responses.len(), following.opening.len()), (1, 5), "the others would be refused too");
 }
 
 #[test]

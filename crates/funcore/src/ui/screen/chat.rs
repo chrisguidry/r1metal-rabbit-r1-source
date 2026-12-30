@@ -18,6 +18,7 @@ use crate::domain::pictures::Photo;
 use crate::domain::scene::MUTED;
 use crate::domain::shelf::Shelf;
 use crate::domain::signal::robot::Question;
+use crate::domain::transom;
 use crate::domain::uses::Use;
 use crate::domain::voice::{Bid, Phase};
 use crate::gfx::motion::Edge;
@@ -50,6 +51,8 @@ pub enum Reading {
     Told(String),
     // A question for Signal's thread.
     Ask(Question),
+    // One of transom's inbox.
+    AskTransom(transom::robot::Question),
 }
 
 pub(crate) struct Chat {
@@ -235,6 +238,7 @@ impl Ui {
             Asked::Device(Readout::Spellings) => (Reading::Told(self.kept_spellings().to_told()), false),
             Asked::Spellings(change) => (Reading::Told(self.kept_spellings().to_answer(&change)), false),
             Asked::Signal(question) => (Reading::Ask(question), false),
+            Asked::Transom(question) => (Reading::AskTransom(question), false),
             Asked::Bell(change) => {
                 let (told, is_changed) = self.change_bell(change);
                 (Reading::Told(told), is_changed)
@@ -348,6 +352,7 @@ impl Ui {
             | Act::Forget(_)
             | Act::Draft(..)
             | Act::Call(_)
+            | Act::Transom(_)
             | Act::Rundowns(_)
                 if is_held =>
             {
@@ -357,6 +362,7 @@ impl Ui {
             Act::Enter(menu) => self.enter_menu(menu, now_ns),
             Act::Draft(peer, words) => self.open_draft(peer, words.0, now_ns),
             Act::Call(peer) => self.open_call_for(peer, now_ns),
+            Act::Transom(opening) => self.open_transom_draft(opening, now_ns),
             Act::Rundowns(words) => {
                 let action = self.reach(&|content| content.runs(Use::Open(Destination::Rundowns)), true, now_ns);
                 self.ask_rundowns(words.0);

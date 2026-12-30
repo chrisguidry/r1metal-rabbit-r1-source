@@ -34,10 +34,12 @@ impl App {
         self.parts.editor.set_schedule(self.ui.edition_setting());
         if let Some(settings) = self.settings.change(self.ui.settings()) {
             self.parts.account.set_terms(settings.terms);
-            self.parts.chat.set_settings(settings);
             self.parts.drafts.set_voice(settings.is_said_voice);
             self.parts.pokedex.set_language(settings.pokedex);
             self.parts.drive.iter().for_each(|drive| drive.set_shown(settings.is_drive_shown));
+        }
+        if let Some(settings) = self.chat_settings.change(self.ui.chat_settings()) {
+            self.parts.chat.set_settings(settings);
         }
     }
 

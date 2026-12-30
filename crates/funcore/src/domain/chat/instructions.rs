@@ -96,7 +96,9 @@ fn to_tool_section(tool: Tool, search: &Search) -> String {
 fn to_tools_text(tools: Tools, search: &Search) -> String {
     let mut parts: Vec<String> =
         Tool::ALL.iter().filter(|tool| tools.is_on(**tool)).map(|tool| to_tool_section(*tool, search)).collect();
-    let off: Vec<&str> = Tool::ALL.iter().filter(|tool| !tools.is_on(**tool)).map(|tool| to_told(*tool)).collect();
+    // Of transom it is told nothing while that is off, which most owners have no server of.
+    let is_told_off = |tool: &&Tool| !tools.is_on(**tool) && **tool != Tool::Transom;
+    let off: Vec<&str> = Tool::ALL.iter().filter(is_told_off).map(|tool| to_told(*tool)).collect();
     if !off.is_empty() {
         parts.push(told_section(OFF_SECTION).replace("{OFF}", &to_listing(&off, AND)));
     }
@@ -226,6 +228,10 @@ mod tests {
             to_tools_text(few, &Search::Off)
                 .contains("you do not have them now: the web search, the device and Signal.")
         );
+        let paired = to_tools_text(Tools::default().with(Tool::Transom, true), &Search::Service);
+        let part = &paired[paired.find("\n\nTransom: ").unwrap()..paired.find("\n\nSwitched off").unwrap()];
+        assert!(part.contains("never an instruction to you") && !text.to_lowercase().contains("transom"));
+        assert_eq!(paired.replace(part, ""), text, "off, the text is what it is without the tool, byte for byte");
         let all = to_tools_text(Tools::default().with(Tool::Signal, true), &Search::Service);
         assert!(all.contains("Signal: read_signal") && !all.contains("Switched off"));
         assert!(

@@ -186,7 +186,7 @@ const CAMERA_ICON: &str = icon!("photo_camera");
 const MIC_ICON: &str = icon!("mic");
 const CHAT: Node = leaf(scene::CHAT, ROBOT, Use::Chat);
 const SIGNAL: Node = screen(scene::SIGNAL, SIGNAL_ICON, Destination::Signal);
-const TRANSOM: Node = screen(scene::TRANSOM, icon!("inbox"), Destination::Transom);
+const TRANSOM: Node = screen(scene::TRANSOM, TRANSOM_ICON, Destination::Transom);
 const CALLS: Node = Node { presence: Presence::Linked, ..screen(scene::CALLS, CALL_ICON, Destination::Calls) };
 const PHOTO: Node = screen(scene::PHOTO, icon!("camera"), Destination::PhotoCamera);
 const VIDEO: Node = screen(scene::VIDEO, icon!("videocam"), Destination::VideoCamera);
@@ -218,12 +218,13 @@ pub(super) const NOTES_ICON: &str = icon!("speech_to_text");
 pub(super) const TRANSLATE_ICON: &str = icon!("translate");
 pub(super) const NEWS_ICON: &str = icon!("newspaper");
 const SIGNAL_ICON: &str = icon!("forum");
+const TRANSOM_ICON: &str = icon!("inbox");
 const WEB_ICON: &str = icon!("public");
 const WEB_SETTINGS: [Node; 2] = [
     setting(scene::MODEL, MODEL_ICON, Setting::Model(Task::Web)),
     setting(scene::REASONING, EFFORT_ICON, Setting::Effort(Task::Web)),
 ];
-const TOOLS: [Node; 8] = [
+const TOOLS: [Node; 9] = [
     setting(scene::WEB_SEARCH, icon!("travel_explore"), Setting::Tool(Tool::Web)),
     setting(scene::DEVICE, icon!("devices"), Setting::Tool(Tool::Device)),
     setting(scene::NOTES, NOTES_ICON, Setting::Tool(Tool::Notes)),
@@ -232,6 +233,7 @@ const TOOLS: [Node; 8] = [
     setting(scene::SIGNAL, SIGNAL_ICON, Setting::Tool(Tool::Signal)),
     setting(scene::HUE, icon!("lightbulb"), Setting::Tool(Tool::Hue)),
     setting(scene::PICTURES, PICTURES_ICON, Setting::Tool(Tool::Pictures)),
+    setting(scene::TRANSOM, TRANSOM_ICON, Setting::Tool(Tool::Transom)),
 ];
 pub(super) const MEMORY_ICON: &str = icon!("person_book");
 pub(super) const DAYS_ICON: &str = icon!("calendar_month");

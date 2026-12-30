@@ -61,6 +61,19 @@ mod tests {
     }
 
     #[test]
+    fn page_the_user_named_not_opened_beside_transoms_words() {
+        let (shared, root) = deepinfra("chat-pages-transom");
+        let read =
+            r#"{"type":"function_call","name":"read_transom","call_id":"call_1","arguments":"{\"exchange\":null}"}"#;
+        let answers = [&[read.into()], &[open(2, "https://192.168.1.1/")], &[message("No.")]].map(|told| answer(told));
+        let (target, _requests) = serve_answers("/deepinfra", answers.into());
+        say(&shared, &mut at(&shared, &target), "What does https://192.168.1.1 say?", None);
+        let told = outputs(&thread_of(&shared));
+        assert!(told[1].starts_with("Not fetched: this conversation holds words others sent"), "{told:?}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn pages_of_the_conversation() {
         let (shared, root) = deepinfra("chat-pages");
         // One of the model's own making, then one the user named, which stands in the device's own network.

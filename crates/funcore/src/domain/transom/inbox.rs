@@ -1,6 +1,7 @@
 //! The exchanges the R1 holds, and the rows its inbox shows of them.
 
 use super::exchange::{Exchange, Party, Standing, Urgency};
+use super::message::{Contact, SERVER, is_handle};
 use super::outbox::Outbox;
 use super::screens::{Part, Row};
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -10,8 +11,6 @@ use core::cmp::Reverse;
 
 // The most exchanges held: the three lists whole, and some the feed told since.
 const MAX_HELD: usize = 300;
-// Who the server's own requests come from, such as an invitation into a group.
-const SERVER: &str = "@transom";
 
 /// The exchanges held, by their ids.
 #[derive(Default)]
@@ -38,6 +37,11 @@ pub(super) fn can_answer(exchange: &Exchange, outbox: &Outbox) -> bool {
 pub(super) fn can_end(exchange: &Exchange, outbox: &Outbox, me: &str) -> bool {
     let is_party = exchange.from.handle == me || exchange.is_read.is_some();
     is_party && exchange.is_ongoing && exchange.is_open() && !outbox.is_ending(&exchange.id)
+}
+
+/// True where someone else answered what the owner sent.
+pub(super) fn is_answered_to(exchange: &Exchange, me: &str) -> bool {
+    exchange.from.handle == me && exchange.reply.as_ref().is_some_and(|reply| reply.by.handle != me)
 }
 
 /// Who sent it, or, of one the owner sent, whom it went to.
@@ -80,6 +84,22 @@ impl Inbox {
         is_later
     }
 
+    /// Whom the owner's exchanges are with, the newest first: those they can write to as far as the inbox tells.
+    pub(super) fn people(&self, me: &str) -> Vec<Contact> {
+        let mut held: Vec<&Exchange> = self.held.values().collect();
+        held.sort_by_key(|exchange| Reverse(exchange.updated_ms));
+        let mut people: Vec<Contact> = Vec::new();
+        for exchange in held {
+            let party = party_of(exchange, me);
+            let is_known = people.iter().any(|known| known.party.handle == party.handle);
+            if !is_known && ![me, SERVER].contains(&party.handle.as_str()) && is_handle(&party.handle) {
+                let is_group = exchange.is_to_group && exchange.from.handle == me;
+                people.push(Contact { party: party.clone(), is_group, picture: None });
+            }
+        }
+        people
+    }
+
     /// Takes the lists just read as all there is, but for the exchanges that are kept for the owner's sake, which stay.
     pub(super) fn replace(&mut self, lists: Vec<Exchange>, is_kept: impl Fn(&str) -> bool) {
         let listed: BTreeSet<String> = lists.iter().map(|exchange| exchange.id.clone()).collect();
@@ -113,12 +133,13 @@ impl Inbox {
             party: party_of(exchange, me).clone(),
             picture: None,
             is_sent: exchange.from.handle == me,
-            summary: exchange.summary.clone(),
+            subject: exchange.subject(),
             urgency: exchange.urgency,
-            at_ms: exchange.updated_ms,
+            at_ms: Some(exchange.updated_ms),
             is_unread: is_unread(exchange, outbox),
             is_unsent: outbox.has_word_of(&exchange.id),
             is_unused: outbox.unused_of(&exchange.id).is_some(),
+            is_draft: false,
         };
         let mut rows: Vec<Row> = self.held.values().filter(is_shown).map(to_row).collect();
         rows.sort_by_key(|row| {

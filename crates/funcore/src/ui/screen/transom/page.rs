@@ -1,16 +1,21 @@
 //! The page of an exchange: the message, what became of it, and the choices, the draft and the end a click may be for.
 
+mod compose;
 #[cfg(test)]
 mod tests;
+
+pub(super) use compose::Compose;
 
 use super::stops::{Sight, Span, Stop, turn};
 use super::{TransomPage, words};
 use crate::base::math::round;
+use crate::base::text::to_one_line;
 use crate::domain::chat::MAX_TEXT_CHARS;
 use crate::domain::paper::rows::{Kind, Row, lay_text, wrap_lines};
 use crate::domain::scene::{KEYS, TRANSOM};
 use crate::domain::transom::drafts::{self, Chore};
-use crate::domain::transom::exchange::Answer;
+use crate::domain::transom::exchange::{Answer, Party};
+use crate::domain::transom::message::{SERVER, is_handle};
 use crate::domain::transom::screens::{Command, Detail, Link, Opened, Unused};
 use crate::domain::voice::{Bid, Phase};
 use crate::gfx::motion::Edge;
@@ -24,7 +29,7 @@ use crate::ui::ruler::RULE;
 use crate::ui::screen::bar::BarWords;
 use crate::ui::screen::typing::KeyboardId;
 use crate::ui::screen::voice::VoiceId;
-use crate::ui::screen::{Screen, View};
+use crate::ui::screen::{FORWARD, Screen, View};
 use crate::ui::textroom::max_scroll;
 use crate::ui::textroom::talk::{Line, LineKind, to_speaker};
 use crate::ui::view::settle::SCROLLING;
@@ -44,6 +49,7 @@ const CLICK_TO_END: &str = "CLICK TO END IT";
 const CLICK_AGAIN_TO_END: &str = "CLICK AGAIN TO END";
 const CLICK_TO_TRY: &str = "CLICK TO TRY AGAIN";
 const CLICK_TO_LET_GO: &str = "CLICK TO LET GO";
+const TURN_TO_READ_ON: &str = "TURN TO READ ON";
 const RECORDING_WAITS: &str = "A RECORDING WAITS";
 const GONE_NOTE: &str = "the message is no longer there";
 const LET_GO: &str = "Let go of it";
@@ -59,6 +65,8 @@ const END_IT: &str = "End it";
 const END_ARMED: &str = "Click again to end it";
 const END_NOTE: &str = "it is over for everyone";
 const TRY_AGAIN: &str = "Try again";
+const NEW_MESSAGE: &str = "New message";
+const CLICK_TO_WRITE: &str = "CLICK TO WRITE";
 const CHOICE_MARK: &str = "\u{2022} ";
 const AFTER_LABEL: &str = ": ";
 // How long a draft that chose itself takes no click: one meant for what stood there before sends nothing unread.
@@ -66,11 +74,12 @@ const UNREAD_NS: u64 = 1_000_000_000;
 // The letters of a sender's name a line in the theme that names its speakers has room for.
 const SPEAKER_LETTERS: usize = 10;
 
-// An answer in words that was not sent: the exchange it is to, the revision of it that the owner had read, and what it says.
+// An answer in words that was not sent: the exchange it is to, the revision of it that the owner had read, what it says, and whether all of that is the robot's.
 pub(super) struct Draft {
     pub(super) id: String,
     revision: u64,
     words: String,
+    is_robots: bool,
 }
 
 // The exchange whose page shows.
@@ -88,6 +97,8 @@ pub(super) struct Open {
     is_end_armed: bool,
     // It changed while the owner was about to answer.
     is_changed: bool,
+    // The answer the robot drafted, with the revision it is to, until the exchange is there to hold it.
+    awaited: Option<(u64, Answer)>,
 }
 
 // What a stop shows on the page: its rows, the dim ones behind the others.
@@ -110,9 +121,14 @@ impl Ui {
         self.transom.open.detail.as_ref().is_some_and(|detail| detail.can_answer)
     }
 
-    // True while the button's hold is heard: an exchange that takes an answer shows, its keys down, and nothing said to another waits to be written down, which a new recording would take the place of.
+    // True where words may be said or typed: an answer, or a message that is not sent.
+    fn takes_words(&self) -> bool {
+        self.can_answer() || self.can_compose()
+    }
+
+    // True while the button's hold is heard: an exchange that takes an answer or a message being written shows, its keys down, and nothing said to another waits to be written down, which a new recording would take the place of.
     pub(in crate::ui::screen) fn does_exchange_hear(&self) -> bool {
-        !self.transom.is_typing && self.can_answer() && !self.has_other_kept()
+        !self.transom.is_typing && self.takes_words() && !self.has_other_kept()
     }
 
     fn has_other_kept(&self) -> bool {
@@ -136,13 +152,13 @@ impl Ui {
         }
     }
 
-    fn keep_draft(&mut self, id: String, revision: u64, words: String) {
-        self.transom.drafts.retain(|draft| draft.id != id);
-        self.transom.drafts.push(Draft { id, revision, words });
+    fn keep_draft(&mut self, draft: Draft) {
+        self.transom.drafts.retain(|kept| kept.id != draft.id);
+        self.transom.drafts.push(draft);
     }
 
     fn has_kept(&self) -> bool {
-        self.can_answer() && self.transom.kept.as_ref().is_some_and(|kept| kept.exchange == self.transom.open.id)
+        self.takes_words() && self.transom.kept.as_ref().is_some_and(|kept| kept.exchange == self.transom.open.id)
     }
 
     // A recording is tried again only while nothing is said or written down, which each try is paid for.
@@ -150,8 +166,12 @@ impl Ui {
         self.has_kept() && !self.transom.voice.keeps_awake()
     }
 
-    pub(super) fn open_exchange(&mut self, id: String) {
-        self.transom.open = Open { id, ..Open::default() };
+    fn open_exchange(&mut self, id: String) {
+        // A message begun and left without a word is none.
+        self.transom.messages.retain(|message| message.id == id || message.has_any());
+        // The threads tell again what showed last only where it changes.
+        let detail = self.transom.open.detail.take().filter(|_| self.transom.open.id == id);
+        self.transom.open = Open { id, detail, ..Open::default() };
         (self.transom.is_typing, self.transom.pressed) = (false, None);
         if !self.transom.voice.phase.is_working() {
             self.transom.voice.phase = Phase::Idle;
@@ -164,7 +184,7 @@ impl Ui {
     }
 
     // Takes the exchange anew as it stands. One of another revision under a chosen stop, a draft or an answer being typed or said lets go of the choice and says so; the draft stays.
-    pub(super) fn take_opened(&mut self, opened: Opened) {
+    pub(super) fn take_opened(&mut self, opened: Opened, now_ns: u64) {
         if !self.does_exchange_show() {
             return;
         }
@@ -189,6 +209,7 @@ impl Ui {
         if !self.can_answer() {
             self.close_answer();
         }
+        self.place_awaited(now_ns);
         self.lay_exchange();
     }
 
@@ -206,14 +227,37 @@ impl Ui {
         if !core::mem::take(&mut self.transom.is_typing) {
             return;
         }
-        let Some(typed) = take_typed(&mut self.transom.keys) else { return };
+        let typed = take_typed(&mut self.transom.keys);
+        if self.composed().is_some() {
+            return self.write_message(typed.unwrap_or_default());
+        }
+        let Some(typed) = typed else { return };
         let row = self.transom.open.detail.as_ref().map(|detail| detail.exchange.revision);
         let revision = row.filter(|_| !self.transom.open.is_changed).unwrap_or(0);
         let (revision, words) = match self.draft() {
             Some((words, is_stale)) => (if is_stale { 0 } else { revision }, format!("{words}\n{typed}")),
             None => (revision, typed),
         };
-        self.keep_draft(self.transom.open.id.clone(), revision, words);
+        self.keep_draft(Draft { id: self.transom.open.id.clone(), revision, words, is_robots: false });
+    }
+
+    // Shows the page from its top on, a stop chosen on it only where all of the page down to the stop's foot shows at once: a click then sends nothing the owner has not seen.
+    fn show_to(&mut self, stop: Stop, now_ns: u64) {
+        self.clear_choice();
+        self.transom.room.at = 0;
+        self.lay_exchange();
+        let sight = self.exchange_view();
+        if self.transom.blocks.iter().any(|block| block.span.stop == stop && sight.has_foot_of(block.span)) {
+            (self.transom.open.chosen, self.transom.open.came_ns) = (Some(stop), Some(now_ns));
+        }
+        self.transom.room.plate.key = None;
+    }
+
+    // True while the stop chosen goes on under the room: it is read on before a click does anything.
+    fn is_choice_cut(&self) -> bool {
+        let (chosen, sight) = (self.transom.open.chosen, self.exchange_view());
+        let mut spans = self.transom.blocks.iter().map(|block| block.span);
+        spans.any(|span| Some(span.stop) == chosen && !sight.has_foot_of(span))
     }
 
     fn clear_choice(&mut self) {
@@ -238,6 +282,9 @@ impl Ui {
             self.lay_message(detail, (is_own, &speaker), &mut lines, &mut top);
             self.lay_outcome(detail, (me, &speaker), &mut lines, &mut top);
             self.lay_stops(detail, &mut blocks, &mut top);
+        } else if let Some(message) = self.composed() {
+            title = message.title();
+            self.lay_message_page(message, &mut lines, &mut blocks, &mut top);
         } else if self.transom.open.is_gone {
             self.lay_gone(&mut lines, &mut blocks, &mut top);
         }
@@ -280,8 +327,12 @@ impl Ui {
         let (kind, side) = if is_own { (LineKind::You, LineKind::Note) } else { (LineKind::Robot, LineKind::Aside) };
         talk.lay_day(&words::day_of(exchange, offset), lines, top);
         talk.lay(&words::head_line(exchange, is_own, offset), (side, speaker), true, lines, top);
-        talk.lay(words::summary_of(&exchange.summary), (kind, speaker), false, lines, top);
-        if !exchange.body.trim().is_empty() {
+        let has_body = !exchange.body.trim().is_empty();
+        // A body without a summary says all there is.
+        if !has_body || !exchange.summary.is_empty() {
+            talk.lay(words::summary_of(&exchange.summary), (kind, speaker), false, lines, top);
+        }
+        if has_body {
             talk.push(lines, top, kind, Row::gap());
             let (cells, heading_cells) = talk.cells(kind, speaker);
             for row in lay_text(&exchange.body, cells, heading_cells) {
@@ -317,10 +368,25 @@ impl Ui {
         if let Some(line) = words::reply_line(exchange, me, offset) {
             tell(&line, note, true);
         }
-        if let Some(reply) = words::reply_words(exchange) {
-            let is_own = exchange.reply.as_ref().is_some_and(|reply| reply.by.handle == me);
-            tell(&reply, if is_own { you } else { (LineKind::Aside, speaker) }, false);
+        // Someone else's of a group stands without the name the page goes by.
+        let kind = match &exchange.reply {
+            Some(reply) if reply.by.handle == me => LineKind::You,
+            Some(reply) if exchange.from.handle == me && reply.by.handle == exchange.to.handle => LineKind::Robot,
+            _ => LineKind::Aside,
+        };
+        if let Some(label) = words::reply_choice(exchange) {
+            tell(&label, (kind, speaker), false);
         }
+        if let Some(text) = exchange.reply.as_ref().and_then(|reply| reply.text.as_deref()) {
+            talk.push(lines, top, kind, Row::gap());
+            let (cells, heading_cells) = talk.cells(kind, speaker);
+            for row in lay_text(text, cells, heading_cells) {
+                talk.push(lines, top, kind, row);
+            }
+        }
+        let mut tell = |words: &str, side: (LineKind, &str), is_stressed: bool| {
+            talk.lay(words, side, is_stressed, lines, top);
+        };
         if let Some(line) = words::end_line(exchange, me, offset) {
             tell(&line, note, true);
         }
@@ -364,16 +430,34 @@ impl Ui {
         if let Some((draft, _)) = self.draft().filter(|_| detail.can_answer) {
             self.push_stop(blocks, top, Stop::Draft, (draft, Some(DRAFT_NOTE)));
         }
+        self.push_kept(blocks, top);
+        if let Some(unused) = detail.unused.as_ref().filter(|_| !is_draft_again(detail)) {
+            self.push_let_go(unused, blocks, top);
+        }
+        if let Some(party) = self.other_party() {
+            let note = format!("to {}", words::name_of(party));
+            self.push_stop(blocks, top, Stop::New, (NEW_MESSAGE, Some(&note)));
+        }
+    }
+
+    // Whom the exchange that shows is with, where the owner can write to them.
+    fn other_party(&self) -> Option<&Party> {
+        let exchange = &self.transom.open.detail.as_ref()?.exchange;
+        let Link::Paired(account) = &self.transom.status.link else { return None };
+        let party = if exchange.from.handle == account.handle { &exchange.to } else { &exchange.from };
+        let can_write = party.handle != account.handle && party.handle != SERVER && is_handle(&party.handle);
+        can_write.then_some(party)
+    }
+
+    // The recording that is not written down: one for this page to try again, one for another to let go of.
+    fn push_kept(&self, blocks: &mut Vec<Block>, top: &mut i32) {
         if let Some(kept) = self.transom.kept.as_ref().filter(|_| self.can_try_again()) {
             let note = format!("what you said, {} s, is not written down", kept.seconds);
             self.push_stop(blocks, top, Stop::Retry, (TRY_AGAIN, Some(&note)));
         }
-        if let Some(kept) = self.transom.kept.as_ref().filter(|_| detail.can_answer && self.has_other_kept()) {
+        if let Some(kept) = self.transom.kept.as_ref().filter(|_| self.takes_words() && self.has_other_kept()) {
             let note = format!("{} s said to another message, not written down yet", kept.seconds);
             self.push_stop(blocks, top, Stop::Forget, (FORGET, Some(&note)));
-        }
-        if let Some(unused) = detail.unused.as_ref().filter(|_| !is_draft_again(detail)) {
-            self.push_let_go(unused, blocks, top);
         }
     }
 
@@ -511,7 +595,7 @@ impl Ui {
     pub(in crate::ui::screen) fn press_exchange(&mut self, now_ns: u64) {
         self.hold_start = Some(now_ns);
         let is_unread = self.transom.open.came_ns.is_some_and(|came_ns| now_ns.saturating_sub(came_ns) < UNREAD_NS);
-        self.transom.pressed = self.transom.open.chosen.filter(|_| !is_unread);
+        self.transom.pressed = self.transom.open.chosen.filter(|_| !is_unread && !self.is_choice_cut());
         if self.does_exchange_hear() {
             let revision = self.transom.open.detail.as_ref().map_or(0, |detail| detail.exchange.revision);
             self.transom.saying = Some((self.transom.open.id.clone(), revision));
@@ -548,17 +632,39 @@ impl Ui {
     }
 
     fn click_stop(&mut self, stop: Stop, now_ns: u64) {
-        if stop == Stop::LetGo {
-            return self.let_go_unused();
-        }
-        let Some(detail) = &self.transom.open.detail else { return };
         match stop {
-            Stop::LetGo => {}
+            Stop::LetGo if self.composed().is_some() => {
+                self.drop_message();
+                return;
+            }
+            Stop::LetGo => return self.let_go_unused(),
             Stop::Forget => {
                 self.let_go_kept();
                 self.clear_choice();
-                self.lay_exchange();
+                return self.lay_exchange();
             }
+            // It is chosen again if the try fails: a second click meanwhile pays for none.
+            Stop::Retry => {
+                self.transom.bids.push(Bid::Job(Chore::Retry));
+                self.clear_choice();
+                self.transom.room.plate.key = None;
+                return;
+            }
+            Stop::New => {
+                if let Some(party) = self.other_party().cloned() {
+                    self.depart(FORWARD);
+                    self.leave_exchange();
+                    self.open_message(party);
+                }
+                return;
+            }
+            _ => {}
+        }
+        if self.composed().is_some() {
+            return self.click_message_stop(stop, now_ns);
+        }
+        let Some(detail) = &self.transom.open.detail else { return };
+        match stop {
             Stop::Choice(at) => {
                 if let Some(choice) = detail.exchange.choices.get(at) {
                     let answer = Answer::Choice(choice.key.clone());
@@ -569,12 +675,6 @@ impl Ui {
                 if let Some(words) = self.draft().map(|draft| String::from(draft.0)) {
                     self.send_answer(Answer::Text(words), now_ns);
                 }
-            }
-            // It is chosen again if the try fails: a second click meanwhile pays for none.
-            Stop::Retry => {
-                self.transom.bids.push(Bid::Job(Chore::Retry));
-                self.clear_choice();
-                self.transom.room.plate.key = None;
             }
             Stop::End if self.transom.open.is_end_armed && !self.is_rearmed(now_ns) => {}
             Stop::End if self.transom.open.is_end_armed => {
@@ -590,6 +690,7 @@ impl Ui {
                 (self.transom.open.is_end_armed, self.transom.armed_ns) = (true, now_ns);
                 self.lay_exchange();
             }
+            _ => {}
         }
     }
 
@@ -630,6 +731,11 @@ impl Ui {
 
     // The words typed go out, but as a draft where the message changed under them.
     pub(in crate::ui::screen) fn send_typed_answer(&mut self, now_ns: u64) {
+        // A message typed is shown before a click sends it.
+        if self.composed().is_some() {
+            self.keep_typed();
+            return self.show_to(Stop::Send, now_ns);
+        }
         if self.transom.open.is_changed {
             self.keep_typed();
             return self.lay_exchange();
@@ -641,7 +747,7 @@ impl Ui {
 
     // The keys rise only where an answer is taken, to the message as it shows then; as they go, what was typed stays as a draft.
     pub(in crate::ui::screen) fn toggle_exchange_keys(&mut self, now_ns: u64) {
-        if !self.transom.is_typing && !self.can_answer() {
+        if !self.transom.is_typing && !self.takes_words() {
             return;
         }
         if self.transom.voice.discard(&mut self.transom.bids) {
@@ -653,7 +759,12 @@ impl Ui {
         } else {
             (self.transom.is_typing, self.transom.open.is_changed) = (true, false);
         }
-        raise(&mut self.transom.keys, self.transom.is_typing, MAX_TEXT_CHARS);
+        // A message is changed where an answer is only added to, and one longer than the keys take is not cut short.
+        let words = self.composed_words().map(to_one_line).unwrap_or_default();
+        raise(&mut self.transom.keys, self.transom.is_typing, MAX_TEXT_CHARS.max(words.chars().count()));
+        if self.transom.is_typing && !words.is_empty() {
+            self.transom.keys.set_text(&words);
+        }
         self.lay_exchange();
         // The end of the message, which the answer is to, stays in view over the keys.
         let sight = self.exchange_view();
@@ -668,6 +779,10 @@ impl Ui {
             return false;
         }
         let can_answer = self.can_answer();
+        // One the server did not take goes only by its own line.
+        if self.composed().is_some_and(|message| !message.is_refused()) && self.drop_message() {
+            return true;
+        }
         if self.kept_draft().is_some() || can_answer && self.draft().is_some() {
             let id = self.transom.open.id.clone();
             self.transom.drafts.retain(|draft| draft.id != id);
@@ -723,6 +838,7 @@ impl Ui {
         if let Some(draft) = draft {
             has_changed = true;
             self.take_said(draft, now_ns);
+            self.follow_drafts();
         }
         if has_changed && self.does_exchange_show() {
             self.lay_exchange();
@@ -732,11 +848,14 @@ impl Ui {
 
     // What was said waits for a click, chosen where its exchange shows as it stood when the owner began to speak.
     fn take_said(&mut self, draft: drafts::Draft, now_ns: u64) {
+        if self.transom.messages.iter().any(|message| message.id == draft.exchange) {
+            return self.take_said_message(draft, now_ns);
+        }
         let is_shown = self.does_exchange_show() && self.transom.open.id == draft.exchange;
         let row = self.transom.open.detail.as_ref().filter(|_| is_shown).map(|detail| detail.exchange.revision);
         let said = self.transom.said.as_ref().filter(|said| said.0 == draft.exchange);
         let revision = said.map_or(0, |said| said.1);
-        self.keep_draft(draft.exchange, revision, draft.words);
+        self.keep_draft(Draft { id: draft.exchange, revision, words: draft.words, is_robots: false });
         if !is_shown {
             return;
         }
@@ -769,6 +888,12 @@ impl Ui {
         if is_told && transom.voice.write_word(now_ns, text) {
             return;
         }
+        if self.is_choice_cut() {
+            return text.push_str(TURN_TO_READ_ON);
+        }
+        if let Some(message) = self.composed() {
+            return text.push_str(self.message_word(message));
+        }
         text.push_str(match (&open.detail, open.chosen) {
             (_, Some(Stop::LetGo)) => CLICK_TO_LET_GO,
             (None, _) if open.is_gone => GONE,
@@ -778,6 +903,7 @@ impl Ui {
             (_, Some(Stop::Draft)) => CLICK_TO_SEND,
             (_, Some(Stop::Retry)) => CLICK_TO_TRY,
             (_, Some(Stop::Forget)) => CLICK_TO_LET_GO,
+            (_, Some(Stop::New)) => CLICK_TO_WRITE,
             (_, Some(Stop::End)) if open.is_end_armed => CLICK_AGAIN_TO_END,
             (_, Some(Stop::End)) => CLICK_TO_END,
             _ if self.is_answer_stale() => CHANGED,
@@ -786,7 +912,7 @@ impl Ui {
             }
             (Some(detail), None) if detail.can_answer && self.has_other_kept() => RECORDING_WAITS,
             (Some(detail), None) if detail.can_answer => HOLD_TO_TALK,
-            (Some(detail), None) => words::standing_word(&detail.exchange).unwrap_or_default(),
+            (Some(detail), _) => words::standing_word(&detail.exchange).unwrap_or_default(),
         });
     }
 
@@ -796,7 +922,7 @@ impl Ui {
         let is_typing = self.transom.is_typing;
         let words = BarWords {
             status: Some(status).filter(|status| !status.is_empty()),
-            state: self.can_answer().then_some(if is_typing { KEYS } else { VOICE }),
+            state: self.takes_words().then_some(if is_typing { KEYS } else { VOICE }),
             ..BarWords::default()
         };
         View::Conversation {

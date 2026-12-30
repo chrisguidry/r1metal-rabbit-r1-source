@@ -230,6 +230,8 @@ struct App {
     logging: Latch<Logging>,
     roles: Latch<Roles>,
     settings: Latch<Settings>,
+    // What the conversation was last told of them.
+    chat_settings: Latch<Settings>,
     scene_words: Latch<(&'static str, &'static str)>,
     is_pacing: Latch<bool>,
 }

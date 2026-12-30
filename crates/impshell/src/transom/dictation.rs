@@ -11,27 +11,27 @@ use r1_funcore::openai::transcript::Subject;
 use std::ffi::CStr;
 use std::os::fd::RawFd;
 
-/// The worker that writes an answer said down for a draft.
+/// The worker that writes an answer or a message said down for a draft.
 pub struct Writer;
 
 type Job = Part<Writer>;
 
-/// The main loop's handle of the job that writes answers said down, whose threads begin with the first exchange that shows.
+/// The main loop's handle of the job that writes answers and messages said down, whose threads begin with the first page that takes one.
 pub struct Dictation {
     account: Account,
     pub(super) job: Option<Job>,
 }
 
 impl Dictation {
-    /// The job on `account`; no thread runs before an exchange shows.
+    /// The job on `account`; no thread runs before such a page shows.
     pub const fn new(account: Account) -> Dictation {
         Dictation { account, job: None }
     }
 
-    /// Sets the transom screen that shows on a device that is awake or not: an answer is said to the exchange that shows. The first starts the threads and returns the descriptor to watch, readable while there is something new.
+    /// Sets the transom screen that shows on a device that is awake or not: an answer is said to the exchange that shows, a message to whom its page is of. The first starts the threads and returns the descriptor to watch, readable while there is something new.
     pub fn want_for(&mut self, view: &View, is_awake: bool) -> Option<RawFd> {
         let is_first = self.job.is_none();
-        if is_first && matches!(view, View::Exchange(_)) {
+        if is_first && view.talked_to().is_some() {
             let job = Part::spawn(Writer, false, self.account.clone());
             self.job = job.inspect_err(|e| log!("transom: the threads that write answers down do not start: {e}")).ok();
         }

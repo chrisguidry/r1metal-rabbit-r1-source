@@ -4,16 +4,16 @@ use crate::voiced::{ChoreRunner, ReadyCheck, Shared, Worker};
 use crate::wifi::radio::{Hold, NetworkDown};
 use crate::{clock, log, sys, timekeeper};
 use r1_funcore::base::time::Moment;
+use r1_funcore::domain::asked::Reply as Answered;
 use r1_funcore::domain::chat::calls::{self, Effect, Step};
 use r1_funcore::domain::chat::instructions::{self, Instructions};
 use r1_funcore::domain::chat::reply::{self, Reply, Update};
 use r1_funcore::domain::chat::state::{Input, Store, Turns, to_kind};
 use r1_funcore::domain::chat::thread::{RobotState, Shown, TRIMMED_LINE, Thread};
-use r1_funcore::domain::chat::tools::{self, Asked, MemoryCall, Search, UNKNOWN};
+use r1_funcore::domain::chat::tools::{self, Asked, Found, MemoryCall, Search, UNKNOWN};
 use r1_funcore::domain::chat::transcript::{Entry, EntryKind};
 use r1_funcore::domain::chat::{InputKind, MET_LINE, message, recall};
 use r1_funcore::domain::settings::{Settings, Tools};
-use r1_funcore::domain::signal::robot::Reply as Answered;
 use r1_funcore::domain::voice::{Query, ShowWords};
 use r1_funcore::openai::chat::answer::{Answer, Call};
 use r1_funcore::openai::chat::request::{Location, user_message};
@@ -329,7 +329,8 @@ impl Shared<Robot> {
             return UNKNOWN.into();
         };
         log!("{}", calls::to_called_line(&call.name));
-        let (output, act) = match calls::to_step(&tool_call, settings) {
+        let refusal = self.read_store(|store| calls::to_refusal(&tool_call, &store.thread));
+        let (output, act) = match refusal.map_or_else(|| calls::to_step(&tool_call, settings), Step::Refuse) {
             Step::Search { query, has_papers } => {
                 let memory = self.read_store(|store| store.memory.clone());
                 let papers = if has_papers { read::papers(&self.job.data) } else { Vec::new() };
@@ -412,7 +413,7 @@ impl Shared<Robot> {
         log!("{MET_LINE}");
     }
 
-    fn readout(&self, asked: Asked) -> Answered {
+    fn readout(&self, asked: Asked) -> Answered<Found> {
         self.board.lock().job.ask_readout(asked);
         self.board.raise();
         self.board.wait(|state| state.job.readout_answer.take())

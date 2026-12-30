@@ -17,6 +17,9 @@ pub const TRIMMED_LINE: &str =
     "chat: the thread's oldest turns are let go of, for it had grown past what the model is sent";
 // The line of the thread's file behind the items that stood when something was last forgotten.
 const FORGOTTEN: &str = "forgotten";
+// The line of the thread's file that tells that the thread holds what transom told, and how the functions that tell it are named.
+const TRANSOM: &str = "transom";
+const TRANSOM_CALL: &str = "_transom";
 const CUT_OFF: &str = "Cut off before its answer was kept: whether it was carried out is not known.";
 
 /// The conversation's stored switches.
@@ -70,6 +73,8 @@ pub struct Thread {
     pub(super) is_mark_due: bool,
     // One of them is a thought of another service's models, which OpenAI cannot read.
     pub(super) has_foreign_thought: bool,
+    // A function told of transom's inbox, other people's words, which a fold of the thread may keep: so until the thread is cleared.
+    pub(super) holds_transom: bool,
 }
 
 /// The change of the thread's file after a new item.
@@ -112,9 +117,11 @@ impl Thread {
     /// Parses the file, skipping a line a cut write left, so it costs its own item and no later turn: the service refuses a thread with an output of no call, which is skipped too, or a call of no output, which is answered as cut off.
     pub fn parse(file: &str) -> Thread {
         let mut thread = Thread::default();
-        for line in file.lines().map(str::trim).filter(|line| is_item(line) || *line == FORGOTTEN) {
+        for line in file.lines().map(str::trim).filter(|line| is_item(line) || [FORGOTTEN, TRANSOM].contains(line)) {
             if line == FORGOTTEN {
                 thread.forgotten = thread.items.len();
+            } else if line == TRANSOM {
+                thread.holds_transom = true;
             } else if answered_call_id(line).is_none_or(|call| thread.has_call(call)) {
                 thread.push(line.into());
             }
@@ -123,8 +130,12 @@ impl Thread {
         thread
     }
 
+    fn call(&self, id: &str) -> Option<&String> {
+        self.items.iter().rev().find(|item| call_id(item) == Some(id))
+    }
+
     fn has_call(&self, id: &str) -> bool {
-        self.items.iter().rev().any(|item| call_id(item) == Some(id))
+        self.call(id).is_some()
     }
 
     fn answer_cut_calls(&mut self) {
@@ -159,7 +170,12 @@ impl Thread {
 
     /// Adds the output of the call of that id and returns the file's change; none where the thread was forgotten since the call.
     pub fn add_output(&mut self, call: &str, output: &str) -> Option<FileChange> {
-        self.has_call(call).then(|| self.add(function_output(call, output)))
+        let is_transom = text_at(self.call(call)?, &["name"]).is_some_and(|name| name.ends_with(TRANSOM_CALL));
+        let is_first = is_transom && !self.holds_transom;
+        self.holds_transom |= is_transom;
+        let change = self.add(function_output(call, output));
+        // The mark stands first in the file.
+        Some(if is_first { FileChange::Rewrite(self.to_text()) } else { change })
     }
 
     /// Adds a message as it is `kept`, without its photo; beside the file's change, how the turn's requests send it.
@@ -192,6 +208,7 @@ impl Thread {
     /// Lets every item go and returns the file's change.
     pub fn clear(&mut self) -> FileChange {
         self.replace(0..self.items.len(), None);
+        self.holds_transom = false;
         FileChange::Rewrite(self.to_text())
     }
 
@@ -243,7 +260,9 @@ impl Thread {
     pub fn to_text(&self) -> String {
         let (before, since) = self.items.split_at(self.forgotten.min(self.items.len()));
         let mark = (!before.is_empty()).then(|| to_line(FORGOTTEN));
-        before.iter().map(|item| to_line(item)).chain(mark).chain(since.iter().map(|item| to_line(item))).collect()
+        let transom = self.holds_transom.then(|| to_line(TRANSOM));
+        let items = before.iter().map(|item| to_line(item)).chain(mark).chain(since.iter().map(|item| to_line(item)));
+        transom.into_iter().chain(items).collect()
     }
 
     /// True where the file it was parsed from holds more than items.
@@ -323,6 +342,31 @@ mod tests {
             (None, 0),
             "a thread forgotten during a turn takes no output of a call it let go of"
         );
+    }
+
+    #[test]
+    fn transom_marks_its_thread_until_it_is_cleared() {
+        let call = |id: &str, name: &str| {
+            format!(r#"{{"type":"function_call","name":"{name}","call_id":"{id}","arguments":"{{}}"}}"#)
+        };
+        let mut thread = Thread::default();
+        thread.add(call("1", "read_signal"));
+        thread.add_output("1", "Lunch?");
+        assert!(!thread.holds_transom && !thread.to_text().contains(TRANSOM));
+        thread.add(call("2", "read_transom"));
+        let change = thread.add_output("2", "Deploy?");
+        assert!(thread.to_text().starts_with("transom\n"));
+        assert_eq!(change, Some(FileChange::Rewrite(thread.to_text())));
+        thread.add(call("3", "read_transom"));
+        assert!(matches!(thread.add_output("3", "Deploy?"), Some(FileChange::Line(_))));
+        let kept = thread.to_text();
+        assert_eq!(Thread::parse(&kept), thread, "a restart keeps it");
+        assert!(!thread.needs_rewrite(&kept));
+        assert_eq!(thread.to_text().lines().filter(|line| *line == TRANSOM).count(), 1);
+        thread.add(r#"{"type":"compaction"}"#.into());
+        assert!(thread.holds_transom && Thread::parse(&thread.to_text()).holds_transom, "a fold may still tell it");
+        thread.clear();
+        assert!(!thread.holds_transom && thread.to_text().is_empty());
     }
 
     #[test]

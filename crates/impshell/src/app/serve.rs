@@ -8,9 +8,10 @@ use r1_funcore::domain::aloud::ReadingSource;
 use r1_funcore::domain::aloud::state::Report;
 use r1_funcore::domain::app;
 use r1_funcore::domain::app::cycle::{Cycle, Pass};
+use r1_funcore::domain::asked::Reply;
 use r1_funcore::domain::bell::RINGS_LINE;
+use r1_funcore::domain::chat::tools::Found;
 use r1_funcore::domain::router::Asker;
-use r1_funcore::domain::signal::robot::Reply;
 use r1_funcore::gfx::Picture;
 use r1_funcore::hw::power::doze::CABLE_LINE;
 use r1_funcore::hw::uevent::Uevent;
@@ -116,7 +117,7 @@ impl App {
             Source::Signal => {
                 let mut report = self.parts.signal.latest();
                 if let Some(reply) = report.reply.take() {
-                    self.parts.chat.answer_readout(reply);
+                    self.parts.chat.answer_readout(reply.map(Found::Conversation));
                 }
                 self.cycle.note_change(self.ui.take_signal_report(report, now));
                 let mut report = self.parts.signal.take_call_report();
@@ -407,8 +408,12 @@ impl App {
         let (is_changed, readout) = self.ui.take_chat_report(report, now);
         self.cycle.note_change(is_changed);
         match readout {
-            Some(Reading::Told(told)) => self.parts.chat.answer_readout(Reply { told, found: None }),
+            Some(Reading::Told(told)) => self.parts.chat.answer_readout(Reply::told(told)),
             Some(Reading::Ask(question)) => self.parts.signal.ask_question(question),
+            Some(Reading::AskTransom(question)) => {
+                let reply = self.ui.keep_owners_words(self.parts.transom.answer_robot(&question));
+                self.parts.chat.answer_readout(reply.map(Found::Transom));
+            }
             None => {}
         }
     }

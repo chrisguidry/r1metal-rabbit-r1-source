@@ -1,6 +1,6 @@
 //! What a page of an exchange offers for a click, and how the wheel comes to it: a click answers with nothing the wheel has not stood on.
 
-// What a click does where it is chosen: answer with a choice, by its place, end the exchange, send the draft, have a kept recording written down once more, or let go of an answer that was not taken or of a recording said to another exchange.
+// What a click does where it is chosen: answer with a choice, by its place, end the exchange, send the draft, have a kept recording written down once more, let go of an answer or a message that was not taken or of a recording said to another exchange, or begin a message to whom the exchange is with; of a message being written, send it, have it ask or only tell, or change its words by the keys.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Stop {
     Choice(usize),
@@ -9,6 +9,10 @@ pub(super) enum Stop {
     Retry,
     LetGo,
     Forget,
+    New,
+    Send,
+    Kind,
+    Edit,
 }
 
 // Where a stop stands on its page.
@@ -33,6 +37,10 @@ impl Sight {
     pub(super) fn showing(self, span: Span) -> i32 {
         let foot = span.foot - self.height;
         self.at.clamp(foot.min(span.top), foot.max(span.top)).clamp(0, self.end)
+    }
+
+    pub(super) const fn has_foot_of(self, span: Span) -> bool {
+        span.foot <= self.at + self.height
     }
 
     fn scrolled(self, by: i32) -> i32 {

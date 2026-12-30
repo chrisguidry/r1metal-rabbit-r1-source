@@ -1,14 +1,19 @@
 use super::*;
 use crate::base::pixel::PixelFormat;
+use crate::domain::asked::Reply;
 use crate::domain::cause::Cause;
 use crate::domain::transom::drafts::{Draft as Said, Kept, Report as SaidReport};
 use crate::domain::transom::feed::Feed;
+use crate::domain::transom::message::Message;
+use crate::domain::transom::robot::Opening;
+use crate::domain::transom::screens::{Report, Sent};
 use crate::domain::transom::service::Response;
 use crate::domain::transom::state::{FeedStep, Now, State, Step};
 use crate::input::Event;
 use crate::openai::fault::Fault;
 use crate::ui::item::Item;
 use crate::ui::screen::transom::words::home_word;
+use crate::ui::textroom::talk::{TalkForm, TalkStyle};
 use alloc::vec;
 
 const SESSION: &str = r#"{"server":"https://transom.example.com","token":"transom_t0ken","device":"r1-1","name":"sam","registered":true}"#;
@@ -81,7 +86,8 @@ impl Owner {
     fn follow(&mut self, exchanges: &[String]) {
         let FeedStep::Open(following) = self.state.next_feed_step(now()) else { panic!("no feed is followed") };
         self.generation = following.generation;
-        let opening = vec![response("201 Created", "", "{}"), list(exchanges), list(&[]), list(&[])];
+        let contacts = response("200 OK", "", CONTACTS);
+        let opening = vec![response("201 Created", "", "{}"), list(exchanges), list(&[]), list(&[]), contacts];
         self.state.take_opening(following.generation, opening, now());
         self.serve();
     }
@@ -110,6 +116,10 @@ impl Owner {
 
     fn turn(&mut self, detents: usize) {
         (0..detents).for_each(|_| self.act(Event::Wheel(-1), CLICK_NS));
+        // As far as it goes stands for the last stop before the new message's.
+        if detents == FAR && self.ui.transom.open.chosen == Some(Stop::New) {
+            self.act(Event::Wheel(1), CLICK_NS);
+        }
     }
 
     fn click(&mut self) {
@@ -178,10 +188,10 @@ impl Owner {
         word
     }
 
-    // The page's stops as they read, those chosen marked.
+    // The page's stops as they read, those chosen marked, but for the new message's under every exchange.
     fn stops(&self) -> Vec<String> {
         let open = &self.ui.transom.open;
-        let blocks = self.ui.transom.blocks.iter();
+        let blocks = self.ui.transom.blocks.iter().filter(|block| block.span.stop != Stop::New);
         let read = blocks.map(|block| {
             format!("{}{}", if open.chosen == Some(block.span.stop) { "> " } else { "" }, block.rows[0].0)
         });
@@ -492,8 +502,9 @@ fn recording_for_another_exchange_is_not_talked_over() {
 #[test]
 fn answer_not_taken_reads_until_it_is_let_go_of() {
     let mut owner = Owner::paired(Some(LOST), &[]);
-    let line = owner.ui.transom_item(0).expect("a line of its own");
+    let line = owner.ui.transom_item(1).expect("a line of its own");
     assert_eq!((line.name.as_ref(), line.word.as_str()), ("1 LOST ANSWER", "ITS MESSAGE IS GONE"));
+    owner.turn(1);
     owner.click();
     assert!(owner.tells("The blue one") && owner.tells("your answer was not taken"));
     owner.turn(1);
@@ -501,7 +512,7 @@ fn answer_not_taken_reads_until_it_is_let_go_of() {
     owner.click();
     assert_eq!(owner.asked, [Command::LetGo("old".into())]);
     owner.ui.go_back_to_inbox();
-    assert_eq!(owner.ui.transom_item(0).map(|item| item.name), Some("SETTINGS".into()));
+    assert_eq!(owner.ui.transom_item(1).map(|item| item.name), Some("SETTINGS".into()));
 }
 
 #[test]
@@ -513,7 +524,7 @@ fn message_of_a_sender_not_allowed_yet_is_held() {
         ("declined", "DECLINED", "you did not allow @deployer"),
     ] {
         let mut owner = Owner::paired(None, &[standing(state)]);
-        let item = owner.ui.transom_item(0).expect("a line of its own");
+        let item = owner.ui.transom_item(1).expect("a line of its own");
         assert!(item.name == "Deploy?" && item.word.starts_with(&format!("{mark} \u{B7} @deployer")));
         assert_eq!(home_word(&owner.ui.transom.status), "NONE WAITING", "its sender is what is asked about");
         owner.click();
@@ -532,7 +543,7 @@ fn line_chosen_stays_the_exchange_it_was() {
     owner.turn(1);
     owner.tell("exchange", &question("c", "").replace("14:00:00", "15:00:00"));
     let transom = &owner.ui.transom;
-    assert_eq!((transom.rows.len(), transom.rows[transom.grid.selection].id.as_str()), (3, "b"));
+    assert_eq!((transom.rows.len(), transom.rows[transom.grid.selection - 1].id.as_str()), (3, "b"));
 }
 
 #[test]
@@ -547,6 +558,7 @@ fn line_of_lost_answers_stays_chosen() {
 #[test]
 fn unpairing_takes_two_clicks() {
     let mut owner = Owner::paired(None, &[]);
+    owner.turn(1);
     owner.click();
     owner.turn(3);
     owner.click();
@@ -614,5 +626,383 @@ fn faces_are_drawn_for_an_inbox_that_shows() {
     owner.serve();
     assert!(!owner.ui.transom.rows.is_empty() && owner.ui.transom.faces.is_empty());
     owner.ui.open_transom();
-    assert_eq!(owner.ui.transom.faces.len(), 3, "the row's, and those of the lines under it");
+    assert_eq!(owner.ui.transom.faces.len(), 4, "the row's, and those of the lines over and under it");
+}
+
+const CONTACTS: &str = r#"{"contacts":[{"name":"kay","kind":"individual","display_name":"Kay"},{"name":"ops","kind":"group","display_name":null}]}"#;
+
+// An owner before the page of a new message to Kay, chosen from the contacts.
+fn writing() -> Owner {
+    let mut owner = Owner::paired(None, &[question("a", "")]);
+    owner.act(Event::Wheel(1), CLICK_NS);
+    owner.click();
+    assert_eq!(owner.ui.transom_item(1).map(|item| item.word), Some("GROUP".into()));
+    owner.click();
+    assert_eq!(owner.ui.transom.open.id, "@kay");
+    owner
+}
+
+impl Owner {
+    // The messages sent, each with whether it asks.
+    fn posted(&self) -> Vec<(&str, &str, bool)> {
+        let posted = self.asked.iter().filter_map(|command| match command {
+            Command::Send { message, .. } => {
+                Some((message.to.handle.as_str(), message.text.as_str(), message.is_question))
+            }
+            _ => None,
+        });
+        posted.collect()
+    }
+
+    // The message is written to the disk and sent, and the server answers so.
+    fn post(&mut self, status: &str, body: &str) {
+        self.post_with(status, "", body);
+    }
+
+    fn post_with(&mut self, status: &str, headers: &str, body: &str) {
+        loop {
+            match self.state.next_step(now()) {
+                Step::Draw => self.state.take_drawn(Some([7; 16])),
+                Step::Save(_) => self.state.note_saved(&[], now()),
+                Step::Ask(errand) => {
+                    let is_message = errand.requests[0].target.path == "/@kay";
+                    let answer =
+                        if is_message { response(status, headers, body) } else { response("200 OK", "", "{}") };
+                    self.state.take_answers(errand, Ok(vec![answer]), now());
+                    if is_message {
+                        break;
+                    }
+                }
+                _ => panic!("no message is sent"),
+            }
+            self.serve();
+        }
+        // The first shows what became of it, the second the exchange that opened for it.
+        self.serve();
+        self.serve();
+    }
+
+    fn say_to(&mut self, id: &str, words: &str) {
+        self.hold();
+        let draft = Some(Said { exchange: id.into(), words: words.into() });
+        let _ = self.ui.take_transom_draft(SaidReport { phase: Phase::Idle, draft, kept: None }, self.now_ns);
+        self.serve();
+    }
+}
+
+#[test]
+fn message_shows_whole_before_a_click_sends_it() {
+    let mut owner = writing();
+    assert_eq!((owner.stops(), owner.word()), (vec!["It asks for an answer".into()], "HOLD TO TALK".into()));
+    owner.say_to("@kay", "Lunch at won?");
+    assert!(owner.tells("Lunch at won?") && owner.stops()[0] == "> Ask Kay" && owner.word() == CLICK_TO_SEND);
+    owner.click();
+    assert!(owner.posted().is_empty(), "nobody has read it yet");
+    owner.say_to("@kay", "Lunch at one?");
+    assert!(owner.tells("Lunch at one?") && !owner.tells("at won"), "said again, it takes the place of the first");
+    owner.click_once_read();
+    assert_eq!(owner.posted(), [("@kay", "Lunch at one?", true)]);
+    assert_eq!((owner.stops(), owner.word()), (vec![], "NOT SENT YET".into()));
+    owner.click();
+    owner.click();
+    assert_eq!(owner.posted().len(), 1);
+}
+
+#[test]
+fn message_told_and_changed_by_the_keys() {
+    let mut owner = writing();
+    owner.say_to("@kay", "The oven is of");
+    owner.turn(1);
+    owner.click();
+    assert_eq!(owner.stops()[..2], ["Tell Kay", "> It only tells"]);
+    owner.turn(1);
+    owner.click();
+    assert_eq!((owner.ui.transom.is_typing, owner.ui.transom.keys.text()), (true, "The oven is of"));
+    owner.ui.transom.keys.set_text("The oven is off");
+    owner.ui.send_typed_answer(owner.now_ns);
+    owner.serve();
+    assert!(owner.posted().is_empty() && owner.tells("The oven is off"), "what was typed is read first");
+    owner.click_once_read();
+    assert_eq!(owner.posted(), [("@kay", "The oven is off", false)]);
+}
+
+#[test]
+fn lines_of_a_message_outlast_the_keys() {
+    let mut owner = writing();
+    owner.say_to("@kay", "Two things:\n\nthe ice and the cake");
+    for (typed, told) in [(None, "Two things:\n\nthe ice and the cake"), (Some("One thing"), "One thing")] {
+        owner.ui.toggle_exchange_keys(owner.now_ns);
+        assert_eq!(owner.ui.transom.keys.text(), "Two things: the ice and the cake", "the keys know no line's end");
+        typed.iter().for_each(|typed| owner.ui.transom.keys.set_text(typed));
+        owner.ui.toggle_exchange_keys(owner.now_ns);
+        assert_eq!(owner.ui.composed_words(), Some(told));
+    }
+}
+
+#[test]
+fn long_message_is_read_before_it_can_be_sent() {
+    let mut owner = writing();
+    owner.say_to("@kay", &"word ".repeat(400));
+    assert_eq!((owner.ui.transom.open.chosen, owner.ui.transom.room.at), (None, 0));
+    owner.click_once_read();
+    assert!(owner.posted().is_empty());
+}
+
+#[test]
+fn message_taken_opens_its_exchange() {
+    let mut owner = writing();
+    owner.say_to("@kay", "Lunch?");
+    owner.click_once_read();
+    let made = r#"{"id":"m1","from":"@sam","to":"@kay","to_name":"Kay","state":"pending","question":true,"updated":"2026-10-16T14:05:00Z","message":{"summary":"Lunch?"}}"#;
+    owner.post("201 Created", made);
+    assert_eq!(owner.ui.transom.open.id, "m1");
+    assert!(owner.tells("held until @kay"), "a message held for consent says so");
+    assert!(owner.ui.transom.messages.is_empty());
+}
+
+#[test]
+fn message_refused_stands_to_be_changed_or_let_go_of() {
+    let mut owner = writing();
+    owner.say_to("@kay", "Lunch?");
+    owner.click_once_read();
+    owner.post("400 Bad Request", r#"{"error":"no"}"#);
+    assert!(owner.tells("Lunch?") && owner.tells("the server did not take it"));
+    assert_eq!((owner.stops().len(), owner.word().as_str()), (4, "NOT TAKEN"));
+    owner.ui.go_back_to_inbox();
+    owner.serve();
+    let line = owner.ui.transom_item(1).expect("a line of its own");
+    assert_eq!((line.name.as_ref(), line.word.as_str()), ("Lunch?", "NOT TAKEN \u{B7} to @kay"));
+    owner.click();
+    let key = owner.ui.transom.open.id.clone();
+    owner.say_to(&key, "Supper?");
+    owner.click_once_read();
+    assert_eq!(owner.posted().last(), Some(&("@kay", "Supper?", true)));
+    owner.post("400 Bad Request", r#"{"error":"no"}"#);
+    owner.turn(FAR);
+    assert_eq!(owner.stops().last().map(String::as_str), Some("> Let go of it"));
+    owner.click();
+    owner.serve();
+    assert!(owner.state.take_report().status.posted.is_empty() && !owner.tells("Supper?"));
+}
+
+#[test]
+fn new_message_to_whom_an_exchange_is_with() {
+    let mut owner = Owner::before("");
+    (0..FAR).for_each(|_| owner.act(Event::Wheel(-1), CLICK_NS));
+    assert_eq!(owner.word(), CLICK_TO_WRITE);
+    owner.click();
+    assert_eq!(owner.ui.transom.open.id, "@deployer");
+    let asked = question("a", "").replace("@deployer", "@transom");
+    let mut owner = Owner::paired(None, &[asked]);
+    owner.click();
+    assert!(owner.ui.transom.blocks.iter().all(|block| block.span.stop != Stop::New), "nobody reads what goes there");
+}
+
+#[test]
+fn drafts_of_the_robots_wait_for_a_click() {
+    let mut owner = Owner::paired(None, &[question("a", "")]);
+    let to = Party { handle: "@kay".into(), name: Some("Kay".into()), picture: None };
+    let message = Message { to, text: "Lunch at one?".into(), is_question: false };
+    let _ = owner.ui.open_transom_draft(Opening::Message(message), owner.now_ns);
+    owner.serve();
+    assert!(owner.tells("Lunch at one?") && owner.stops()[0] == "> Tell Kay");
+    owner.click();
+    assert!(owner.asked.iter().all(|command| !matches!(command, Command::Send { .. })), "nobody has read it yet");
+    for (revision, answer, stops, sent) in [
+        (1, Answer::Text("At noon".into()), ["Yes", "No", "> At noon"].as_slice(), Some("At noon")),
+        (1, Answer::Choice("no".into()), &["Yes", "> No", "At noon"], Some("no")),
+        (9, Answer::Text("At one".into()), &["Yes", "No", "At one"], None),
+    ] {
+        owner.ui.go_back_to_inbox();
+        owner.serve();
+        let _ = owner.ui.open_transom_draft(Opening::Answer { id: "a".into(), revision, answer }, owner.now_ns);
+        owner.serve();
+        assert_eq!(owner.stops(), stops);
+        owner.click();
+        assert!(owner.sent().is_empty());
+        if sent == Some("no") {
+            continue;
+        }
+        assert_eq!(owner.word() == CLICK_TO_SEND, sent.is_some());
+    }
+    assert!(owner.tells("the message changed"), "it was drafted to another");
+}
+
+fn drafted(handle: &str, text: &str) -> Opening {
+    let to = Party { handle: handle.into(), ..Party::default() };
+    Opening::Message(Message { to, text: text.into(), is_question: true })
+}
+
+fn answered(answer: Answer) -> Opening {
+    Opening::Answer { id: "a".into(), revision: 1, answer }
+}
+
+impl Owner {
+    // Opens what the robot drafted.
+    fn draft(&mut self, opening: Opening) {
+        let _ = self.ui.open_transom_draft(opening, self.now_ns);
+        self.serve();
+    }
+}
+
+#[test]
+fn long_answer_of_the_robots_is_read_before_it_can_be_sent() {
+    let summary = r#""summary":"Deploy?""#;
+    let long = question("a", "").replace(summary, &format!(r#"{summary},"body":"{}""#, "word ".repeat(600)));
+    for (exchange, answer) in
+        [(question("a", ""), Answer::Text("word ".repeat(400))), (long, Answer::Choice("yes".into()))]
+    {
+        let mut owner = Owner::paired(None, &[exchange]);
+        owner.draft(answered(answer));
+        assert_eq!((owner.ui.transom.open.chosen, owner.ui.transom.room.at), (None, 0));
+        owner.click_once_read();
+        assert!(owner.sent().is_empty());
+        owner.turn(2 * FAR);
+        owner.turn(FAR);
+        owner.click_once_read();
+        assert_eq!(owner.sent().len(), 1, "read to its end, a click sends it");
+    }
+}
+
+#[test]
+fn draft_taller_than_the_room_takes_no_click_before_its_end_shows() {
+    let mut owner = Owner::before("");
+    owner.dictate(&"word ".repeat(400));
+    assert_eq!(owner.ui.transom.open.chosen, Some(Stop::Draft));
+    owner.click_once_read();
+    assert_eq!((owner.sent().len(), owner.word().as_str()), (0, "TURN TO READ ON"));
+    owner.turn(FAR);
+    owner.click_once_read();
+    assert_eq!(owner.sent().len(), 1);
+}
+
+#[test]
+fn message_of_a_body_alone_goes_by_its_first_line() {
+    let body = r##""body":"\n## The oven is *off*\n\nI looked twice.""##;
+    let mut owner = Owner::paired(None, &[question("a", "").replace(r#""summary":"Deploy?""#, body)]);
+    assert_eq!(owner.ui.transom_item(1).expect("its line").name, "The oven is off");
+    owner.click();
+    let told = owner.ui.transom.lines.iter().filter(|line| format!("{line:?}").contains("The oven")).count();
+    assert!(told == 1 && owner.tells("I looked twice.") && !owner.tells("without words"), "{told}");
+}
+
+#[test]
+fn drafts_of_the_robots_leave_the_owners_words() {
+    let told = |owner: &Owner, opening| {
+        owner.ui.keep_owners_words(Reply { told: "drafted".into(), found: Some(opening) }).told != "drafted"
+    };
+    let mut owner = writing();
+    assert!(!told(&owner, drafted("@kay", "Supper?")), "nothing stands there yet");
+    owner.draft(drafted("@kay", "Dinner?"));
+    assert!(!told(&owner, drafted("@kay", "Supper?")), "a draft of the robot's gives way to another");
+    owner.say_to("@kay", "Lunch at one?");
+    assert!(told(&owner, drafted("@kay", "Supper?")) && !told(&owner, drafted("@ops", "Supper?")));
+    owner.draft(drafted("@kay", "Supper?"));
+    assert!(owner.tells("Lunch at one?") && !owner.tells("Supper?"));
+    let mut owner = Owner::before("");
+    owner.type_words("At noon");
+    for answer in [Answer::Text("At one".into()), Answer::Choice("no".into())] {
+        assert!(told(&owner, answered(answer.clone())));
+        owner.draft(answered(answer));
+        assert_eq!(owner.stops(), ["Yes", "No", "At noon"]);
+    }
+}
+
+#[test]
+fn robots_words_changed_by_the_owner_are_theirs() {
+    let mut owner = Owner::paired(None, &[question("a", "")]);
+    owner.draft(drafted("@kay", "Lunch at one?"));
+    owner.touch_robot();
+    owner.ui.transom.keys.set_text("Lunch at two?");
+    owner.touch_robot();
+    owner.draft(drafted("@kay", "Supper?"));
+    assert_eq!(owner.ui.composed_words(), Some("Lunch at two?"));
+}
+
+#[test]
+fn message_to_check_is_as_bright_as_one_to_read() {
+    let mut owner = writing();
+    owner.say_to("@kay", "Lunch at won?");
+    let (width, height, line) = (480, 564, Rect::new(0, 0, 480, 564));
+    let form = owner.ui.talk_form();
+    let bright = form.kit.format.pack(form.kit.roles.content);
+    let said = owner.ui.transom.lines.iter().find(|line| format!("{line:?}").contains("Lunch at won?"));
+    let mut said = said.expect("the words stand on the page").clone();
+    said.top = 0;
+    for style in [TalkStyle::Log, TalkStyle::Sides, TalkStyle::Cards, TalkStyle::Named] {
+        let mut pixels = vec![0; width * height];
+        let mut surface = Surface::new(&mut pixels, 480, 564, width, form.kit.format).unwrap();
+        TalkForm { style, ..form }.paint(&mut surface, (core::slice::from_ref(&said), "", &[]), line, 0, 0);
+        assert!(pixels.contains(&bright), "{style:?}");
+    }
+}
+
+#[test]
+fn renamed_recipient_is_told_by_name() {
+    let mut owner = writing();
+    owner.say_to("@kay", "Lunch?");
+    owner.click_once_read();
+    owner.post_with("308 Permanent Redirect", "Location: /@kaye\r\n", "{}");
+    assert!(owner.tells("Lunch?") && owner.tells("not sent: @kay goes by the name @kaye"));
+}
+
+#[test]
+fn message_whose_answer_is_too_large_leaves_its_page() {
+    let mut owner = writing();
+    owner.say_to("@kay", "Lunch?");
+    owner.click_once_read();
+    let Some(Command::Send { message, .. }) = owner.asked.last().cloned() else { panic!("no message is sent") };
+    let sent = Sent { message, exchange: None };
+    let _ = owner.ui.take_transom_report(Report { sent: vec![sent], ..owner.state.take_report() }, owner.now_ns);
+    assert!(owner.ui.screen == Some(Screen::Transom(TransomPage::Inbox)) && owner.ui.transom.messages.is_empty());
+}
+
+#[test]
+fn messages_not_sent_stand_in_the_inbox() {
+    let mut owner = Owner::paired(None, &[question("a", "")]);
+    owner.draft(drafted("@kay", "Lunch at one?\nI pay."));
+    owner.draft(drafted("@ops", "The oven is off."));
+    owner.draft(answered(Answer::Text("At noon".into())));
+    owner.ui.go_back_to_inbox();
+    owner.serve();
+    let lines = [1, 2, 3].map(|at| owner.ui.transom_item(at).map(|item| (item.name, item.word)));
+    let line = |name: &str, word: &str| Some((name.into(), word.into()));
+    assert_eq!(lines[0], line("Lunch at one?", "DRAFT \u{B7} to @kay"));
+    assert_eq!(lines[1], line("The oven is off.", "DRAFT \u{B7} to @ops"));
+    assert!(lines[2].as_ref().is_some_and(|line| line.1.starts_with("DRAFT \u{B7} @deployer")), "{lines:?}");
+    owner.ui.transom.grid.choose(2);
+    owner.click();
+    assert!(owner.ui.transom.open.id == "@ops" && owner.tells("The oven is off."));
+}
+
+#[test]
+fn robots_answer_stands_on_the_exchange_that_shows() {
+    let mut owner = Owner::before("");
+    owner.draft(answered(Answer::Text("At noon".into())));
+    assert_eq!(
+        (owner.stops(), owner.word()),
+        (vec!["Yes".into(), "No".into(), "> At noon".into()], CLICK_TO_SEND.into())
+    );
+}
+
+#[test]
+fn answer_to_the_owner_shows_as_markdown_and_is_read() {
+    let answered = r#"{"id":"m1","from":"@sam","to":"@kay","to_name":"Kay","state":"replied","question":true,"read":false,"updated":"2026-10-16T14:05:00Z","message":{"summary":"Lunch?"},"reply":{"by":"@kay","by_name":"Kay","at":"2026-10-16T14:05:00Z","text":"At **one**, or:\n\n- two\n- three"}}"#;
+    let mut owner = Owner::paired(None, &[answered.into()]);
+    let word = owner.ui.transom_item(1).expect("a line of its own").word;
+    assert!(word.starts_with("ANSWERED \u{B7} NEW \u{B7} to @kay"), "{word}");
+    owner.click();
+    assert!(owner.tells("Kay answered") && owner.tells("three") && !owner.tells("**"));
+    let word = owner.ui.transom.rows[0].is_unread;
+    assert!(!word, "opened, it is read");
+}
+
+#[test]
+fn unpairing_lets_go_of_what_was_written() {
+    let mut owner = writing();
+    owner.say_to("@kay", "Lunch?");
+    owner.state.take_commands(vec![Command::Unpair]);
+    owner.serve();
+    owner.serve();
+    assert!(owner.ui.transom.messages.is_empty() && owner.ui.transom.contacts.is_empty());
 }

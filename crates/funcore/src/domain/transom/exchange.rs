@@ -3,7 +3,8 @@
 use super::service::{is_id, is_plain_word};
 use super::time::parse_ms;
 use crate::base::json::{is_object, items, number_at, text_at, unescape, value_at, words_at};
-use crate::base::text::to_one_line;
+use crate::base::text::{has_words, to_one_line};
+use crate::domain::paper::markdown::to_opening;
 use crate::gfx::glyph::cells_of;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -12,6 +13,8 @@ use alloc::vec::Vec;
 const MAX_TEXT: usize = 64 << 10;
 const MAX_LINE: usize = 1 << 10;
 const MAX_ITEMS: usize = 64;
+// The letters of a body that stand for its subject, more than a line of the inbox shows.
+const MAX_SUBJECT: usize = 256;
 
 /// How much a message presses, the least first.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
@@ -154,7 +157,7 @@ pub struct Exchange {
     pub(super) repeats: u64,
     // The exchange this one took the place of.
     pub(super) replaces: Option<String>,
-    // None where the server does not say, or the owner did not receive it.
+    // Whether the owner has read it, or, of one they sent, the reply someone else gave it; none where the server does not say.
     pub(super) is_read: Option<bool>,
 }
 
@@ -181,7 +184,15 @@ impl core::fmt::Debug for Exchange {
     }
 }
 
-fn clip(mut text: String, most: usize) -> String {
+/// What a message is told by where its text does not stand: its summary, or the first line of a body that comes without one.
+pub(crate) fn subject_of(summary: &str, body: &str) -> String {
+    if !summary.is_empty() {
+        return summary.into();
+    }
+    body.lines().map(|line| to_opening(line, MAX_SUBJECT)).find(|line| has_words(line)).unwrap_or_default()
+}
+
+pub(super) fn clip(mut text: String, most: usize) -> String {
     if text.len() > most {
         let end = (0..=most).rev().find(|at| text.is_char_boundary(*at)).unwrap_or_default();
         text.truncate(end);
@@ -192,7 +203,7 @@ fn clip(mut text: String, most: usize) -> String {
 }
 
 // A line of characters that are all drawn as nothing is none.
-fn line_at(document: &str, path: &[&str]) -> Option<String> {
+pub(super) fn line_at(document: &str, path: &[&str]) -> Option<String> {
     let line = words_at(document, path).map(|text| clip(to_one_line(&text), MAX_LINE))?;
     line.split(' ').any(|word| cells_of(word) > 0).then_some(line)
 }
@@ -286,6 +297,11 @@ impl Exchange {
                 _ => None,
             },
         })
+    }
+
+    /// What it is about, empty where it has no words.
+    pub(super) fn subject(&self) -> String {
+        subject_of(&self.summary, &self.body)
     }
 
     /// True while it asks or lasts, by its standing alone.

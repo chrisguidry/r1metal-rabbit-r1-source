@@ -6,6 +6,7 @@ mod requests;
 
 pub use dictation::Dictation;
 
+use crate::clock;
 use crate::crypto;
 use crate::log;
 use crate::power::alarm::Alarm;
@@ -13,6 +14,8 @@ use crate::storage::Data;
 use crate::sync::Mailbox;
 use crate::sys::{self, Epoll};
 use crate::wifi::radio::{self, Hold, Online};
+use r1_funcore::domain::asked::Reply;
+use r1_funcore::domain::transom::robot::{Opening, Question};
 use r1_funcore::domain::transom::screens::{Command, Report, View};
 use r1_funcore::domain::transom::state::{Errand, FETCH_LINE, FILES, Now, State, Step};
 use r1_funcore::domain::transom::{DIRECTORY, THREADS};
@@ -91,7 +94,7 @@ impl Sender {
                     self.shared.tell_others();
                 }
                 Step::Ask(errand) => self.go(errand),
-                Step::Draw => self.shared.board.lock().take_device(crypto::random()),
+                Step::Draw => self.shared.board.lock().take_drawn(crypto::random()),
                 Step::Tell => self.shared.board.raise(),
                 Step::Wait { alarm_s, limit } => {
                     self.hold = None;
@@ -239,6 +242,11 @@ impl Transom {
             self.shared.board.raise();
         }
         true
+    }
+
+    /// Answers the robot from what the threads hold, at once and without them.
+    pub fn answer_robot(&self, question: &Question) -> Reply<Opening> {
+        self.shared.board.lock().answer_robot(question, clock::offset())
     }
 
     /// Hands the thread the radio's grant for what it does while the device sleeps.

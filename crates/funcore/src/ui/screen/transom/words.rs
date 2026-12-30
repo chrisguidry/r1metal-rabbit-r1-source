@@ -5,6 +5,7 @@ use crate::base::time::offset::to_local;
 use crate::base::time::{MILLIS_PER_SECOND, Moment};
 use crate::domain::paper::rows::wrap_lines;
 use crate::domain::transom::exchange::{Answer, Choice, Exchange, Party, Reply, Standing, Urgency};
+use crate::domain::transom::message::Contact;
 use crate::domain::transom::pairing::Flaw;
 use crate::domain::transom::screens::{Farewell, Link, Loss, Part, Row, Status, Unused};
 use crate::domain::transom::settings::Interval;
@@ -89,6 +90,15 @@ pub(super) const fn summary_of(summary: &str) -> &str {
     if summary.is_empty() { "a message without words" } else { summary }
 }
 
+// Why the server did not take a message.
+pub(super) fn refused_line(to: &Party, moved: Option<&str>) -> String {
+    match moved {
+        None => "not sent: the server did not take it".into(),
+        Some("") => format!("not sent: {} goes by another name now", to.handle),
+        Some(handle) => format!("not sent: {} goes by the name {handle} now", to.handle),
+    }
+}
+
 // What parts the words under a row's subject.
 const PARTED: &str = " \u{B7} ";
 
@@ -97,18 +107,21 @@ pub(super) fn row_word(row: &Row, now_ms: u64, offset: i16) -> String {
     let marks = [
         (row.is_unused, "NOT TAKEN"),
         (row.is_unsent, "NOT SENT YET"),
+        (row.is_draft, "DRAFT"),
         (row.part == Part::Waiting, "WAITS"),
         (row.part == Part::Ongoing, "ONGOING"),
         (row.standing == Standing::Pending, NOT_ALLOWED),
         (row.standing == Standing::Declined, DECLINED),
+        (row.is_sent && row.standing == Standing::Replied, "ANSWERED"),
         (row.is_sent, "SENT"),
     ];
     // An answer on its way tells of the exchange all there is to do.
     let mark = marks.iter().find(|mark| mark.0).map(|mark| mark.1);
     let new = row.is_unread.then_some("NEW");
     let to = if row.is_sent { "to " } else { "" };
-    let (who, at) = (format!("{to}{}", row.party.handle), when_of_row(row.at_ms, now_ms, offset));
-    let parts: Vec<&str> = mark.into_iter().chain(new).chain([who.as_str(), &at]).collect();
+    let who = format!("{to}{}", row.party.handle);
+    let at = row.at_ms.map(|at_ms| when_of_row(at_ms, now_ms, offset));
+    let parts: Vec<&str> = mark.into_iter().chain(new).chain([who.as_str()]).chain(at.as_deref()).collect();
     parts.join(PARTED)
 }
 
@@ -211,12 +224,24 @@ fn choice_label(choices: &[Choice], key: &str) -> String {
     choices.iter().find(|choice| choice.key == key).map_or_else(|| key.into(), |choice| choice.label.clone())
 }
 
-// What an exchange's reply says: the choice it made, the words it holds, or both.
-pub(super) fn reply_words(exchange: &Exchange) -> Option<String> {
-    let reply = exchange.reply.as_ref()?;
-    let label = reply.choice.as_deref().map(|key| choice_label(&exchange.choices, key));
-    let parts: Vec<String> = label.into_iter().chain(reply.text.clone()).collect();
-    (!parts.is_empty()).then(|| parts.join("\n"))
+// The choice an exchange's reply made.
+pub(super) fn reply_choice(exchange: &Exchange) -> Option<String> {
+    let key = exchange.reply.as_ref()?.choice.as_deref()?;
+    Some(choice_label(&exchange.choices, key))
+}
+
+// The words under a contact's name: their handle, unless it stands for the name.
+pub(super) fn contact_word(contact: &Contact) -> String {
+    let handle = Some(contact.party.handle.as_str()).filter(|handle| *handle != name_of(&contact.party));
+    contact.is_group.then_some("GROUP").into_iter().chain(handle).collect::<Vec<_>>().join(PARTED)
+}
+
+// The line over a message that is not sent yet: whom it goes to.
+pub(super) fn message_line(to: &Party) -> String {
+    match name_of(to) {
+        name if name == to.handle => format!("new message to {name}"),
+        name => format!("new message to {name}, {}", to.handle),
+    }
 }
 
 // Who replied, where it was not the owner, and when.
@@ -346,14 +371,16 @@ mod tests {
             party: exchange("\"to_name\":\"Sam\"").from,
             picture: None,
             is_sent: false,
-            summary: "Deploy?".into(),
+            subject: "Deploy?".into(),
             urgency: Urgency::Normal,
-            at_ms: 1_792_159_320_000,
+            at_ms: Some(1_792_159_320_000),
             is_unread,
             is_unsent: false,
             is_unused: false,
+            is_draft: false,
         };
         for (row, word) in [
+            (Row { is_draft: true, ..row(Part::Waiting, false) }, "DRAFT \u{B7} @deployer \u{B7} 14:02"),
             (row(Part::Waiting, false), "WAITS \u{B7} @deployer \u{B7} 14:02"),
             (row(Part::Waiting, true), "WAITS \u{B7} NEW \u{B7} @deployer \u{B7} 14:02"),
             (Row { is_unsent: true, ..row(Part::Waiting, false) }, "NOT SENT YET \u{B7} @deployer \u{B7} 14:02"),
@@ -364,6 +391,14 @@ mod tests {
             (row(Part::Ongoing, false), "ONGOING \u{B7} @deployer \u{B7} 14:02"),
             (row(Part::Recent, false), "@deployer \u{B7} 14:02"),
             (Row { is_sent: true, ..row(Part::Recent, false) }, "SENT \u{B7} to @deployer \u{B7} 14:02"),
+            (
+                Row { is_sent: true, standing: Standing::Replied, ..row(Part::Recent, true) },
+                "ANSWERED \u{B7} NEW \u{B7} to @deployer \u{B7} 14:02",
+            ),
+            (
+                Row { is_sent: true, is_unsent: true, at_ms: None, ..row(Part::Recent, false) },
+                "NOT SENT YET \u{B7} to @deployer",
+            ),
         ] {
             assert_eq!(row_word(&row, 1_792_173_600_000, 0), word);
         }

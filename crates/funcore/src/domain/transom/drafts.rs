@@ -1,4 +1,4 @@
-//! An answer said, written down into a draft for its exchange. What was said is kept until it is written down, so that a failure loses none of it.
+//! An answer or a message said, written down into a draft for its exchange or for whom it goes to. What was said is kept until it is written down, so that a failure loses none of it.
 
 use super::screens::View;
 use crate::base::text::has_words;
@@ -8,7 +8,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-/// What was said, and the exchange it answers.
+/// What was said, and the exchange it answers, or the message it is by whom that goes to.
 #[derive(Clone)]
 pub struct Recording {
     exchange: String,
@@ -71,7 +71,7 @@ pub struct Dictation {
 impl Dictation {
     /// Sets the screen that shows, on a device awake or not; true where an answer can be said to the exchange it shows.
     pub fn set_view(&mut self, view: &View, is_awake: bool) -> bool {
-        let shown = view.exchange().filter(|_| is_awake);
+        let shown = view.talked_to().filter(|_| is_awake);
         if self.shown.as_deref() != shown {
             self.shown = shown.map(String::from);
         }
@@ -180,6 +180,7 @@ mod tests {
         let shown = View::Exchange("a".into());
         assert!(!dictation.set_view(&View::Inbox, true) && dictation.set_view(&shown, true));
         assert!(!dictation.set_view(&shown, false), "a device that goes to sleep listens no more");
+        assert!(dictation.set_view(&View::Message("@kay".into()), true), "a new message is said too");
     }
 
     #[test]

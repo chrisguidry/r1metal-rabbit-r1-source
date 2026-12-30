@@ -1,18 +1,22 @@
 //! State shared by transom's threads and the main loop.
 
-use super::exchange::{Answer, Exchange, Reply, Standing};
+use super::exchange::{Answer, Exchange, Party, Reply, Standing, Urgency, subject_of};
 use super::feed::Event;
 use super::inbox::{self, Inbox};
+use super::message::{Contact, Message, SERVER, is_handle};
 use super::notices::{Candidate, Notices};
 use super::outbox::{self, Deed, Item, Outbox, Parcel};
 use super::pairing::Pairing;
 use super::pictures::{Outcome, Pictures};
-use super::screens::{Command, Detail, Farewell, Link, Loss, Opened, Report, Row, Status, Unused, View};
+use super::robot::{self, Opening, Question, Sight};
+use super::screens::{Command, Detail, Farewell, Link, Loss, Opened, Part, Report, Row, Sent, Status, Unused, View};
 use super::service::{LISTS, Request, Response, Verdict};
 use super::session::{DEVICE_BYTES, Session};
 use super::settings::Interval;
+use crate::base::code::hex;
 use crate::base::text::has_words;
 use crate::base::time::{MILLIS_PER_SECOND, SECONDS_PER_MINUTE};
+use crate::domain::asked::Reply as Told;
 use crate::domain::cause::Cause;
 use crate::openai::fault::Fault;
 use alloc::string::String;
@@ -26,6 +30,8 @@ const WINDOW_MS: u64 = 45_000;
 const WAITS_S: [u64; 7] = [1, 2, 4, 8, 16, 32, 60];
 // How long a live feed stands before the next that ends is no failure of the same kind.
 const STANDING_MS: u64 = 60_000;
+// Whom the owner can write to is read again no sooner than this.
+const CONTACTS_MS: u64 = 60_000;
 /// The log line of an alarm that fetches.
 pub const FETCH_LINE: &str = "transom: the alarm fetches";
 
@@ -72,6 +78,8 @@ enum Task {
     Reread(Item),
     Send(Parcel),
     Fetch,
+    // Reads again whom the owner can write to.
+    Contacts,
 }
 
 /// The sending thread's next step.
@@ -81,7 +89,7 @@ pub enum Step {
     // Writes the files, each by its name.
     Save(Vec<(usize, String)>),
     Ask(Errand),
-    // Draws the id a pairing registers under, a new one every time: two sessions under one id would leave the first with nothing to end it.
+    // Draws the id a pairing registers under, a new one every time: two sessions under one id would leave the first with nothing to end it; or the key a message is sent under.
     Draw,
     // Tells the main loop, which holds the sleep off no longer.
     Tell,
@@ -170,6 +178,13 @@ pub struct State {
     inbox: Inbox,
     // The lists were read since the start.
     is_listed: bool,
+    // Whom the server says the owner can write to; none where it does not.
+    contacts: Option<Vec<Contact>>,
+    // They may be others by now, and when they were last asked for.
+    are_contacts_due: bool,
+    contacts_ms: u64,
+    // The messages the server took, until the screens are told.
+    sent: Vec<Sent>,
     outbox: Outbox,
     notices: Notices,
     pictures: Pictures,
@@ -195,6 +210,7 @@ pub struct State {
     failure: Option<Cause>,
     is_inbox_new: bool,
     is_opened_new: bool,
+    are_contacts_new: bool,
     has_notice: bool,
 }
 
@@ -215,6 +231,10 @@ impl Default for State {
             reread: None,
             inbox: Inbox::default(),
             is_listed: false,
+            contacts: None,
+            are_contacts_due: false,
+            contacts_ms: 0,
+            sent: Vec::new(),
             outbox: Outbox::default(),
             notices: Notices::default(),
             pictures: Pictures::default(),
@@ -237,6 +257,7 @@ impl Default for State {
             failure: None,
             is_inbox_new: false,
             is_opened_new: false,
+            are_contacts_new: false,
             has_notice: false,
         }
     }
@@ -299,6 +320,7 @@ impl State {
                         self.put(Item { id, deed: Deed::End });
                     }
                 }
+                Command::Send { message, refused } => self.post(message, refused),
                 Command::LetGo(id) => self.let_go(&id),
                 Command::SetInterval(interval) => {
                     self.dirty[SETTINGS] |= interval != self.interval;
@@ -342,10 +364,24 @@ impl State {
         }
     }
 
-    // Only a recipient has read what it is.
+    // Takes a message to send, which goes to the disk with its key before it goes out.
+    fn post(&mut self, message: Message, refused: Option<String>) {
+        if !has_words(&message.text) || !self.session.as_ref().is_some_and(Session::is_paired) {
+            return;
+        }
+        if let Some(key) = refused {
+            self.let_go(&key);
+        }
+        self.outbox.post(Message { text: message.text.trim().into(), ..message });
+        self.dirty[OUTBOX] = true;
+        self.sending = Backoff::default();
+        self.note_changed();
+    }
+
+    // What the server does not say whether the owner has read is not marked: a question of theirs nobody answered.
     fn mark(&mut self, id: &str, is_read: bool) {
-        let is_received = self.inbox.get(id).is_some_and(|exchange| exchange.is_read.is_some());
-        if is_received && self.inbox.get(id).is_some_and(|it| inbox::is_unread(it, &self.outbox) == is_read) {
+        let is_told = self.inbox.get(id).is_some_and(|exchange| exchange.is_read.is_some());
+        if is_told && self.inbox.get(id).is_some_and(|it| inbox::is_unread(it, &self.outbox) == is_read) {
             self.put(Item { id: id.into(), deed: Deed::Mark(is_read) });
         }
     }
@@ -364,7 +400,7 @@ impl State {
         self.note_changed();
     }
 
-    // The owner has read that an answer was not taken, or does something else about its exchange.
+    // The owner has read that an answer or a message was not taken, or does something else about it.
     fn let_go(&mut self, id: &str) {
         if self.outbox.let_go(id) {
             self.dirty[OUTBOX] = true;
@@ -375,6 +411,7 @@ impl State {
     fn note_changed(&mut self) {
         self.is_inbox_new = true;
         self.is_opened_new = true;
+        self.are_contacts_new |= self.contacts.is_none();
     }
 
     // The owner's handle, empty while the server has not told it.
@@ -391,6 +428,7 @@ impl State {
         (self.is_name_due, self.is_name_fresh, self.is_listed, self.is_connected) = (false, false, false, false);
         (self.inbox, self.outbox, self.notices) = (Inbox::default(), Outbox::default(), Notices::default());
         self.pictures.clear();
+        (self.contacts, self.are_contacts_due, self.sent) = (None, false, Vec::new());
         (self.reread, self.failure, self.has_notice, self.asked_handle) = (None, None, false, None);
         (self.sending, self.following) = (Backoff::default(), Backoff::default());
         // Once the files are gone, how many answers went with them is written in their place.
@@ -404,10 +442,15 @@ impl State {
         self.farewell.filter(|farewell| farewell.dropped > 0)
     }
 
-    /// Takes the id drawn for a pairing; without one no code is spent.
-    pub fn take_device(&mut self, device: Option<[u8; DEVICE_BYTES]>) {
-        self.device = device;
-        if device.is_none() && self.pairing.take().is_some() {
+    /// Takes the bytes drawn, as the key of the message that waits for one, else as the id of a pairing; without them no message is sent, and no code is spent.
+    pub fn take_drawn(&mut self, bytes: Option<[u8; DEVICE_BYTES]>) {
+        if self.outbox.needs_key() {
+            self.outbox.take_key(bytes.map(|bytes| hex(&bytes)));
+            self.dirty[OUTBOX] = true;
+            return self.note_changed();
+        }
+        self.device = bytes;
+        if bytes.is_none() && self.pairing.take().is_some() {
             self.link = Link::Failed(Cause::Refused);
         }
     }
@@ -473,13 +516,56 @@ impl State {
             waiting: self.inbox.all().filter(|exchange| inbox::is_waiting(exchange, &self.outbox)).count(),
             unsent: self.outbox.unsent(),
             lost: self.outbox.all_unused().filter(|id| self.inbox.get(id).is_none()).cloned().collect(),
+            posted: self.outbox.posted(),
             interval: self.interval,
         };
-        Report { rows, opened, has_notice: core::mem::take(&mut self.has_notice), status }
+        let contacts = core::mem::take(&mut self.are_contacts_new).then(|| self.to_contacts());
+        let sent = core::mem::take(&mut self.sent);
+        Report { rows, opened, contacts, sent, has_notice: core::mem::take(&mut self.has_notice), status }
     }
 
+    // Whom the owner can write to: whom the server says, else whom the inbox tells of.
+    fn to_contacts(&self) -> Vec<Contact> {
+        let mut contacts = self.contacts.clone().unwrap_or_else(|| self.inbox.people(&self.me()));
+        for contact in &mut contacts {
+            contact.picture = contact.party.picture.as_ref().and_then(|address| self.pictures.get(address));
+        }
+        contacts
+    }
+
+    /// Answers the robot from what is here, asking the server nothing and marking nothing read, the clock on screen `offset` minutes from UTC.
+    pub fn answer_robot(&self, question: &Question, offset: i16) -> Told<Opening> {
+        let me = self.me();
+        let sight = Sight {
+            rows: self.inbox.rows(&me, &self.outbox),
+            inbox: &self.inbox,
+            outbox: &self.outbox,
+            contacts: self.to_contacts(),
+            me: &me,
+            is_listed: self.is_listed,
+            is_connected: self.is_connected,
+        };
+        robot::answer(&sight, question, offset)
+    }
+
+    // The messages that are not at the server come first, whatever waits.
     fn to_rows(&self, me: &str) -> Vec<Row> {
-        let mut rows = self.inbox.rows(me, &self.outbox);
+        let posted = self.outbox.posted().into_iter().map(|posted| Row {
+            id: posted.key,
+            part: Part::Recent,
+            standing: Standing::Open,
+            party: posted.message.to,
+            picture: None,
+            is_sent: true,
+            subject: subject_of("", &posted.message.text),
+            urgency: Urgency::Normal,
+            at_ms: None,
+            is_unread: false,
+            is_unsent: !posted.is_refused,
+            is_unused: posted.is_refused,
+            is_draft: false,
+        });
+        let mut rows: Vec<Row> = posted.chain(self.inbox.rows(me, &self.outbox)).collect();
         for row in &mut rows {
             row.picture = row.party.picture.as_ref().and_then(|address| self.pictures.get(address));
         }
@@ -543,12 +629,22 @@ impl State {
             Task::Reread(item) => of(&self.session, &|session| Request::exchange(session, &item.id)),
             Task::Send(parcel) => of(&self.session, &|session| parcel.to_request(session)),
             Task::Fetch => self.session.as_ref().map(|session| Request::lists(session).into()),
+            Task::Contacts => of(&self.session, &Request::contacts),
         };
         Some(Errand { requests: requests?, task, generation: self.generation })
     }
 
+    // How long until whom the owner can write to is read again; none where that is not due, or a server does not tell it.
+    fn contacts_wait(&self, now: Now) -> Option<Duration> {
+        let left_ms = (self.contacts_ms + CONTACTS_MS).saturating_sub(now.up_ms);
+        (self.are_contacts_due && self.contacts.is_some()).then(|| Duration::from_millis(left_ms))
+    }
+
     /// The sending thread's next step: what is to be written goes before what is to be sent.
     pub fn next_step(&mut self, now: Now) -> Step {
+        if self.outbox.needs_key() {
+            return Step::Draw;
+        }
         if self.saving.wait(now).is_none() {
             if self.is_forget_due {
                 return Step::Forget;
@@ -578,17 +674,22 @@ impl State {
         if matches!(task, Some(Task::Redeem(_))) && self.device.is_none() {
             return Step::Draw;
         }
+        // Behind all else, and only awake: what asks for it holds no sleep off.
+        let contacts_wait = self.contacts_wait(now);
+        let task = task.or_else(|| (wait.is_none() && contacts_wait == Some(Duration::ZERO)).then_some(Task::Contacts));
         if let Some(errand) = task.and_then(|task| self.to_errand(task)) {
             self.is_asking = true;
             // A code is spent by its first try, and a session is left whether or not the server hears of it.
             match errand.task {
                 Task::Redeem(_) => self.pairing = None,
                 Task::SignOut => self.leaving = None,
+                Task::Contacts => (self.are_contacts_due, self.contacts_ms) = (false, now.up_ms),
                 _ => {}
             }
             return Step::Ask(errand);
         }
-        Step::Wait { alarm_s: None, limit: [wait, self.saving.wait(now)].into_iter().flatten().min() }
+        let contacts_wait = contacts_wait.filter(|wait| !wait.is_zero());
+        Step::Wait { alarm_s: None, limit: [wait, self.saving.wait(now), contacts_wait].into_iter().flatten().min() }
     }
 
     fn take_dirty(&mut self) -> Option<Vec<(usize, String)>> {
@@ -706,6 +807,8 @@ impl State {
                 let cause = Cause::from_fault(&fault, Cause::NoAnswer);
                 return match errand.task {
                     Task::Redeem(_) => self.link = Link::Failed(cause),
+                    // Those known stay, and nothing else waits for it.
+                    Task::Contacts => self.are_contacts_due = true,
                     _ => self.put_off(cause, now),
                 };
             }
@@ -715,6 +818,16 @@ impl State {
             (Task::Redeem(pairing), verdict) => self.take_redeemed(&pairing, last, verdict),
             (_, Verdict::SessionOver) => self.note_over(),
             (Task::Name, verdict) => self.take_name(last, verdict, now),
+            (Task::Contacts, _) => {
+                if let Some(contacts) = responses.into_iter().next().and_then(Response::into_contacts) {
+                    (self.contacts, self.are_contacts_new) = (Some(contacts), true);
+                }
+            }
+            // The path names whom the message is to, not the owner: under that name nobody ever gets it.
+            (Task::Send(parcel), Verdict::Renamed) if parcel.is_message() && last.moved().is_some() => {
+                self.are_contacts_due = true;
+                self.take_sent(parcel, last, Verdict::Refused, now);
+            }
             (_, Verdict::Renamed) if !self.is_name_fresh => self.is_name_due = true,
             (task, Verdict::Later) => self.take_later(task, now),
             (Task::Register, Verdict::Done) => self.note_registered(),
@@ -807,12 +920,12 @@ impl State {
     fn take_lists(&mut self, responses: Vec<Response>, now: Now) -> bool {
         let lists: Option<Vec<Vec<Exchange>>> = responses.into_iter().map(Response::into_list).collect();
         let Some(lists) = lists.filter(|lists| lists.len() == LISTS.len()) else { return false };
-        let shown = self.shown_revision();
+        let shown = self.shown_version();
         let is_kept = |id: &str| {
             self.view.exchange() == Some(id) || self.outbox.has_word_of(id) || self.outbox.unused_of(id).is_some()
         };
         self.inbox.replace(lists.into_iter().flatten().collect(), is_kept);
-        if self.shown_revision() != shown {
+        if self.shown_version() != shown {
             self.read_shown();
         }
         self.is_listed = true;
@@ -831,16 +944,16 @@ impl State {
         if !self.is_listed {
             return;
         }
+        let me = self.session.as_ref().map(Session::handle).unwrap_or_default();
         let candidates: Vec<Candidate<'_>> = self
             .inbox
             .all()
-            .filter(|exchange| {
-                Some(exchange.from.handle.as_str()) != self.session.as_ref().map(Session::handle).as_deref()
-            })
+            .filter(|exchange| exchange.from.handle != me || inbox::is_answered_to(exchange, &me))
             .map(|exchange| Candidate {
                 exchange,
                 is_unread: inbox::is_unread(exchange, &self.outbox),
                 is_answered: self.outbox.answer_to(&exchange.id).is_some(),
+                is_sent: exchange.from.handle == me,
             })
             .collect();
         let before = self.notices.clone();
@@ -850,16 +963,18 @@ impl State {
 
     // Takes a copy of an exchange the server told; one whose screen shows is read again as it changes.
     fn merge(&mut self, exchange: Exchange, now: Now) {
-        let shown = self.shown_revision();
+        let shown = self.shown_version();
         self.inbox.merge(exchange);
-        if self.shown_revision() != shown {
+        if self.shown_version() != shown {
             self.read_shown();
         }
         self.look(now);
     }
 
-    fn shown_revision(&self) -> Option<u64> {
-        self.view.exchange().and_then(|id| self.inbox.get(id)).map(|exchange| exchange.revision)
+    // What there is to read of the exchange that shows: its revision and the reply to it.
+    fn shown_version(&self) -> Option<(u64, Option<Reply>)> {
+        let shown = self.view.exchange().and_then(|id| self.inbox.get(id));
+        shown.map(|exchange| (exchange.revision, exchange.reply.clone()))
     }
 
     fn settle(&mut self, parcel: &Parcel) {
@@ -872,7 +987,7 @@ impl State {
     fn take_sent(&mut self, parcel: Parcel, response: &Response, verdict: Verdict, now: Now) {
         let is_taken = verdict == Verdict::Done;
         // What a proxy says in the server's place settles nothing.
-        if is_taken && !response.is_document() {
+        if is_taken && !response.is_document() && !response.is_unread() {
             return self.take_later(Task::Send(parcel), now);
         }
         let (id, deed) = match &parcel {
@@ -899,8 +1014,36 @@ impl State {
                     None => {}
                 }
             }
+            Deed::Send(message) => match (response.exchange(), verdict) {
+                (Some(exchange), Verdict::Done) => {
+                    self.settle(&parcel);
+                    self.note_written(&message.to.handle);
+                    self.sent.push(Sent { message, exchange: Some(exchange.id.clone()) });
+                    self.merge(exchange, now);
+                }
+                // The feed brings the exchange.
+                (None, Verdict::Done) if response.is_unread() => {
+                    self.settle(&parcel);
+                    self.note_written(&message.to.handle);
+                    self.sent.push(Sent { message, exchange: None });
+                }
+                (None, Verdict::Done) => self.take_later(Task::Send(parcel), now),
+                _ => {
+                    self.settle(&parcel);
+                    self.outbox.refuse(id, message, response.moved());
+                }
+            },
             Deed::Answer { answer, .. } => match (response.exchange(), response.first_reply(), verdict) {
                 (Some(exchange), _, Verdict::Done) => self.take_accepted(&parcel, exchange, now),
+                (None, _, Verdict::Done) if response.is_unread() => {
+                    self.settle(&parcel);
+                    let by = Party { handle: self.me(), ..Party::default() };
+                    let (choice, text) = match &answer {
+                        Answer::Choice(key) => (Some(key.clone()), None),
+                        Answer::Text(text) => (None, Some(text.clone())),
+                    };
+                    self.take_first_reply(&id, Reply { by, at_ms: Some(now.utc_ms), choice, text }, answer, now);
+                }
                 (None, _, Verdict::Done) => self.take_later(Task::Send(parcel), now),
                 (_, Some(reply), Verdict::Conflict) if self.inbox.get(&id).is_some() => {
                     self.settle(&parcel);
@@ -920,9 +1063,19 @@ impl State {
         }
     }
 
+    // Whom the owner wrote to last is the first to choose from.
+    fn note_written(&mut self, handle: &str) {
+        if let Some(contacts) = &mut self.contacts {
+            contacts.sort_by_key(|contact| contact.party.handle != handle);
+            self.are_contacts_new = true;
+        }
+    }
+
     // An answer that was taken has its exchange read.
     fn take_accepted(&mut self, parcel: &Parcel, mut exchange: Exchange, now: Now) {
         exchange.is_read = Some(true);
+        // An answer to the server's own, such as whom to allow, changes whom the owner can write to.
+        self.are_contacts_due |= exchange.from.handle == SERVER;
         self.settle(parcel);
         self.merge(exchange, now);
     }
@@ -947,7 +1100,7 @@ impl State {
         let answer = match &item.deed {
             Deed::Answer { answer, .. } => answer,
             Deed::End => return self.take_reread_end(item, response, verdict, now),
-            Deed::Mark(_) => return,
+            Deed::Mark(_) | Deed::Send(_) => return,
         };
         match (response.exchange(), verdict) {
             (Some(exchange), Verdict::Done) if exchange.has_reply(&self.me(), answer) => {
@@ -1005,7 +1158,10 @@ impl State {
             Some(wait) => FeedStep::Wait(Some(wait)),
             None => FeedStep::Open(Following {
                 request: Request::feed(session),
-                opening: core::iter::once(Request::register(session)).chain(Request::lists(session)).collect(),
+                opening: core::iter::once(Request::register(session))
+                    .chain(Request::lists(session))
+                    .chain(core::iter::once(Request::contacts(session)))
+                    .collect(),
                 generation: self.generation,
             }),
         }
@@ -1043,10 +1199,14 @@ impl State {
             self.take_feed_verdict(&registered);
             return false;
         }
+        // A server that does not tell whom the owner can write to is followed all the same.
+        let contacts = (lists.len() > LISTS.len()).then(|| lists.remove(LISTS.len())).and_then(Response::into_contacts);
         if !lists.iter().all(|list| self.take_feed_verdict(list)) || !self.take_lists(lists, now) {
             return false;
         }
         (self.is_connected, self.opened_ms) = (true, now.up_ms);
+        (self.contacts, self.are_contacts_new) = (contacts, true);
+        (self.are_contacts_due, self.contacts_ms) = (false, now.up_ms);
         self.pictures.retry();
         self.note_success();
         true
@@ -1061,6 +1221,7 @@ impl State {
             match event {
                 Event::Changed(exchange) => {
                     self.note_name(&exchange);
+                    self.note_stranger(&exchange);
                     self.merge(*exchange, now);
                 }
                 // What the owner answered to it stays readable until they let go of it.
@@ -1079,10 +1240,20 @@ impl State {
         true
     }
 
+    // Whoever is in no contact of the owner's may be one since: the server is asked anew.
+    fn note_stranger(&mut self, exchange: &Exchange) {
+        let me = self.me();
+        let handle = &inbox::party_of(exchange, &me).handle;
+        let is_known = |contacts: &Vec<Contact>| contacts.iter().any(|contact| contact.party.handle == *handle);
+        let is_someone = *handle != me && handle != SERVER && is_handle(handle);
+        self.are_contacts_due |= is_someone && !self.contacts.as_ref().is_none_or(is_known);
+    }
+
     // What the owner received alone went to them by their name: where that is another now, the server is asked for it.
     fn note_name(&mut self, exchange: &Exchange) {
-        let to = &exchange.to.handle;
-        let is_other = exchange.is_read.is_some() && !exchange.is_to_group && !to.is_empty() && *to != self.me();
+        let (to, me) = (&exchange.to.handle, self.me());
+        let is_received = exchange.is_read.is_some() && exchange.from.handle != me;
+        let is_other = is_received && !exchange.is_to_group && !to.is_empty() && *to != me;
         if is_other && self.asked_handle.as_ref() != Some(to) {
             self.asked_handle = Some(to.clone());
             self.is_name_due = true;
@@ -1162,6 +1333,7 @@ impl State {
         let shown = shown.iter().map(String::as_str).collect();
         let is_drawn = self.pictures.take(errand.address, outcome, &shown);
         self.is_inbox_new |= is_drawn;
+        self.are_contacts_new |= is_drawn;
         is_drawn
     }
 
@@ -1185,5 +1357,7 @@ impl State {
     }
 }
 
+#[cfg(test)]
+mod message_tests;
 #[cfg(test)]
 mod tests;

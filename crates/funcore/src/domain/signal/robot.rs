@@ -2,9 +2,9 @@
 
 use super::auto::CONTEXT_MESSAGES;
 use super::list::{entry_words, last_of, to_summaries};
-use crate::base::text::to_folded;
 use crate::base::time::offset::to_local;
 use crate::base::time::{MILLIS_PER_SECOND, Moment};
+use crate::domain::asked::{Reply, pick};
 use crate::signal::address::{Peer, ServiceId};
 use crate::signal::conversation::Entry;
 use crate::signal::device::{Device, UNNAMED};
@@ -45,19 +45,6 @@ impl core::fmt::Debug for Question {
     }
 }
 
-/// What the model is told of a readout, and the conversation a draft or a call goes to where its name found one.
-#[derive(Clone, PartialEq, Eq, Default)]
-pub struct Reply {
-    pub told: String,
-    pub found: Option<Peer>,
-}
-
-impl core::fmt::Debug for Reply {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Reply").field("found", &self.found.is_some()).finish_non_exhaustive()
-    }
-}
-
 const fn carried(placeholder: Placeholder) -> &'static str {
     match placeholder {
         Placeholder::Photo => "[a photo]",
@@ -92,22 +79,6 @@ fn told_entry(entry: &Entry, author: &str, offset: i16) -> String {
         text.push_str(carried(*placeholder));
     }
     format!("{stamp} {author}: {text}")
-}
-
-// The one a name names among those listed, names compared as the hand's search compares them: the one of that name, else the one alone whose name holds it; why none, where none, told as `none`, or several do.
-fn pick(listed: &[(Peer, String)], name: &str, none: &str) -> Result<(Peer, String), String> {
-    let wanted = to_folded(name.trim());
-    let same: Vec<&(Peer, String)> = listed.iter().filter(|(_, held)| to_folded(held) == wanted).collect();
-    let holding: Vec<&(Peer, String)> =
-        listed.iter().filter(|(_, held)| !wanted.is_empty() && to_folded(held).contains(&wanted)).collect();
-    match (same.as_slice(), holding.as_slice()) {
-        ([found], _) | ([], [found]) => Ok((*found).clone()),
-        ([], []) => Err(String::from(none)),
-        ([], several) | (several, _) => {
-            let names: Vec<&str> = several.iter().map(|(_, name)| name.as_str()).collect();
-            Err(format!("{} are named so: {}. Ask the user which one is meant.", names.len(), names.join("; ")))
-        }
-    }
 }
 
 // The conversation a name names among the conversations and the contacts a message may go to.
@@ -155,21 +126,21 @@ fn told_conversation(device: &Device, (peer, name): (Peer, String), offset: i16)
 }
 
 // What Signal answers the robot where no device is held: that it is not linked.
-pub(super) fn unlinked() -> Reply {
-    Reply { told: String::from(NOT_LINKED), found: None }
+pub(super) fn unlinked() -> Reply<Peer> {
+    Reply::told(String::from(NOT_LINKED))
 }
 
 // What Signal answers the robot once its thread has ended: that it does not run.
-pub(super) fn ended() -> Reply {
-    Reply { told: String::from(ENDED), found: None }
+pub(super) fn ended() -> Reply<Peer> {
+    Reply::told(String::from(ENDED))
 }
 
 /// What Signal answers the robot of the device as it is at `now_ms`, the clock on screen `offset` minutes from UTC: what it reads, marking nothing read; the conversation a draft goes to, found by its name; whom a call goes to, found by their name among those a call may go to; that it is not linked, where no device is held.
-pub fn answer(device: Option<&Device>, question: &Question, now_ms: u64, offset: i16) -> Reply {
+pub fn answer(device: Option<&Device>, question: &Question, now_ms: u64, offset: i16) -> Reply<Peer> {
     let Some(device) = device else {
         return unlinked();
     };
-    let told = |told: String| Reply { told, found: None };
+    let told = Reply::told;
     match question {
         Question::Read(None) => told(told_conversations(device, now_ms, offset)),
         Question::Read(Some(name)) => match named(device, name, now_ms) {

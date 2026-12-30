@@ -141,7 +141,9 @@ impl Screen {
             Screen::Keyboard | Screen::Known => Screen::Networks,
             Screen::Memo | Screen::Talk => Screen::Memos,
             Screen::Conversation => Screen::Signal,
-            Screen::Transom(TransomPage::Exchange | TransomPage::Settings) => Screen::Transom(TransomPage::Inbox),
+            Screen::Transom(TransomPage::Exchange | TransomPage::Contacts | TransomPage::Settings) => {
+                Screen::Transom(TransomPage::Inbox)
+            }
             Screen::CallChoice | Screen::CallSearch => Screen::Calls,
             _ => return None,
         })

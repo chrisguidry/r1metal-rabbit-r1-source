@@ -14,11 +14,12 @@ use crate::voiced::{Part, Shared, Worker};
 use crate::{clock, crypto, log, sys};
 use r1_funcore::base::pixel::PixelFormat;
 use r1_funcore::base::time::Moment;
+use r1_funcore::domain::asked::Reply;
 use r1_funcore::domain::camera::Shot;
 use r1_funcore::domain::chat::onboarding::SEED_BYTES;
 use r1_funcore::domain::chat::state::{Chore, Lapse, Load, Milestone, Store};
 use r1_funcore::domain::chat::thread::{self, RobotState};
-use r1_funcore::domain::chat::tools::Act;
+use r1_funcore::domain::chat::tools::{Act, Found};
 use r1_funcore::domain::chat::transcript::{self, Entry};
 use r1_funcore::domain::chat::{
     NEARLY_FULL_LINE, NO_PARTITION_LINE, WAKE_LINE, previous_day, start_day, to_day_entry, to_fact_entries,
@@ -26,7 +27,6 @@ use r1_funcore::domain::chat::{
 };
 use r1_funcore::domain::settings::Settings;
 use r1_funcore::domain::shelf::Shelf;
-use r1_funcore::domain::signal::robot::Reply;
 use r1_funcore::domain::voice::{Phase, Voice};
 use r1_funcore::gfx::palette::Roles;
 use r1_funcore::storage::{SaveFault, has_room};
@@ -354,7 +354,7 @@ impl Part<Robot> {
     }
 
     /// Hands the answer to the readout the turn thread asked for to it.
-    pub fn answer_readout(&self, answer: Reply) {
+    pub fn answer_readout(&self, answer: Reply<Found>) {
         self.shared.board.lock().job.readout_answer = Some(answer);
         self.shared.board.notify();
     }

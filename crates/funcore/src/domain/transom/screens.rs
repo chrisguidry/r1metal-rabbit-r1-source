@@ -1,6 +1,7 @@
 //! What transom and its screens tell each other: the screen that shows and what the owner asks there, and the report of what there is to show.
 
 use super::exchange::{Answer, Exchange, Party, Standing, Urgency};
+use super::message::{Contact, Message};
 use super::pairing::Pairing;
 use super::settings::Interval;
 use crate::domain::cause::Cause;
@@ -21,13 +22,22 @@ pub enum View {
     Inbox,
     // The exchange of that id, which the owner has read by it.
     Exchange(String),
+    // A message the owner writes, by whom it goes to or by the key it is sent under.
+    Message(String),
 }
 
 impl View {
-    // The exchange a message said now answers.
     pub(super) fn exchange(&self) -> Option<&str> {
         match self {
             View::Exchange(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// What words said now are for: the exchange they answer, or the message they are.
+    pub fn talked_to(&self) -> Option<&str> {
+        match self {
+            View::Exchange(id) | View::Message(id) => Some(id),
             _ => None,
         }
     }
@@ -44,7 +54,9 @@ pub enum Command {
     Mark { id: String, is_read: bool },
     // Ends an ongoing exchange for everyone it went to.
     End(String),
-    // Lets go of an answer to the exchange of that id, or an end of it, that was not taken.
+    // Sends a message, in the place of the one not taken that goes by that key.
+    Send { message: Message, refused: Option<String> },
+    // Lets go of an answer to the exchange of that id, or an end of it, or of the message of that key, that was not taken.
     LetGo(String),
     SetInterval(Interval),
 }
@@ -69,7 +81,7 @@ impl core::fmt::Debug for Account {
 pub struct Farewell {
     /// True where the server ended the session, false where the owner unpaired.
     pub(crate) is_over: bool,
-    /// How many answers and ends had not reached the server, and never will.
+    /// How many answers, messages and ends had not reached the server, and never will.
     pub(crate) dropped: usize,
 }
 
@@ -111,14 +123,18 @@ pub struct Row {
     /// Their picture, once it is there.
     pub(crate) picture: Option<Arc<Portrait>>,
     pub(crate) is_sent: bool,
-    pub(crate) summary: String,
+    /// What it is about, empty where it has no words.
+    pub(crate) subject: String,
     pub(crate) urgency: Urgency,
-    pub(crate) at_ms: u64,
+    /// None of a message that is not at the server.
+    pub(crate) at_ms: Option<u64>,
     pub(crate) is_unread: bool,
     /// True while an answer or an end of it is not at the server yet.
     pub(crate) is_unsent: bool,
     /// True where an answer to it was not taken, which its screen tells the reason of.
     pub(crate) is_unused: bool,
+    /// True where words to it wait for the owner's click, which the screens alone know of.
+    pub(crate) is_draft: bool,
 }
 
 impl core::fmt::Debug for Row {
@@ -144,6 +160,23 @@ pub(crate) enum Loss {
 pub struct Unused {
     pub(crate) loss: Loss,
     pub(crate) answer: Option<Answer>,
+}
+
+/// A message of the owner's that is not at the server: on its way, or not taken.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct Posted {
+    pub(crate) key: String,
+    pub(crate) message: Message,
+    pub(crate) is_refused: bool,
+    /// Where its recipient goes by another name now, that name, empty where the server does not tell it.
+    pub(crate) moved: Option<String>,
+}
+
+/// A message the server took, and the exchange it is now, none where its answer was too large to read.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct Sent {
+    pub(crate) message: Message,
+    pub(crate) exchange: Option<String>,
 }
 
 /// The exchange whose screen shows, with what the owner may do about it.
@@ -177,10 +210,12 @@ pub struct Status {
     pub(crate) failure: Option<Cause>,
     /// How many exchanges wait on the owner.
     pub(crate) waiting: usize,
-    /// How many answers and ends are not at the server yet.
+    /// How many answers, messages and ends are not at the server yet.
     pub(crate) unsent: usize,
     /// The exchanges the R1 holds no more whose answers were not taken: no row tells of them.
     pub(crate) lost: Vec<String>,
+    /// The owner's messages that are not at the server.
+    pub(crate) posted: Vec<Posted>,
     pub(crate) interval: Interval,
 }
 
@@ -191,6 +226,10 @@ pub struct Report {
     pub rows: Option<Vec<Row>>,
     /// The exchange whose screen shows, when it changed.
     pub opened: Option<Opened>,
+    /// Whom the owner can write to, when that changed: those they wrote to last first.
+    pub(crate) contacts: Option<Vec<Contact>>,
+    /// The owner's messages the server took since the last report.
+    pub(crate) sent: Vec<Sent>,
     /// True where a message came that sounds.
     pub has_notice: bool,
     pub status: Status,
